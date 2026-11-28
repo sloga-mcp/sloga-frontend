@@ -342,26 +342,58 @@ interface Sleep {
 }
 
 /**
- * Settle pending work. The manager's `#register` awaits A4's id index,
- * whose 64 `crypto.subtle.digest` calls complete on libuv's threadpool in
- * REAL time (not the virtual clock); under host load a microtask/immediate
- * flush alone can finish first and make a test flaky or hang. So each round
- * also awaits a batch of our own digests: the threadpool queue is FIFO, so
- * they finish after the digests queued before them.
+ * Every `crypto.subtle.digest` of this test process still in flight. The
+ * manager's `#register` awaits A4's id index, whose 64 digests complete on
+ * libuv's threadpool in REAL time (not the virtual clock). `flush` waits for
+ * them instead of guessing: until 11-28 it drained a fixed count of
+ * immediates plus a batch of its own digests, which lost the race under host
+ * load (a threadpool thread holding a product digest can be descheduled
+ * while later digests finish), and X#4 failed once in a full suite run.
+ */
+const digestsInFlight = new Set<Promise<ArrayBuffer>>();
+
+/** Test hook: the next `remaining` digests land `ms` late in real time */
+const slowDigests = { remaining: 0, ms: 0, delayed: 0 };
+
+{
+  const subtle = crypto.subtle;
+  const realDigest = subtle.digest.bind(subtle);
+  Object.defineProperty(subtle, "digest", {
+    configurable: true,
+    writable: true,
+    value: (...args: Parameters<SubtleCrypto["digest"]>) => {
+      let late: Promise<void> = Promise.resolve();
+      if (slowDigests.remaining > 0) {
+        slowDigests.remaining -= 1;
+        slowDigests.delayed += 1;
+        const ms = slowDigests.ms;
+        late = new Promise<void>((r) => setTimeout(r, ms));
+      }
+      const digest = late.then(() => realDigest(...args));
+      digestsInFlight.add(digest);
+      const done = () => {
+        digestsInFlight.delete(digest);
+      };
+      void digest.then(done, done);
+      return digest;
+    },
+  });
+}
+
+/**
+ * Settle pending work: drain immediates, then wait for every digest in
+ * flight, until a drain ends with none in flight (a digest's continuation
+ * may start more). Throws rather than hang.
  */
 async function flush(): Promise<void> {
-  const one = new Uint8Array(1);
-  for (let round = 0; round < 3; round++) {
+  for (let round = 0; round < 200; round++) {
     for (let i = 0; i < 60; i++) {
       await new Promise<void>((r) => setImmediate(r));
     }
-    await Promise.all(
-      Array.from({ length: 8 }, () => crypto.subtle.digest("SHA-256", one)),
-    );
+    if (digestsInFlight.size === 0) return;
+    await Promise.allSettled([...digestsInFlight]);
   }
-  for (let i = 0; i < 60; i++) {
-    await new Promise<void>((r) => setImmediate(r));
-  }
+  throw new Error("flush: crypto.subtle.digest never settled");
 }
 
 class Env implements ProtectedTextPort, ProtectedTextPortExtensions {
@@ -3049,6 +3081,38 @@ test("W4d X#4 (C-X4): the own view is native's decrypt of a BOUND row; an id wit
   await env2.advance(10_000);
   assert.equal(env2.views.get(CH)?.maybeUnsent, true, "absent, never adopted");
   m2.dispose();
+});
+
+test("harness (11-28): flush() waits for product digests that land late in real time", async () => {
+  // The X#4 flake: under host load an id-index digest finished after the old
+  // fixed-wait flush returned, so the orphan confirm had not run yet when
+  // the test asserted. Every digest here lands 150 ms late.
+  const env = new Env();
+  const key = `protected-send:${SELF}:${CH}:k1`;
+  env.storeMap.set(key, JSON.stringify({ nonce: CID1, encrypted: {} }));
+  env.routes.push((method, path) =>
+    method === "GET" && path.startsWith(`/channels/${CH}/messages?`)
+      ? ok([orphanRow({ encrypted: { forged: true } })])
+      : undefined,
+  );
+  const m = make(env);
+  slowDigests.remaining = 1000;
+  slowDigests.ms = 150;
+  slowDigests.delayed = 0;
+  try {
+    await m.start();
+    await env.advance(10_000);
+    assert.ok(slowDigests.delayed > 0, "the product's digests were delayed");
+    assert.equal(
+      env.views.get(CH)?.maybeUnsent,
+      true,
+      "the orphan confirm ran before the assertion",
+    );
+  } finally {
+    slowDigests.remaining = 0;
+    slowDigests.ms = 0;
+    m.dispose();
+  }
 });
 
 test("W4d X#5 (C-X5a): a commit refused not_member → _mark_left(not_member) → rejoin", async () => {
