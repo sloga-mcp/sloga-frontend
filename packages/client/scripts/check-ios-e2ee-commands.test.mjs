@@ -3522,13 +3522,21 @@ describe("passkey rules on the real tree's own shapes", () => {
     '        CAPPluginMethod(name: "get", returnType: CAPPluginReturnPromise),\n';
 
   test("Passkey registered outside the guarded block", () => {
+    // Moved below the guarded block's closing brace, still after arm() and
+    // still inside `if let bridge`: only the block check can catch it. The
+    // anchors avoid the ProtStore lines that share the block.
     expectViolationWith(
       "G8d-passkey-plugin",
       ["PasskeyPlugin must be armed, then built once"],
       [
         REAL_BRIDGE,
-        "                bridge.registerPluginInstance(PasskeyPlugin())\n            }\n",
-        "            }\n            bridge.registerPluginInstance(PasskeyPlugin())\n",
+        "                bridge.registerPluginInstance(PasskeyPlugin())\n",
+        "",
+      ],
+      [
+        REAL_BRIDGE,
+        "            }\n        }\n\n        // A main-frame load",
+        "            }\n            bridge.registerPluginInstance(PasskeyPlugin())\n        }\n\n        // A main-frame load",
       ],
     );
   });
@@ -3693,7 +3701,10 @@ describe("passkeys: one relying party, pinned (G8d-passkey-rp)", () => {
     ["a literal, even the right host", '"app.sloga.gg"'],
     ["a value parsed from the options", 'PasskeyWire.member("rpId")'],
     ["a value read from the call", 'call.getString("rpId") ?? ""'],
-    ["the constant with something appended", 'PasskeyWire.signInRelyingParty + ".x"'],
+    [
+      "the constant with something appended",
+      'PasskeyWire.signInRelyingParty + ".x"',
+    ],
     ["a constant of another type", "Other.signInRelyingParty"],
     ["the bare constant name", "signInRelyingParty"],
   ]) {
@@ -3788,7 +3799,9 @@ describe("passkeys: one relying party, pinned (G8d-passkey-rp)", () => {
 
   test("the constant names another host", () => {
     rpExpect(
-      ['PasskeyWire.signInRelyingParty is "backup.sloga.gg", not "app.sloga.gg"'],
+      [
+        'PasskeyWire.signInRelyingParty is "backup.sloga.gg", not "app.sloga.gg"',
+      ],
       constant('    static let signInRelyingParty = "backup.sloga.gg"\n'),
     );
   });
@@ -3946,10 +3959,7 @@ describe("passkeys: one relying party, pinned (G8d-passkey-rp)", () => {
 
   test("the associated domains array missing", () => {
     rpExpect(
-      [
-        "ios/App/App/AppRelease.entitlements:",
-        "<no associated-domains array>",
-      ],
+      ["ios/App/App/AppRelease.entitlements:", "<no associated-domains array>"],
       [
         RELEASE_ENTITLEMENTS,
         "\t<key>com.apple.developer.associated-domains</key>\n",
@@ -4001,9 +4011,7 @@ describe("passkeys: one relying party, pinned (G8d-passkey-rp)", () => {
   ]) {
     test(`${what} spelt in PasskeyPlugin.swift`, () => {
       rpExpect(
-        [
-          `a host-shaped string literal ${literal} in PasskeyPlugin.swift`,
-        ],
+        [`a host-shaped string literal ${literal} in PasskeyPlugin.swift`],
         [
           W_PASSKEY_FILE,
           W_PASSKEY_AVAILABLE,
@@ -4125,7 +4133,9 @@ describe("passkeys: nothing reached by name in the passkey files (G8d-passkey-dy
   test("performRequests stays, and other files are not this rule's", () => {
     worldClean(
       rule,
-      inPlugin("        ASAuthorizationController(authorizationRequests: []).performRequests()\n"),
+      inPlugin(
+        "        ASAuthorizationController(authorizationRequests: []).performRequests()\n",
+      ),
       inReject('    _ = NSClassFromString("X")\n'),
     );
   });
@@ -4289,9 +4299,7 @@ describe("passkeys: R1 over every native source of the app (G8d-passkey-extensio
   test("a system credential type named in a string literal, the plugin itself", () => {
     worldExpect(
       rule,
-      [
-        `a string literal naming "${RP_PROVIDER}" in PasskeyPlugin.swift`,
-      ],
+      [`a string literal naming "${RP_PROVIDER}" in PasskeyPlugin.swift`],
       [
         W_PASSKEY_FILE,
         W_PASSKEY_AVAILABLE,
@@ -4438,7 +4446,11 @@ describe("passkey relying party, wide scan and lookup rules on the real tree's o
         "ios/App/App/AppDelegate.swift:",
         "AuthenticationServices outside PasskeyPlugin.swift",
       ],
-      [REAL_DELEGATE, "import UIKit\n", "import UIKit\nimport AuthenticationServices\n"],
+      [
+        REAL_DELEGATE,
+        "import UIKit\n",
+        "import UIKit\nimport AuthenticationServices\n",
+      ],
     );
   });
 
@@ -4460,7 +4472,9 @@ describe("passkey relying party, wide scan and lookup rules on the real tree's o
 
   test("the real R1 fixture file naming a system credential type", () => {
     assertReported(
-      realLines(append(W_R1_TESTS, "\nlet stray = ASAuthorizationController.self\n")),
+      realLines(
+        append(W_R1_TESTS, "\nlet stray = ASAuthorizationController.self\n"),
+      ),
       "G8d-passkey-extensions",
       ["PasskeyWireTests.swift:", "ASAuthorizationController outside"],
     );
@@ -4469,7 +4483,9 @@ describe("passkey relying party, wide scan and lookup rules on the real tree's o
   test("a system credential type named in a literal in the real plugin", () => {
     expectViolationWith(
       "G8d-passkey-extensions",
-      ['a string literal naming "ASAuthorizationController" in PasskeyPlugin.swift'],
+      [
+        'a string literal naming "ASAuthorizationController" in PasskeyPlugin.swift',
+      ],
       [
         REAL_PASSKEY,
         REAL_RUN,
@@ -4482,7 +4498,11 @@ describe("passkey relying party, wide scan and lookup rules on the real tree's o
     expectViolationWith(
       "G8d-passkey-dynamic",
       ["NSClassFromString in PasskeyPlugin.swift"],
-      [REAL_PASSKEY, REAL_RUN, `${REAL_RUN}        _ = NSClassFromString("X")\n`],
+      [
+        REAL_PASSKEY,
+        REAL_RUN,
+        `${REAL_RUN}        _ = NSClassFromString("X")\n`,
+      ],
     );
   });
 
