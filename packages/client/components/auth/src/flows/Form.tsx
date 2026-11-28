@@ -261,6 +261,39 @@ function BrowserHandoff(props: { href: string }) {
 }
 
 /**
+ * A form control as far as validation needs it: the native ones and mdui's
+ * text field and select all expose these.
+ */
+type ValidatedControl = HTMLElement & {
+  checkValidity?: () => boolean;
+  validationMessage?: string;
+  disabled?: boolean;
+  /** mdui only: draws the field red with its message underneath */
+  invalid?: boolean;
+};
+
+/**
+ * First enabled control, in DOM order, that fails its own constraints
+ * (`required`, `type="email"`, ...), or undefined when all pass.
+ * `checkValidity` reports without the browser's bubble. Shadow roots are not
+ * entered, so mdui's inner `<input>` is not counted twice.
+ */
+export function firstInvalidControl(
+  form: ParentNode,
+): ValidatedControl | undefined {
+  const controls = form.querySelectorAll<ValidatedControl>(
+    "mdui-text-field, mdui-select, input, select, textarea",
+  );
+  for (const control of controls) {
+    if (control.disabled || typeof control.checkValidity !== "function") {
+      continue;
+    }
+    if (!control.checkValidity()) return control;
+  }
+  return undefined;
+}
+
+/**
  * Small wrapper for HTML form
  */
 export function Form(props: Props) {
@@ -379,8 +412,34 @@ export function Form(props: Props) {
   async function onSubmit(event: Event) {
     event.preventDefault();
 
+    const form = event.currentTarget as HTMLFormElement;
+
+    // The form is `novalidate`, so constraint failures land here and stay on
+    // screen. Left to the browser (and to mdui, which calls each field's
+    // reportValidity on submit), they were a bubble that faded away, leaving
+    // the form looking as if nothing had happened. An mdui field shows the
+    // message under itself once `invalid` is set (mdui sets it only when the
+    // value changes, so an empty field never typed in would stay silent), and
+    // clears it again on the next edit. The form's own error line is for
+    // anything else, so the message is never said twice.
+    const invalid = firstInvalidControl(form);
+    if (invalid) {
+      if (invalid.tagName.startsWith("MDUI-")) {
+        invalid.invalid = true;
+        setError(undefined);
+      } else {
+        setError(
+          new Error(
+            invalid.validationMessage || t`Please fill in every field.`,
+          ),
+        );
+      }
+      invalid.focus();
+      return;
+    }
+
     // Read the fields first: `currentTarget` is gone after the first await
-    const formData = new FormData(event.currentTarget as HTMLFormElement);
+    const formData = new FormData(form);
 
     // Never submit before the server says whether it wants a captcha; the
     // lookup gives up after CAPTCHA_CONFIG_TIMEOUT_MS. Repeat presses while
@@ -448,7 +507,7 @@ export function Form(props: Props) {
       when={!handoffHref()}
       fallback={<BrowserHandoff href={handoffHref()!} />}
     >
-      <form onSubmit={onSubmit}>
+      <form onSubmit={onSubmit} novalidate>
         <Column gap="lg">
           {props.children}
           <Show when={error()}>
