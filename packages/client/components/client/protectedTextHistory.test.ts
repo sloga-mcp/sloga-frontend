@@ -293,20 +293,45 @@ interface Sleep {
   resolve: () => void;
 }
 
-/** See protectedText.test.ts `flush`: the id index digests run in real time. */
+/**
+ * Every `crypto.subtle.digest` of this test process still in flight; see
+ * protectedText.test.ts `digestsInFlight`: the id index digests run in real
+ * time, so `flush` waits for them instead of guessing.
+ */
+const digestsInFlight = new Set<Promise<ArrayBuffer>>();
+
+{
+  const subtle = crypto.subtle;
+  const realDigest = subtle.digest.bind(subtle);
+  Object.defineProperty(subtle, "digest", {
+    configurable: true,
+    writable: true,
+    value: (...args: Parameters<SubtleCrypto["digest"]>) => {
+      const digest = realDigest(...args);
+      digestsInFlight.add(digest);
+      const done = () => {
+        digestsInFlight.delete(digest);
+      };
+      void digest.then(done, done);
+      return digest;
+    },
+  });
+}
+
+/**
+ * Settle pending work: drain immediates, then wait for every digest in
+ * flight, until a drain ends with none in flight (a digest's continuation
+ * may start more). Throws rather than hang.
+ */
 async function flush(): Promise<void> {
-  const one = new Uint8Array(1);
-  for (let round = 0; round < 3; round++) {
+  for (let round = 0; round < 200; round++) {
     for (let i = 0; i < 60; i++) {
       await new Promise<void>((r) => setImmediate(r));
     }
-    await Promise.all(
-      Array.from({ length: 8 }, () => crypto.subtle.digest("SHA-256", one)),
-    );
+    if (digestsInFlight.size === 0) return;
+    await Promise.allSettled([...digestsInFlight]);
   }
-  for (let i = 0; i < 60; i++) {
-    await new Promise<void>((r) => setImmediate(r));
-  }
+  throw new Error("flush: crypto.subtle.digest never settled");
 }
 
 class Env implements ProtectedTextPort, ProtectedTextPortExtensions {
