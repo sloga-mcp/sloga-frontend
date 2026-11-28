@@ -7595,8 +7595,8 @@ msgid "Open settings"
 msgstr "Open settings"
 
 #: components/app/interface/settings/user/Native.tsx
-msgid "Open Sloga more than once to use a second account. Takes effect next time you launch; the first window you open is always your main account."
-msgstr "Open Sloga more than once to use a second account. Takes effect next time you launch; the first window you open is always your main account."
+msgid "Open Sloga more than once to use a second account. Takes effect next time you launch; the first window you open is always your main account. Closing a window with X only hides it in the tray, so quit from the tray icon to close it fully."
+msgstr "Open Sloga more than once to use a second account. Takes effect next time you launch; the first window you open is always your main account. Closing a window with X only hides it in the tray, so quit from the tray icon to close it fully."
 
 #: components/client/toastShell.ts
 #: components/client/toastShell.ts

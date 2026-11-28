@@ -366,10 +366,16 @@ function Entry(
           // the plain dot rather than rendering a "0"
           (local.channel.unreadCount || true))
       }
-      alertTone={unreadTone(
-        local.channel.mentions?.size ?? 0,
-        local.channel.unreadHasAttachments,
-      )}
+      alertTone={
+        // Every message in a DM or group is addressed to you, so they take
+        // the mention badge (and its count), as the server rail already does
+        local.channel.type === "DirectMessage" || local.channel.type === "Group"
+          ? "mention"
+          : unreadTone(
+              local.channel.mentions?.size ?? 0,
+              local.channel.unreadHasAttachments,
+            )
+      }
       attention={
         local.active
           ? "selected"

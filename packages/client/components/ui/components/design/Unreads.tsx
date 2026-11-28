@@ -25,8 +25,11 @@ const TONES: Record<UnreadTone, { fill: string; ink: string }> = {
 
 export type Props = {
   /**
-   * Number of unread messages. Zero means "unknown" (an un-upgraded server, or
-   * a channel read past on another device) and falls back to a plain dot.
+   * What to count: unread messages for a conversation (every one is addressed
+   * to you), unread mentions for a server or channel. Only shown on a
+   * `mention` badge; see `unreadLabel`. Zero means "unknown" (an un-upgraded
+   * server, or a channel read past on another device) and falls back to a
+   * plain dot.
    */
   count: number;
 
@@ -70,22 +73,29 @@ function geometry(label: string): Geometry {
  * The number to render, or an empty string when there is nothing countable.
  * The server stops counting at 100, and live increments saturate there too, so
  * the cap always reads as "99+".
+ *
+ * Only a mention badge carries a number. People coming from Discord read any
+ * number on a badge as "that many pings", so a blue "8" for eight ordinary
+ * messages was reported as eight pings that never happened. Plain unread and
+ * attachment tails are a dot, whatever the count.
  */
-export function unreadLabel(count: number): string {
-  if (count <= 0) return "";
+export function unreadLabel(count: number, tone: UnreadTone): string {
+  if (tone !== "mention" || count <= 0) return "";
   return count >= 100 ? "99+" : String(count);
 }
 
 /**
  * Holepunch to pass to the `Avatar` this badge overlays. Avatars that show no
- * badge get `"none"` so nothing is cut out of them.
+ * badge get `"none"` so nothing is cut out of them. Takes the same tone as
+ * the badge, since that decides whether it is a number or a dot.
  */
 export function unreadHolepunch(
   count: number,
   unread: boolean,
+  tone: UnreadTone,
 ): "none" | "top-right" | "top-right-wide" | "top-right-wider" {
   if (!unread) return "none";
-  return geometry(unreadLabel(count)).mask as ReturnType<
+  return geometry(unreadLabel(count, tone)).mask as ReturnType<
     typeof unreadHolepunch
   >;
 }
@@ -122,7 +132,7 @@ const UnreadCounter = styled("div", {
  */
 function UnreadsGraphic(props: Props) {
   const tone = () => TONES[props.tone ?? "unread"];
-  const label = () => unreadLabel(props.count);
+  const label = () => unreadLabel(props.count, props.tone ?? "unread");
   const box = () => geometry(label());
 
   return (
@@ -162,7 +172,7 @@ function UnreadsGraphic(props: Props) {
  * Standalone unreads count element
  */
 export function Unreads(props: Props & { size: string }) {
-  const box = () => geometry(unreadLabel(props.count));
+  const box = () => geometry(unreadLabel(props.count, props.tone ?? "unread"));
 
   return (
     <svg

@@ -2060,9 +2060,9 @@ function Entry(
     () =>
       !props.active &&
       props.channel.unread &&
-      // A zero count means the server never supplied one — fall back to the
-      // plain dot rather than rendering a "0"
-      (props.channel.unreadCount || true),
+      // Count mentions, not messages: only a mention badge shows a number
+      // (Unreads.tsx). No mentions falls back to the plain dot.
+      (props.channel.mentions?.size || true),
   );
 
   const alertTone = createMemo(() =>
@@ -2340,7 +2340,7 @@ function Entry(
         {(thread) => {
           const threadActive = () => thread.id === props.channelId;
           const threadAlert = () =>
-            !threadActive() && thread.unread && (thread.unreadCount || true);
+            !threadActive() && thread.unread && (thread.mentions?.size || true);
           const threadTone = () =>
             unreadTone(thread.mentions?.size ?? 0, thread.unreadHasAttachments);
 

@@ -7,7 +7,7 @@ import { styled } from "styled-system/jsx";
 import { useState } from "@revolt/state";
 import { SlideState } from "../navigation/SlideDrawer";
 import { Ripple } from "./Ripple";
-import { Unreads, UnreadTone } from "./Unreads";
+import { unreadLabel, Unreads, UnreadTone } from "./Unreads";
 
 export type Props = {
   /**
@@ -95,7 +95,16 @@ export function MenuButton(
         <span class="hover-hide">
           <Unreads
             count={typeof local.alert === "number" ? local.alert : 0}
-            size={typeof local.alert === "number" ? "0.85rem" : "0.4rem"}
+            // Badge size only when a number is actually drawn: a non-mention
+            // tone renders a dot even for a numeric alert (Unreads.tsx)
+            size={
+              unreadLabel(
+                typeof local.alert === "number" ? local.alert : 0,
+                local.alertTone ?? "unread",
+              )
+                ? "0.85rem"
+                : "0.4rem"
+            }
             tone={local.alertTone}
             unread
           />

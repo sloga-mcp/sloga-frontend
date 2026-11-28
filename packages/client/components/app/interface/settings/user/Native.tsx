@@ -179,9 +179,10 @@ function TauriNative() {
             icon={<Symbol>filter_none</Symbol>}
             description={
               <Trans>
-                Open Sloga more than once to use a second account. Takes
-                effect next time you launch; the first window you open is
-                always your main account.
+                Open Sloga more than once to use a second account. Takes effect
+                next time you launch; the first window you open is always your
+                main account. Closing a window with X only hides it in the tray,
+                so quit from the tray icon to close it fully.
               </Trans>
             }
           >

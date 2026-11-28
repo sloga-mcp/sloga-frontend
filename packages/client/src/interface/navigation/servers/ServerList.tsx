@@ -353,6 +353,7 @@ export const ServerList = (props: Props) => {
                   holepunch={unreadHolepunch(
                     conversation.unreadCount,
                     conversation.unread,
+                    "mention",
                   )}
                   overlay={
                     <>
@@ -408,6 +409,7 @@ export const ServerList = (props: Props) => {
               holepunch={unreadHolepunch(
                 props.pendingFriendRequests,
                 props.pendingFriendRequests > 0,
+                "mention",
               )}
               overlay={
                 <Show when={props.pendingFriendRequests > 0}>
@@ -557,9 +559,13 @@ export const ServerList = (props: Props) => {
                     size={42}
                     src={entry.item.animatedIconURL ?? entry.item.iconURL}
                     holepunch={unreadHolepunch(
-                      entry.item.unreadCount,
+                      entry.item.mentions.length,
                       entry.item.unread &&
                         !state.notifications.isMuted(entry.item),
+                      unreadTone(
+                        entry.item.mentions.length,
+                        entry.item.unreadHasAttachments,
+                      ),
                     )}
                     overlay={
                       <>
@@ -569,8 +575,10 @@ export const ServerList = (props: Props) => {
                             !state.notifications.isMuted(entry.item)
                           }
                         >
+                          {/* A server counts mentions, not messages: only
+                              a mention badge shows a number (Unreads.tsx) */}
                           <Unreads.Graphic
-                            count={entry.item.unreadCount}
+                            count={entry.item.mentions.length}
                             tone={unreadTone(
                               entry.item.mentions.length,
                               entry.item.unreadHasAttachments,

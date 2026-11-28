@@ -99,7 +99,29 @@ test("conversationUnread: muted hides the pill even with a mention", () => {
 
 test("conversationUnread: an unread channel with count 0 is a dot, not hidden", () => {
   const dot = ch({ id: "a", type: "Group", unread: true, unreadCount: 0 });
-  assert.deepEqual(conversationUnread(dot), { count: 0, mention: false });
+  assert.deepEqual(conversationUnread(dot), { count: 0, mention: true });
+});
+
+// Only a mention badge shows its number (Unreads.tsx), and every message in a
+// DM or group is addressed to you, so both always count as a mention: their
+// pill keeps its count even with no @mention in the channel.
+test("conversationUnread: a DM or group is always a mention", () => {
+  for (const type of ["DirectMessage", "Group"]) {
+    const emptyMentions = ch({
+      id: "b",
+      type,
+      unread: true,
+      unreadCount: 3,
+      mentions: new Set(),
+    });
+    assert.deepEqual(conversationUnread(emptyMentions), {
+      count: 3,
+      mention: true,
+    });
+
+    const noSet = ch({ id: "c", type, unread: true, unreadCount: 2 });
+    assert.deepEqual(conversationUnread(noSet), { count: 2, mention: true });
+  }
 });
 
 test("conversationUnread: count and mention flag pass through", () => {
@@ -112,9 +134,10 @@ test("conversationUnread: count and mention flag pass through", () => {
   });
   assert.deepEqual(conversationUnread(counted), { count: 100, mention: true });
 
+  // Anything else is a mention only when it holds one.
   const emptyMentions = ch({
     id: "b",
-    type: "DirectMessage",
+    type: "TextChannel",
     unread: true,
     unreadCount: 3,
     mentions: new Set(),
@@ -128,7 +151,7 @@ test("conversationUnread: count and mention flag pass through", () => {
 test("conversationUnread: missing mentions set reads as no mention", () => {
   const noSet = ch({
     id: "a",
-    type: "DirectMessage",
+    type: "TextChannel",
     unread: true,
     unreadCount: 2,
   });

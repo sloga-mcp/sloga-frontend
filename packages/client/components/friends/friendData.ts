@@ -55,12 +55,18 @@ export function createDmMap(
  * folds in the channel's exclusive mute, so `muted` is checked on its own.
  * A zero `unreadCount` on an unread channel means the server supplied no
  * count, so it stays 0 and the row draws a dot rather than a "0".
+ *
+ * A DM or group counts as a mention: every message in one is addressed to
+ * you, and only a mention badge shows its number (Unreads.tsx).
  */
 export function conversationUnread(ch?: Channel): ConversationUnread | null {
   if (!ch || ch.muted || !ch.unread) return null;
   return {
     count: ch.unreadCount,
-    mention: (ch.mentions?.size ?? 0) > 0,
+    mention:
+      ch.type === "DirectMessage" ||
+      ch.type === "Group" ||
+      (ch.mentions?.size ?? 0) > 0,
   };
 }
 
