@@ -4,6 +4,7 @@ import { CONFIGURATION } from "@revolt/common";
 
 import { type ActiveModal } from ".";
 import { AddBotModal } from "./modals/AddBot";
+import { AddEmailModal } from "./modals/AddEmail";
 import { AddFriendModal } from "./modals/AddFriend";
 import { AddFriendToGroupModal } from "./modals/AddFriendToGroup";
 import { AddMembersToGroupModal } from "./modals/AddMembersToGroup";
@@ -31,6 +32,7 @@ import { CreateThreadModal } from "./modals/CreateThread";
 import { CreateWebhookModal } from "./modals/CreateWebhook";
 import { CustomStatusModal } from "./modals/CustomStatus";
 import { DeleteAccountConfirmModal } from "./modals/DeleteAccountConfirm";
+import { DeleteAccountNoEmailModal } from "./modals/DeleteAccountNoEmail";
 import { DeleteAccountRequestedModal } from "./modals/DeleteAccountRequested";
 import { DeleteBotModal } from "./modals/DeleteBot";
 import { DeleteCategoryModal } from "./modals/DeleteCategory";
@@ -81,6 +83,8 @@ import { MFAEnableTOTPModal } from "./modals/MFAEnableTOTP";
 import { MFAFlowModal } from "./modals/MFAFlow";
 import { MFARecoveryModal } from "./modals/MFARecovery";
 import { OnboardingModal } from "./modals/Onboarding";
+import { PasskeyNameModal } from "./modals/PasskeyName";
+import { PasskeyRemoveModal } from "./modals/PasskeyRemove";
 import { PolicyChangeModal } from "./modals/PolicyChange";
 import { PollVotersModal } from "./modals/PollVoters";
 import { ProtContributeModal } from "./modals/ProtContribute";
@@ -136,6 +140,8 @@ export function RenderModal(props: ActiveModal & { onClose: () => void }) {
   switch (modalProps.type) {
     case "add_bot":
       return <AddBotModal {...modalProps} />;
+    case "add_email":
+      return <AddEmailModal {...modalProps} />;
     case "add_friend":
       return <AddFriendModal {...modalProps} />;
     case "ban_member":
@@ -215,6 +221,8 @@ export function RenderModal(props: ActiveModal & { onClose: () => void }) {
       return <CustomStatusModal {...modalProps} />;
     case "delete_account_confirm":
       return <DeleteAccountConfirmModal {...modalProps} />;
+    case "delete_account_no_email":
+      return <DeleteAccountNoEmailModal {...modalProps} />;
     case "delete_account_requested":
       return <DeleteAccountRequestedModal {...modalProps} />;
     case "delete_bot":
@@ -311,6 +319,10 @@ export function RenderModal(props: ActiveModal & { onClose: () => void }) {
       return <MFARecoveryModal {...modalProps} />;
     case "onboarding":
       return <OnboardingModal {...modalProps} />;
+    case "passkey_name":
+      return <PasskeyNameModal {...modalProps} />;
+    case "passkey_remove":
+      return <PasskeyRemoveModal {...modalProps} />;
     case "policy_change":
       return <PolicyChangeModal {...modalProps} />;
     case "rename_session":

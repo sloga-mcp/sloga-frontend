@@ -290,7 +290,9 @@ export function ClientContext(props: { state: State; children: JSXElement }) {
 export function useClientLifecycle() {
   const {
     login,
+    passkeyLogin,
     completeOauth,
+    completeLogin,
     logout,
     selectUsername,
     lifecycle,
@@ -300,7 +302,9 @@ export function useClientLifecycle() {
 
   return {
     login,
+    passkeyLogin,
     completeOauth,
+    completeLogin,
     logout,
     selectUsername,
     lifecycle,

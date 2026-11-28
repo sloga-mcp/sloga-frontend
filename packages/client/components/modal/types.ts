@@ -41,6 +41,11 @@ export type Modals =
       invite: PublicBot;
     }
   | {
+      /** Give an account that has no email its first address */
+      type: "add_email";
+      client: Client;
+    }
+  | {
       type: "add_friend";
       client: Client;
       /** Prefill and lock the username (e.g. from a context menu), leaving
@@ -261,6 +266,14 @@ export type Modals =
   | {
       /** Account deletion was requested; the user must confirm from email */
       type: "delete_account_requested";
+    }
+  | {
+      /**
+       * Delete an account that has no email: a typed username and a ticket,
+       * final at once. The modal sends the request and signs out itself.
+       */
+      type: "delete_account_no_email";
+      client: Client;
     }
   | {
       type: "delete_bot";
@@ -551,6 +564,22 @@ export type Modals =
         }
     ))
   | { type: "mfa_recovery"; codes: string[]; mfa: MFA }
+  | {
+      /**
+       * Name a new passkey, or rename one. Answers with the trimmed name,
+       * or nothing when dismissed.
+       */
+      type: "passkey_name";
+      name: string;
+      rename?: boolean;
+      callback: (name?: string) => void;
+    }
+  | {
+      /** Ask before removing a passkey. Answers true to go ahead. */
+      type: "passkey_remove";
+      name: string;
+      callback: (confirmed?: boolean) => void;
+    }
   | {
       type: "onboarding";
       callback: (username: string, loginAfterSuccess?: true) => Promise<void>;
