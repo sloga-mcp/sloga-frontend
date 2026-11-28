@@ -29,6 +29,8 @@ import {
   isProtectedForDraft,
   setProtectedChannelResolver,
 } from "./protectedDraftGuard.ts";
+import type { SentText } from "./sentTextEcho.ts";
+import { isSentTextEcho } from "./sentTextEcho.ts";
 
 /**
  * Attachment upload timeout, in milliseconds. Autumn buffers the whole file,
@@ -404,6 +406,13 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
    * Current text selection
    */
   private textSelection?: TextSelection;
+
+  /**
+   * Text most recently taken out of each channel's composer by a send, so
+   * the keyboard putting it straight back can be told apart from typing.
+   * Memory only: it matters for a couple of seconds.
+   */
+  private lastSent: Record<string, SentText> = {};
 
   /**
    * Tail of the queue that attaches files one at a time
@@ -1315,6 +1324,9 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     const current = this.getDraft(channelId);
     if (current.content) return false;
 
+    // Going back on purpose: not an echo of the send
+    delete this.lastSent[channelId];
+
     this.setDraft(channelId, {
       ...current,
       content,
@@ -1338,6 +1350,9 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     const current = this.getDraft(channelId);
     const restoreText = !current.content && !!draft.content;
 
+    // Going back on purpose: not an echo of the send
+    if (restoreText) delete this.lastSent[channelId];
+
     this.setDraft(channelId, {
       ...current,
       content: restoreText ? draft.content : current.content,
@@ -1350,12 +1365,32 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
   }
 
   /**
+   * Whether text the composer just reported is the message that was sent a
+   * moment ago coming back, rather than something the user typed. An
+   * Android keyboard can commit its stale copy of the text into the field
+   * that the send just emptied (see `sentTextEcho.ts`).
+   * @param channelId Channel ID
+   * @param content Composer text after the change
+   * @returns Whether the change should be dropped
+   */
+  isSentTextEcho(channelId: string, content: string): boolean {
+    return isSentTextEcho(
+      this.lastSent[channelId],
+      this.getDraft(channelId).content ?? "",
+      content,
+      Date.now(),
+    );
+  }
+
+  /**
    * Remove required objects for sending a new message
    * @param channelId Channel ID
    * @returns Object with all required data
    */
   popDraft(channelId: string) {
     const { content, replies, files } = this.getDraft(channelId);
+
+    if (content) this.lastSent[channelId] = { content, at: Date.now() };
 
     this.setDraft(channelId, {
       content: "",
