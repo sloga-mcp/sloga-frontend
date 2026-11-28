@@ -91,6 +91,29 @@ function suspendedUntil(error: unknown): string | undefined {
 }
 
 /**
+ * Error line under a form. Shared with the passkey sign-in on the login
+ * form, so both show a suspension the same way.
+ */
+export function FormError(props: { error: unknown }) {
+  const err = useError();
+
+  return (
+    <ErrorContainer>
+      <MdError
+        {...iconSize("1rem")}
+        fill="currentColor"
+        style={{ "flex-shrink": 0 }}
+      />
+      <Text class="label" size="small">
+        <Show when={suspendedUntil(props.error)} fallback={err(props.error)}>
+          {(until) => <SuspensionCountdown until={until()} />}
+        </Show>
+      </Text>
+    </ErrorContainer>
+  );
+}
+
+/**
  * Available field types
  */
 type Field =
@@ -235,6 +258,12 @@ interface Props {
   handoffPath?: string;
 
   /**
+   * Line shown under the browser handoff, for a step that does not end
+   * where it started (a passkey made in the browser stays in the browser)
+   */
+  handoffNote?: JSX.Element;
+
+  /**
    * Submission handler
    */
   onSubmit: (data: FormData) => Promise<void> | void;
@@ -245,12 +274,17 @@ interface Props {
  * captcha: the shell never loads hCaptcha, so the step continues in the
  * system browser
  */
-function BrowserHandoff(props: { href: string }) {
+function BrowserHandoff(props: { href: string; note?: JSX.Element }) {
   return (
     <Column gap="lg">
       <Text class="body" size="medium">
         <Trans>To keep spam out, this step opens in your web browser.</Trans>
       </Text>
+      <Show when={props.note}>
+        <Text class="body" size="medium">
+          {props.note}
+        </Text>
+      </Show>
       <a href={props.href} target="_blank" rel="noreferrer">
         <Button>
           <Trans>Continue in your browser</Trans>
@@ -266,7 +300,6 @@ function BrowserHandoff(props: { href: string }) {
 export function Form(props: Props) {
   const { t } = useLingui();
   const [error, setError] = createSignal();
-  const err = useError();
   let hcaptcha: HCaptchaFunctions | undefined;
 
   // Read once: the shell cannot change under a mounted form
@@ -446,24 +479,15 @@ export function Form(props: Props) {
   return (
     <Show
       when={!handoffHref()}
-      fallback={<BrowserHandoff href={handoffHref()!} />}
+      fallback={
+        <BrowserHandoff href={handoffHref()!} note={props.handoffNote} />
+      }
     >
       <form onSubmit={onSubmit}>
         <Column gap="lg">
           {props.children}
           <Show when={error()}>
-            <ErrorContainer>
-              <MdError
-                {...iconSize("1rem")}
-                fill="currentColor"
-                style={{ "flex-shrink": 0 }}
-              />
-              <Text class="label" size="small">
-                <Show when={suspendedUntil(error())} fallback={err(error())}>
-                  {(until) => <SuspensionCountdown until={until()} />}
-                </Show>
-              </Text>
-            </ErrorContainer>
+            <FormError error={error()} />
           </Show>
         </Column>
         <Show when={widgetSitekey()}>
