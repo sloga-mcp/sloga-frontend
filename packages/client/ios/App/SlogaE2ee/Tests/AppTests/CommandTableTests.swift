@@ -476,15 +476,18 @@ final class CommandTableTests: XCTestCase {
         XCTAssertEqual(native.count, 2)
         XCTAssertEqual(call.count, pin(22, wrong: 23))
         XCTAssertEqual(dedicated.count, 8)
-        XCTAssertEqual(out.count, 33)
+        XCTAssertEqual(out.count, 35)
         XCTAssertEqual(out.count, E2eeCommands.outCount)
+        // Protected S4 appended these two desktop text-plane names; iOS
+        // never builds the text manager, so both stay `.out` here.
+        XCTAssertEqual(Array(out.suffix(2)), ["e2ee_text_history_link_build", "e2ee_text_history_import"])
         XCTAssertEqual(E2eeCommands.genericCount, 39)
         XCTAssertEqual(E2eeCommands.nativeCount, 2)
         XCTAssertEqual(E2eeCommands.callCount, pin(22, wrong: 0))
         XCTAssertEqual(E2eeCommands.dedicatedCount, 8)
-        XCTAssertEqual(E2eeCommands.outCount, 33)
-        XCTAssertEqual(E2eeCommands.table.count, 39 + 2 + 22 + 8 + 33)
-        XCTAssertEqual(E2eeCommands.table.count, 104)
+        XCTAssertEqual(E2eeCommands.outCount, 35)
+        XCTAssertEqual(E2eeCommands.table.count, 39 + 2 + 22 + 8 + 35)
+        XCTAssertEqual(E2eeCommands.table.count, 106)
     }
 
     func testEveryNameIsAnE2eeCommandName() {
