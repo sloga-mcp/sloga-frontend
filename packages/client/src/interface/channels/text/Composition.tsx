@@ -1997,6 +1997,14 @@ export function MessageComposition(props: Props) {
    * Shorthand for updating the draft
    */
   function setContent(content: string) {
+    // The message just sent, put back by the keyboard into the composer the
+    // send emptied (Android): keep the draft empty and empty the editor
+    // again. Deferred because this runs inside the editor's own update.
+    if (state.draft.isSentTextEcho(props.channel.id, content)) {
+      queueMicrotask(() => setInitialValue([""]));
+      return;
+    }
+
     state.draft.setDraft(props.channel.id, { content });
     startTyping();
   }

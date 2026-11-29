@@ -223,6 +223,14 @@ export function TextEditor2(props: Props) {
     on(
       () => props.initialValue?.[0] ?? "",
       (text) => {
+        // A keyboard still composing a word keeps its own copy of the text
+        // it is replacing, and commits that copy back after the change (on
+        // Android, the message just sent reappeared in the composer). Taking
+        // focus away ends the composition first; focusing again starts the
+        // keyboard over on the new text.
+        const restartKeyboard = view.compositionStarted && view.hasFocus;
+        if (restartKeyboard) view.contentDOM.blur();
+
         view.dispatch(
           view.state.update({
             changes: { from: 0, to: view.state.doc.length, insert: text },
@@ -231,6 +239,8 @@ export function TextEditor2(props: Props) {
             },
           }),
         );
+
+        if (restartKeyboard) view.focus();
       },
       {
         defer: true,
