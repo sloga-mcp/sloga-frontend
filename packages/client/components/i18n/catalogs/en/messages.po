@@ -8773,6 +8773,10 @@ msgstr "The passkey could not be used. Try again."
 msgid "Please enter your email."
 msgstr "Please enter your email."
 
+#: components/auth/src/flows/Form.tsx
+msgid "Please fill in every field."
+msgstr "Please fill in every field."
+
 #: components/i18n/errors.ts
 msgid "Please log in again."
 msgstr "Please log in again."
