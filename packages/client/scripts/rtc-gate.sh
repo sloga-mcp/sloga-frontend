@@ -229,8 +229,14 @@ EXPECTED=(
   # gate, the hang-up timers' re-ask while the Room reconnects and the
   # server's ring length. 90 with the locked cold start (M2 final audit): the
   # wait's one unawaited startup retry, the e2ee.ts run record and its catch,
-  # and three behaviour tests running the retry's own members.
-  "components/rtc/stateWiring.test.ts 90 0"
+  # and three behaviour tests running the retry's own members. 100 with the
+  # camera effects wiring: the camera-on plan and its re-check, the privacy
+  # hold, the attach driver's deps, where its sync is fired, the toggle lock
+  # and what a leave resets. 108 with the pins over cameraEffects.ts: the op
+  # guard's ask in front of every sender operation an apply can reach, the
+  # active check, the one "background wanted" rule and the background failure
+  # that removes nothing.
+  "components/rtc/stateWiring.test.ts 108 0"
   # The AFK channel and its merge with member moves (FE-2). Before it this
   # gate ran NO AFK spec, and none of the ladder that decides whether a
   # client follows a move. memberGate's opt-in skip is not in its row: see
@@ -245,19 +251,30 @@ EXPECTED=(
   "components/rtc/outgoingRingPolicy.test.ts 37 0"
   "components/rtc/joinRefusalPolicy.test.ts 18 0"
   "components/rtc/ringDuration.test.ts 11 0"
+  # Full screen or banner for a ring while the app is on screen.
+  "components/rtc/ringStyle.test.ts 9 0"
   # The Slim call screen's camera flip (the choice of the next camera) and
   # the phone's lock-screen reads the Answer path asks.
   "components/rtc/cameraFlip.test.ts 24 0"
   "components/rtc/deviceLock.test.ts 27 0"
+  # Camera effects under the publish gate: the attach decision and its driver
+  # (a wanted background that is not active keeps the camera paused, and
+  # fails closed), and the processor guard that shows black instead of the
+  # camera picture when a background cannot start. First measured at 47 and
+  # 18. The face-filter policy's spec predates both and ran in no gate; first
+  # measured here at 16.
+  "components/rtc/cameraAttachPolicy.test.ts 47 0"
+  "components/rtc/cameraProcessorGuard.test.ts 18 0"
+  "components/rtc/faceFilterPolicy.test.ts 16 0"
   # The server's ring length, read from the root fetch.
   "components/rtc/serverRingLength.test.ts 17 0"
   "components/ui/components/features/voice/slimCall/slimCallPolicy.test.ts 27 0"
   "components/client/pushPolicy.test.ts 29 0"
   # Every push subscribe goes through one site and carries the preferences.
   "components/client/pushSubscribeSites.scan.test.ts 7 0"
-  # The Slim view's gates and the call screen's security components. 24 with
-  # the M2 final-audit fix (G23: the cover over a ring the phone opened).
-  "src/interface/slimGates.scan.test.ts 24 0"
+  # The Slim view's gates and the call screen's security components. 25 with
+  # G24 (full screen or banner is decided from the live lock state).
+  "src/interface/slimGates.scan.test.ts 25 0"
   "components/client/callContacts.test.ts 33 0"
   "components/rtc/moveSurfacePins.test.ts 10 0"
   "components/rtc/idlePolicy.test.ts 54 0"
@@ -304,13 +321,29 @@ EXPECTED=(
   "components/rtc/iosCallAudio.test.ts 20 0"
   "components/rtc/livekitPatchHunks.test.ts 23 0"
   "components/rtc/e2eeDeviceReadiness.test.ts 13 0"
-  "components/client/e2eePlatform.test.ts 12 0"
+  # 12 -> 26: the backup refresh shells and the hourly focus throttle, with
+  # their in-suite mutants. 26 -> 37: Tauri out of the refresh (sync
+  # main-thread backup commands) and the `recoveryPollMs` setup poll rule,
+  # with their mutants and wiring scans.
+  "components/client/e2eePlatform.test.ts 37 0"
   "components/client/e2eeCallPlaneIos.test.ts 8 0"
   # 181 -> 218 by fix round F (L3q: the fetched switch, the offer helper,
   # the prejoin and Settings readers); 218 -> 220 for the Settings card's
   # behaviour (no Always-on before the switch answers; the paused copy),
-  # which two `settings-*` mutations survived until then.
-  "components/client/e2eeIosGate.test.ts 220 0"
+  # which two `settings-*` mutations survived until then. 220 -> 245: the
+  # backup courier pins re-stated for Tauri, Electron and iOS (R4-R9).
+  # 245 -> 249: four mutants for the text manager's flag-gated
+  # `requestBackupRefresh` (R5, protected channels S4).
+  "components/client/e2eeIosGate.test.ts 249 0"
+  # Passkey hardening. None of the three ran in this gate before; each row
+  # is its first measurement here. The crash-report scrubber (one-time
+  # tokens out of addresses, messages, exception text and stack frames);
+  # the rules of the signed-out passkey screens, with what a refused last
+  # request of a sign-in means; and the Cipher checkout's decisions, with
+  # the "add and confirm an email" refusal text.
+  "src/sentryScrub.test.ts 17 0"
+  "components/auth/src/flows/passkeySignup.test.ts 34 0"
+  "components/app/interface/settings/user/cipherCheckout.test.ts 72 0"
 )
 
 # --- skips -------------------------------------------------------------------
@@ -526,8 +559,15 @@ SPECS=(components/rtc/mls*.test.ts components/rtc/rosterReconcile.test.ts
   components/rtc/outgoingRingPolicy.test.ts
   components/rtc/joinRefusalPolicy.test.ts
   components/rtc/ringDuration.test.ts
+  components/rtc/ringStyle.test.ts
   components/rtc/cameraFlip.test.ts
   components/rtc/deviceLock.test.ts
+  # NOT matched by any glob: the camera attach policy, the camera processor
+  # guard and the face-filter policy. Without these literals they run nowhere
+  # and their EXPECTED rows trip "never ran".
+  components/rtc/cameraAttachPolicy.test.ts
+  components/rtc/cameraProcessorGuard.test.ts
+  components/rtc/faceFilterPolicy.test.ts
   components/rtc/serverRingLength.test.ts
   components/ui/components/features/voice/slimCall/slimCallPolicy.test.ts
   components/client/pushPolicy.test.ts
@@ -579,7 +619,13 @@ SPECS=(components/rtc/mls*.test.ts components/rtc/rosterReconcile.test.ts
   # and the probe.
   components/client/e2eePlatform.test.ts
   components/client/e2eeCallPlaneIos.test.ts
-  components/client/e2eeIosGate.test.ts)
+  components/client/e2eeIosGate.test.ts
+  # Outside components/rtc, so no glob reaches them: the crash-report
+  # scrubber, the passkey screens' rules and the Cipher checkout's
+  # decisions. Without these literals each EXPECTED row trips "never ran".
+  src/sentryScrub.test.ts
+  components/auth/src/flows/passkeySignup.test.ts
+  components/app/interface/settings/user/cipherCheckout.test.ts)
 # 🔴 Arguments ADD to that set; they do not replace it. They used to replace
 # it, so the natural invocation for this branch —
 #   rtc-gate.sh components/rtc/mls*.test.ts
@@ -629,7 +675,7 @@ FILES=(components/rtc/mlsCallSession.ts components/rtc/mlsCallModePolicy.ts
   components/rtc/decodeWitnessListener.ts
   components/rtc/decodeWitnessListener.test.ts
   components/rtc/chipInputs.ts
-  components/rtc/chipInputs.test.ts src/sentry.ts
+  components/rtc/chipInputs.test.ts src/sentry.ts src/sentryScrub.ts
   components/rtc/mlsCallSession.escape.test.ts
   components/rtc/screenAudioWire.ts components/rtc/screenAudioWire.test.ts
   components/rtc/screenAudioNativeWin.ts
@@ -725,11 +771,30 @@ FILES=(components/rtc/mlsCallSession.ts components/rtc/mlsCallModePolicy.ts
   components/rtc/joinRefusalPolicy.ts
   components/rtc/joinRefusalPolicy.test.ts
   components/rtc/incomingCall.ts components/rtc/ringDuration.test.ts
+  components/rtc/ringStyle.ts components/rtc/ringStyle.test.ts
   # The Slim call screen and the modules it and the Answer path added (FW2).
   components/rtc/callAudioRoute.ts components/rtc/serverRingLength.ts
   components/rtc/serverRingLength.test.ts
   components/rtc/cameraFlip.ts components/rtc/cameraFlip.test.ts
   components/rtc/deviceLock.ts components/rtc/deviceLock.test.ts
+  # Camera effects under the publish gate: the attach policy, the processor
+  # guard, their specs, and the controller that uses both. Enrolled because
+  # each is clean: `prettier --check` and `eslint --max-warnings 0` both exit
+  # 0 on it, one file at a time (measured on fix/camera-effects-trust, over
+  # wave A0).
+  components/rtc/cameraAttachPolicy.ts
+  components/rtc/cameraAttachPolicy.test.ts
+  components/rtc/cameraProcessorGuard.ts
+  components/rtc/cameraProcessorGuard.test.ts
+  components/rtc/cameraEffects.ts
+  # The surfaces the same work adds or edits: the failed-effect notice, the
+  # settings preview and the call card's buttons. Enrolled on the same
+  # measurement, taken after the state.tsx wiring landed.
+  # VoiceCallCardActiveRoom.tsx and VoiceCallCardPiP.tsx, which it also
+  # edits, were already enrolled above.
+  components/ui/components/features/voice/callCard/CameraEffectNotice.tsx
+  components/ui/components/features/voice/callCard/VoiceCallCardActions.tsx
+  components/app/interface/settings/user/voice/CameraPreview.tsx
   components/ui/components/features/voice/slimCall/SlimCallScreen.tsx
   components/ui/components/features/voice/slimCall/slimCallPolicy.ts
   components/ui/components/features/voice/slimCall/slimCallPolicy.test.ts
@@ -805,6 +870,11 @@ FILES=(components/rtc/mlsCallSession.ts components/rtc/mlsCallModePolicy.ts
 # turn this gate permanently red or force a whole-file reformat. Its policy,
 # mlsDrainPolicy.ts, is clean and enrolled; tsc still type-checks the spec,
 # and its EXPECTED row above still runs and counts it.
+# 🔴 NOT in FILES: components/rtc/faceFilterPolicy.test.ts. Its EXPECTED row
+# above runs and counts it, but it fails `prettier --check` and eslint reports
+# seven prettier/prettier warnings on it, all in lines the camera-effects work
+# did not touch (the file is unedited there), so enrolling it would force a
+# whole-file reformat. tsc still type-checks it.
 # 🔴 NOT in FILES: components/app/interface/settings/user/Encryption.tsx. Fix
 # round F6 (L3w) edits it, but eslint reports four solid/components-return-once
 # warnings on it, the same four present at base 7de02a68 in lines that round
@@ -1106,7 +1176,9 @@ run "prettier --check" 12 "$ROOT/node_modules/.bin/prettier" --check "${FILES[@]
 # c219c107 and in no line that wave touched. The call-view suggestions files
 # enrolled in FILES add none: each was measured at `--max-warnings 0`. Nor do
 # the FE-2 files, measured the same way, nor the iOS call E2EE phase 2 files
-# (still four at wave 3c: the three above and e2ee.ts's, at moved lines).
+# (still four at wave 3c: the three above and e2ee.ts's, at moved lines), nor
+# the camera effects files (each measured at `--max-warnings 0`; state.tsx
+# still carried its two after that work's wiring).
 #
 # 🔴 This gate reads eslint's EXIT STATUS and eslint exits 0 on warnings, so
 # this step is WARNING-BLIND by construction. Do not read the count above as

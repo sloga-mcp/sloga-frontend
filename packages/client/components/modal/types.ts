@@ -32,11 +32,18 @@ import {
 } from "@revolt/state/stores/Voice";
 
 import type { ChangelogResponse } from "./modals/Changelog";
+import type { ProtectedDeviceCapProps } from "./modals/ProtectedDeviceCap";
+import type { ProtectedOwnerReviewProps } from "./modals/ProtectedOwnerReview";
 
 export type Modals =
   | {
       type: "add_bot";
       invite: PublicBot;
+    }
+  | {
+      /** Give an account that has no email its first address */
+      type: "add_email";
+      client: Client;
     }
   | {
       type: "add_friend";
@@ -261,6 +268,14 @@ export type Modals =
       type: "delete_account_requested";
     }
   | {
+      /**
+       * Delete an account that has no email: a typed username and a ticket,
+       * final at once. The modal sends the request and signs out itself.
+       */
+      type: "delete_account_no_email";
+      client: Client;
+    }
+  | {
       type: "delete_bot";
       bot: Bot;
     }
@@ -354,6 +369,57 @@ export type Modals =
       onConfirm: (userIds: string[]) => Promise<void>;
       removed?: string[];
     }
+  /**
+   * S2-D38 device-cap screen: `{ type: "protected_device_cap"; channel }`,
+   * the protected channel this device can't open (capacity `device_cap`).
+   */
+  | ProtectedDeviceCapProps
+  /**
+   * S2-D41 owner-change review: `{ type: "protected_owner_review"; channel }`,
+   * the protected channel whose owner change is under review.
+   */
+  | ProtectedOwnerReviewProps
+  | {
+      /**
+       * A Protected channel's Prot tank (S5b, contracts 16.3 L6c): stage
+       * and dates, balance, seats, goals and contributors, for anyone who
+       * can see the channel. Its "Top up" and "Pledge" open
+       * `prot_contribute` only where `allowsProtSpending()` is true.
+       */
+      type: "prot_tank";
+      channel: Channel;
+    }
+  | {
+      /**
+       * Top up a channel's tank or pledge to a goal (S5b, contracts 16.3
+       * L6d). Open it only behind `allowsProtSpending()` (D5): the store
+       * scan `components/client/protStore.scan.test.ts` lists every open
+       * site. `onDone` runs after a contribution or pledge was added.
+       */
+      type: "prot_contribute";
+      target:
+        | { kind: "tank"; channel: Channel }
+        | { kind: "goal"; goalId: string; serverId: string };
+      onDone?: () => void;
+    }
+  | {
+      /**
+       * A server's launch goals (S5b, contracts 16.3 L6e): members pool
+       * Prot for a new Protected channel; the owner opens, cancels and
+       * launches them.
+       */
+      type: "prot_server_goals";
+      server: Server;
+    }
+  | {
+      /**
+       * An in-app Prot purchase the launch recovery found held for staff
+       * review because crediting it would take the wallet over its cap
+       * (S6 R66). Opened only by ProtStoreWorker, once per purchase per
+       * device; it carries no purchase detail.
+       */
+      type: "prot_store_under_review";
+    }
   | {
       type: "e2ee_enable";
       /**
@@ -377,6 +443,18 @@ export type Modals =
     }
   | {
       type: "e2ee_disable";
+    }
+  | {
+      /** Guided setup that turns Encrypted-only chats on */
+      type: "encrypted_only_onboarding";
+    }
+  | {
+      /**
+       * Turn Encrypted-only chats off. `elsewhere`: it was already turned
+       * off on another device and this device is still latched.
+       */
+      type: "encrypted_only_leave";
+      elsewhere?: boolean;
     }
   | {
       /**
@@ -486,6 +564,22 @@ export type Modals =
         }
     ))
   | { type: "mfa_recovery"; codes: string[]; mfa: MFA }
+  | {
+      /**
+       * Name a new passkey, or rename one. Answers with the trimmed name,
+       * or nothing when dismissed.
+       */
+      type: "passkey_name";
+      name: string;
+      rename?: boolean;
+      callback: (name?: string) => void;
+    }
+  | {
+      /** Ask before removing a passkey. Answers true to go ahead. */
+      type: "passkey_remove";
+      name: string;
+      callback: (confirmed?: boolean) => void;
+    }
   | {
       type: "onboarding";
       callback: (username: string, loginAfterSuccess?: true) => Promise<void>;

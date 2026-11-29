@@ -38,6 +38,62 @@ msgstr "[Last] dddd [at] LT"
 msgid "dddd [at] LT"
 msgstr "dddd [at] LT"
 
+#: components/i18n/errors.ts
+#: components/ui/components/features/profiles/ProfileBadges.tsx
+#: src/interface/channels/text/Composition.tsx
+msgid "This person only accepts encrypted messages."
+msgstr "This person only accepts encrypted messages."
+
+#: components/i18n/errors.ts
+#: src/interface/channels/text/Composition.tsx
+#: src/interface/channels/text/Composition.tsx
+msgid "You only send encrypted messages. This chat is not encrypted yet."
+msgstr "You only send encrypted messages. This chat is not encrypted yet."
+
+#: components/i18n/errors.ts
+#: src/interface/channels/text/Composition.tsx
+msgid "This group is encrypted. Send from a device where encryption is set up."
+msgstr "This group is encrypted. Send from a device where encryption is set up."
+
+#: components/i18n/errors.ts
+#: components/modal/modals/AddFriendToGroup.tsx
+#: components/modal/modals/AddMembersToGroup.tsx
+#: components/modal/modals/CreateGroup.tsx
+msgid "This group is encrypted. Only people with encryption turned on can be added (up to 24)."
+msgstr "This group is encrypted. Only people with encryption turned on can be added (up to 24)."
+
+#: components/i18n/errors.ts
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+#: src/interface/channels/ChannelPage.tsx
+#: src/interface/channels/text/Composition.tsx
+msgid "Open the Sloga app to read and send encrypted chats."
+msgstr "Open the Sloga app to read and send encrypted chats."
+
+#: components/i18n/errors.ts
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+#: src/interface/channels/ChannelPage.tsx
+#: src/interface/channels/text/Composition.tsx
+msgid "Finish setting up encryption on this device to use your chats."
+msgstr "Finish setting up encryption on this device to use your chats."
+
+#: components/i18n/errors.ts
+msgid "This person may no longer use Encrypted-only chats. If you send anyway, your message may not be encrypted."
+msgstr "This person may no longer use Encrypted-only chats. If you send anyway, your message may not be encrypted."
+
+#: components/i18n/errors.ts
+#: src/interface/channels/text/Composition.tsx
+msgid "Add a message to send with your first file."
+msgstr "Add a message to send with your first file."
+
+#: components/i18n/errors.ts
+msgid "Sloga's servers kept a different backup. Delete the backup in Settings > Encryption, then make a new recovery code."
+msgstr "Sloga's servers kept a different backup. Delete the backup in Settings > Encryption, then make a new recovery code."
+
+#: components/i18n/errors.ts
+msgid "Your backup did not reach Sloga. Try again."
+msgstr "Your backup did not reach Sloga. Try again."
+
 #: components/app/interface/settings/server/roles/ServerRoleOverview.tsx
 msgid "(changes are being saved…)"
 msgstr "(changes are being saved…)"
@@ -375,6 +431,10 @@ msgstr "{sec} seconds"
 msgid "You are timed out until {time}"
 msgstr "You are timed out until {time}"
 
+#: src/interface/channels/text/Composition.tsx
+msgid "Send anyway"
+msgstr "Send anyway"
+
 #: components/ui/components/features/messaging/elements/Reactions.tsx
 msgid "{unknown} reacted"
 msgstr "{unknown} reacted"
@@ -586,6 +646,20 @@ msgstr "Removed"
 #: components/modal/modals/TakedownQueue.tsx
 msgid "Partly removed"
 msgstr "Partly removed"
+
+#: components/modal/modals/TimelockCompose.tsx
+msgid "This person may no longer use Encrypted-only chats. Confirm with Send anyway in the message box first."
+msgstr "This person may no longer use Encrypted-only chats. Confirm with Send anyway in the message box first."
+
+#: components/modal/modals/TimelockCompose.tsx
+#: src/interface/channels/text/Composition.tsx
+msgid "Turn on encryption for this group to send messages."
+msgstr "Turn on encryption for this group to send messages."
+
+#: components/modal/modals/TimelockCompose.tsx
+#: src/interface/channels/text/Composition.tsx
+msgid "You can't write in this group while Encrypted-only chats is on."
+msgstr "You can't write in this group while Encrypted-only chats is on."
 
 #: components/app/interface/settings/channel/Overview.tsx
 msgid "30 minutes"
@@ -894,6 +968,11 @@ msgstr "Acknowledge"
 #: src/interface/channels/text/ThreadsListSidebar.tsx
 msgid "Active"
 msgstr "Active"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "Protected until {date}"
+msgstr "Protected until {date}"
 
 #: components/ui/components/features/profiles/ProfileBadges.tsx
 msgid "Active Sloga supporter"
@@ -1403,6 +1482,10 @@ msgstr "Shows only your chats and calls. Servers are hidden, not left. Server no
 msgid "You can't change Slim view during a call."
 msgstr "You can't change Slim view during a call."
 
+#: components/app/interface/settings/user/appearance/SlimViewChoice.tsx
+msgid "Set up Encrypted-only chats"
+msgstr "Set up Encrypted-only chats"
+
 #: src/interface/channels/text/TextChannel.tsx
 msgid "Auto-archive"
 msgstr "Auto-archive"
@@ -1429,6 +1512,10 @@ msgstr "You already have an import from {sourceLabel} running."
 #: components/modal/modals/ReportQueue.tsx
 msgid "Automated detection"
 msgstr "Automated detection"
+
+#: components/modal/modals/ReportQueue.tsx
+msgid "Supplied by the reporter"
+msgstr "Supplied by the reporter"
 
 #: components/app/interface/settings/user/Language.tsx
 #: components/app/interface/settings/user/Language.tsx
@@ -1484,6 +1571,96 @@ msgstr "Away from the keyboard for a bit"
 msgid "Back"
 msgstr "Back"
 
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "Added {added}, not used yet"
+msgstr "Added {added}, not used yet"
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "Added {added}, last used {used}"
+msgstr "Added {added}, last used {used}"
+
+#: components/auth/src/flows/FlowLogin.tsx
+#: components/app/interface/settings/user/account/Passkeys.tsx
+#: components/modal/modals/MFAFlow.tsx
+msgid "Passkeys are turned off right now."
+msgstr "Passkeys are turned off right now."
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "To add a passkey, sign out and sign in again, then add it within 10 minutes."
+msgstr "To add a passkey, sign out and sign in again, then add it within 10 minutes."
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+#: components/modal/modals/MFAFlow.tsx
+msgid "The passkey was not accepted. Try again."
+msgstr "The passkey was not accepted. Try again."
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "This passkey is already on your account."
+msgstr "This passkey is already on your account."
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "You have 10 passkeys, which is the limit. Remove one to add another."
+msgstr "You have 10 passkeys, which is the limit. Remove one to add another."
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "This passkey is the only way to sign in to your account. Set a password or add another passkey before removing it."
+msgstr "This passkey is the only way to sign in to your account. Set a password or add another passkey before removing it."
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+#: components/modal/modals/MFAFlow.tsx
+msgid "This account has no passkey."
+msgstr "This account has no passkey."
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "That name cannot be used. Use 1 to 64 characters."
+msgstr "That name cannot be used. Use 1 to 64 characters."
+
+#: components/auth/src/flows/FlowLogin.tsx
+#: components/app/interface/settings/user/account/Passkeys.tsx
+#: components/modal/modals/MFAFlow.tsx
+msgid "Passkeys are not available on this device."
+msgstr "Passkeys are not available on this device."
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "The passkey could not be created. It may already be on this device."
+msgstr "The passkey could not be created. It may already be on this device."
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "Select to try again."
+msgstr "Select to try again."
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "Your passkeys could not be loaded"
+msgstr "Your passkeys could not be loaded"
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "Sign in with your fingerprint, face or screen lock instead of a password"
+msgstr "Sign in with your fingerprint, face or screen lock instead of a password"
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "Add a passkey"
+msgstr "Add a passkey"
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "Select this to save the passkey. Your device will then ask for your fingerprint, face or screen lock."
+msgstr "Select this to save the passkey. Your device will then ask for your fingerprint, face or screen lock."
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "Create passkey"
+msgstr "Create passkey"
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "Passkeys cannot be added here. Add one in Sloga on your phone or on the website."
+msgstr "Passkeys cannot be added here. Add one in Sloga on your phone or on the website."
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "Passkeys"
+msgstr "Passkeys"
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "That did not work"
+msgstr "That did not work"
+
 #. placeholder {0}: props.channel.parent!.name
 #: src/interface/channels/text/TextChannel.tsx
 msgid "Back to #{0}"
@@ -1525,6 +1702,11 @@ msgstr "Background effects aren't supported on this device."
 #: components/ui/components/features/profiles/ProfileBadges.tsx
 msgid "Badges"
 msgstr "Badges"
+
+#: components/ui/components/features/profiles/ProfileBadges.tsx
+#: src/interface/channels/ChannelHeader.tsx
+msgid "Encrypted-only"
+msgstr "Encrypted-only"
 
 #: components/modal/modals/BanNonMember.tsx
 #: components/modal/modals/BanMember.tsx
@@ -1604,6 +1786,11 @@ msgstr "Bans"
 #: components/app/interface/settings/ServerSettings.tsx
 msgid "Audit Log"
 msgstr "Audit Log"
+
+#: components/app/interface/settings/ServerSettings.tsx
+#: components/app/interface/settings/ServerSettings.tsx
+msgid "Protected channels"
+msgstr "Protected channels"
 
 #. placeholder {0}: voice.cameraBeautify
 #: components/modal/modals/CameraSettings.tsx
@@ -1859,6 +2046,39 @@ msgstr "Can't verify"
 msgid "Cancel"
 msgstr "Cancel"
 
+#: components/modal/modals/ProtContribute.tsx
+msgid "Contribute"
+msgstr "Contribute"
+
+#: components/modal/modals/ProtContribute.tsx
+msgid "Goal"
+msgstr "Goal"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "Contributors"
+msgstr "Contributors"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "No contributions yet."
+msgstr "No contributions yet."
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtServerGoals.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "You"
+msgstr "You"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "This channel doesn't have a Prot tank."
+msgstr "This channel doesn't have a Prot tank."
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+msgid "To fund a new Protected channel, open a launch goal from the server menu."
+msgstr "To fund a new Protected channel, open a launch goal from the server menu."
+
 #: src/interface/channels/text/GameLookupPicker.tsx
 msgid "Enter to send, Esc to cancel"
 msgstr "Enter to send, Esc to cancel"
@@ -1892,6 +2112,11 @@ msgstr "Canceled"
 msgid "Cannot delete account until servers are deleted or transferred"
 msgstr "Cannot delete account until servers are deleted or transferred"
 
+#. placeholder {0}: protectedOwned()
+#: components/app/interface/settings/user/Account.tsx
+msgid "{0, plural, one {You own # server with protected channels. Delete it or transfer it before deleting your account. Deleting a server deletes its protected channels for everyone.} other {You own # servers with protected channels. Delete or transfer them before deleting your account. Deleting a server deletes its protected channels for everyone.}}"
+msgstr "{0, plural, one {You own # server with protected channels. Delete it or transfer it before deleting your account. Deleting a server deletes its protected channels for everyone.} other {You own # servers with protected channels. Delete or transfer them before deleting your account. Deleting a server deletes its protected channels for everyone.}}"
+
 #: components/i18n/errors.ts
 msgid "Cannot edit this message."
 msgstr "Cannot edit this message."
@@ -1917,6 +2142,14 @@ msgstr "Centered"
 msgid "Change"
 msgstr "Change"
 
+#: components/modal/modals/EditPassword.tsx
+msgid "Set password"
+msgstr "Set password"
+
+#: components/modal/modals/EditPassword.tsx
+msgid "This account has no password yet. Set one to sign in with your email and password."
+msgstr "This account has no password yet. Set one to sign in with your email and password."
+
 #: components/app/interface/settings/channel/permissions/ChannelPermissionsEditor.tsx
 msgid "Change Avatar"
 msgstr "Change Avatar"
@@ -1937,6 +2170,10 @@ msgstr "Change login email"
 #: components/modal/modals/EditPassword.tsx
 msgid "Change login password"
 msgstr "Change login password"
+
+#: components/modal/modals/EditPassword.tsx
+msgid "Set a login password"
+msgstr "Set a login password"
 
 #: components/app/interface/settings/channel/permissions/ChannelPermissionsEditor.tsx
 msgid "Change Nickname"
@@ -1970,6 +2207,24 @@ msgstr "Change tag emoji"
 #: components/modal/modals/EditUsername.tsx
 msgid "Change username"
 msgstr "Change username"
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Encrypted-only chats isn't available on this server right now."
+msgstr "Encrypted-only chats isn't available on this server right now."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Sloga couldn't confirm whether Encrypted-only chats turned on. For now, this device only sends encrypted messages."
+msgstr "Sloga couldn't confirm whether Encrypted-only chats turned on. For now, this device only sends encrypted messages."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Encrypted-only chats was not turned on."
+msgstr "Encrypted-only chats was not turned on."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Your identity check didn't go through. Try again."
+msgstr "Your identity check didn't go through. Try again."
 
 #: components/app/interface/settings/user/profile/EditProfile.tsx
 msgid "Change your profile per-server"
@@ -2050,6 +2305,10 @@ msgstr "Check your email"
 msgid "Check your mail!"
 msgstr "Check your mail!"
 
+#: components/auth/src/flows/FlowCheck.tsx
+msgid "Keep this app open. Once you open the link in the email, come back here and you'll be signed in."
+msgstr "Keep this app open. Once you open the link in the email, come back here and you'll be signed in."
+
 #: components/app/interface/settings/user/Keybinds.tsx
 msgid "Checking whether this device can register system-wide keys…"
 msgstr "Checking whether this device can register system-wide keys…"
@@ -2125,6 +2384,10 @@ msgstr "Click to play again"
 msgid "Click to show full description"
 msgstr "Click to show full description"
 
+#: src/interface/channels/ChannelHeader.tsx
+msgid "Stored on Sloga's servers, not end-to-end encrypted."
+msgstr "Stored on Sloga's servers, not end-to-end encrypted."
+
 #: components/ui/components/utils/Spoiler.tsx
 msgid "Click to show spoiler"
 msgstr "Click to show spoiler"
@@ -2193,6 +2456,35 @@ msgstr "Clicks on the shared screen go to their computer, so Sloga's own buttons
 #: components/modal/modals/AddFriend.tsx
 msgid "Close"
 msgstr "Close"
+
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "Prot is the credit that keeps Protected servers and channels running. With a launch goal, members pool Prot to fund a new Protected channel on this server."
+msgstr "Prot is the credit that keeps Protected servers and channels running. With a launch goal, members pool Prot to fund a new Protected channel on this server."
+
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "Prot is switched off right now, so launch goals can't be opened or changed."
+msgstr "Prot is switched off right now, so launch goals can't be opened or changed."
+
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "Launch goals aren't available yet."
+msgstr "Launch goals aren't available yet."
+
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "Open a launch goal"
+msgstr "Open a launch goal"
+
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "Launch goals can't be opened right now."
+msgstr "Launch goals can't be opened right now."
+
+#: components/modal/modals/ProtectedTank.tsx
+msgid "Prot is the credit that keeps Protected servers and channels running. This channel uses Prot from its tank each day."
+msgstr "Prot is the credit that keeps Protected servers and channels running. This channel uses Prot from its tank each day."
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "Tank balance"
+msgstr "Tank balance"
 
 #: components/app/menus/UserContextMenu.tsx
 msgid "Close chat"
@@ -2337,6 +2629,51 @@ msgstr "Continue"
 
 #: components/app/interface/settings/channel/protected/SeatList.tsx
 #: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "Released seats"
+msgstr "Released seats"
+
+#: components/app/interface/settings/channel/protected/SeatList.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "Counts toward the seat limit until {until}"
+msgstr "Counts toward the seat limit until {until}"
+
+#: components/app/interface/settings/channel/protected/SeatList.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "People on your signed list who no longer have seats: {count}"
+msgstr "People on your signed list who no longer have seats: {count}"
+
+#: components/app/interface/settings/channel/protected/SeatList.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "Update the list"
+msgstr "Update the list"
+
+#: components/app/interface/settings/channel/protected/SeatList.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "Devices: {count}"
+msgstr "Devices: {count}"
+
+#: components/app/interface/settings/channel/protected/SeatList.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "Removed from the seat list"
+msgstr "Removed from the seat list"
+
+#: components/app/interface/settings/channel/protected/SeatList.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "Removed from the server"
+msgstr "Removed from the server"
+
+#: components/app/interface/settings/channel/protected/SeatList.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "Lost access to this channel"
+msgstr "Lost access to this channel"
+
+#: components/app/interface/settings/channel/protected/SeatList.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "No device joined before the seat was released"
+msgstr "No device joined before the seat was released"
+
+#: components/app/interface/settings/channel/protected/SeatList.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
 msgid "Seats used: {count}. The seat limit isn't known yet."
 msgstr "Seats used: {count}. The seat limit isn't known yet."
 
@@ -2384,8 +2721,8 @@ msgid "Continue in your browser"
 msgstr "Continue in your browser"
 
 #: components/auth/src/flows/FlowVerify.tsx
-msgid "Continue to app"
-msgstr "Continue to app"
+msgid "Continue in this browser"
+msgstr "Continue in this browser"
 
 #: components/modal/modals/E2EEPeerDowngrade.tsx
 msgid "Continue unencrypted — new messages will be readable by the server — or keep the conversation encrypted on your side. Your encrypted history is unaffected either way."
@@ -2394,6 +2731,370 @@ msgstr "Continue unencrypted — new messages will be readable by the server —
 #: components/auth/src/flows/FlowLogin.tsx
 msgid "Continue with Google"
 msgstr "Continue with Google"
+
+#: components/auth/src/flows/FlowLogin.tsx
+msgid "Sign in with a passkey"
+msgstr "Sign in with a passkey"
+
+#: components/auth/src/flows/FlowLogin.tsx
+msgid "Could not sign in. There may be no passkey for Sloga on this device."
+msgstr "Could not sign in. There may be no passkey for Sloga on this device."
+
+#: components/auth/src/flows/FlowLogin.tsx
+msgid "The passkey was not accepted. Try again, or sign in another way."
+msgstr "The passkey was not accepted. Try again, or sign in another way."
+
+#: components/auth/src/flows/FlowLogin.tsx
+#: components/modal/modals/MFAFlow.tsx
+msgid "Nothing happened? Try again."
+msgstr "Nothing happened? Try again."
+
+#: components/auth/src/flows/FlowLogin.tsx
+msgid "Passkeys do not work in the desktop app yet. If your account signs in with a passkey, add a password in Settings on your phone to use the desktop app."
+msgstr "Passkeys do not work in the desktop app yet. If your account signs in with a passkey, add a password in Settings on your phone to use the desktop app."
+
+#: components/auth/src/flows/FlowPasskeyLost.tsx
+#: components/auth/src/flows/FlowLogin.tsx
+msgid "Lost your passkey?"
+msgstr "Lost your passkey?"
+
+#: components/auth/src/flows/FlowCreate.tsx
+msgid "Sign up with a passkey"
+msgstr "Sign up with a passkey"
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "Create an account with a passkey"
+msgstr "Create an account with a passkey"
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "No password. You sign in with your fingerprint, face or screen lock."
+msgstr "No password. You sign in with your fingerprint, face or screen lock."
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "With an email you can get back in if you lose your passkey. We send a code to confirm it."
+msgstr "With an email you can get back in if you lose your passkey. We send a code to confirm it."
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "Sign up without an email"
+msgstr "Sign up without an email"
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "Without an email, a lost passkey cannot be replaced. Nobody, including Sloga, can get you back into the account. Supporter perks and referral rewards also need an email."
+msgstr "Without an email, a lost passkey cannot be replaced. Nobody, including Sloga, can get you back into the account. Supporter perks and referral rewards also need an email."
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "I understand that this account cannot be recovered if I lose my passkey"
+msgstr "I understand that this account cannot be recovered if I lose my passkey"
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "Use a password instead"
+msgstr "Use a password instead"
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "Confirm your email"
+msgstr "Confirm your email"
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "Start again"
+msgstr "Start again"
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "Sent. Only the newest code works."
+msgstr "Sent. Only the newest code works."
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "If a code could be sent, only the newest one works."
+msgstr "If a code could be sent, only the newest one works."
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "Then come back here and sign in with your passkey."
+msgstr "Then come back here and sign in with your passkey."
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "Create your passkey"
+msgstr "Create your passkey"
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "Signing up without an email is not available right now. Add an email to continue."
+msgstr "Signing up without an email is not available right now. Add an email to continue."
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "That code is wrong or has expired. Check it, or start again."
+msgstr "That code is wrong or has expired. Check it, or start again."
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "This sign-up has expired. Start again."
+msgstr "This sign-up has expired. Start again."
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "This invite code is not valid."
+msgstr "This invite code is not valid."
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "You need an invite code to sign up."
+msgstr "You need an invite code to sign up."
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "This passkey is already registered. Start again and create a new one."
+msgstr "This passkey is already registered. Start again and create a new one."
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "Sign-up was blocked. Try again later."
+msgstr "Sign-up was blocked. Try again later."
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "Tick the box to confirm before you continue."
+msgstr "Tick the box to confirm before you continue."
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "Enter the 8 digits from the email."
+msgstr "Enter the 8 digits from the email."
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "Too many wrong codes. Start again."
+msgstr "Too many wrong codes. Start again."
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+#: components/auth/src/flows/FlowPasskeyRecover.tsx
+msgid "The passkey could not be created. Try again."
+msgstr "The passkey could not be created. Try again."
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "Enter the 8-digit code sent to {email}. If no code arrives, try again later."
+msgstr "Enter the 8-digit code sent to {email}. If no code arrives, try again later."
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "Send again in {seconds} s"
+msgstr "Send again in {seconds} s"
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+msgid "Send again"
+msgstr "Send again"
+
+#: components/auth/src/flows/FlowPasskeyLost.tsx
+msgid "If an account with a passkey uses this email, we sent it a link. The link works for 30 minutes."
+msgstr "If an account with a passkey uses this email, we sent it a link. The link works for 30 minutes."
+
+#: components/auth/src/flows/FlowPasskeyLost.tsx
+msgid "Enter the email of your account. We send a link that lets you create a new passkey. This works only for accounts that have an email."
+msgstr "Enter the email of your account. We send a link that lets you create a new passkey. This works only for accounts that have an email."
+
+#: components/auth/src/flows/FlowPasskeyLost.tsx
+msgid "Send link"
+msgstr "Send link"
+
+#: components/auth/src/flows/FlowPasskeyRecover.tsx
+msgid "Checking your link…"
+msgstr "Checking your link…"
+
+#: components/auth/src/flows/FlowPasskeyRecover.tsx
+msgid "This link does not work"
+msgstr "This link does not work"
+
+#: components/auth/src/flows/FlowPasskeyRecover.tsx
+msgid "This link has expired or was already used. You can ask for a new one."
+msgstr "This link has expired or was already used. You can ask for a new one."
+
+#: components/auth/src/flows/FlowPasskeyRecover.tsx
+msgid "Ask for a new link"
+msgstr "Ask for a new link"
+
+#: components/auth/src/flows/FlowPasskeyRecover.tsx
+msgid "Could not check your link"
+msgstr "Could not check your link"
+
+#: components/auth/src/flows/FlowPasskeyRecover.tsx
+msgid "Could not check the link. Try again."
+msgstr "Could not check the link. Try again."
+
+#: components/auth/src/flows/FlowPasskeyRecover.tsx
+msgid "Open the link from the email again"
+msgstr "Open the link from the email again"
+
+#: components/auth/src/flows/FlowPasskeyRecover.tsx
+msgid "You are signed in on this device. Sign out first, then open the link again."
+msgstr "You are signed in on this device. Sign out first, then open the link again."
+
+#: components/auth/src/flows/passkeySession.ts
+msgid "This device is already signed in, so the new sign-in was not kept. Sign out, then sign in with your passkey."
+msgstr "This device is already signed in, so the new sign-in was not kept. Sign out, then sign in with your passkey."
+
+#: components/auth/src/flows/FlowLogin.tsx
+msgid "Something went wrong. Try again."
+msgstr "Something went wrong. Try again."
+
+#: components/auth/src/flows/FlowPasskeyRecover.tsx
+msgid "Create a new passkey"
+msgstr "Create a new passkey"
+
+#: components/auth/src/flows/FlowPasskeyRecover.tsx
+msgid "This removes every other passkey from your account and signs you out on every device. You then sign in with the new passkey."
+msgstr "This removes every other passkey from your account and signs you out on every device. You then sign in with the new passkey."
+
+#: components/auth/src/flows/FlowPasskeyRecover.tsx
+msgid "Your account asks for a second step. Enter a code from your authenticator app, or one of your recovery codes."
+msgstr "Your account asks for a second step. Enter a code from your authenticator app, or one of your recovery codes."
+
+#: components/auth/src/flows/FlowPasskeyRecover.tsx
+msgid "Create new passkey"
+msgstr "Create new passkey"
+
+#: components/auth/src/flows/FlowPasskeyRecover.tsx
+msgid "This link has expired or was already used."
+msgstr "This link has expired or was already used."
+
+#: components/auth/src/flows/FlowPasskeyRecover.tsx
+msgid "That code is wrong, so the new passkey was not saved. Enter a code and try again."
+msgstr "That code is wrong, so the new passkey was not saved. Enter a code and try again."
+
+#: components/auth/src/flows/FlowPasskeyRecover.tsx
+msgid "Too many wrong codes. Wait a few minutes, then try again."
+msgstr "Too many wrong codes. Wait a few minutes, then try again."
+
+#: components/auth/src/flows/FlowPasskeyRecover.tsx
+msgid "This passkey is already registered. Try again to create a new one."
+msgstr "This passkey is already registered. Try again to create a new one."
+
+#: components/auth/src/flows/FlowPasskeyRecover.tsx
+msgid "Enter an authenticator code or a recovery code."
+msgstr "Enter an authenticator code or a recovery code."
+
+#: components/auth/src/flows/FlowPasskeyRecover.tsx
+msgid "Authenticator or recovery code"
+msgstr "Authenticator or recovery code"
+
+#: components/auth/src/flows/FlowConfirmReset.tsx
+msgid "Resetting your password removes the passkeys on your account."
+msgstr "Resetting your password removes the passkeys on your account."
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "Your password was reset. Sign out and sign in again, then add the passkey."
+msgstr "Your password was reset. Sign out and sign in again, then add the passkey."
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "The passkey was not accepted. Try again. If your password was just reset, sign out and sign in again first."
+msgstr "The passkey was not accepted. Try again. If your password was just reset, sign out and sign in again first."
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "That took too long. Select Add a passkey to start again."
+msgstr "That took too long. Select Add a passkey to start again."
+
+#: components/app/interface/settings/user/Account.tsx
+msgid "No email"
+msgstr "No email"
+
+#: components/app/interface/settings/user/Account.tsx
+#: components/modal/modals/AddEmail.tsx
+msgid "Add an email"
+msgstr "Add an email"
+
+#: components/app/interface/settings/user/Account.tsx
+msgid "With an email you can get back in if you lose your passkey."
+msgstr "With an email you can get back in if you lose your passkey."
+
+#: components/app/interface/settings/user/Account.tsx
+msgid "Your account has no email, so there is no link to confirm. Once you type your username and confirm, your account and data are deleted right away. This can't be undone."
+msgstr "Your account has no email, so there is no link to confirm. Once you type your username and confirm, your account and data are deleted right away. This can't be undone."
+
+#: components/modal/modals/AddEmail.tsx
+msgid "Send code"
+msgstr "Send code"
+
+#: components/modal/modals/AddEmail.tsx
+msgid "You confirm it is you, then we email a code to this address."
+msgstr "You confirm it is you, then we email a code to this address."
+
+#: components/modal/modals/AddEmail.tsx
+msgid "If that address can be used, we sent an 8-digit code to it. Enter the code here. It works for 15 minutes."
+msgstr "If that address can be used, we sent an 8-digit code to it. Enter the code here. It works for 15 minutes."
+
+#: components/modal/modals/AddEmail.tsx
+msgid "Adding an email is turned off right now."
+msgstr "Adding an email is turned off right now."
+
+#: components/modal/modals/AddEmail.tsx
+msgid "This account already has an email."
+msgstr "This account already has an email."
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+#: components/modal/modals/AddEmail.tsx
+msgid "That email address cannot be used."
+msgstr "That email address cannot be used."
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+#: components/modal/modals/AddEmail.tsx
+msgid "The email could not be sent. Try again later."
+msgstr "The email could not be sent. Try again later."
+
+#: components/modal/modals/AddEmail.tsx
+msgid "That code is wrong or has expired. Check it, or send a new one."
+msgstr "That code is wrong or has expired. Check it, or send a new one."
+
+#: components/modal/modals/AddEmail.tsx
+#: components/modal/modals/DeleteAccountNoEmail.tsx
+msgid "That was not confirmed in time. Try again."
+msgstr "That was not confirmed in time. Try again."
+
+#: components/modal/modals/DeleteAccountNoEmail.tsx
+msgid "Your account is deleted"
+msgstr "Your account is deleted"
+
+#: components/modal/modals/DeleteAccountNoEmail.tsx
+msgid "Your account and everything tied to it are being removed. You are signed out when you close this."
+msgstr "Your account and everything tied to it are being removed. You are signed out when you close this."
+
+#: components/modal/modals/DeleteAccountNoEmail.tsx
+msgid "Your account has no email, so there is no link to confirm. Your account and everything tied to it are deleted as soon as you confirm. This can't be undone."
+msgstr "Your account has no email, so there is no link to confirm. Your account and everything tied to it are deleted as soon as you confirm. This can't be undone."
+
+#: components/modal/modals/DeleteAccountNoEmail.tsx
+msgid "Type your username to confirm"
+msgstr "Type your username to confirm"
+
+#: components/modal/modals/DeleteAccountNoEmail.tsx
+msgid "That is not your username. Type it exactly, capitals included."
+msgstr "That is not your username. Type it exactly, capitals included."
+
+#: components/modal/modals/DeleteAccountNoEmail.tsx
+msgid "Nothing was deleted"
+msgstr "Nothing was deleted"
+
+#: components/modal/modals/DeleteAccountNoEmail.tsx
+msgid "Your account has an email now, so deleting it is confirmed from a link we email you. Close this and select Delete Account again."
+msgstr "Your account has an email now, so deleting it is confirmed from a link we email you. Close this and select Delete Account again."
+
+#: components/modal/modals/DeleteAccountNoEmail.tsx
+msgid "Nothing was deleted. Try again. If you own a server, transfer or delete it first."
+msgstr "Nothing was deleted. Try again. If you own a server, transfer or delete it first."
+
+#: components/modal/modals/EditEmail.tsx
+msgid "Add a password first to change your email."
+msgstr "Add a password first to change your email."
+
+#: components/modal/modals/EditEmail.tsx
+msgid "This account has no email to change."
+msgstr "This account has no email to change."
+
+#: components/modal/modals/EditPassword.tsx
+msgid "This account has no email. Add an email first, then set a password."
+msgstr "This account has no email. Add an email first, then set a password."
+
+#: components/i18n/errors.ts
+msgid "That way of confirming cannot be used here. Pick another one."
+msgstr "That way of confirming cannot be used here. Pick another one."
+
+#: components/auth/src/flows/InviteLanding.tsx
+msgid "You've been invited to join"
+msgstr "You've been invited to join"
+
+#. placeholder {0}: inviter()
+#: components/auth/src/flows/InviteLanding.tsx
+msgid "Invited by {0}"
+msgstr "Invited by {0}"
+
+#: components/auth/src/flows/InviteLanding.tsx
+msgid "or sign up with email"
+msgstr "or sign up with email"
 
 #: components/app/interface/settings/user/appearance/AppearanceMenu.tsx
 msgid "Contrast"
@@ -2953,6 +3654,18 @@ msgstr "Date format"
 #: components/ui/components/utils/AutoArchiveField.tsx
 msgid "Days"
 msgstr "Days"
+
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "Open launch goal"
+msgstr "Open launch goal"
+
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "This server already has an open launch goal. Only one can be open at a time."
+msgstr "This server already has an open launch goal. Only one can be open at a time."
+
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "No open launch goals."
+msgstr "No open launch goals."
 
 #: src/interface/navigation/UserFooter.tsx
 #: components/ui/components/features/voice/callCard/VoiceCallCardActions.tsx
@@ -3817,6 +4530,7 @@ msgid "Discover Sloga"
 msgstr "Discover Sloga"
 
 #: components/ui/components/features/voice/callCard/VoicePassControlPanel.tsx
+#: components/ui/components/features/voice/callCard/CameraEffectNotice.tsx
 #: components/app/interface/channels/text/Message.tsx
 msgid "Dismiss"
 msgstr "Dismiss"
@@ -4053,6 +4767,10 @@ msgstr "email"
 msgid "Email"
 msgstr "Email"
 
+#: components/app/interface/settings/user/Account.tsx
+msgid "Not set"
+msgstr "Not set"
+
 #: components/modal/modals/DeleteAccountConfirm.tsx
 msgid "Email me the link"
 msgstr "Email me the link"
@@ -4153,6 +4871,14 @@ msgstr "When off, this device does not ring for incoming calls. Your other devic
 msgid "Ring for calls on this device"
 msgstr "Ring for calls on this device"
 
+#: components/app/interface/settings/user/notifications/Notifications.tsx
+msgid "Full-screen incoming calls"
+msgstr "Full-screen incoming calls"
+
+#: components/app/interface/settings/user/notifications/Notifications.tsx
+msgid "When off, a call that comes in while the app is open shows as a banner at the top. A locked phone always rings full screen."
+msgstr "When off, a call that comes in while the app is open shows as a banner at the top. A locked phone always rings full screen."
+
 #: components/app/interface/settings/user/voice/VoiceProcessingOptions.tsx
 msgid "Enable Push to Talk"
 msgstr "Enable Push to Talk"
@@ -4238,6 +4964,74 @@ msgstr "Encrypted calls aren't set up on this device, so your audio and video ar
 #: components/app/interface/settings/user/Encryption.tsx
 msgid "Encrypted direct messages"
 msgstr "Encrypted direct messages"
+
+#: components/app/interface/settings/user/Encryption.tsx
+#: src/interface/channels/text/Composition.tsx
+msgid "Sloga's servers refuse unencrypted direct messages to me. To message me, turn on encryption in the Sloga app: Settings > Encryption."
+msgstr "Sloga's servers refuse unencrypted direct messages to me. To message me, turn on encryption in the Sloga app: Settings > Encryption."
+
+#: components/app/interface/settings/user/Encryption.tsx
+#: src/interface/channels/text/Composition.tsx
+msgid "Invite copied to the clipboard."
+msgstr "Invite copied to the clipboard."
+
+#: components/app/interface/settings/user/Encryption.tsx
+#: components/app/interface/settings/user/Privacy.tsx
+msgid "On for your account."
+msgstr "On for your account."
+
+#: components/app/interface/settings/user/Encryption.tsx
+#: components/app/interface/settings/user/Encryption.tsx
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Sloga's servers refuse unencrypted direct messages to you, and nobody can add you to an unencrypted group."
+msgstr "Sloga's servers refuse unencrypted direct messages to you, and nobody can add you to an unencrypted group."
+
+#: components/app/interface/settings/user/Encryption.tsx
+#: components/app/interface/settings/user/Privacy.tsx
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Other people can see that you only accept encrypted messages."
+msgstr "Other people can see that you only accept encrypted messages."
+
+#: components/app/interface/settings/user/Encryption.tsx
+#: components/app/interface/settings/user/Privacy.tsx
+msgid "Turned off on another device"
+msgstr "Turned off on another device"
+
+#: components/app/interface/settings/user/Encryption.tsx
+msgid "This device still only sends encrypted messages. Turn it off here too, or turn it on again for your account."
+msgstr "This device still only sends encrypted messages. Turn it off here too, or turn it on again for your account."
+
+#: components/app/interface/settings/user/Encryption.tsx
+msgid "Not available on this server yet."
+msgstr "Not available on this server yet."
+
+#: components/app/interface/settings/user/Encryption.tsx
+msgid "Only send encrypted direct messages and group messages from this account."
+msgstr "Only send encrypted direct messages and group messages from this account."
+
+#: components/app/interface/settings/user/Encryption.tsx
+#: components/app/interface/settings/user/Privacy.tsx
+#: components/modal/modals/E2EEGroupPlaintextConfirm.tsx
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Encrypted-only chats"
+msgstr "Encrypted-only chats"
+
+#: components/app/interface/settings/user/Encryption.tsx
+msgid "Turn off on this device too"
+msgstr "Turn off on this device too"
+
+#: components/app/interface/settings/user/Encryption.tsx
+msgid "Turn on again"
+msgstr "Turn on again"
+
+#: components/app/interface/settings/user/Encryption.tsx
+#: src/interface/channels/text/Composition.tsx
+msgid "Share invite"
+msgstr "Share invite"
+
+#: components/app/interface/settings/user/Encryption.tsx
+msgid "A device restored from a recovery code has no backup of its own until you make a new recovery code."
+msgstr "A device restored from a recovery code has no backup of its own until you make a new recovery code."
 
 #: components/modal/modals/E2EEEnable.tsx
 msgid "Encrypted direct messages are on for this device. Messages you send in an encrypted conversation are stored only on the devices that receive them — not on the server, and not in your web session."
@@ -4382,6 +5176,10 @@ msgstr "Enter Channel"
 msgid "Enter Code"
 msgstr "Enter Code"
 
+#: components/modal/modals/MFAFlow.tsx
+msgid "Use passkey"
+msgstr "Use passkey"
+
 #: components/auth/src/flows/Form.tsx
 msgid "Enter your current password."
 msgstr "Enter your current password."
@@ -4391,6 +5189,19 @@ msgstr "Enter your current password."
 #: components/modal/modals/EditEmail.tsx
 msgid "Enter your current password..."
 msgstr "Enter your current password..."
+
+#: components/modal/modals/EditEmail.tsx
+#: components/modal/modals/EditPassword.tsx
+#: components/modal/modals/EditUsername.tsx
+msgid "This account has no password yet. Add a passkey in Settings first, then come back here."
+msgstr "This account has no password yet. Add a passkey in Settings first, then come back here."
+
+#: components/modal/modals/EditEmail.tsx
+#: components/modal/modals/EditPassword.tsx
+#: components/modal/modals/EditUsername.tsx
+#: components/modal/modals/MFAFlow.tsx
+msgid "This account has no password yet. Use Reset password on the login screen to set one."
+msgstr "This account has no password yet. Use Reset password on the login screen to set one."
 
 #: components/auth/src/flows/Form.tsx
 msgid "Enter your invite code."
@@ -4806,6 +5617,10 @@ msgid "Allow unencrypted"
 msgstr "Allow unencrypted"
 
 #: components/modal/modals/E2EEGroupPlaintextConfirm.tsx
+msgid "Encrypted-only chats applies to this group, so nothing can be sent to it unencrypted. Nothing has been sent."
+msgstr "Encrypted-only chats applies to this group, so nothing can be sent to it unencrypted. Nothing has been sent."
+
+#: components/modal/modals/E2EEGroupPlaintextConfirm.tsx
 msgid "This device can't confirm this group is unencrypted. Other members may have turned on encryption. Send unencrypted?"
 msgstr "This device can't confirm this group is unencrypted. Other members may have turned on encryption. Send unencrypted?"
 
@@ -4967,6 +5782,34 @@ msgstr "Going"
 #: components/modal/modals/Onboarding.tsx
 msgid "Good"
 msgstr "Good"
+
+#: components/modal/modals/PasskeyName.tsx
+msgid "Name this passkey"
+msgstr "Name this passkey"
+
+#: components/modal/modals/PasskeyName.tsx
+msgid "Rename passkey"
+msgstr "Rename passkey"
+
+#: components/modal/modals/PasskeyName.tsx
+msgid "A name helps you tell your passkeys apart."
+msgstr "A name helps you tell your passkeys apart."
+
+#: components/modal/modals/PasskeyName.tsx
+msgid "Use 1 to 64 characters."
+msgstr "Use 1 to 64 characters."
+
+#: components/modal/modals/PasskeyName.tsx
+msgid "That name cannot be used."
+msgstr "That name cannot be used."
+
+#: components/modal/modals/PasskeyRemove.tsx
+msgid "You will no longer be able to sign in with \"{name}\". It may still be listed on your device until you delete it there."
+msgstr "You will no longer be able to sign in with \"{name}\". It may still be listed on your device until you delete it there."
+
+#: components/modal/modals/PasskeyRemove.tsx
+msgid "Remove this passkey?"
+msgstr "Remove this passkey?"
 
 #: src/AndroidNag.tsx
 msgid "Google-free APK"
@@ -5397,8 +6240,24 @@ msgid "Incorrect password."
 msgstr "Incorrect password."
 
 #: src/interface/channels/ProtectedChannelPill.tsx
+msgid "Re-securing is taking longer than usual."
+msgstr "Re-securing is taking longer than usual."
+
+#: src/interface/channels/ProtectedChannelPill.tsx
+msgid "Waiting for the channel owner…"
+msgstr "Waiting for the channel owner…"
+
+#: src/interface/channels/ProtectedChannelPill.tsx
+msgid "Waiting for {owner}…"
+msgstr "Waiting for {owner}…"
+
+#: src/interface/channels/ProtectedChannelPill.tsx
 msgid "Seats used: {used}"
 msgstr "Seats used: {used}"
+
+#: src/interface/channels/ProtectedChannelPill.tsx
+msgid "Retry removal"
+msgstr "Retry removal"
 
 #: components/modal/modals/SuspendUser.tsx
 msgid "Indefinite"
@@ -6437,6 +7296,19 @@ msgstr "Speaker"
 msgid "Flip camera"
 msgstr "Flip camera"
 
+#: components/ui/components/features/voice/callCard/CameraEffectNotice.tsx
+msgid "Background effect could not start. Your camera was turned off."
+msgstr "Background effect could not start. Your camera was turned off."
+
+#: components/ui/components/features/voice/callCard/CameraEffectNotice.tsx
+msgid "Turn off background"
+msgstr "Turn off background"
+
+#: components/ui/components/features/voice/callCard/CameraEffectNotice.tsx
+#: components/app/interface/settings/user/voice/CameraPreview.tsx
+msgid "A camera effect could not start and was turned off."
+msgstr "A camera effect could not start and was turned off."
+
 #: components/ui/components/features/voice/slimCall/SlimCallScreen.tsx
 msgid "Minimize call"
 msgstr "Minimize call"
@@ -6746,6 +7618,77 @@ msgid "No permissions set yet"
 msgstr "No permissions set yet"
 
 #: components/app/interface/settings/channel/protected/ProtectedChannelSettings.tsx
+#: components/app/interface/settings/channel/protected/SeatList.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "Unknown member"
+msgstr "Unknown member"
+
+#: components/app/interface/settings/channel/protected/ProtectedChannelSettings.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "Removal waiting"
+msgstr "Removal waiting"
+
+#: components/app/interface/settings/channel/protected/ProtectedChannelSettings.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "Finish now"
+msgstr "Finish now"
+
+#: components/app/interface/settings/channel/protected/ProtectedChannelSettings.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "Trying the removal again…"
+msgstr "Trying the removal again…"
+
+#: components/app/interface/settings/channel/protected/ProtectedChannelSettings.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "Re-sign signing devices"
+msgstr "Re-sign signing devices"
+
+#: components/app/interface/settings/channel/protected/ProtectedChannelSettings.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "Reason for the removal"
+msgstr "Reason for the removal"
+
+#: components/app/interface/settings/channel/protected/ProtectedChannelSettings.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "Discard this change"
+msgstr "Discard this change"
+
+#: components/app/interface/settings/channel/protected/ProtectedChannelSettings.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "An earlier change to the seats hasn't finished saving. Trying again sends that same change, exactly as it was."
+msgstr "An earlier change to the seats hasn't finished saving. Trying again sends that same change, exactly as it was."
+
+#: components/app/interface/settings/channel/protected/ProtectedChannelSettings.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "This change can't be discarded now. The server may already have it."
+msgstr "This change can't be discarded now. The server may already have it."
+
+#: components/app/interface/settings/channel/protected/ProtectedChannelSettings.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "The server may already have this change, so it can't be discarded."
+msgstr "The server may already have this change, so it can't be discarded."
+
+#: components/app/interface/settings/channel/protected/ProtectedChannelSettings.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "This change couldn't be stored on this device, so it wasn't sent. Try again."
+msgstr "This change couldn't be stored on this device, so it wasn't sent. Try again."
+
+#: components/app/interface/settings/channel/protected/ProtectedChannelSettings.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "The change was discarded."
+msgstr "The change was discarded."
+
+#: components/app/interface/settings/channel/protected/ProtectedChannelSettings.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "There's no change waiting to be discarded."
+msgstr "There's no change waiting to be discarded."
+
+#: components/app/interface/settings/channel/protected/ProtectedChannelSettings.tsx
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "This change is being sent right now. Try again in a moment."
+msgstr "This change is being sent right now. Try again in a moment."
+
+#: components/app/interface/settings/channel/protected/ProtectedChannelSettings.tsx
 #: components/modal/modals/ProtectedSeatPicker.tsx
 msgid "Staff accounts can't be seated."
 msgstr "Staff accounts can't be seated."
@@ -6791,6 +7734,42 @@ msgstr "No verifiable devices yet — send or receive an encrypted message first
 #: components/modal/modals/PollVoters.tsx
 msgid "No votes for this answer yet"
 msgstr "No votes for this answer yet"
+
+#: components/modal/modals/ProtectedDeviceCap.tsx
+msgid "Couldn't sign out that device. Try again."
+msgstr "Couldn't sign out that device. Try again."
+
+#: components/modal/modals/ProtectedDeviceCap.tsx
+msgid "Waiting for a member to add this device…"
+msgstr "Waiting for a member to add this device…"
+
+#: components/modal/modals/ProtectedDeviceCap.tsx
+msgid "Sign out one of your other devices to make room for this one, then try again."
+msgstr "Sign out one of your other devices to make room for this one, then try again."
+
+#: components/modal/modals/ProtectedDeviceCap.tsx
+msgid "Signs this channel's member list"
+msgstr "Signs this channel's member list"
+
+#: components/modal/modals/ProtectedDeviceCap.tsx
+msgid "Sign out that device"
+msgstr "Sign out that device"
+
+#: components/modal/modals/ProtectedDeviceCap.tsx
+msgid "That device will be signed out and will have to sign in again."
+msgstr "That device will be signed out and will have to sign in again."
+
+#: components/modal/modals/ProtectedDeviceCap.tsx
+msgid "Raise the device limit"
+msgstr "Raise the device limit"
+
+#: components/modal/modals/ProtectedDeviceCap.tsx
+msgid "Raise the limit from the device that signs this channel's member list."
+msgstr "Raise the limit from the device that signs this channel's member list."
+
+#: components/modal/modals/ProtectedSeatPicker.tsx
+msgid "Seats you pick here aren't included. Discard the earlier change to make a different one."
+msgstr "Seats you pick here aren't included. Discard the earlier change to make a different one."
 
 #: components/modal/modals/ProtectedSeatPicker.tsx
 msgid "Search to find more members."
@@ -6882,6 +7861,39 @@ msgstr "Not going"
 #: components/modal/modals/E2EEReenroll.tsx
 msgid "Not now"
 msgstr "Not now"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+msgid "Change seats"
+msgstr "Change seats"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+msgid "An upgrade goal needs at least one full day of Prot in the tank."
+msgstr "An upgrade goal needs at least one full day of Prot in the tank."
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+msgid "Ask members to fund more seats. The target covers the extra cost for the days of Prot the tank has left."
+msgstr "Ask members to fund more seats. The target covers the extra cost for the days of Prot the tank has left."
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+msgid "Open upgrade goal"
+msgstr "Open upgrade goal"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtServerGoals.tsx
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "Cancel goal"
+msgstr "Cancel goal"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "Cancel this goal? Every pledge goes back to the member who made it."
+msgstr "Cancel this goal? Every pledge goes back to the member who made it."
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "Keep goal"
+msgstr "Keep goal"
 
 #: components/app/interface/settings/user/Encryption.tsx
 msgid "Your devices"
@@ -7226,6 +8238,91 @@ msgid "Voice and announcement settings aren't available for protected channels."
 msgstr "Voice and announcement settings aren't available for protected channels."
 
 #: components/client/protectedCopy.ts
+msgid "Messages already in this channel stay as they are, above a line that says they weren't protected. New messages are end-to-end encrypted."
+msgstr "Messages already in this channel stay as they are, above a line that says they weren't protected. New messages are end-to-end encrypted."
+
+#: components/client/protectedCopy.ts
+msgid "Messages already in #{channel} stay as they are, above a line that says they weren't protected. New messages are end-to-end encrypted."
+msgstr "Messages already in #{channel} stay as they are, above a line that says they weren't protected. New messages are end-to-end encrypted."
+
+#: components/client/protectedCopy.ts
+msgid "The channel is protected first, with only you in it. The members you pick are added right after."
+msgstr "The channel is protected first, with only you in it. The members you pick are added right after."
+
+#: components/client/protectedCopy.ts
+msgid "Open polls are closed and scheduled messages are canceled when the channel is protected."
+msgstr "Open polls are closed and scheduled messages are canceled when the channel is protected."
+
+#: components/client/protectedCopy.ts
+msgid "Also delete the earlier messages"
+msgstr "Also delete the earlier messages"
+
+#: components/client/protectedCopy.ts
+msgid "Earlier messages and their files will be deleted from Sloga's servers. This can't be undone. Copies on people's devices, forwards, crossposts and reports may remain."
+msgstr "Earlier messages and their files will be deleted from Sloga's servers. This can't be undone. Copies on people's devices, forwards, crossposts and reports may remain."
+
+#: components/client/protectedCopy.ts
+msgid "New members can read earlier messages"
+msgstr "New members can read earlier messages"
+
+#: components/client/protectedCopy.ts
+msgid "People who join later, and new devices of anyone in the channel, can read messages sent from shortly after this is turned on. Anyone in the channel can still share what they read."
+msgstr "People who join later, and new devices of anyone in the channel, can read messages sent from shortly after this is turned on. Anyone in the channel can still share what they read."
+
+#: components/client/protectedCopy.ts
+msgid "New members only see protected messages sent after they join. Messages from before this channel was protected stay readable to everyone in it."
+msgstr "New members only see protected messages sent after they join. Messages from before this channel was protected stay readable to everyone in it."
+
+#: components/client/protectedCopy.ts
+msgid "New members only see messages sent after they join."
+msgstr "New members only see messages sent after they join."
+
+#: components/client/protectedCopy.ts
+msgid "Removing someone doesn't take back what they already read. It stays on their devices."
+msgstr "Removing someone doesn't take back what they already read. It stays on their devices."
+
+#: components/client/protectedCopy.ts
+msgid "Delete the earlier unprotected messages"
+msgstr "Delete the earlier unprotected messages"
+
+#: components/client/protectedCopy.ts
+msgid "The earlier messages are being deleted from Sloga's servers."
+msgstr "The earlier messages are being deleted from Sloga's servers."
+
+#: components/client/protectedCopy.ts
+msgid "Earlier messages deleted from Sloga's servers: {count}"
+msgstr "Earlier messages deleted from Sloga's servers: {count}"
+
+#: components/client/protectedCopy.ts
+msgid "Earlier messages were deleted from Sloga's servers."
+msgstr "Earlier messages were deleted from Sloga's servers."
+
+#: components/client/protectedCopy.ts
+msgid "Earlier history couldn't be loaded right now. Try again later."
+msgstr "Earlier history couldn't be loaded right now. Try again later."
+
+#: components/client/protectedCopy.ts
+msgid "Couldn't check this channel's history settings."
+msgstr "Couldn't check this channel's history settings."
+
+#: components/client/protectedCopy.ts
+msgid "Move ownership key to another device"
+msgstr "Move ownership key to another device"
+
+#: components/client/protectedCopy.ts
+msgid "Choose the device to move this channel's ownership key to."
+msgstr "Choose the device to move this channel's ownership key to."
+
+#: components/client/protectedCopy.ts
+#: components/modal/modals/ProtectedDeviceCap.tsx
+msgid "Unnamed device"
+msgstr "Unnamed device"
+
+#: components/client/protectedCopy.ts
+msgid "This channel's ownership key is on another of your devices. Open this page on that device to move it."
+msgstr "This channel's ownership key is on another of your devices. Open this page on that device to move it."
+
+#: components/client/protectedCopy.ts
 msgid "Give seats"
 msgstr "Give seats"
 
@@ -7248,6 +8345,18 @@ msgstr "Seats left: {left}"
 #: components/client/protectedCopy.ts
 msgid "Save seats"
 msgstr "Save seats"
+
+#: components/client/protectedCopy.ts
+msgid "Use a shorter reason (up to {cap} characters)."
+msgstr "Use a shorter reason (up to {cap} characters)."
+
+#: components/client/protectedCopy.ts
+msgid "Add a reason to continue."
+msgstr "Add a reason to continue."
+
+#: components/client/protectedCopy.ts
+msgid "This server has protected channels, so removing someone needs a reason."
+msgstr "This server has protected channels, so removing someone needs a reason."
 
 #: components/client/protectedCopy.ts
 msgid "Message (Protected channel)"
@@ -7282,12 +8391,84 @@ msgid "The sender's device isn't verified on this device yet."
 msgstr "The sender's device isn't verified on this device yet."
 
 #: components/client/protectedCopy.ts
+msgid "This message has attachments. Update Sloga to see them."
+msgstr "This message has attachments. Update Sloga to see them."
+
+#: components/client/protectedCopy.ts
 msgid "Search can't look inside protected channel messages."
 msgstr "Search can't look inside protected channel messages."
 
 #: components/client/protectedCopy.ts
 msgid "New message"
 msgstr "New message"
+
+#: components/client/protectedCopy.ts
+msgid "The oldest history from your protected channels didn't fit in this backup."
+msgstr "The oldest history from your protected channels didn't fit in this backup."
+
+#: components/client/protectedCopy.ts
+msgid "History from your protected channels didn't fit in this backup."
+msgstr "History from your protected channels didn't fit in this backup."
+
+#: components/client/protectedCopy.ts
+msgid "The oldest history from your protected channels wasn't in the backup, so it couldn't be restored."
+msgstr "The oldest history from your protected channels wasn't in the backup, so it couldn't be restored."
+
+#: components/client/protectedCopy.ts
+msgid "History from your protected channels wasn't in the backup, so it couldn't be restored."
+msgstr "History from your protected channels wasn't in the backup, so it couldn't be restored."
+
+#: components/client/protectedCopy.ts
+msgid "Some history from your protected channels couldn't be restored."
+msgstr "Some history from your protected channels couldn't be restored."
+
+#: components/client/protectedCopy.ts
+msgid "None of the history from your protected channels could be restored."
+msgstr "None of the history from your protected channels could be restored."
+
+#: components/client/protectedCopy.ts
+msgid "History from protected channels uses up to 2 MB of your backup, so fewer direct messages may fit."
+msgstr "History from protected channels uses up to 2 MB of your backup, so fewer direct messages may fit."
+
+#: components/client/protectedCopy.ts
+msgid "Protect channel"
+msgstr "Protect channel"
+
+#: components/client/protectedCopy.ts
+msgid "Delete earlier messages"
+msgstr "Delete earlier messages"
+
+#: components/client/protectedCopy.ts
+msgid "{actor} protected a channel and chose to delete its earlier messages"
+msgstr "{actor} protected a channel and chose to delete its earlier messages"
+
+#: components/client/protectedCopy.ts
+msgid "{actor} protected a channel"
+msgstr "{actor} protected a channel"
+
+#: components/client/protectedCopy.ts
+msgid "{actor} protected the channel {channel} and chose to delete its earlier messages"
+msgstr "{actor} protected the channel {channel} and chose to delete its earlier messages"
+
+#: components/client/protectedCopy.ts
+msgid "{actor} protected the channel {channel}"
+msgstr "{actor} protected the channel {channel}"
+
+#: components/client/protectedCopy.ts
+msgid "The earlier messages in a channel were deleted ({count})"
+msgstr "The earlier messages in a channel were deleted ({count})"
+
+#: components/client/protectedCopy.ts
+msgid "{actor} started deleting the earlier messages in a channel"
+msgstr "{actor} started deleting the earlier messages in a channel"
+
+#: components/client/protectedCopy.ts
+msgid "The earlier messages in {channel} were deleted ({count})"
+msgstr "The earlier messages in {channel} were deleted ({count})"
+
+#: components/client/protectedCopy.ts
+msgid "{actor} started deleting the earlier messages in {channel}"
+msgstr "{actor} started deleting the earlier messages in {channel}"
 
 #: components/app/interface/settings/server/bans/ListBans.tsx
 msgid "Pardon User"
@@ -7563,6 +8744,14 @@ msgstr "Playing back…"
 #: components/modal/modals/MFAFlow.tsx
 msgid "Please confirm this action using the selected method."
 msgstr "Please confirm this action using the selected method."
+
+#: components/modal/modals/MFAFlow.tsx
+msgid "Confirm with your passkey."
+msgstr "Confirm with your passkey."
+
+#: components/modal/modals/MFAFlow.tsx
+msgid "The passkey could not be used. Try again."
+msgstr "The passkey could not be used. Try again."
 
 #: components/auth/src/flows/Form.tsx
 msgid "Please enter your email."
@@ -7938,6 +9127,18 @@ msgstr "Recording… (max 5s)"
 msgid "Recovery Code"
 msgstr "Recovery Code"
 
+#: components/modal/modals/MFAFlow.tsx
+msgid "This account has no password or passkey to confirm with. Add a passkey in Settings first."
+msgstr "This account has no password or passkey to confirm with. Add a passkey in Settings first."
+
+#: components/modal/modals/MFAFlow.tsx
+msgid "This action needs a device that has your passkey. Open Sloga on that device to continue."
+msgstr "This action needs a device that has your passkey. Open Sloga on that device to continue."
+
+#: components/modal/modals/MFAFlow.tsx
+msgid "Passkey"
+msgstr "Passkey"
+
 #: components/app/interface/settings/user/Account.tsx
 #~ msgid "Recovery Codes"
 #~ msgstr "Recovery Codes"
@@ -8196,12 +9397,28 @@ msgid "Reported content (as seen by the reporter)"
 msgstr "Reported content (as seen by the reporter)"
 
 #: components/modal/modals/ReportQueue.tsx
+msgid "Unverified: this text was supplied by the reporter. Sloga has no copy of this message (it was end-to-end encrypted or deleted) and cannot confirm who sent it or what it said."
+msgstr "Unverified: this text was supplied by the reporter. Sloga has no copy of this message (it was end-to-end encrypted or deleted) and cannot confirm who sent it or what it said."
+
+#: components/modal/modals/ReportQueue.tsx
+msgid "The reporter's app marked it as end-to-end encrypted."
+msgstr "The reporter's app marked it as end-to-end encrypted."
+
+#: components/modal/modals/ReportQueue.tsx
+msgid "Does not match the stored message"
+msgstr "Does not match the stored message"
+
+#: components/modal/modals/ReportQueue.tsx
 msgid "Reported content (server copy)"
 msgstr "Reported content (server copy)"
 
 #: components/app/interface/settings/server/Overview.tsx
 msgid "Request public listing"
 msgstr "Request public listing"
+
+#: components/app/interface/settings/server/ProtectedChannels.tsx
+msgid "Open this channel to see its seats."
+msgstr "Open this channel to see its seats."
 
 #: components/app/interface/settings/channel/ForumSettings.tsx
 msgid "Require tags"
@@ -8619,6 +9836,10 @@ msgstr "Search for groups..."
 msgid "Search for users..."
 msgstr "Search for users..."
 
+#: components/modal/modals/AddMembersToGroup.tsx
+msgid "People who only accept encrypted messages can't be added to this group."
+msgstr "People who only accept encrypted messages can't be added to this group."
+
 #: components/modal/modals/InviteToServer.tsx
 msgid "Search friends..."
 msgstr "Search friends..."
@@ -8701,6 +9922,15 @@ msgstr "Select audio output"
 #: components/modal/modals/CreateGroup.tsx
 msgid "Select members to add"
 msgstr "Select members to add"
+
+#. placeholder {0}: withoutEncryptionNames()
+#: components/modal/modals/CreateGroup.tsx
+msgid "These people have not turned on encryption: {0}"
+msgstr "These people have not turned on encryption: {0}"
+
+#: components/modal/modals/CreateGroup.tsx
+msgid "Remove people until the group has 24 or fewer, you included."
+msgstr "Remove people until the group has 24 or fewer, you included."
 
 #: components/app/interface/settings/user/voice/VoiceProcessingOptions.tsx
 msgid "Select noise suppression"
@@ -9038,10 +10268,36 @@ msgstr "It changes nothing on your other devices."
 msgid "Your Prot wallet couldn't be loaded. Try again in a moment."
 msgstr "Your Prot wallet couldn't be loaded. Try again in a moment."
 
+#: components/modal/modals/ProtContribute.tsx
+msgid "We couldn't confirm that this went through. Try again; it won't be counted twice."
+msgstr "We couldn't confirm that this went through. Try again; it won't be counted twice."
+
+#: components/modal/modals/ProtContribute.tsx
+msgid "Your name setting couldn't be saved. Try again in a moment."
+msgstr "Your name setting couldn't be saved. Try again in a moment."
+
+#: components/modal/modals/ProtContribute.tsx
+#: components/modal/modals/ProtContribute.tsx
+msgid "This was already added earlier, so nothing more was taken from your wallet."
+msgstr "This was already added earlier, so nothing more was taken from your wallet."
+
+#: components/modal/modals/ProtContribute.tsx
+msgid "Your contribution of {amount} Prot was added."
+msgstr "Your contribution of {amount} Prot was added."
+
+#: components/modal/modals/ProtContribute.tsx
+msgid "Your pledge of {amount} Prot was added."
+msgstr "Your pledge of {amount} Prot was added."
+
 #: components/app/interface/settings/user/ProtSettings.tsx
 #: components/app/interface/settings/user/ProtSettings.tsx
 msgid "{amount} Prot"
 msgstr "{amount} Prot"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "Launching"
+msgstr "Launching"
 
 #: components/app/interface/settings/user/ProtSettings.tsx
 msgid "{held} Prot on hold"
@@ -9070,6 +10326,34 @@ msgstr "Contribution"
 #: components/app/interface/settings/user/ProtSettings.tsx
 msgid "Pledge"
 msgstr "Pledge"
+
+#: components/modal/modals/ProtServerGoals.tsx
+#: components/modal/modals/ProtServerGoals.tsx
+#: components/modal/modals/ProtectedTank.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "Withdraw pledge"
+msgstr "Withdraw pledge"
+
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "Keep pledge"
+msgstr "Keep pledge"
+
+#: components/modal/modals/ProtServerGoals.tsx
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "Launch"
+msgstr "Launch"
+
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "Pick an empty text channel to launch on. It becomes a Protected channel once you protect it from its settings."
+msgstr "Pick an empty text channel to launch on. It becomes a Protected channel once you protect it from its settings."
+
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "There's no empty text channel to launch on. Create a new text channel first."
+msgstr "There's no empty text channel to launch on. Create a new text channel first."
+
+#: components/modal/modals/ProtectedTank.tsx
+msgid "Withdraw your pledge?"
+msgstr "Withdraw your pledge?"
 
 #: components/app/interface/settings/user/ProtSettings.tsx
 msgid "Returned to your wallet"
@@ -9103,6 +10387,18 @@ msgstr "The minimum is {min} Prot."
 msgid "The maximum is {max} Prot."
 msgstr "The maximum is {max} Prot."
 
+#: components/modal/modals/ProtContribute.tsx
+msgid "This goal needs {open} more Prot."
+msgstr "This goal needs {open} more Prot."
+
+#: components/modal/modals/ProtContribute.tsx
+msgid "The goal needs only {open} Prot, so that's what will be pledged."
+msgstr "The goal needs only {open} Prot, so that's what will be pledged."
+
+#: components/modal/modals/ProtContribute.tsx
+msgid "Prot bought in the last {hours} hours can't be contributed yet."
+msgstr "Prot bought in the last {hours} hours can't be contributed yet."
+
 #: components/app/interface/settings/user/ProtSettings.tsx
 msgid "A wallet can hold up to {max} Prot."
 msgstr "A wallet can hold up to {max} Prot."
@@ -9127,9 +10423,65 @@ msgstr "Pay an exact amount"
 msgid "Amount of Prot"
 msgstr "Amount of Prot"
 
+#: components/modal/modals/ProtContribute.tsx
+msgid "Hide my name"
+msgstr "Hide my name"
+
+#: components/modal/modals/ProtContribute.tsx
+msgid "Hidden contributors show as Anonymous to everyone, the server owner included. This applies to all your contributions and pledges on this server."
+msgstr "Hidden contributors show as Anonymous to everyone, the server owner included. This applies to all your contributions and pledges on this server."
+
 #: components/app/interface/settings/user/ProtSettings.tsx
 msgid "Enter an amount"
 msgstr "Enter an amount"
+
+#: components/app/interface/settings/user/ProtSettings.tsx
+msgid "Waiting for approval. Your Prot arrives when the purchase completes."
+msgstr "Waiting for approval. Your Prot arrives when the purchase completes."
+
+#: components/app/interface/settings/user/ProtSettings.tsx
+msgid "Prot added to your wallet."
+msgstr "Prot added to your wallet."
+
+#: components/app/interface/settings/user/ProtSettings.tsx
+msgid "This purchase was refunded, so no Prot was added."
+msgstr "This purchase was refunded, so no Prot was added."
+
+#: components/app/interface/settings/user/ProtSettings.tsx
+msgid "Test purchases aren't credited on this server."
+msgstr "Test purchases aren't credited on this server."
+
+#: components/app/interface/settings/user/ProtSettings.tsx
+msgid "Sign in to the account that bought this to receive the Prot."
+msgstr "Sign in to the account that bought this to receive the Prot."
+
+#: components/app/interface/settings/user/ProtSettings.tsx
+msgid "This purchase needs our help. Contact support and we'll add the Prot to your account."
+msgstr "This purchase needs our help. Contact support and we'll add the Prot to your account."
+
+#: components/app/interface/settings/user/ProtSettings.tsx
+msgid "This purchase is under review because it would take your Prot wallet over its limit. We'll add the Prot or help you get a refund."
+msgstr "This purchase is under review because it would take your Prot wallet over its limit. We'll add the Prot or help you get a refund."
+
+#: components/modal/modals/ProtStoreUnderReview.tsx
+msgid "Purchase under review"
+msgstr "Purchase under review"
+
+#: components/app/interface/settings/user/ProtSettings.tsx
+msgid "We couldn't reach Sloga to confirm your purchase. It's safe, and we'll try again."
+msgstr "We couldn't reach Sloga to confirm your purchase. It's safe, and we'll try again."
+
+#: components/app/interface/settings/user/ProtSettings.tsx
+msgid "Prot packs"
+msgstr "Prot packs"
+
+#: components/app/interface/settings/user/ProtSettings.tsx
+msgid "Protected channels open in Sloga for desktop and Android. On iPhone you can buy Prot and fund channels."
+msgstr "Protected channels open in Sloga for desktop and Android. On iPhone you can buy Prot and fund channels."
+
+#: components/app/interface/settings/user/ProtSettings.tsx
+msgid "Purchase"
+msgstr "Purchase"
 
 #: components/app/interface/settings/user/ProtSettings.tsx
 msgid "Prot is the credit you'll use for Protected servers and channels. Your balance and recent activity are below."
@@ -9485,9 +10837,47 @@ msgstr "Slogatron minigame"
 msgid "Slow down — try again in a moment"
 msgstr "Slow down — try again in a moment"
 
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "Something went wrong. Try again in a moment."
+msgstr "Something went wrong. Try again in a moment."
+
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "This server's launch goals couldn't be loaded. Try again in a moment."
+msgstr "This server's launch goals couldn't be loaded. Try again in a moment."
+
+#: components/modal/modals/ProtContribute.tsx
+msgid "This couldn't be loaded. Try again in a moment."
+msgstr "This couldn't be loaded. Try again in a moment."
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "This channel's funding couldn't be loaded. Try again in a moment."
+msgstr "This channel's funding couldn't be loaded. Try again in a moment."
+
+#: components/modal/modals/ProtectedTank.tsx
+msgid "Your pledge couldn't be withdrawn. Try again in a moment."
+msgstr "Your pledge couldn't be withdrawn. Try again in a moment."
+
+#: components/app/interface/settings/ChannelSettings.tsx
+#: components/app/menus/ChannelContextMenu.tsx
+#: components/app/menus/ServerContextMenu.tsx
+#: components/modal/modals/ProtServerGoals.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "Protected channel funding"
+msgstr "Protected channel funding"
+
 #: components/app/interface/settings/user/CipherSettings.tsx
 msgid "Checkout couldn't be started. Try again in a moment."
 msgstr "Checkout couldn't be started. Try again in a moment."
+
+#: components/app/interface/settings/user/CipherSettings.tsx
+msgid "Add and confirm an email address on your account first (Settings > Account)."
+msgstr "Add and confirm an email address on your account first (Settings > Account)."
+
+#: components/app/interface/settings/user/Supporter.tsx
+msgid "Add an email address to your account first (Settings > Account)."
+msgstr "Add an email address to your account first (Settings > Account)."
 
 #: components/app/interface/settings/user/CipherSettings.tsx
 msgid "Cipher {label}"
@@ -9893,6 +11283,16 @@ msgstr "Suspend"
 msgid "Suspend {0}"
 msgstr "Suspend {0}"
 
+#. placeholder {0}: username(reportedUserId())
+#: components/modal/modals/ReportQueue.tsx
+msgid "Suspend {0} (named by the reporter)"
+msgstr "Suspend {0} (named by the reporter)"
+
+#. placeholder {0}: username(reportedUserId())
+#: components/modal/modals/ReportQueue.tsx
+msgid "Suspend {0} anyway"
+msgstr "Suspend {0} anyway"
+
 #: components/app/menus/UserContextMenu.tsx
 msgid "Suspend from platform"
 msgstr "Suspend from platform"
@@ -10164,6 +11564,14 @@ msgstr "Can't add people to this group chat from here yet."
 msgid "Checking…"
 msgstr "Checking…"
 
+#: components/client/protectedCopy.ts
+msgid "Messages above weren't protected"
+msgstr "Messages above weren't protected"
+
+#: components/client/protectedCopy.ts
+msgid "Earlier messages removed from this channel"
+msgstr "Earlier messages removed from this channel"
+
 #: components/modal/modals/AddFriendToGroup.tsx
 msgid "No other group chats to add them to."
 msgstr "No other group chats to add them to."
@@ -10304,6 +11712,40 @@ msgid "Turn on end-to-end encryption on this device to use Protected channels."
 msgstr "Turn on end-to-end encryption on this device to use Protected channels."
 
 #: components/client/protectedCopy.ts
+msgid "This device can't open this channel yet."
+msgstr "This device can't open this channel yet."
+
+#: components/client/protectedCopy.ts
+msgid "This device can't open #{channel} yet."
+msgstr "This device can't open #{channel} yet."
+
+#: components/client/protectedCopy.ts
+#: components/i18n/errors.ts
+msgid "Update Sloga to use this protected channel."
+msgstr "Update Sloga to use this protected channel."
+
+#: components/client/protectedCopy.ts
+msgid "Waiting for a member to come online…"
+msgstr "Waiting for a member to come online…"
+
+#: components/client/protectedCopy.ts
+#: components/i18n/errors.ts
+msgid "The owner's signing device was signed out. Messages are paused until the owner signs in on another device."
+msgstr "The owner's signing device was signed out. Messages are paused until the owner signs in on another device."
+
+#: components/client/protectedCopy.ts
+msgid "The owner's account is unavailable. Messages are paused."
+msgstr "The owner's account is unavailable. Messages are paused."
+
+#: components/client/protectedCopy.ts
+msgid "Your other device isn't on this channel's list of signing devices, so it can't take over. Sign from a listed device to add it."
+msgstr "Your other device isn't on this channel's list of signing devices, so it can't take over. Sign from a listed device to add it."
+
+#: components/client/protectedCopy.ts
+msgid "A device that could sign this channel's member list was signed out or changed its key. Re-sign your signing devices."
+msgstr "A device that could sign this channel's member list was signed out or changed its key. Re-sign your signing devices."
+
+#: components/client/protectedCopy.ts
 msgid "The server stopped marking this channel as protected. This device still treats it as a protected channel and won't send unencrypted messages here."
 msgstr "The server stopped marking this channel as protected. This device still treats it as a protected channel and won't send unencrypted messages here."
 
@@ -10316,12 +11758,28 @@ msgid "Someone in this channel isn't on the owner's member list."
 msgstr "Someone in this channel isn't on the owner's member list."
 
 #: components/client/protectedCopy.ts
+msgid "A member made an invalid change to this channel. This device can't read new messages here until the device that signs this channel's member list makes a new group."
+msgstr "A member made an invalid change to this channel. This device can't read new messages here until the device that signs this channel's member list makes a new group."
+
+#: components/client/protectedCopy.ts
+msgid "This channel received a replayed membership change. This device can't read new messages here until the device that signs this channel's member list makes a new group."
+msgstr "This channel received a replayed membership change. This device can't read new messages here until the device that signs this channel's member list makes a new group."
+
+#: components/client/protectedCopy.ts
 msgid "A member made an invalid change to this channel. Re-securing with a new group…"
 msgstr "A member made an invalid change to this channel. Re-securing with a new group…"
 
 #: components/client/protectedCopy.ts
+msgid "A member made an invalid change to this channel, so this device can't read new messages here. The channel owner has to re-create the protected group from their device; that doesn't happen automatically."
+msgstr "A member made an invalid change to this channel, so this device can't read new messages here. The channel owner has to re-create the protected group from their device; that doesn't happen automatically."
+
+#: components/client/protectedCopy.ts
 msgid "This channel received a replayed membership change. Re-securing with a new group…"
 msgstr "This channel received a replayed membership change. Re-securing with a new group…"
+
+#: components/client/protectedCopy.ts
+msgid "This channel received a replayed membership change, so this device can't read new messages here. The channel owner has to re-create the protected group from their device; that doesn't happen automatically."
+msgstr "This channel received a replayed membership change, so this device can't read new messages here. The channel owner has to re-create the protected group from their device; that doesn't happen automatically."
 
 #: components/client/protectedCopy.ts
 msgid "This channel's security check failed."
@@ -10342,6 +11800,31 @@ msgstr "This device couldn't finish joining this protected channel. Try opening 
 #: components/client/protectedCopy.ts
 msgid "This protected channel is full."
 msgstr "This protected channel is full."
+
+#: components/client/protectedCopy.ts
+msgid "This device can no longer sign this channel's member list. If you didn't do this, secure your account."
+msgstr "This device can no longer sign this channel's member list. If you didn't do this, secure your account."
+
+#: components/client/protectedCopy.ts
+msgid "This device can no longer sign #{channel}'s member list. If you didn't do this, secure your account."
+msgstr "This device can no longer sign #{channel}'s member list. If you didn't do this, secure your account."
+
+#: components/client/protectedCopy.ts
+msgid "Some members no longer have a seat. They'll be left off the next seat list you save."
+msgstr "Some members no longer have a seat. They'll be left off the next seat list you save."
+
+#: components/client/protectedCopy.ts
+#: components/i18n/errors.ts
+msgid "The seat list wasn't saved because it includes members who no longer have a seat."
+msgstr "The seat list wasn't saved because it includes members who no longer have a seat."
+
+#: components/client/protectedCopy.ts
+msgid "The seat list wasn't saved because it includes members who no longer have a seat: {list}"
+msgstr "The seat list wasn't saved because it includes members who no longer have a seat: {list}"
+
+#: components/client/protectedCopy.ts
+msgid "This channel's protected group failed a security check on this device, so this device hasn't joined it and can't read new messages here."
+msgstr "This channel's protected group failed a security check on this device, so this device hasn't joined it and can't read new messages here."
 
 #: components/client/protectedCopy.ts
 #: components/i18n/errors.ts
@@ -10408,6 +11891,59 @@ msgid "Couldn't reach the server. Check your connection and try again."
 msgstr "Couldn't reach the server. Check your connection and try again."
 
 #: components/client/protectedCopy.ts
+#: components/i18n/errors.ts
+msgid "This member is protected from removal without a reason. Add a reason to continue."
+msgstr "This member is protected from removal without a reason. Add a reason to continue."
+
+#: components/client/protectedCopy.ts
+msgid "This channel was re-secured too many times today. Try again later."
+msgstr "This channel was re-secured too many times today. Try again later."
+
+#: components/client/protectedCopy.ts
+msgid "That device hasn't joined this channel yet. Open the channel on it, then try again."
+msgstr "That device hasn't joined this channel yet. Open the channel on it, then try again."
+
+#: components/client/protectedCopy.ts
+msgid "Ownership can't be recovered on this device right now."
+msgstr "Ownership can't be recovered on this device right now."
+
+#: components/client/protectedCopy.ts
+msgid "This reason can't be used. Check it and try again."
+msgstr "This reason can't be used. Check it and try again."
+
+#: components/client/protectedCopy.ts
+msgid "This channel's group couldn't be re-created right now. Try again later."
+msgstr "This channel's group couldn't be re-created right now. Try again later."
+
+#: components/client/protectedCopy.ts
+msgid "Your signing devices were changed from another device. If you didn't do this, secure your account."
+msgstr "Your signing devices were changed from another device. If you didn't do this, secure your account."
+
+#: components/client/protectedCopy.ts
+msgid "Your signing devices were changed from {device}. If you didn't do this, secure your account."
+msgstr "Your signing devices were changed from {device}. If you didn't do this, secure your account."
+
+#: components/client/protectedCopy.ts
+msgid "Another of your devices seated new members. If you didn't do this, secure your account."
+msgstr "Another of your devices seated new members. If you didn't do this, secure your account."
+
+#: components/client/protectedCopy.ts
+msgid "Another of your devices seated {names}. If you didn't do this, secure your account."
+msgstr "Another of your devices seated {names}. If you didn't do this, secure your account."
+
+#: components/client/protectedCopy.ts
+msgid "Your other device {device} seated new members. If you didn't do this, secure your account."
+msgstr "Your other device {device} seated new members. If you didn't do this, secure your account."
+
+#: components/client/protectedCopy.ts
+msgid "Your other device {device} seated {names}. If you didn't do this, secure your account."
+msgstr "Your other device {device} seated {names}. If you didn't do this, secure your account."
+
+#: components/client/protectedCopy.ts
+msgid "Sent after you were removed."
+msgstr "Sent after you were removed."
+
+#: components/client/protectedCopy.ts
 msgid "Sent before this device joined."
 msgstr "Sent before this device joined."
 
@@ -10440,6 +11976,30 @@ msgid "Unencrypted message in a protected channel. It did not come from a member
 msgstr "Unencrypted message in a protected channel. It did not come from a member's protected app."
 
 #: components/client/protectedCopy.ts
+msgid "Update Sloga to see this message."
+msgstr "Update Sloga to see this message."
+
+#: components/client/protectedCopy.ts
+msgid "History from before you joined isn't shared here."
+msgstr "History from before you joined isn't shared here."
+
+#: components/client/protectedCopy.ts
+msgid "Earlier history couldn't be verified and wasn't loaded."
+msgstr "Earlier history couldn't be verified and wasn't loaded."
+
+#: components/client/protectedCopy.ts
+msgid "Two different versions of this channel's earlier history were offered, so earlier history wasn't loaded."
+msgstr "Two different versions of this channel's earlier history were offered, so earlier history wasn't loaded."
+
+#: components/client/protectedCopy.ts
+msgid "Earlier history couldn't be confirmed yet. Sloga will try again later."
+msgstr "Earlier history couldn't be confirmed yet. Sloga will try again later."
+
+#: components/client/protectedCopy.ts
+msgid "{name} added a new device. It can read this channel's history."
+msgstr "{name} added a new device. It can read this channel's history."
+
+#: components/client/protectedCopy.ts
 msgid "{name} added a new device."
 msgstr "{name} added a new device."
 
@@ -10451,6 +12011,54 @@ msgstr "{name} was removed by the server and can't rejoin until the owner re-sea
 msgid "Blocked an unexpected invitation to a protected channel."
 msgstr "Blocked an unexpected invitation to a protected channel."
 
+#: components/client/protectedCopy.ts
+msgid "Another of your devices changed a protected channel. Open the channel to see what changed."
+msgstr "Another of your devices changed a protected channel. Open the channel to see what changed."
+
+#: components/client/protectedCopy.ts
+msgid "History keys shared for a protected channel don't match. New members may not be able to read some earlier messages."
+msgstr "History keys shared for a protected channel don't match. New members may not be able to read some earlier messages."
+
+#: components/client/protectedCopy.ts
+msgid "Some earlier history in a protected channel can't be shared with new members: too many people joined or left at once."
+msgstr "Some earlier history in a protected channel can't be shared with new members: too many people joined or left at once."
+
+#: components/client/protectedCopy.ts
+msgid "Sender couldn't be verified (history)."
+msgstr "Sender couldn't be verified (history)."
+
+#: components/client/protectedCopy.ts
+msgid "Timing of this message can't be verified."
+msgstr "Timing of this message can't be verified."
+
+#: components/client/protectedCopy.ts
+msgid "Listed among the earlier, unprotected messages."
+msgstr "Listed among the earlier, unprotected messages."
+
+#: components/client/protectedCopy.ts
+msgid "This channel's member list uses an older format, so its signing devices can't be changed yet. Try again later."
+msgstr "This channel's member list uses an older format, so its signing devices can't be changed yet. Try again later."
+
+#: components/client/protectedCopy.ts
+msgid "Choose another of your devices to move the ownership key to."
+msgstr "Choose another of your devices to move the ownership key to."
+
+#: components/client/protectedCopy.ts
+msgid "You can only move the ownership key to another of your own devices."
+msgstr "You can only move the ownership key to another of your own devices."
+
+#: components/client/protectedCopy.ts
+msgid "Only the device that holds this channel's ownership key can move it."
+msgstr "Only the device that holds this channel's ownership key can move it."
+
+#: components/client/protectedCopy.ts
+msgid "This channel names its owner devices. Update that list to move ownership instead."
+msgstr "This channel names its owner devices. Update that list to move ownership instead."
+
+#: components/client/protectedCopy.ts
+msgid "This change was refused because it isn't valid for this channel."
+msgstr "This change was refused because it isn't valid for this channel."
+
 #. Protected channel state
 #: components/client/protectedCopy.ts
 msgid "Re-securing"
@@ -10460,6 +12068,11 @@ msgstr "Re-securing"
 #: components/client/protectedCopy.ts
 msgid "Not seated"
 msgstr "Not seated"
+
+#. Protected channel state
+#: components/client/protectedCopy.ts
+msgid "At capacity"
+msgstr "At capacity"
 
 #: components/client/protectedCopy.ts
 msgid "Not available on this device"
@@ -10474,6 +12087,194 @@ msgstr "Grace period"
 #: components/client/protectedCopy.ts
 msgid "Frozen"
 msgstr "Frozen"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "Closing"
+msgstr "Closing"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "Deleted"
+msgstr "Deleted"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "Closed by Sloga"
+msgstr "Closed by Sloga"
+
+#: components/modal/modals/ProtectedTank.tsx
+msgid "This Protected channel's tank is being set up."
+msgstr "This Protected channel's tank is being set up."
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtectedTank.tsx
+#: src/interface/channels/text/ProtBanner.tsx
+msgid "This Protected channel has run out of Prot. It keeps working until {date}, but new members can't be added. Top it up to keep it active."
+msgstr "This Protected channel has run out of Prot. It keeps working until {date}, but new members can't be added. Top it up to keep it active."
+
+#: src/interface/channels/text/ProtBanner.tsx
+msgid "This Protected channel is closing."
+msgstr "This Protected channel is closing."
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtectedTank.tsx
+#: src/interface/channels/text/ProtBanner.tsx
+msgid "This Protected channel is frozen. You can read its history, but nothing can be sent until it's topped up."
+msgstr "This Protected channel is frozen. You can read its history, but nothing can be sent until it's topped up."
+
+#: components/modal/modals/ProtectedTank.tsx
+msgid "This Protected channel is being closed."
+msgstr "This Protected channel is being closed."
+
+#: components/modal/modals/ProtectedTank.tsx
+#: src/interface/channels/text/ProtBanner.tsx
+msgid "This Protected channel was deleted from Sloga's servers because it ran out of Prot."
+msgstr "This Protected channel was deleted from Sloga's servers because it ran out of Prot."
+
+#: src/interface/channels/text/ProtBanner.tsx
+msgid "This Protected channel has about {days} days of Prot left."
+msgstr "This Protected channel has about {days} days of Prot left."
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtectedTank.tsx
+#: src/interface/channels/text/ProtBanner.tsx
+msgid "It may be deleted from Sloga's servers after {date}."
+msgstr "It may be deleted from Sloga's servers after {date}."
+
+#: src/interface/channels/text/ProtBanner.tsx
+msgid "This Protected channel was deleted from Sloga's servers."
+msgstr "This Protected channel was deleted from Sloga's servers."
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+msgid "Move to {slots} seats? The tank pays the extra cost for the rest of today now, then {amount} Prot a day."
+msgstr "Move to {slots} seats? The tank pays the extra cost for the rest of today now, then {amount} Prot a day."
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+msgid "Move to {slots} seats? The tank pays {amount} Prot a day from the next day. If more members are seated or cooling down than that, the change waits until enough seats are free."
+msgstr "Move to {slots} seats? The tank pays {amount} Prot a day from the next day. If more members are seated or cooling down than that, the change waits until enough seats are free."
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "Uses {amount} Prot a day"
+msgstr "Uses {amount} Prot a day"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "Moving to {tier} seats once enough seats are free."
+msgstr "Moving to {tier} seats once enough seats are free."
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "Upgrade goal"
+msgstr "Upgrade goal"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtServerGoals.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "Launch goal"
+msgstr "Launch goal"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtServerGoals.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "{slots} seats"
+msgstr "{slots} seats"
+
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "{days} days"
+msgstr "{days} days"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "{amount} Prot a day"
+msgstr "{amount} Prot a day"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtServerGoals.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "{pledged} of {target} Prot"
+msgstr "{pledged} of {target} Prot"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtServerGoals.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "Ends {date}"
+msgstr "Ends {date}"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtServerGoals.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "Funded"
+msgstr "Funded"
+
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "Funded. Launch it by {date}."
+msgstr "Funded. Launch it by {date}."
+
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "Launched on #{name}. Protect the channel from its settings to finish."
+msgstr "Launched on #{name}. Protect the channel from its settings to finish."
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtServerGoals.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "Funded, waiting to launch"
+msgstr "Funded, waiting to launch"
+
+#: components/modal/modals/ProtServerGoals.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "You pledged {pledged} Prot"
+msgstr "You pledged {pledged} Prot"
+
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "You can withdraw until {date}."
+msgstr "You can withdraw until {date}."
+
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "Withdraw your pledge of {amount} Prot? It goes back to your wallet."
+msgstr "Withdraw your pledge of {amount} Prot? It goes back to your wallet."
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "Target: {amount} Prot"
+msgstr "Target: {amount} Prot"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+msgid "Open a goal for {slots} seats with a target of {amount} Prot?"
+msgstr "Open a goal for {slots} seats with a target of {amount} Prot?"
+
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "Choose from {min} to {max} days."
+msgstr "Choose from {min} to {max} days."
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "Members have {days} days to fund it."
+msgstr "Members have {days} days to fund it."
+
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "Launch on #{name}"
+msgstr "Launch on #{name}"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtServerGoals.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgctxt "Prot contributor"
+msgid "Anonymous"
+msgstr "Anonymous"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtServerGoals.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgctxt "Prot contributor"
+msgid "Deleted user"
+msgstr "Deleted user"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+msgid "Prot is the credit that keeps Protected servers and channels running. Members fund this channel's tank, and the tank pays for its seats each day."
+msgstr "Prot is the credit that keeps Protected servers and channels running. Members fund this channel's tank, and the tank pays for its seats each day."
 
 #: components/client/protectedCopy.ts
 msgid "Status: {label}"
@@ -10496,6 +12297,22 @@ msgid "Review owner change"
 msgstr "Review owner change"
 
 #: components/client/protectedCopy.ts
+msgid "Still locked."
+msgstr "Still locked."
+
+#: components/client/protectedCopy.ts
+msgid "Review again"
+msgstr "Review again"
+
+#: components/client/protectedCopy.ts
+msgid "Leave channel"
+msgstr "Leave channel"
+
+#: components/client/protectedCopy.ts
+msgid "Recover ownership on this device"
+msgstr "Recover ownership on this device"
+
+#: components/client/protectedCopy.ts
 msgid "Re-create the protected group"
 msgstr "Re-create the protected group"
 
@@ -10506,6 +12323,39 @@ msgstr "Every member's device lost this channel's encrypted group. Re-create it 
 #: components/client/protectedCopy.ts
 msgid "Re-creating the group…"
 msgstr "Re-creating the group…"
+
+#: components/client/protectedCopy.ts
+#: components/i18n/errors.ts
+msgid "This channel is too busy to protect right now. Try again in a quiet moment."
+msgstr "This channel is too busy to protect right now. Try again in a quiet moment."
+
+#: components/client/protectedCopy.ts
+msgid "Earlier messages couldn't be deleted right now."
+msgstr "Earlier messages couldn't be deleted right now."
+
+#: components/client/protectedCopy.ts
+msgid "The newest message's time is ahead of this device's clock. Check the date and time settings, or try again in a few minutes."
+msgstr "The newest message's time is ahead of this device's clock. Check the date and time settings, or try again in a few minutes."
+
+#: components/client/protectedCopy.ts
+msgid "This channel is now protected, with only you in it. The members you picked weren't added yet. You can add them below."
+msgstr "This channel is now protected, with only you in it. The members you picked weren't added yet. You can add them below."
+
+#: components/client/protectedCopy.ts
+msgid "This channel is now protected, but the earlier messages were not deleted."
+msgstr "This channel is now protected, but the earlier messages were not deleted."
+
+#: components/client/protectedCopy.ts
+msgid "This channel is now protected. Adding the members you picked didn't finish. Check the seats below."
+msgstr "This channel is now protected. Adding the members you picked didn't finish. Check the seats below."
+
+#: components/client/protectedCopy.ts
+msgid "This channel is now protected, with only you in it. The earlier messages were not deleted, and the members you picked weren't added yet. You can add them below."
+msgstr "This channel is now protected, with only you in it. The earlier messages were not deleted, and the members you picked weren't added yet. You can add them below."
+
+#: components/client/protectedCopy.ts
+msgid "This channel is now protected, but the earlier messages were not deleted. Adding the members you picked didn't finish. Check the seats below."
+msgstr "This channel is now protected, but the earlier messages were not deleted. Adding the members you picked didn't finish. Check the seats below."
 
 #: components/client/protectedCopy.ts
 msgid "Messages in a protected channel are end-to-end encrypted. Only members you give a seat can read and send messages, on devices that support Protected channels."
@@ -10535,6 +12385,55 @@ msgstr "Only the server owner can manage this protected channel."
 #: components/client/protectedCopy.ts
 msgid "Seats"
 msgstr "Seats"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+msgid "Only the server owner can change the seats or open goals."
+msgstr "Only the server owner can change the seats or open goals."
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+msgid "Prot is switched off right now, so the seats and goals can't be changed."
+msgstr "Prot is switched off right now, so the seats and goals can't be changed."
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+msgid "Changing the seats and opening goals isn't available yet."
+msgstr "Changing the seats and opening goals isn't available yet."
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+msgid "Seat tier"
+msgstr "Seat tier"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+msgid "Choose how many seats the tank pays for."
+msgstr "Choose how many seats the tank pays for."
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+msgid "The seats can't change while an upgrade goal is open."
+msgstr "The seats can't change while an upgrade goal is open."
+
+#: components/modal/modals/ProtectedTank.tsx
+msgid "You contributed"
+msgstr "You contributed"
+
+#: components/modal/modals/ProtContribute.tsx
+#: components/modal/modals/ProtServerGoals.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "Contributing supports this server. It does not reserve a seat; the owner chooses members."
+msgstr "Contributing supports this server. It does not reserve a seat; the owner chooses members."
+
+#: components/modal/modals/ProtContribute.tsx
+msgid "Contributing isn't available in this version of Sloga."
+msgstr "Contributing isn't available in this version of Sloga."
+
+#: components/modal/modals/ProtContribute.tsx
+#: components/modal/modals/ProtectedTank.tsx
+#: src/interface/channels/text/ProtBanner.tsx
+msgid "Top up"
+msgstr "Top up"
+
+#: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
+#: components/modal/modals/ProtectedTank.tsx
+msgid "Goals"
+msgstr "Goals"
 
 #: components/client/protectedCopy.ts
 msgid "Each member can use up to {max} devices."
@@ -10997,8 +12896,25 @@ msgid "The payment provider didn't respond. Please try again."
 msgstr "The payment provider didn't respond. Please try again."
 
 #: components/i18n/errors.ts
+msgid "This was already done."
+msgstr "This was already done."
+
+#: components/i18n/errors.ts
 msgid "Prot isn't available right now."
 msgstr "Prot isn't available right now."
+
+#: components/i18n/errors.ts
+#: components/modal/modals/ProtContribute.tsx
+msgid "This goal is closed."
+msgstr "This goal is closed."
+
+#: components/i18n/errors.ts
+msgid "Some members are still seated or cooling down. Unseat members first, or wait for their seats to free up."
+msgstr "Some members are still seated or cooling down. Unseat members first, or wait for their seats to free up."
+
+#: components/modal/modals/ProtContribute.tsx
+msgid "This channel isn't taking contributions right now."
+msgstr "This channel isn't taking contributions right now."
 
 #: components/i18n/errors.ts
 msgid "Prot isn't on sale right now."
@@ -11031,6 +12947,22 @@ msgstr "This Prot request was already sent with different details. Refresh and t
 #: components/i18n/errors.ts
 msgid "You don't have enough Prot for this: it needs {protNeeded} Prot and you have {protAvailable}."
 msgstr "You don't have enough Prot for this: it needs {protNeeded} Prot and you have {protAvailable}."
+
+#: components/i18n/errors.ts
+msgid "Prot isn't on sale in the app right now."
+msgstr "Prot isn't on sale in the app right now."
+
+#: components/i18n/errors.ts
+msgid "That Prot pack isn't available."
+msgstr "That Prot pack isn't available."
+
+#: components/i18n/errors.ts
+msgid "We couldn't confirm this purchase with the store. Please try again."
+msgstr "We couldn't confirm this purchase with the store. Please try again."
+
+#: components/i18n/errors.ts
+msgid "In-app purchases aren't available right now. Please try again later."
+msgstr "In-app purchases aren't available right now. Please try again later."
 
 #: components/i18n/errors.ts
 msgid "This device was removed from your account's encryption."
@@ -11133,6 +13065,10 @@ msgstr "this contact"
 #: components/modal/modals/E2EEPeerDowngrade.tsx
 msgid "This contact turned off end-to-end encryption for this conversation."
 msgstr "This contact turned off end-to-end encryption for this conversation."
+
+#: components/modal/modals/E2EEPeerDowngrade.tsx
+msgid "Encrypted-only chats applies to this conversation, so it can't continue unencrypted. Keep it encrypted on your side."
+msgstr "Encrypted-only chats applies to this conversation, so it can't continue unencrypted. Keep it encrypted on your side."
 
 #: src/interface/channels/text/Composition.tsx
 msgid "This contact's security identity changed — review before sending."
@@ -11722,6 +13658,14 @@ msgid "Translated from {0}"
 msgstr "Translated from {0}"
 
 #: components/app/interface/channels/text/Messages.tsx
+msgid "{name} turned off Encrypted-only chats."
+msgstr "{name} turned off Encrypted-only chats."
+
+#: components/app/interface/channels/text/Messages.tsx
+msgid "This group is not encrypted. You can read it, but you can't write here while Encrypted-only chats is on."
+msgstr "This group is not encrypted. You can read it, but you can't write here while Encrypted-only chats is on."
+
+#: components/app/interface/channels/text/Messages.tsx
 msgid "A member"
 msgstr "A member"
 
@@ -11824,6 +13768,10 @@ msgstr "Turn length"
 msgid "Turn off"
 msgstr "Turn off"
 
+#: components/app/interface/settings/user/Privacy.tsx
+msgid "This device still only sends encrypted messages until you turn it off here too."
+msgstr "This device still only sends encrypted messages until you turn it off here too."
+
 #: components/modal/modals/E2EEDisable.tsx
 msgid "This app was sharing encryption with another of your apps, which keeps working. Set this app up again as a new device."
 msgstr "This app was sharing encryption with another of your apps, which keeps working. Set this app up again as a new device."
@@ -11867,6 +13815,126 @@ msgstr "Turn on encrypted direct messages"
 #: components/modal/modals/E2EEEnableGroup.tsx
 msgid "Turn on encryption"
 msgstr "Turn on encryption"
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "You will only send encrypted direct messages and group messages from this account. Channels in servers work as before."
+msgstr "You will only send encrypted direct messages and group messages from this account. Channels in servers work as before."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Groups you were already in stay unencrypted for other members until the group is encrypted or you leave."
+msgstr "Groups you were already in stay unencrypted for other members until the group is encrypted or you leave."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Older Sloga apps on your other devices are stopped by Sloga's servers, not by the app itself. Update them."
+msgstr "Older Sloga apps on your other devices are stopped by Sloga's servers, not by the app itself. Update them."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Calls in direct messages and groups are not covered by this setting."
+msgstr "Calls in direct messages and groups are not covered by this setting."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Message content is encrypted. Names, group names, descriptions and pictures, who is in a group and when messages are sent are not."
+msgstr "Message content is encrypted. Names, group names, descriptions and pictures, who is in a group and when messages are sent are not."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Encrypted files can be up to 20 MB."
+msgstr "Encrypted files can be up to 20 MB."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "You need encryption on this device and a recovery code. You will confirm your identity before it turns on."
+msgstr "You need encryption on this device and a recovery code. You will confirm your identity before it turns on."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Checking your groups."
+msgstr "Checking your groups."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "You are not in any unencrypted groups."
+msgstr "You are not in any unencrypted groups."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Your unencrypted groups"
+msgstr "Your unencrypted groups"
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Tick a group to leave it once Encrypted-only chats is on. Groups you keep become read-only for you."
+msgstr "Tick a group to leave it once Encrypted-only chats is on. Groups you keep become read-only for you."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Turn on encryption on this device first. You will confirm your identity."
+msgstr "Turn on encryption on this device first. You will confirm your identity."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Encryption is on for this device."
+msgstr "Encryption is on for this device."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Make a recovery code. You need it to restore this device's encrypted backup. The backup holds what was on this device when the code was made. This step can't be skipped."
+msgstr "Make a recovery code. You need it to restore this device's encrypted backup. The backup holds what was on this device when the code was made. This step can't be skipped."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Your recovery code was made and its backup is saved on Sloga's servers. Keep the code somewhere safe."
+msgstr "Your recovery code was made and its backup is saved on Sloga's servers. Keep the code somewhere safe."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Waiting for your recovery code."
+msgstr "Waiting for your recovery code."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "If you cancelled it, make it again."
+msgstr "If you cancelled it, make it again."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Last step: confirm your identity to turn on Encrypted-only chats."
+msgstr "Last step: confirm your identity to turn on Encrypted-only chats."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Once it is on, you leave the groups you ticked."
+msgstr "Once it is on, you leave the groups you ticked."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Encrypted-only chats is on."
+msgstr "Encrypted-only chats is on."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Could not leave {name}. You can leave it from the group's menu."
+msgstr "Could not leave {name}. You can leave it from the group's menu."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Encrypted-only chats is still on. Try again."
+msgstr "Encrypted-only chats is still on. Try again."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Encrypted-only chats is still on."
+msgstr "Encrypted-only chats is still on."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Turn off on this device too?"
+msgstr "Turn off on this device too?"
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Turn off Encrypted-only chats?"
+msgstr "Turn off Encrypted-only chats?"
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Sloga's servers will accept unencrypted direct messages to you again, and people can add you to unencrypted groups."
+msgstr "Sloga's servers will accept unencrypted direct messages to you again, and people can add you to unencrypted groups."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Your contacts' apps may show that you turned it off."
+msgstr "Your contacts' apps may show that you turned it off."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Encrypted-only chats was turned off on another device. This device still only sends encrypted messages until you turn it off here too."
+msgstr "Encrypted-only chats was turned off on another device. This device still only sends encrypted messages until you turn it off here too."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "Chats that are already encrypted stay encrypted."
+msgstr "Chats that are already encrypted stay encrypted."
+
+#: components/modal/modals/EncryptedOnlyOnboarding.tsx
+msgid "You will confirm your identity to continue."
+msgstr "You will confirm your identity to continue."
 
 #: components/app/interface/settings/user/Encryption.tsx
 msgid "Turn on end-to-end encrypted direct messages for this device."
@@ -12624,6 +14692,19 @@ msgstr "You are banned from this server."
 msgid "You are in slowmode, wait before invoking commands."
 msgstr "You are in slowmode, wait before invoking commands."
 
+#: components/client/protectedCopy.ts
+#: src/interface/channels/text/ProtBanner.tsx
+msgid "Grace period: new members can't be added until it's topped up."
+msgstr "Grace period: new members can't be added until it's topped up."
+
+#: components/client/protectedCopy.ts
+msgid "Frozen: top it up to send messages again."
+msgstr "Frozen: top it up to send messages again."
+
+#: components/client/protectedCopy.ts
+msgid "Deleted from Sloga's servers."
+msgstr "Deleted from Sloga's servers."
+
 #: components/ui/components/features/voice/callCard/VoiceCallRecordingBanner.tsx
 msgid "You are recording"
 msgstr "You are recording"
@@ -12797,6 +14878,18 @@ msgstr "You'll join unencrypted — the call will show a warning"
 msgid "You'll need to log in again to get back to your messages."
 msgstr "You'll need to log in again to get back to your messages."
 
+#: components/modal/modals/SignOut.tsx
+msgid "Encrypted-only chats stays on for your account after you sign out."
+msgstr "Encrypted-only chats stays on for your account after you sign out."
+
+#: components/modal/modals/SignOut.tsx
+msgid "To send direct messages and group messages, use a Sloga app where encryption is set up."
+msgstr "To send direct messages and group messages, use a Sloga app where encryption is set up."
+
+#: components/modal/modals/SignOut.tsx
+msgid "Your encryption keys and encrypted chats stay on this device. Sign in here again to use them."
+msgstr "Your encryption keys and encrypted chats stay on this device. Sign in here again to use them."
+
 #: components/i18n/errors.ts
 msgid "You're already part of this group."
 msgstr "You're already part of this group."
@@ -12867,6 +14960,10 @@ msgstr "You've sent too many friend requests, the maximum is {0}"
 #: components/app/interface/settings/user/Account.tsx
 msgid "Your account and all of your data (including your messages and friends list) will be queued for deletion. A confirmation email will be sent - you can cancel this within 7 days by contacting support."
 msgstr "Your account and all of your data (including your messages and friends list) will be queued for deletion. A confirmation email will be sent - you can cancel this within 7 days by contacting support."
+
+#: components/auth/src/flows/FlowVerify.tsx
+msgid "Signed up in the Sloga app? Go back to it. If it hasn't signed you in, sign in there with your email and password."
+msgstr "Signed up in the Sloga app? Go back to it. If it hasn't signed you in, sign in there with your email and password."
 
 #: components/auth/src/flows/FlowVerify.tsx
 msgid "Your account has been verified!"
@@ -13019,6 +15116,14 @@ msgstr "Your suspension has expired — try logging in again."
 #: components/i18n/errors.ts
 msgid "Your user has already been created? Try logging in again or refreshing the app."
 msgstr "Your user has already been created? Try logging in again or refreshing the app."
+
+#: components/i18n/errors.ts
+msgid "Prot bought recently can't be contributed yet."
+msgstr "Prot bought recently can't be contributed yet."
+
+#: components/i18n/errors.ts
+msgid "This Protected channel is frozen until it's topped up."
+msgstr "This Protected channel is frozen until it's topped up."
 
 #: components/ui/components/features/voice/watch/WatchOverlay.tsx
 msgid "YouTube"

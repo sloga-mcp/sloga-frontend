@@ -27,8 +27,13 @@ import {
 } from "./protectedTextMessages.ts";
 import {
   _resetOwnerFlowsForTest,
+  cancelPendingSeats,
+  moveOwnerKey,
+  pendingSeats,
   protect,
+  recoverOwnership,
   setSeats,
+  signOwnerDevices,
 } from "./protectedTextOwner.ts";
 import type {
   PendingCommit,
@@ -53,8 +58,17 @@ const G0 = await textGroupId(CH, 0);
 const CID = "01J9Z3K4M5N6P7Q8R9S0T1V2W7";
 
 const DEPS: ProtectedTextManagerDeps = {
-  owner: { protect, setSeats },
+  owner: {
+    protect,
+    setSeats,
+    signOwnerDevices,
+    moveOwnerKey,
+    pendingSeats,
+    cancelPendingSeats,
+    recoverOwnership,
+  },
   messages: { encryptAndSend, decryptRow, markerForError },
+  requestBackupRefresh: () => undefined,
 };
 
 function ok(body: unknown, status = 200): TextApiResponse {
@@ -111,26 +125,44 @@ type Handlers = {
 type Route = (m: string, p: string, b: unknown) => TextApiResponse | undefined;
 
 /**
- * Settle pending work. The manager's `#register` awaits A4's id index,
- * whose 64 `crypto.subtle.digest` calls complete on libuv's threadpool in
- * REAL time (not the virtual clock); under host load a microtask/immediate
- * flush alone can finish first and make a test flaky or hang. So each round
- * also awaits a batch of our own digests: the threadpool queue is FIFO, so
- * they finish after the digests queued before them.
+ * Every `crypto.subtle.digest` of this test process still in flight; see
+ * protectedText.test.ts `digestsInFlight`: the id index digests run in real
+ * time, so `flush` waits for them instead of guessing.
+ */
+const digestsInFlight = new Set<Promise<ArrayBuffer>>();
+
+{
+  const subtle = crypto.subtle;
+  const realDigest = subtle.digest.bind(subtle);
+  Object.defineProperty(subtle, "digest", {
+    configurable: true,
+    writable: true,
+    value: (...args: Parameters<SubtleCrypto["digest"]>) => {
+      const digest = realDigest(...args);
+      digestsInFlight.add(digest);
+      const done = () => {
+        digestsInFlight.delete(digest);
+      };
+      void digest.then(done, done);
+      return digest;
+    },
+  });
+}
+
+/**
+ * Settle pending work: drain immediates, then wait for every digest in
+ * flight, until a drain ends with none in flight (a digest's continuation
+ * may start more). Throws rather than hang.
  */
 async function flush(): Promise<void> {
-  const one = new Uint8Array(1);
-  for (let round = 0; round < 3; round++) {
+  for (let round = 0; round < 200; round++) {
     for (let i = 0; i < 60; i++) {
       await new Promise<void>((r) => setImmediate(r));
     }
-    await Promise.all(
-      Array.from({ length: 8 }, () => crypto.subtle.digest("SHA-256", one)),
-    );
+    if (digestsInFlight.size === 0) return;
+    await Promise.allSettled([...digestsInFlight]);
   }
-  for (let i = 0; i < 60; i++) {
-    await new Promise<void>((r) => setImmediate(r));
-  }
+  throw new Error("flush: crypto.subtle.digest never settled");
 }
 
 class Port implements ProtectedTextPort {
@@ -243,6 +275,7 @@ function make(port: Port) {
       onView: (ch, v) => port.views.set(ch, v),
       onMessageView: (id, v) => port.msgViews.set(id, v),
       onTimelineMarker: () => undefined,
+      onHistoryPolicy: () => undefined,
     },
     DEPS,
   );
@@ -405,6 +438,8 @@ test("send → update_required → in-flight Update awaited → retry encrypts o
       replies: [],
       sender_verified: true,
       ts_skew: false,
+      files: [],
+      timing_unverified: false,
     };
   };
   const m = make(port);
@@ -544,6 +579,8 @@ test("protect → genesis end to end (real B2): sign, PUT, read back, verify, cr
     channelId: CH,
     userId: SELF,
     supersedes: null,
+    recovery: false,
+    supersedesGeneration: null,
   });
   const posts = port.apiCalls.filter(
     (c) => c.method === "POST" && c.path === "/mls/groups",
@@ -583,6 +620,8 @@ test("C9 protector: a refused decrypt (real B4) stays pending, never a red marke
       replies: [],
       sender_verified: true,
       ts_skew: false,
+      files: [],
+      timing_unverified: false,
     };
   };
   const row = {

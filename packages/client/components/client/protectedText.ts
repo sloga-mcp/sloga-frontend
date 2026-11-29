@@ -13,7 +13,24 @@
  * It owns no UI: it publishes `onView` / `onMessageView` / `onTimelineMarker`
  * and the bridge (B5) maps them into ReactiveMaps. The owner flows (B2) and
  * message flows (B4) arrive injected as `deps` and drive the manager back
- * through the narrow `GroupOps` surface; this file never imports them.
+ * through the narrow `GroupOps` surface; this file never imports the flows
+ * (S4: only B4's three pure row helpers, `newWalkBatch`, `plainRowInput` and
+ * `redecide`).
+ *
+ * S4 history (W4 lane L2m; design 3.14.6 to 3.14.8, 8.3 "S4", 8.5): the
+ * committer's, the successor creator's and the other members' link PUTs,
+ * the owner's contest check, the walk behind `HistoryOps.requestWalk`, the
+ * history policy callback and the backup refresh count.
+ *
+ * The server's `history_setting` advert (`port.historySetting()`) gates the
+ * WRITES and new activity only (R-W4-31): no link PUT or GET, no walk, no
+ * history owner call, no own Update for a setting change and no backup
+ * refresh request while it is not true. It never gates the read side: the
+ * history policy callback and the row decisions follow the owner-signed
+ * state native verified, whatever the advert says, so a reveal is withdrawn
+ * and a cached plain row is decided again also while the advert reads off
+ * (it reads off after a failed fetch). The advert itself reports nothing:
+ * only a native state read does.
  *
  * Rules held everywhere:
  * - Native is authoritative. Nothing here makes a state more trusted; server
@@ -42,43 +59,123 @@ import type {
   MlsJoinRequest,
   MlsMemberDevice,
   MlsPublishKeyPackages,
+  MlsRemovedReason,
 } from "./e2ee";
 import {
+  buildAnswer,
+  catchUpDuty,
+  classifyLinkPut,
+  linkPutPath,
+  memberDuty,
+} from "./protectedHistoryLinkPolicy.ts";
+import {
+  type ProbeSource,
+  type WalkEnd,
+  type WalkPorts,
+  type WalkResult,
+  isMissingCommandError,
+  runWalk,
+} from "./protectedHistoryWalk.ts";
+import { TEXT_PROTOCOL } from "./protectedPlatform.ts";
+import { validReason } from "./protectedRemovalReasonPolicy.ts";
+import {
   isSynthTextEnvelopeId,
+  removedReason,
+  TEXT_SYNTH_ID_PREFIX,
   textEnvelopeFromCommitInfo,
   toWireEnvelope,
 } from "./protectedRouter.ts";
-import { SHIELD_LOUD_GROUP_ERRORS } from "./protectedShield.ts";
-import { textGroupId, TextIdIndex } from "./protectedTextIds.ts";
+import { nativeHistoryInput, ulidTimeMs } from "./protectedRowPolicy.ts";
 import {
+  type HistoryOwnerNoticeKind,
+  computeShieldState,
+  historyFloorNotice,
+  historyOwnerNotice,
+  SHIELD_LOUD_GROUP_ERRORS,
+  SHIELD_LOUD_SEAT_LIST_ERRORS,
+  shieldInputsFromView,
+} from "./protectedShield.ts";
+import { TextIdIndex } from "./protectedTextIds.ts";
+import {
+  type RowOps,
+  type WalkAnswer,
+  type WalkBatch,
+  newWalkBatch,
+  plainRowInput,
+  redecide,
+} from "./protectedTextMessages.ts";
+import {
+  type LeafMissingBinding,
+  type PinOutcome,
   type ProtectorAnswer,
   type ProtectorGate,
+  type RefusalPace,
+  type RefusalPaceEntry,
   type SendAction,
   type SendContext,
   type SendTrigger,
+  type StoredWelcome,
   type SubmitAction,
   type SubmitContext,
+  type TextEnvelopeVerdict,
+  type WelcomeRefusal,
+  ADMIT_REFUSED_CAP,
+  admitRefusalKey,
+  admitRefusedByNative,
   classifySendAnswer,
   classifySubmit,
   classifyTextEnvelopeError,
+  coalescedRefreshReason,
   errorTypeOf,
+  holdsCurrentGroup,
   isCatchUpDesync,
   isProtectorError,
   JOIN_RETRIES,
-  JOIN_RETRY_MS,
+  joinEventResetAllowed,
+  joinIntentHeldByOwnerChange,
+  joinRebroadcastDelayMs,
+  joinRefusal,
+  leafMissingApplies,
+  leafMissingSigner,
+  leafMissingSpent,
   leafStaggerMs,
+  mergeRefusalPaceEntry,
+  ownAddedEntry,
+  parkedReplay,
+  parseCommitInfo,
+  parseRefusalPaces,
+  pinFailureOutcome,
+  pinRetryAllowed,
+  pinRetryKey,
   PROTECTOR_GATE_OPEN,
   protectorGateAfter,
   protectorGateStep,
   publishBackoffMs,
   REFRESH_INTERVAL_MS,
+  REFUSAL_PACE_ENTRIES_MAX,
+  refusalPaceAfterGrant,
+  refusalRetryable,
   retryAfterMs,
+  STORED_ADMIT_REASONS,
+  storedJoinRequests,
+  WELCOME_FETCH_AFTER_MS,
+  welcomeFetchStep,
+  welcomeParkedFor,
+  welcomePending,
+  welcomeRefusalOf,
+  welcomeRefusalRejoin,
 } from "./protectedTextPolicy.ts";
 import type {
+  CancelPendingSeatsResult,
   GroupOps,
+  HistoryLinkBuilt,
+  HistoryLinkWire,
+  HistoryStop,
   ManagerState,
   NativeError,
   NativeErrorTag,
+  OwnerDeviceNotice,
+  PendingSeats,
   ProtectedChannelView,
   ProtectedMarkerKind,
   ProtectedMessageRow,
@@ -91,6 +188,7 @@ import type {
   ProtectedTextManagerDeps,
   ProtectedTextPort,
   RemoveDevicesOptions,
+  SignedAuthority,
   TextApiMethod,
   TextApiResponse,
   TextChannelState,
@@ -98,9 +196,11 @@ import type {
   TextCommandArgs,
   TextCommandResult,
   TextCommitInfo,
+  TextCreateGroupBody,
   TextEnvelope,
   TextFlowFailure,
   TextGroupCreated,
+  TextJoinIntentBody,
   TextLogIds,
   TextProcessOutcome,
   TextRefreshReason,
@@ -164,6 +264,61 @@ export const PROTECTED_SEND_KEY_PREFIX = "protected-send:";
  */
 export const PROTECTED_STAGE_KEY_PREFIX = "protected-stage:";
 
+/**
+ * FXT M1: storage key prefix (`<prefix><userId>:<channelId>`) of the users
+ * a recovery PUT was refused for (`SeatListNamesRemovedUsers.users`), keyed
+ * to the served list version the refused bytes were signed over. Ids only.
+ */
+export const PROTECTED_RECOVERY_REFUSED_KEY_PREFIX =
+  "protected-recovery-refused:";
+
+/**
+ * S4 (B6): storage key prefix (`<prefix><userId>:<channelId>`) of the
+ * `history` line an owner device saw the channel's current epoch begin
+ * under: `{ g: group id, s: "visible" | "hidden" }`. It outlives a restart,
+ * so a setting change that landed just before one is still followed by
+ * this device's Update. Ids and the setting only; written when either
+ * changes. Deleted by `forgetChannel` (one channel) and by
+ * `forgetHistoryLines` (every channel of this user, for a sign-out).
+ */
+export const PROTECTED_HISTORY_EPOCH_KEY_PREFIX = "protected-history-epoch:";
+
+/**
+ * FXP F-L6 (M1a): storage key prefix (`<prefix><userId>:<channelId>`) of
+ * the pace of refused-Welcome rejoins per (group, refused device), so a
+ * reload or a manager rebuild never restarts it. Ids and times only.
+ */
+export const PROTECTED_REFUSAL_PACE_KEY_PREFIX =
+  "protected-welcome-refusal-pace:";
+
+/**
+ * FXP F-L6 (MJ-1): the e2ee bridge caches the own-device listing this long
+ * (`#protectedOwnListing`) and serves the cached one when a refresh fails;
+ * an entry older than this was served after a failed fetch.
+ */
+const OWN_LISTING_FRESH_MS = 60_000;
+
+/**
+ * FXP F-L6 (m-b, MJ-1): the refreshes on which a refused Welcome's join
+ * block may lift (every grant paced by the persisted window): an open, the
+ * user's `retryNow`, a commit and a `ProtectedChannelChanged`.
+ */
+const REFUSAL_GRANT_REASONS: readonly TextRefreshReason[] = [
+  "open",
+  "manual",
+  "commit",
+  "event",
+];
+
+/**
+ * F-L13: after this device's join intent went out (or its stored intent was
+ * first seen), a member may be admitting it for this long. A join run sends
+ * no intent of its own meanwhile (`joinIntentHeld`): an intent created
+ * after the Add of this device lands reads as a rejoin, members evict the
+ * fresh leaf citing it, and native poisons the group on this device.
+ */
+export const JOIN_ADMIT_WINDOW_MS = 60_000;
+
 /** Decrypted views remembered for cache-restore re-requests. */
 const VIEW_CACHE_MAX = 5_000;
 
@@ -191,8 +346,8 @@ export const MESSAGE_LEVEL_TAGS: readonly NativeErrorTag[] = [
 /**
  * W4d X#1: loud poisoned-path `groupError` tags are STICKY per group. They
  * are the design 9.1 step-3 `groupError` list (the commit-AD pre-check and
- * the step-6 commit checks of 3.12.3) plus `seat_list_rollback` (the same
- * AD pre-check; loud through step 3b). A benign tag (`mls_poisoned_epoch`
+ * the step-6 commit checks of 3.12.3), which carries `seat_list_rollback`
+ * since S2 (the same AD pre-check). A benign tag (`mls_poisoned_epoch`
  * from the next envelope of the poisoned group, a dropped duplicate) never
  * overwrites one and a processed `duplicate` / `commit_applied` never
  * clears one; only joining a HIGHER generation of the channel does (a
@@ -201,10 +356,22 @@ export const MESSAGE_LEVEL_TAGS: readonly NativeErrorTag[] = [
  * has its own defined reset (the D15 owner-change confirm), and native's
  * `owner_changed` verdict keeps step 3 loud until then.
  */
-export const STICKY_GROUP_ERRORS: readonly NativeErrorTag[] = [
-  ...SHIELD_LOUD_GROUP_ERRORS.filter((t) => t !== "owner_changed"),
-  "seat_list_rollback",
-];
+export const STICKY_GROUP_ERRORS: readonly NativeErrorTag[] =
+  SHIELD_LOUD_GROUP_ERRORS.filter((t) => t !== "owner_changed");
+
+/**
+ * S2 (g): `ProtectedChannelChanged` events for one channel inside this
+ * window cost ONE refresh (a seat PUT emits seats and text_group changes
+ * back to back).
+ */
+export const CHANNEL_CHANGED_COALESCE_MS = 250;
+
+/**
+ * Re-sends (and re-reads) of the recovery seat list after a 429 / 5xx /
+ * transport, per `recoverOwnership` call. Past it the call rejects and the
+ * stored list stays for the next call (FX-R, 4.9).
+ */
+export const RECOVERY_PUT_RETRY_BUDGET = 8;
 
 /**
  * W4d X#3: re-GETs of `.../seats` when the snapshot under verify is older
@@ -212,6 +379,56 @@ export const STICKY_GROUP_ERRORS: readonly NativeErrorTag[] = [
  * snapshot is stale, never a rollback). Past this the answer is dropped.
  */
 export const STALE_SEATS_REFETCH_BUDGET = 2;
+
+/** S4: `limit` of a history link page for the walk (the server's maximum). */
+export const HISTORY_LINK_PAGE = 200;
+
+/**
+ * S4: `limit` when one holder's candidates are wanted. The server's minimum;
+ * it never splits an epoch, so the newest holder below `before` is whole.
+ */
+export const HISTORY_LINK_PAGE_ONE = 5;
+
+/** S4 owner contest check: the newest holders with stored links it opens. */
+export const OWNER_CHECK_HOLDERS = 5;
+
+/**
+ * S4 (design 8.5 "Refresh"): new epoch rows (imported by a walk, or a
+ * processed commit or Welcome) between two backup refresh requests.
+ */
+export const BACKUP_REFRESH_EPOCHS = 20;
+
+/** S4: stored commit rows asked for at once while a walk goes down. */
+const WALK_COMMIT_WINDOW = 8;
+
+/** S4: walks of other requests one walk request sits out before it defers. */
+const WALK_JOIN_ROUNDS = 8;
+
+/** S4: epochs remembered as imported by this session's walks. */
+const WALKED_MAX = 20_000;
+
+/** S4 (A4): groups of one channel whose `oldest_held` is remembered. */
+const OLDEST_HELD_MAX = 16;
+
+/**
+ * S4 (R-W4-41): own Updates one session starts for one
+ * `group:epoch:setting` of a channel: the first and two retries, each on a
+ * later state read.
+ */
+export const HISTORY_UPDATE_TRIES = 3;
+
+/** S4 (R-W4-41): states of one channel whose own Updates are counted. */
+const HISTORY_UPDATE_STATES_MAX = 64;
+
+/**
+ * S4 (design 9.2 "S4"): the owner flow's client reasons that L1s
+ * `historyOwnerNotice` places (today: inline in the settings page).
+ */
+const OWNER_HISTORY_REASONS: readonly HistoryOwnerNoticeKind[] = [
+  "protect_busy",
+  "wipe_refused",
+  "clock_behind",
+];
 
 // ---------------------------------------------------------------------------
 // Optional bridge extensions (B5 supplies them; read by feature detection)
@@ -230,9 +447,27 @@ export interface ProtectedTextPortExtensions {
   liveOutboxKeys(): ReadonlySet<string>;
 }
 
-/** Callback extras (optional): D12 replenish after this device's Welcome. */
+/**
+ * Callback extras (optional): D12 replenish after this device's Welcome;
+ * S2 (h) every group id native or the server reported for a channel, so
+ * the bridge's routing index holds it before any join or process for it
+ * (called only after the manager's own index accepted it).
+ */
 export interface ProtectedTextManagerExtraCallbacks {
   onWelcomeJoined(channelId: string, groupId: string): void;
+  onGroupReported(channelId: string, groupId: string, generation: number): void;
+}
+
+/**
+ * S4 deps the bridge may pass beside `ProtectedTextManagerDeps` (read by
+ * feature detection). `pinHistory`: the local pin's history record, null
+ * when none. `preHistoryState`: the SDK's conflict and wipe latches of the
+ * channel's pre-protect rows; without it they are unknown, so every row
+ * without `encrypted` stays red (R-W4-26).
+ */
+export interface ProtectedTextHistoryDeps {
+  pinHistory(channelId: string): { boundary: string; wiped: boolean } | null;
+  preHistoryState(channelId: string): { conflicted: boolean; wiped: boolean };
 }
 
 // ---------------------------------------------------------------------------
@@ -361,7 +596,197 @@ function parseSeats(body: unknown): ProtectedSeatsResponse | null {
   }
   if (body.as_of_epoch !== null && !int(body.as_of_epoch)) return null;
   if (body.as_of_group_id !== null && !str(body.as_of_group_id)) return null;
+  const gen = body.as_of_generation;
+  if (gen !== undefined && gen !== null && !int(gen)) return null;
   return body as unknown as ProtectedSeatsResponse;
+}
+
+/**
+ * F-L4b: a served list's `authority` by the owner flow's rule
+ * (`parseAuthority` in protectedTextOwner.ts, not exported, mirrored):
+ * absent or null = none, `{ body, signature }` strings = those two fields
+ * copied, anything else = malformed (undefined). Never the served object.
+ */
+function servedAuthority(v: unknown): SignedAuthority | null | undefined {
+  if (v === undefined || v === null) return null;
+  if (isRecord(v) && str(v.body) && str(v.signature)) {
+    return { body: v.body, signature: v.signature };
+  }
+  return undefined;
+}
+
+/**
+ * F-L4 + FXT M1 (W4d N3, `serverRemovedSeatIds`): the recovery list's
+ * seats, in the held order. A held user is left off ONLY on positive
+ * evidence that the server released them: released and cooling (in
+ * `cooling[]`, not in `seats[]`), or named by a `SeatListNamesRemovedUsers`
+ * refusal of a recovery PUT signed over this same served list version
+ * (`refused`). Mere absence from `seats[]` never drops anyone: a server
+ * could omit a member from this read alone and have the owner sign them
+ * away behind a dialog that never names them. `self` is always kept, and a
+ * user the held list does not name is never added. null when `seated` or
+ * `cooling` is not well-formed (nothing is guessed from it).
+ */
+export function recoverySeats(
+  held: readonly string[],
+  snapshot: { seats?: unknown; cooling?: unknown },
+  self: string,
+  refused: readonly string[],
+): string[] | null {
+  const seated = snapshot.seats;
+  if (!Array.isArray(seated)) return null;
+  const active = new Set<string>();
+  for (const s of seated) {
+    if (!isRecord(s) || !str(s.user_id)) return null;
+    active.add(s.user_id);
+  }
+  const cooling = new Set<string>();
+  const rows = snapshot.cooling ?? [];
+  if (!Array.isArray(rows)) return null;
+  for (const c of rows) {
+    if (!isRecord(c) || !str(c.user_id)) return null;
+    cooling.add(c.user_id);
+  }
+  const released = (u: string) =>
+    (cooling.has(u) && !active.has(u)) || refused.includes(u);
+  return held.filter((u) => u === self || !released(u));
+}
+
+/**
+ * FXT M1: the users of a recovery PUT refused with 400
+ * `SeatListNamesRemovedUsers { users }`, or null for any other failure. A
+ * malformed `users` is null (nothing is recorded from it).
+ */
+function removedUsersRefusal(err: unknown): string[] | null {
+  if (
+    !isRecord(err) ||
+    err.source !== "server" ||
+    err.status !== 400 ||
+    err.type !== "SeatListNamesRemovedUsers" ||
+    !isRecord(err.body)
+  ) {
+    return null;
+  }
+  const users = err.body.users;
+  if (!Array.isArray(users) || users.length === 0) return null;
+  if (!users.every((u) => str(u))) return null;
+  return users as string[];
+}
+
+/**
+ * F-L13: whether a join run may send an intent now. Held while this
+ * device's own intent is stored on the server (`ownIntentStored`) and was
+ * sent or first seen less than `JOIN_ADMIT_WINDOW_MS` ago (`sinceMs`): a
+ * member may be admitting it right now. Released once the window passes
+ * with no Add. A clock that is not finite or reads before `sinceMs` does
+ * not hold (never a join that waits for good). An Add that already landed
+ * is the run's Welcome path, not a hold (FXT2: `addPending` dropped, no
+ * caller ever set it).
+ */
+export function joinIntentHeld(i: {
+  ownIntentStored: boolean;
+  sinceMs: number | null;
+  nowMs: number;
+}): boolean {
+  if (!i.ownIntentStored || i.sinceMs === null) return false;
+  const age = i.nowMs - i.sinceMs;
+  return Number.isFinite(age) && age >= 0 && age < JOIN_ADMIT_WINDOW_MS;
+}
+
+/**
+ * F-L13: the `key_package_ref` of this device's own stored intent in
+ * `text_group.join_requests`, or null (none, or not readable).
+ */
+function ownStoredIntentRef(
+  g: { join_requests?: unknown } | null,
+  userId: string,
+  deviceId: string,
+): string | null {
+  const raw = g?.join_requests;
+  if (!Array.isArray(raw)) return null;
+  for (const r of raw) {
+    if (
+      isRecord(r) &&
+      r.user_id === userId &&
+      r.device_id === deviceId &&
+      str(r.key_package_ref)
+    ) {
+      return r.key_package_ref;
+    }
+  }
+  return null;
+}
+
+/**
+ * A stored row's `removed_reasons` by the router's rule (`removedReason`):
+ * absent or null is the DS's empty vector; anything malformed is null
+ * (never defaulted to `[]`, OR-5).
+ */
+function labelsOf(v: unknown): MlsRemovedReason[] | null {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v)) return null;
+  const out: MlsRemovedReason[] = [];
+  for (const e of v) {
+    const label = removedReason(e);
+    if (label === null) return null;
+    out.push(label);
+  }
+  return out;
+}
+
+const OWNER_NOTICE_KINDS: readonly string[] = [
+  "dropped_this_device",
+  "changed_by_other",
+  "seated_by_other",
+];
+
+/** An `owner_notice` as native reports it, or null (absent / malformed). */
+function ownerNoticeOf(v: unknown): OwnerDeviceNotice | null {
+  if (
+    !isRecord(v) ||
+    !str(v.kind) ||
+    !OWNER_NOTICE_KINDS.includes(v.kind) ||
+    !str(v.device_id) ||
+    !Array.isArray(v.seated) ||
+    !v.seated.every(str)
+  ) {
+    return null;
+  }
+  return {
+    kind: v.kind as OwnerDeviceNotice["kind"],
+    device_id: v.device_id,
+    seated: [...v.seated],
+  };
+}
+
+/**
+ * S2 rule 3a (b): the server's `pending_device_removals` of `g`, minus this
+ * device and minus the held list's signer device (rule g; native re-checks
+ * both and that each target holds a leaf). Malformed entries are skipped.
+ */
+function pendingDeviceTargetsOf(
+  g: ProtectedTextGroupResponse | null,
+  n: TextChannelState,
+  selfUserId: string,
+  selfDeviceId: string,
+): MlsMemberDevice[] {
+  const raw: unknown = g?.pending_device_removals;
+  if (!Array.isArray(raw)) return [];
+  const signer = n.seat_list;
+  const out: MlsMemberDevice[] = [];
+  for (const p of raw) {
+    if (!isRecord(p) || !str(p.user_id) || !str(p.device_id)) continue;
+    if (p.user_id === selfUserId && p.device_id === selfDeviceId) continue;
+    if (
+      signer !== null &&
+      p.user_id === signer.signer_user_id &&
+      p.device_id === signer.signer_device_id
+    ) {
+      continue;
+    }
+    out.push({ user_id: p.user_id, device_id: p.device_id });
+  }
+  return out;
 }
 
 /** `GET /mls/channels/:id/text_group` body, shape-checked. */
@@ -464,7 +889,29 @@ interface JoinState {
   promise: Promise<void>;
   welcome: Deferred;
   cancelled: boolean;
+  /**
+   * S2-D28: the channel's ONE join timer (`#joinWait`), aborted on every
+   * exit of the wait, on dispose and by a backoff reset.
+   */
+  wait: AbortController | null;
+  /** Set by a backoff reset while `wait` is armed (it re-arms shorter). */
+  reset: boolean;
+  /** Re-broadcast waits since the join started or was reset. */
+  backoff: number;
 }
+
+/**
+ * What the S2-D29 stored-Welcome path did. "held": native was busy and the
+ * synthetic Welcome is never retried by `#hold`. "parked" (FXF): it waits
+ * behind an owner change (D15), never "processed".
+ */
+type StoredWelcomeResult =
+  | "joined"
+  | "rejoin"
+  | "processed"
+  | "held"
+  | "parked"
+  | "unavailable";
 
 /** A sticky loud `groupError` (W4d X#1) and the group it poisoned. */
 interface StickyGroupError {
@@ -487,6 +934,11 @@ interface ChannelRec {
   seats: ProtectedSeatsResponse | null;
   rosterMismatchSinceMs: number | null;
   signerLeafMissingRetries: number;
+  /**
+   * FXF: the group and held signer `signerLeafMissingRetries` counts for
+   * (null: nothing counted). Another server group or signer resets it.
+   */
+  signerLeafMissingOn: LeafMissingBinding | null;
   welcomeRetriesExhausted: boolean;
   ownerChangePending: boolean;
   recreateAvailable: boolean;
@@ -496,12 +948,51 @@ interface ChannelRec {
   stripped: boolean;
   /** Envelopes parked behind an owner change, in arrival order (D15). */
   parked: TextWireEnvelope[];
+  /**
+   * FXP F-L7: the parked envelopes each running confirm took out of
+   * `parked` and is replaying (by confirm token; n4), so the join still
+   * sees its Welcome as parked while a replay runs.
+   */
+  replaying: Map<number, TextWireEnvelope[]>;
+  /**
+   * FXP F-L6 (M2): the last Welcome native refused (`mls_leaf_rejected`),
+   * for (group, refused device). The loud alarm: the view shows it red
+   * (`#view`) until native accepts a Welcome or commit for that group,
+   * whatever a rejoin grant unblocks. Never blocks a join by itself.
+   */
+  welcomeRefusal: WelcomeRefusal | null;
+  /**
+   * FXP F-L7 (m3): the Welcome (group, epoch) native last discarded with
+   * `signer_leaf_missing` for the server's current group.
+   */
+  slmSeen: { groupId: string; epoch: number } | null;
+  /**
+   * FXP F-L7 (MJ-3, m3-1, residual 3): envelopes were parked while native
+   * held a same-user pending signer (an `owner_changed` commit, a
+   * `signer_leaf_missing` Welcome, and whatever queued behind them). When a
+   * state read then shows that signer gone without a confirm (a list
+   * adopted), the parked queue is replayed (`#replayIfSettled`).
+   */
+  parkedUnderPending: boolean;
+  /** FXP F-L7: a confirm is re-verifying (its own replay follows). */
+  confirmInFlight: boolean;
+  /** FXP F-L7 (MJ-3): a replay after a settled owner change is running. */
+  settledReplay: boolean;
+  /**
+   * FXP F-L6 (MJ-2): the newer Add (`ownAddedEntry().key`) a `newer_add`
+   * lifted the refusal's join block for, and that block.
+   */
+  refusalLift: { addKey: string; sticky: StickyGroupError } | null;
+  /** FXP F-L6 (MJ-2): the newer Add whose Welcome path was tried. */
+  newerAddTried: string | null;
   openCtl: AbortController | null;
   join: JoinState | null;
   /** `text_group.current_epoch` when this device last sent a join intent. */
   joinFromEpoch: number | null;
   refreshing: Promise<void> | null;
   refreshAgain: boolean;
+  /** FX-J2 NEW-5: the strongest reason of the calls coalesced meanwhile. */
+  refreshAgainReason: TextRefreshReason | null;
   removalInFlight: boolean;
   /** The in-flight Update; later callers await it (W4b audit M1). */
   updating: Promise<void> | null;
@@ -509,9 +1000,138 @@ interface ChannelRec {
   /** The in-flight re-run of an unaccepted create (D21 crash recovery). */
   recreating: Promise<void> | null;
   seeded: boolean;
+  /**
+   * S2 (f): this device's own join intent was refused for capacity
+   * (`joinRefusal`, OR-11). Cleared by an accepted intent, a Welcome or a
+   * `ProtectedChannelChanged`; while set, refreshes do not re-join on
+   * their own (only an open or the event does).
+   */
+  capacity: ProtectedChannelView["capacity"];
+  /**
+   * S4 floor (a): `ProtectedClientOutdated.min`. While set, no join intent
+   * and no create is sent for the channel (until reload).
+   */
+  clientOutdated: number | null;
+  /** S2 (i): the last one-shot owner notice. */
+  ownerNotice: OwnerDeviceNotice | null;
+  /** S2-D36: when the shield entered `resecuring` (see `#emit`). */
+  resecuringSinceMs: number | null;
+  /** OR-10: the same-user signer device this device just confirmed. */
+  confirmedSigner: string | null;
+  /** OR-10: Review withheld for `deviceId` while `key` is unchanged. */
+  ownerChangeUnlisted: { deviceId: string; key: string } | null;
+  /** S2 (g): a coalesced `ProtectedChannelChanged` refresh is pending. */
+  changePending: boolean;
+  /** S2: a `retryNow` refresh was asked for and has not settled. */
+  manualPending: boolean;
+  /**
+   * S2-D29: the `member_added` observation (`ownAddedEntry().key`) whose
+   * ONE stored-Welcome path ran (a 404, a Welcome native processed without
+   * a join, a busy hold, or nothing usable). That Add is never fetched
+   * again; the join re-broadcasts its intent on the backoff (FX-J2 NEW-1).
+   */
+  welcomeDone: string | null;
+  /** FX-J2 NEW-2: when an event last restarted the join backoff. */
+  joinEventResetAtMs: number | null;
+  /** S2-D29: the stored-Welcome fetch in flight (one per channel). */
+  welcomeFetch: Promise<StoredWelcomeResult> | null;
+  /** S2-D28: the admission pass over stored `join_requests` in flight. */
+  storedAdmit: Promise<void> | null;
+  /** F-L13: `port.now()` when this device's last join intent was taken. */
+  lastIntentAtMs: number | null;
+  /** F-L13: the KeyPackage ref of that intent (FXT2: its exact window). */
+  lastIntentRef: string | null;
+  /**
+   * F-L13: this device's own stored intent (`join_requests`) by its
+   * KeyPackage ref, and when this manager first saw it; null when none.
+   */
+  ownIntentSeen: { ref: string; atMs: number } | null;
+  /**
+   * FXT M1: the served list version the current `recoverOwnership` call
+   * signed its recovery list over; null outside a call or before the sign.
+   */
+  recoverySignedOver: number | null;
+  /**
+   * S4: ends this channel's history waits (duty staggers, link PUT
+   * backoffs) and its walk. Aborted on dispose and when the channel leaves
+   * the protected set (`flagStripped`), which also arms a fresh one.
+   */
+  historyCtl: AbortController;
+  /** S4: the channel's ONE running history walk; requests join it. */
+  walk: Promise<WalkEnd> | null;
+  /** S4: `ProtectedChannelView.historyWalk`. */
+  historyWalk: ProtectedChannelView["historyWalk"];
+  /**
+   * S4: where a walk of this session stopped. A missing epoch below it is
+   * answered without another walk, until `walkHistory` asks again.
+   */
+  walkFloor: { groupId: string; epoch: number } | null;
+  /**
+   * S4: the channel's `history_floor` marker. `atMs` is where it was last
+   * raised (R-W4-32); null while no loaded row places it, and then it was
+   * not raised yet.
+   */
+  floorMarker: {
+    groupId: string;
+    epoch: number;
+    stop: HistoryStop;
+    atMs: number | null;
+  } | null;
+  /**
+   * S4 (A4): per group, `oldest_held` of the last `unknown_epoch` a row
+   * decrypt of this channel answered: the first epoch of this device's
+   * current membership run there, where a walk for a lower epoch starts.
+   */
+  oldestHeld: Map<string, number>;
+  /**
+   * S4 (C4): where the walk that last ended `retry_later` started. A
+   * `walkHistory` in that state starts there again.
+   */
+  walkRetry: { groupId: string; holderEpoch: number } | null;
+  /**
+   * S4 (B6): the `history` line the held list carried when this device
+   * first read the current epoch (`setting` null: no line known). A later
+   * read of the same epoch with another line means the epoch began under
+   * the old setting.
+   */
+  historyEpoch: {
+    groupId: string;
+    epoch: number;
+    setting: string | null;
+  } | null;
+  /**
+   * S4 (B6): `group:setting` of the line this session knows to be in the
+   * store for this channel; null while none is, or it is not known.
+   */
+  historyLineKept: string | null;
+  /**
+   * S4 (R-W4-41): own Updates started this session, by the state they were
+   * for (`group:epoch:setting`); never more than `HISTORY_UPDATE_TRIES`.
+   */
+  historyUpdateTries: Map<string, number>;
+  /** S4 (R-W4-41): an own Update of `#historyUpdateOwed` is running. */
+  historyUpdateBusy: boolean;
+  /**
+   * S4 (R-W4-39): the ULID time of the oldest row of this channel native
+   * decrypted this session; the floor marker is never raised above it.
+   */
+  oldestOkMs: number | null;
+  /** S4: the history policy last reported through `onHistoryPolicy`. */
+  policySent: string | null;
+  /** S4: the row policy inputs the cached plain / checking views rest on. */
+  rowInputs: string | null;
+  /** S4: member duties waiting or running, by `group:epoch`. */
+  duties: Set<string>;
+  /** S4: the holders a running catch-up applied (one duty pass after it). */
+  caughtUp: { groupId: string; from: number; to: number } | null;
+  /** S4: an owner contest check is running. */
+  ownerCheck: boolean;
 }
 
 type ProcessResult = "ok" | "held" | "parked" | "dropped";
+
+/** S4: where an outcome came from (decides the history link duty). */
+type OutcomeOrigin = "live" | "catch_up" | "won";
 
 type SubmitResult =
   | "won"
@@ -539,6 +1159,27 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   readonly #queued = new Set<string>();
   readonly #holds = new Map<string, number>();
   readonly #admitting = new Set<string>();
+  /**
+   * FX-J2 NEW-3: join requests native `_admit` refused this session
+   * (`admitRefusalKey`), insertion-ordered. The stored-intent sweep never
+   * claims for them again (each claim burns a KeyPackage of the target).
+   */
+  readonly #admitRefused = new Set<string>();
+  /**
+   * FXT M1: the in-memory copy of each channel's recovery refusal record
+   * (used when the store write failed; the store copy wins when readable).
+   */
+  readonly #recoveryRefusedMem = new Map<
+    string,
+    { version: number; users: string[] }
+  >();
+  /**
+   * FXP F-L6 (M1a): the in-memory copy of each channel's refused-Welcome
+   * pace (used when the store write failed; merged with the store copy).
+   */
+  readonly #refusalPaceMem = new Map<string, RefusalPaceEntry[]>();
+  /** FXP F-L7 (n4): the last confirm replay token. */
+  #replayTokens = 0;
   /** In-flight decrypts keyed by `id:live` (W4b audit L2). */
   readonly #decrypting = new Set<string>();
   /** Final message views (cache restore re-requests re-emit these). */
@@ -566,6 +1207,11 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   readonly #forgotten = new Set<string>();
   /** Group ids whose create this manager POSTed or re-ran (D21 retry). */
   readonly #createPosted = new Set<string>();
+  /**
+   * Inherited L1s: a `key_packages/claim` answered `InSlowmode` (429) holds
+   * admissions into that group until its `retry_after` (never a notice).
+   */
+  readonly #claimHold = new Map<string, number>();
   readonly #firstSightQueue: ChannelRec[] = [];
   #firstSightRunning = false;
   #firstSightWindowStart = 0;
@@ -581,6 +1227,49 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   #protectorProbe: Promise<void> | null = null;
   /** The port the owner and message flows get: its `invoke` is gated. */
   readonly #flowPort: ProtectedTextPort;
+  /**
+   * S4: what `decryptRow` gets: `GroupOps` plus B4's `HistoryOps`,
+   * whatever the history flag says (R-W4-31: the row policy is read-side).
+   * Only `requestWalk` looks at the flag: off, it starts no walk.
+   */
+  readonly #rowOps: RowOps;
+  /** S4: a link PUT answered `disabled` / `outdated`: no more this session. */
+  #linksOff = false;
+  /** S4: `group:epoch` of every epoch this session's walks imported. */
+  readonly #walked = new Set<string>();
+  /** S4: per channel, the groups a walk of this session reached below it. */
+  readonly #predecessors = new Map<string, Set<string>>();
+  /** S4: rows seen (probes, re-runs, the floor marker), newest last. */
+  readonly #rows = new Map<string, ProtectedMessageRow>();
+  /**
+   * S4 (R-W4-39): by message id, the group and epoch NATIVE named when it
+   * refused that row's decrypt for a key it does not hold (`unknown_epoch`;
+   * `mls_group_not_found` names no epoch). Only these rows place the floor
+   * marker. Dropped when the row decrypts or is forgotten.
+   */
+  readonly #floorRefused = new Map<
+    string,
+    { groupId: string; epoch: number | null }
+  >();
+  /** RA5: `forgetHistoryLines` ran; no history line is stored after it. */
+  #historyLinesOff = false;
+  /** S4: rows a walk left `pending`; re-run when a walk result arrives. */
+  readonly #walkPending = new Map<
+    string,
+    { row: ProtectedMessageRow; live: boolean }
+  >();
+  /** S4: owner toasts raised this session (`kind:channel:holder`). */
+  readonly #ownerToasted = new Set<string>();
+  /** S4: new epoch rows since the last backup refresh request. */
+  #epochsSinceBackup = 0;
+  /** S4: the missing `preHistoryState` dep was logged. */
+  #preStateMissingLogged = false;
+  /**
+   * S4 (R-W4-33): this shell answered a history command as missing. No
+   * walk and no link build for the rest of the session; a row that waits
+   * for a walk is answered `floor`.
+   */
+  #noHistoryCommands = false;
 
   constructor(
     port: ProtectedTextPort,
@@ -592,9 +1281,49 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     this.#deps = deps;
     this.#flowPort = withInvoke(
       port,
-      <C extends TextCommand>(cmd: C, args: TextCommandArgs[C]) =>
-        this.#gatedInvoke(cmd, args),
+      <C extends TextCommand>(cmd: C, args: TextCommandArgs[C]) => {
+        const run = this.#gatedInvoke(cmd, args);
+        if (cmd === "e2ee_text_decrypt") {
+          // A4: registered before the flow's own handlers, so a refusal's
+          // `oldest_held` is on record when the flow asks for the walk.
+          // The flow gets `run` itself: nothing about its answer changes.
+          // R-W4-39: the same goes for what the floor marker is placed by,
+          // native's answer for this row and never the row's own claim.
+          const { channelId, messageId } =
+            args as TextCommandArgs["e2ee_text_decrypt"];
+          void run.then(
+            () => this.#noteDecrypted(channelId, messageId),
+            (err: unknown) => {
+              this.#noteOldestHeld(channelId, err);
+              this.#noteRefused(messageId, err);
+            },
+          );
+        }
+        return run;
+      },
     );
+    this.#rowOps = {
+      ensureJoined: (channelId) => this.ensureJoined(channelId),
+      createGroup: (channelId, supersedes) =>
+        this.createGroup(channelId, supersedes),
+      removeDevices: (channelId, targets, opts) =>
+        this.removeDevices(channelId, targets, opts),
+      catchUp: (channelId, toEpoch, groupId) =>
+        this.catchUp(channelId, toEpoch, groupId),
+      refresh: (channelId, reason) => this.refresh(channelId, reason),
+      stateOf: (channelId) => this.stateOf(channelId),
+      pinHistory: (channelId) => this.#pinHistory(channelId),
+      nativeState: (channelId) => this.#channels.get(channelId)?.native ?? null,
+      seatListError: (channelId) =>
+        this.#channels.get(channelId)?.seatListError ?? null,
+      preHistoryState: (channelId) => this.#preHistoryState(channelId),
+      epochFromWalk: (groupId, epoch) =>
+        this.#walked.has(`${groupId}:${epoch}`),
+      knownPredecessor: (channelId, groupId) =>
+        this.#predecessors.get(channelId)?.has(groupId) === true,
+      requestWalk: (channelId, groupId, epoch) =>
+        this.#requestWalk(channelId, groupId, epoch),
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -653,9 +1382,70 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     for (const rec of this.#channels.values()) {
       rec.openCtl?.abort();
       rec.openCtl = null;
-      if (rec.join) rec.join.cancelled = true;
+      if (rec.join) {
+        rec.join.cancelled = true;
+        rec.join.wait?.abort();
+      }
+      // S4: duty staggers, link PUT backoffs and the walk end here.
+      rec.historyCtl.abort();
+      // B6: no own Update is owed or remembered past this manager.
+      rec.historyEpoch = null;
+      rec.historyUpdateTries.clear();
     }
     this.#firstSightQueue.length = 0;
+    this.#walkPending.clear();
+    this.#rows.clear();
+    this.#floorRefused.clear();
+  }
+
+  /**
+   * RA5: the channel is gone for this user (deleted, left): its stored
+   * history line (`PROTECTED_HISTORY_EPOCH_KEY_PREFIX`) is deleted, whether
+   * or not this manager holds the channel. A channel that is still there
+   * gets its line back from the next state read that may store one.
+   */
+  forgetChannel(channelId: string): void {
+    const rec = this.#channels.get(channelId);
+    if (rec) {
+      rec.historyEpoch = null;
+      rec.historyLineKept = null;
+    }
+    this.#dropHistoryLines([this.#historyEpochKeyOf(channelId)]);
+  }
+
+  /**
+   * RA5: sign-out. Every stored history line of THIS user is deleted (the
+   * port's key scan; without one, the lines of the channels held), and
+   * this manager stores none after it. Call it before `dispose`; safe at
+   * any time, also after it. Another user's lines are not touched.
+   */
+  forgetHistoryLines(): void {
+    this.#historyLinesOff = true;
+    const keys = new Set<string>();
+    for (const rec of this.#channels.values()) {
+      rec.historyEpoch = null;
+      rec.historyLineKept = null;
+      keys.add(this.#historyEpochKeyOf(rec.id));
+    }
+    const mine = `${PROTECTED_HISTORY_EPOCH_KEY_PREFIX}${this.#port.selfUserId}:`;
+    try {
+      for (const key of this.#port.storeKeys?.(mine) ?? []) {
+        if (str(key) && key.startsWith(mine)) keys.add(key);
+      }
+    } catch {
+      this.#log("warn", "history lines not listed", {});
+    }
+    this.#dropHistoryLines([...keys]);
+  }
+
+  #dropHistoryLines(keys: readonly string[]): void {
+    for (const key of keys) {
+      try {
+        this.#port.store.delete(key);
+      } catch {
+        this.#log("warn", "history line not deleted", {});
+      }
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -703,6 +1493,10 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
           rec.stripped = true;
           this.#log("warn", "flag stripped", { channelId });
         }
+        // S4: the channel left the protected set: its pending link duties,
+        // PUT retries and walk stop. A restored flag starts from new ones.
+        rec.historyCtl.abort();
+        rec.historyCtl = new AbortController();
         this.#emit(rec);
       }),
     );
@@ -716,8 +1510,23 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       rec.openCtl = ctl;
       this.#background(this.#intervalLoop(rec, ctl.signal));
     }
-    // Opening is the manual retry of a stalled join (design 9.1 6d).
+    // Opening is the manual retry of a stalled join (design 9.1 6d); the
+    // re-broadcast backoff restarts with it (S2-D28). FXF: so is the 6c
+    // red ("try opening the channel again"): its budget starts over.
     rec.welcomeRetriesExhausted = false;
+    this.#resetLeafMissing(rec, "open");
+    // F-L13: not while this device's intent may be being admitted: the
+    // reset would only bring the next re-broadcast forward into that admit
+    // ("Try again" on the capacity screen is an open). A run started by
+    // this open holds its intents the same way (`#runJoin`).
+    const g = rec.serverGroup;
+    if (g !== null && this.#joinHoldMs(rec, g) > 0) {
+      this.#log("info", "open: join backoff kept, an admit may be landing", {
+        channelId,
+      });
+    } else {
+      this.#resetJoinBackoff(rec, "open");
+    }
     await this.refresh(channelId, "open");
   }
 
@@ -749,22 +1558,199 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   // Owner and message flows (B2 / B4 injected)
   // -------------------------------------------------------------------------
 
+  /**
+   * `opts` (S4, R-W4-11): a protect over existing messages, with or without
+   * the wipe. Refused before anything else while the history flag is off;
+   * the opts are handed to the owner flow as given (only the caller asks
+   * for a wipe). Without history opts this is the S2 protect, unchanged.
+   */
   async protect(
     channelId: string,
     seats: string[],
     deviceCap: number,
+    opts?: { withHistory: boolean; wipe: boolean },
   ): Promise<void> {
+    const history = opts?.withHistory === true || opts?.wipe === true;
+    if (history) this.#requireHistory(channelId);
     // PA#11f: the id index holds the channel before any `_group_create`.
     const rec = await this.#register(channelId);
     rec.publishInFlight = true;
     this.#emit(rec);
     try {
-      await this.#deps.owner.protect(
+      if (history) {
+        await this.#deps.owner.protect(
+          this,
+          this.#flowPort,
+          channelId,
+          seats,
+          deviceCap,
+          opts,
+        );
+      } else {
+        await this.#deps.owner.protect(
+          this,
+          this.#flowPort,
+          channelId,
+          seats,
+          deviceCap,
+        );
+      }
+    } catch (err) {
+      if (history) this.#ownerHistoryFailed(rec, err);
+      throw err;
+    } finally {
+      rec.publishInFlight = false;
+      this.#emit(rec);
+      // S4: a boundary protect can reject after its genesis landed (the
+      // members' list failed), so the state is re-read whatever happened.
+      if (history) this.#background(this.refresh(channelId, "commit"));
+    }
+    if (!history) this.#background(this.refresh(channelId, "commit"));
+  }
+
+  /**
+   * S4 (design 6.3 "History setting"): the owner flow signs and publishes
+   * the list with the new `history` line (hidden -> visible behind native's
+   * growth dialog). The state is re-read whatever the outcome, and that
+   * read (`#historyUpdateOwed`, B6) commits this device's self-Update when
+   * the held list's line no longer is the one the current epoch began
+   * under, so the first epoch under the new setting starts with that
+   * commit (3.14.3). The same read covers a flow that rejected after its
+   * list landed, a stored publish that lands later and a restart.
+   */
+  async setHistoryVisible(channelId: string, visible: boolean): Promise<void> {
+    this.#requireHistory(channelId);
+    const flow = this.#deps.owner.setHistory;
+    if (typeof flow !== "function") throw clientFailure("history_unavailable");
+    const rec = await this.#register(channelId);
+    // B6: the line the current epoch began under is on record before the
+    // flow can change the list.
+    if (rec.native === null) await this.#readState(rec);
+    rec.publishInFlight = true;
+    this.#emit(rec);
+    try {
+      await flow(this, this.#flowPort, channelId, visible);
+    } catch (err) {
+      this.#ownerHistoryFailed(rec, err);
+      throw err;
+    } finally {
+      rec.publishInFlight = false;
+      this.#emit(rec);
+      this.#background(
+        this.refresh(channelId, "commit").then(() => this.#readState(rec)),
+      );
+    }
+  }
+
+  /**
+   * S4 (design 4.9 "S4"): the owner flow signs the one-change wipe list
+   * behind native's dialog and POSTs it. The only caller of
+   * `OwnerFlows.wipeHistory`: no other path of this manager starts a wipe.
+   * The state is re-read whatever the outcome.
+   */
+  async wipeHistory(channelId: string): Promise<void> {
+    this.#requireHistory(channelId);
+    const flow = this.#deps.owner.wipeHistory;
+    if (typeof flow !== "function") throw clientFailure("history_unavailable");
+    const rec = await this.#register(channelId);
+    rec.publishInFlight = true;
+    this.#emit(rec);
+    try {
+      await flow(this, this.#flowPort, channelId);
+    } catch (err) {
+      this.#ownerHistoryFailed(rec, err);
+      throw err;
+    } finally {
+      rec.publishInFlight = false;
+      this.#emit(rec);
+      this.#background(this.refresh(channelId, "commit"));
+    }
+  }
+
+  /**
+   * S4 (UI): start the channel's history walk, or do nothing while one
+   * runs (it is joined by the rows that wait for it). A user's retry, so a
+   * stop found earlier in this session is asked of native again. After a
+   * walk that ended `retry_later` it starts where that walk started (C4:
+   * the gap a row asked for, A4), which need not be the floor; otherwise
+   * from the floor native reports. Nothing while the history flag is off
+   * or the shell has no history commands.
+   */
+  walkHistory(channelId: string): void {
+    if (this.#disposed || !this.#historyRuns()) return;
+    const rec = this.#channels.get(channelId);
+    if (!rec || rec.walk !== null) return;
+    this.#background(
+      (async () => {
+        if (rec.native === null) await this.#readState(rec);
+        const n = rec.native;
+        if (n === null || rec.walk !== null) return;
+        let start = rec.historyWalk === "retry_later" ? rec.walkRetry : null;
+        if (start === null) {
+          const floor = this.#floorOf(n);
+          if (floor === null) return;
+          start = { groupId: floor.groupId, holderEpoch: floor.epoch };
+        }
+        rec.walkFloor = null;
+        await this.#startWalk(rec, start);
+      })(),
+    );
+  }
+
+  /**
+   * `reason` (D40): the unseat reason. Checked again here with the header
+   * rule (`validReason`); an invalid one is refused before anything is
+   * signed, never sent. The owner flow sends the sanitized value as
+   * `X-Audit-Log-Reason` on the PUT of the stored bytes.
+   */
+  async setSeats(
+    channelId: string,
+    seats: string[],
+    deviceCap: number,
+    reason?: string,
+  ): Promise<void> {
+    let header: string | undefined;
+    if (reason !== undefined) {
+      const checked = validReason(reason, "header");
+      if (!checked.ok) throw clientFailure("invalid_reason");
+      header = checked.reason;
+    }
+    const rec = await this.#register(channelId);
+    rec.publishInFlight = true;
+    this.#emit(rec);
+    try {
+      const owner = this.#deps.owner;
+      await (header === undefined
+        ? owner.setSeats(this, this.#flowPort, channelId, seats, deviceCap)
+        : owner.setSeats(
+            this,
+            this.#flowPort,
+            channelId,
+            seats,
+            deviceCap,
+            header,
+          ));
+    } finally {
+      rec.publishInFlight = false;
+      this.#emit(rec);
+    }
+    this.#background(this.refresh(channelId, "commit"));
+  }
+
+  /** S2: the owner flow re-signs the authority, then the list carrying it. */
+  async authoritySign(
+    channelId: string,
+    ownerDevices: string[],
+  ): Promise<void> {
+    const rec = await this.#register(channelId);
+    rec.publishInFlight = true;
+    this.#emit(rec);
+    try {
+      await this.#deps.owner.signOwnerDevices(
         this,
         this.#flowPort,
         channelId,
-        seats,
-        deviceCap,
+        ownerDevices,
       );
     } finally {
       rec.publishInFlight = false;
@@ -773,27 +1759,441 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     this.#background(this.refresh(channelId, "commit"));
   }
 
-  async setSeats(
-    channelId: string,
-    seats: string[],
-    deviceCap: number,
-  ): Promise<void> {
+  /**
+   * S2-D42: the owner flow hands the owner key to another device of this
+   * user, then publishes the list carrying the statement. Only from this
+   * call (the UI's "Move ownership key"), never automatic.
+   */
+  async moveOwnerKey(channelId: string, toDeviceId: string): Promise<void> {
     const rec = await this.#register(channelId);
     rec.publishInFlight = true;
     this.#emit(rec);
     try {
-      await this.#deps.owner.setSeats(
+      await this.#deps.owner.moveOwnerKey(
         this,
         this.#flowPort,
         channelId,
-        seats,
-        deviceCap,
+        toDeviceId,
       );
     } finally {
       rec.publishInFlight = false;
       this.#emit(rec);
     }
     this.#background(this.refresh(channelId, "commit"));
+  }
+
+  /** S2 F3: `OwnerFlows.pendingSeats` (the D7c store only). */
+  pendingSeats(channelId: string): PendingSeats | null {
+    return this.#deps.owner.pendingSeats(this.#flowPort, channelId);
+  }
+
+  /**
+   * S2 F3: `OwnerFlows.cancelPendingSeats`. A discard re-emits the view, so
+   * a UI reading `pendingSeats` through the view map reads it again.
+   */
+  cancelPendingSeats(channelId: string): CancelPendingSeatsResult {
+    const result = this.#deps.owner.cancelPendingSeats(
+      this.#flowPort,
+      channelId,
+    );
+    const rec = this.#channels.get(channelId);
+    if (result.discarded && rec) this.#emit(rec);
+    return result;
+  }
+
+  /**
+   * S2 (d), design 6.3 "Owner signing device lost" (S2-D17d, S2-D22, #213):
+   * on ANOTHER device of the `signer_lost` user, and only from this call
+   * (never automatic). Order per #213: the recovery list is signed FIRST
+   * (its native dialog runs before anything is created or sent), then,
+   * when this device holds no leaf in the open group, the recovery
+   * successor `g + 1` is created, and only then the list is PUT (the
+   * server's 4.3 step 5b checks the leaf against that successor).
+   *
+   * FX-R (4.9, D7c): the owner flow stores the signed list before the
+   * first PUT and every later call resumes those bytes (read back first)
+   * until they resolve, so a failure part-way never asks for a second
+   * signature. The refresh after the call runs whatever the outcome.
+   */
+  async recoverOwnership(channelId: string): Promise<void> {
+    const rec = await this.#register(channelId);
+    if (rec.stripped) throw clientFailure("flag_stripped");
+    if (rec.publishInFlight) throw clientFailure("publish_in_flight");
+    rec.publishInFlight = true;
+    this.#emit(rec);
+    try {
+      await this.refresh(channelId, "commit");
+      await this.#recover(rec);
+    } finally {
+      rec.publishInFlight = false;
+      this.#emit(rec);
+      this.#background(this.refresh(channelId, "commit"));
+    }
+  }
+
+  async #recover(rec: ChannelRec): Promise<void> {
+    if (await this.#recoverOrReview(rec)) {
+      // FXT M2: the native owner-change dialog (the consent) runs in the
+      // background behind a fresh refresh, so after this call resolved; a
+      // cancel leaves "Review owner change" as it was.
+      this.#background(this.#confirmOwnRecovery(rec));
+    }
+  }
+
+  /**
+   * True when the recovery landed and native now asks the 4.7 review of
+   * this device's own key (FXT M2): the owner flow's re-verify answered
+   * `owner_changed { same_user, signer_device_id: this device }` after the
+   * PUT, while the served list is this device's. Native holds the lost
+   * device's pin and refuses a recovery device its held authority lists
+   * (`seat_list.rs` `authority_acceptance`), so this is the designed answer,
+   * not a failure: the call resolves, and `#confirmOwnRecovery` runs the
+   * step the owner flow's `finishSeats` skipped after its verify threw.
+   */
+  async #recoverOrReview(rec: ChannelRec): Promise<boolean> {
+    // Set by `#signRecovery` only: a refusal is recorded only for a
+    // recovery list this call signed (never another flow's resumed bytes).
+    rec.recoverySignedOver = null;
+    try {
+      await this.#deps.owner.recoverOwnership(this, this.#flowPort, rec.id, {
+        retryBudget: RECOVERY_PUT_RETRY_BUDGET,
+        sign: () => this.#signRecovery(rec),
+        ensureLeaf: () => this.#ensureRecoveryLeaf(rec),
+      });
+    } catch (err) {
+      const refused = removedUsersRefusal(err);
+      if (refused !== null && rec.recoverySignedOver !== null) {
+        this.#noteRecoveryRefused(rec, rec.recoverySignedOver, refused);
+      }
+      if (!(await this.#ownRecoveryLanded(rec, err))) throw err;
+      this.#log("info", "ownership recovered: own owner change to confirm", {
+        channelId: rec.id,
+      });
+      this.#clearRecoveryRefused(rec);
+      return true;
+    } finally {
+      rec.recoverySignedOver = null;
+    }
+    this.#clearRecoveryRefused(rec);
+    this.#log("info", "ownership recovered on this device", {
+      channelId: rec.id,
+    });
+    return false;
+  }
+
+  /**
+   * FXT M2: `err` is native's `owner_changed` naming this device as the
+   * same-user signer, and a fresh `GET .../seats` serves a list this device
+   * signed (only this device signs one), so the recovery PUT landed.
+   */
+  async #ownRecoveryLanded(rec: ChannelRec, err: unknown): Promise<boolean> {
+    // A server or client failure is never native's verdict.
+    const n = isFlowFailure(err)
+      ? err.source === "native"
+        ? err.error
+        : null
+      : nativeErrorOf(err);
+    if (
+      n?.type !== "owner_changed" ||
+      n.same_user !== true ||
+      n.signer_user_id !== this.#port.selfUserId ||
+      n.signer_device_id !== this.#port.selfDeviceId
+    ) {
+      return false;
+    }
+    await this.refresh(rec.id, "commit");
+    return this.#servesOwnList(rec);
+  }
+
+  /** The served list is signed by this device (FXT M2). */
+  #servesOwnList(rec: ChannelRec): boolean {
+    const l = rec.seats?.list ?? null;
+    return (
+      l !== null &&
+      l.signer_user_id === this.#port.selfUserId &&
+      l.signer_device_id === this.#port.selfDeviceId
+    );
+  }
+
+  /**
+   * FXT M2 (planner ruling), after a landed recovery:
+   * 1. In place of `finishSeats`' skipped leaf step: the routine
+   *    pending-removal commit `#maintain` also runs
+   *    (`#commitPendingRemovals`). The users the recovery list left off are
+   *    pending removals (the server released them); it adds no authority,
+   *    and does nothing when this device holds no leaf in the open group
+   *    (e.g. a fresh recovery successor).
+   * 2. Native's owner-change confirm for this device's own key: the NATIVE
+   *    dialog is the consent, nothing is confirmed from the webview. Only
+   *    while the served list is still this device's and the verify still
+   *    waits for the review; a cancel (or any refusal) leaves the review.
+   */
+  async #confirmOwnRecovery(rec: ChannelRec): Promise<void> {
+    await this.refresh(rec.id, "commit");
+    await this.#commitPendingRemovals(rec);
+    if (!rec.ownerChangePending || !this.#servesOwnList(rec)) return;
+    try {
+      await this.confirmOwnerChange(rec.id);
+    } catch (err) {
+      if (isDisposed(err)) throw err;
+      this.#log("info", "own owner change left for review", {
+        channelId: rec.id,
+        type: viewTagOf(err),
+      });
+    }
+  }
+
+  #recoveryRefusedKey(rec: ChannelRec): string {
+    return `${PROTECTED_RECOVERY_REFUSED_KEY_PREFIX}${this.#port.selfUserId}:${rec.id}`;
+  }
+
+  /**
+   * FXT M1: remember who a recovery PUT signed over served list `version`
+   * was refused for (persisted, ids only). A later refusal over the same
+   * version adds to it; another version replaces it.
+   */
+  #noteRecoveryRefused(
+    rec: ChannelRec,
+    version: number,
+    users: readonly string[],
+  ): void {
+    const prior = this.#recoveryRefusedFor(rec, version);
+    const all = [...prior];
+    for (const u of users) if (!all.includes(u)) all.push(u);
+    let ok = false;
+    try {
+      ok = this.#port.store.set(
+        this.#recoveryRefusedKey(rec),
+        JSON.stringify({ v: 1, version, users: all }),
+      );
+    } catch {
+      ok = false;
+    }
+    this.#recoveryRefusedMem.set(rec.id, { version, users: all });
+    this.#log(ok ? "info" : "warn", "recovery refused for released users", {
+      channelId: rec.id,
+      count: users.length,
+      persisted: ok,
+    });
+  }
+
+  /**
+   * FXT M1: the users a recovery PUT over served list `version` was refused
+   * for; empty for any other version or an unreadable record.
+   */
+  #recoveryRefusedFor(rec: ChannelRec, version: number): string[] {
+    let stored: unknown = null;
+    try {
+      stored = JSON.parse(
+        this.#port.store.get(this.#recoveryRefusedKey(rec)) ?? "null",
+      );
+    } catch {
+      stored = null;
+    }
+    const mem = this.#recoveryRefusedMem.get(rec.id) ?? null;
+    for (const r of [stored, mem]) {
+      if (
+        isRecord(r) &&
+        r.version === version &&
+        Array.isArray(r.users) &&
+        r.users.every((u) => str(u))
+      ) {
+        return r.users as string[];
+      }
+    }
+    return [];
+  }
+
+  /** FXT M1: a recovery resolved: its refusal record is spent. */
+  #clearRecoveryRefused(rec: ChannelRec): void {
+    this.#recoveryRefusedMem.delete(rec.id);
+    try {
+      this.#port.store.delete(this.#recoveryRefusedKey(rec));
+    } catch {
+      // nothing else to do: a stale record only ever names released users
+    }
+  }
+
+  /**
+   * The recovery list's `_seat_list_sign(recovery: true)`, only on another
+   * device of the `signer_lost` user, over the held list's seats and cap.
+   * The owner flow validates the answer (shape, this device, version + 1).
+   */
+  async #signRecovery(
+    rec: ChannelRec,
+  ): Promise<{ signed: unknown; serverVersion: number }> {
+    const self = this.#port.selfUserId;
+    const dev = this.#port.selfDeviceId;
+    const g = rec.serverGroup;
+    const n = rec.native;
+    const list = rec.seats?.list ?? null;
+    const lost = g?.signer_lost ?? null;
+    if (
+      g === null ||
+      lost === null ||
+      lost.user_id !== self ||
+      lost.device_id === dev ||
+      !n?.seat_list ||
+      list === null
+    ) {
+      throw clientFailure("recovery_unavailable");
+    }
+    const held = n.seat_list;
+    // F-L4 + FXT M1: the server refuses a list still naming a user it
+    // released since the stored list (`SeatListNamesRemovedUsers`) and
+    // nothing re-signs the held list after a release, so a held user is
+    // left off on POSITIVE evidence only: cooling and not seated in the
+    // snapshot of the refresh `recoverOwnership` ran first, or named by a
+    // refusal of a recovery over this same served version. This user
+    // always; never a user the held list does not name.
+    rec.recoverySignedOver = list.version;
+    const seats = recoverySeats(
+      held.seats,
+      rec.seats ?? {},
+      self,
+      this.#recoveryRefusedFor(rec, list.version),
+    );
+    if (seats === null) throw clientFailure("recovery_unavailable");
+    if (seats.length !== held.seats.length) {
+      this.#log("info", "recovery list leaves released users off", {
+        channelId: rec.id,
+        count: held.seats.length - seats.length,
+      });
+    }
+    const info = this.#port.channelInfo(rec.id);
+    let signed: unknown;
+    try {
+      // A dialog: never inside the lane (it waits on the user).
+      signed = await this.#invoke("e2ee_text_seat_list_sign", {
+        channelId: rec.id,
+        userId: self,
+        seats,
+        deviceCap: held.device_cap,
+        serverList: { version: list.version, body: list.body },
+        format: null,
+        authority: null,
+        recovery: true,
+        // S4 (R-W4-2): always sent; a recovery list never carries them.
+        history: null,
+        historyBoundary: null,
+        preHistory: null,
+        wipeCount: null,
+        channelName: info?.name ?? null,
+        displayNames: this.#port.displayNames(seats),
+      });
+    } catch (err) {
+      throw toFailure(err);
+    }
+    return { signed, serverVersion: list.version };
+  }
+
+  /**
+   * Before a recovery PUT: create the successor when this device holds no
+   * leaf in the server's open group (#213). Read at the PUT, so a resumed
+   * publish whose successor already exists creates nothing.
+   */
+  async #ensureRecoveryLeaf(rec: ChannelRec): Promise<void> {
+    const g = rec.serverGroup;
+    if (g === null) throw clientFailure("recovery_unavailable");
+    const self = this.#port.selfUserId;
+    const dev = this.#port.selfDeviceId;
+    if (g.members.some((m) => m.user_id === self && m.device_id === dev)) {
+      return;
+    }
+    await this.#createGroup(rec, g.group_id, true, g.generation);
+  }
+
+  /**
+   * S2 (g), design 7.5: a `ProtectedChannelChanged` refetch hint for a
+   * channel this manager holds. Unknown scope items are ignored; never a
+   * security input. A burst costs ONE `refresh(id, "event")` after
+   * `CHANNEL_CHANGED_COALESCE_MS`. It also ends a recorded capacity
+   * refusal (f): the refresh then joins again.
+   *
+   * S4: scope `history` (a link was contested) runs the owner's contest
+   * check while the history flag is on, and nothing else; with the flag
+   * off it is ignored like any unknown item.
+   */
+  onChannelChanged(channelId: string, scope: readonly string[]): void {
+    if (this.#disposed) return;
+    const rec = this.#channels.get(channelId);
+    if (!rec) return;
+    if (!Array.isArray(scope)) return;
+    if (scope.some((s) => s === "history") && this.#historyRuns()) {
+      this.#ownerHistoryCheck(rec);
+    }
+    if (!scope.some((s) => s === "seats" || s === "text_group")) return;
+    if (rec.capacity !== null) {
+      rec.capacity = null;
+      this.#emit(rec);
+    }
+    if (rec.changePending) return;
+    rec.changePending = true;
+    this.#background(
+      (async () => {
+        try {
+          await this.#sleep(CHANNEL_CHANGED_COALESCE_MS);
+        } finally {
+          rec.changePending = false;
+        }
+        // S2-D28: a change restarts the re-broadcast backoff (once a burst,
+        // and at most once per JOIN_EVENT_RESET_GAP_MS: FX-J2 NEW-2).
+        this.#resetJoinBackoff(rec, "event");
+        await this.refresh(channelId, "event");
+      })(),
+    );
+  }
+
+  /**
+   * S2: the UI's one-off retry ("Retry removal", "Rejoin", "Finish now"):
+   * ONE `refresh(id, "manual")` for a channel this manager holds. It never
+   * starts the open interval (`open` does), and it is dropped while a
+   * refresh of the channel, or an earlier `retryNow`, has not settled
+   * (that refresh re-reads the same state). Never a security input: a
+   * refresh only re-reads server state and lets the existing flows act. A
+   * "manual" refresh is not an open: it neither retries a capacity-refused
+   * join (f) nor resets the Welcome retry budget. FXF: it is a user's
+   * retry, so the 6c budget starts over (the refresh then joins again); a
+   * dropped call resets nothing.
+   *
+   * C6: a channel this manager does not hold yet (the settings of a
+   * channel nothing handed over this session) is registered first, when
+   * the client cache knows it as protected or pinned, and gets the same
+   * ONE manual refresh. No new trust: the refresh is the normal seat
+   * list verify and state read. Any other id is still dropped.
+   */
+  retryNow(channelId: string): void {
+    if (this.#disposed) return;
+    const rec = this.#channels.get(channelId);
+    if (!rec) {
+      this.#retryUnheld(channelId);
+      return;
+    }
+    if (rec.refreshing || rec.manualPending) return;
+    this.#resetLeafMissing(rec, "manual");
+    rec.manualPending = true;
+    this.#background(
+      this.refresh(channelId, "manual").finally(() => {
+        rec.manualPending = false;
+      }),
+    );
+  }
+
+  /** C6: `retryNow` for a channel not held; see there. */
+  #retryUnheld(channelId: string): void {
+    const info = this.#port.channelInfo(channelId);
+    if (info === null) return;
+    if (!info.serverProtected && !info.locallyPinned) return;
+    this.#background(
+      this.#register(channelId).then((rec) => {
+        // A double click, or a refresh something else started meanwhile.
+        if (rec.refreshing || rec.manualPending) return undefined;
+        rec.manualPending = true;
+        return this.refresh(channelId, "manual").finally(() => {
+          rec.manualPending = false;
+        });
+      }),
+    );
   }
 
   async send(
@@ -857,12 +2257,28 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   }
 
   decryptHistory(channelId: string, rows: ProtectedMessageRow[]): void {
+    // S4: the rows of one call share one walk request per missing epoch.
+    const batch = newWalkBatch();
+    // The page is on record first: a walk one of its rows starts finds
+    // the others as probes.
+    if (!this.#disposed) {
+      for (const row of rows) {
+        if (row.channelId !== channelId || this.#forgotten.has(row.id)) {
+          continue;
+        }
+        this.#noteRow(row);
+      }
+    }
     this.#background(
       (async () => {
         for (const row of rows) {
           if (row.channelId !== channelId) continue;
-          await this.#decryptOne(row, false);
+          await this.#decryptOne(row, false, false, batch, false);
         }
+        // R-W4-32 / R-W4-39: the floor marker is placed (or moved) once
+        // for the whole page, after native answered for each of its rows.
+        const rec = this.#channels.get(channelId);
+        if (rec && !this.#disposed) this.#placeFloor(rec);
       })(),
     );
   }
@@ -871,15 +2287,24 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
    * `own`: the delivered row of this device's own send (X#4). Its native
    * decrypt runs with `live: false`; a successful result also answers the
    * live echo of that id, so the echo costs no second decrypt.
+   * `place: false` when the caller places the floor marker itself, once
+   * for many rows.
    */
   async #decryptOne(
     row: ProtectedMessageRow,
     live: boolean,
     own = false,
+    batch: WalkBatch | null = null,
+    place = true,
   ): Promise<void> {
     if (this.#disposed) return;
     if (this.#forgotten.has(row.id)) return;
-    const cached = this.#views.get(row.id);
+    // S4 (R-W4-31): the row policy decides every row, whatever the history
+    // flag says; the flag only keeps `requestWalk` from starting a walk.
+    let cached = this.#views.get(row.id);
+    this.#noteRow(row);
+    // A cached view the row policy no longer gives is computed again.
+    if (cached) cached = this.#currentView(row, cached) ?? undefined;
     // A history (non-live) result never answers a live request: native
     // runs its live-only checks (replay, skew) on the live decrypt.
     if (cached && (!live || this.#viewLive.has(row.id))) {
@@ -893,10 +2318,11 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     let view: ProtectedMessageView;
     try {
       view = await this.#deps.messages.decryptRow(
-        this,
+        this.#rowOps,
         this.#flowPort,
         row,
         live,
+        batch === null ? undefined : { batch },
       );
     } catch (err) {
       let kind: ProtectedMarkerKind;
@@ -911,9 +2337,26 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     }
     if (this.#disposed) return;
     if (this.#forgotten.has(row.id)) return;
+    // R-W4-39: native has answered for the row; it may place the marker.
+    if (place) {
+      const rec = this.#channels.get(row.channelId);
+      if (rec && rec.floorMarker !== null) this.#placeFloor(rec, row);
+    }
     // A late history result never overwrites a live one.
     if (!live && this.#viewLive.has(row.id)) return;
     if (live || (own && view.status === "ok")) this.#viewLive.add(row.id);
+    // S4: a row the walk could not settle is never a final view; it is
+    // decrypted again when a walk result arrives (`#rerunPending`).
+    if (view.status === "pending") {
+      this.#walkPending.delete(row.id);
+      this.#walkPending.set(row.id, { row, live });
+      if (this.#walkPending.size > VIEW_CACHE_MAX) {
+        const oldest = this.#walkPending.keys().next().value;
+        if (oldest !== undefined) this.#walkPending.delete(oldest);
+      }
+    } else {
+      this.#walkPending.delete(row.id);
+    }
     this.#setMessageView(row.id, view);
   }
 
@@ -926,6 +2369,9 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     for (const id of ids) {
       this.#views.delete(id);
       this.#viewLive.delete(id);
+      this.#rows.delete(id);
+      this.#floorRefused.delete(id);
+      this.#walkPending.delete(id);
       this.#forgotten.add(id);
     }
     while (this.#forgotten.size > SEEN_MAX) {
@@ -986,7 +2432,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   async #afterSend(rec: ChannelRec): Promise<void> {
     await this.#readState(rec);
     const n = rec.native;
-    if (n && n.state === "active" && (n.update_due || n.update_required)) {
+    if (n && holdsCurrentGroup(n) && (n.update_due || n.update_required)) {
       await this.#commitUpdate(rec, false);
     }
   }
@@ -1003,12 +2449,16 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   async ensureJoined(channelId: string): Promise<void> {
     const rec = await this.#register(channelId);
     if (rec.stripped) throw clientFailure("flag_stripped");
+    // S4 floor (a): no join intent until reload.
+    if (rec.clientOutdated !== null) throw clientFailure("client_outdated");
     if (rec.join) return rec.join.promise;
     await this.#readState(rec);
     const n = rec.native;
+    // S2 (c): a superseded group is still `active` natively (verdict
+    // `no_group`): it is never "joined"; the join path takes the successor.
     if (
       n &&
-      n.state === "active" &&
+      holdsCurrentGroup(n) &&
       (rec.serverGroup === null || rec.serverGroup.group_id === n.group_id)
     ) {
       if (n.update_required) {
@@ -1026,6 +2476,9 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       promise: Promise.resolve(),
       welcome: deferred(),
       cancelled: false,
+      wait: null,
+      reset: false,
+      backoff: 0,
     };
     rec.join = js;
     js.promise = this.#runJoin(rec, js).finally(() => {
@@ -1044,6 +2497,22 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     supersedes: string | null,
   ): Promise<TextGroupCreated> {
     const rec = await this.#register(channelId);
+    return this.#createGroup(rec, supersedes, false, null);
+  }
+
+  /**
+   * `createGroup`, plus the S2 recovery successor (`recovery: true` with
+   * the superseded generation, design 6.3; only `#recover` passes it).
+   */
+  async #createGroup(
+    rec: ChannelRec,
+    supersedes: string | null,
+    recovery: boolean,
+    supersedesGeneration: number | null,
+  ): Promise<TextGroupCreated> {
+    const channelId = rec.id;
+    // S4 floor (a): no create until reload.
+    if (rec.clientOutdated !== null) throw clientFailure("client_outdated");
     let created: TextGroupCreated;
     try {
       created = await this.#enqueue(rec.id, () =>
@@ -1051,14 +2520,28 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
           channelId,
           userId: this.#port.selfUserId,
           supersedes,
+          recovery,
+          supersedesGeneration,
         }),
       );
     } catch (err) {
       throw toFailure(err);
     }
+    // (h) Indexed before the server (or any envelope) can name it.
+    this.#report(channelId, created.group_id, created.generation, "create");
+    // (a, OR-3) native's payload as received, plus the shell protocol.
+    const body: TextCreateGroupBody = {
+      ...created.payload,
+      protocol: TEXT_PROTOCOL,
+    };
     for (let failures = 0; ; failures++) {
-      const r = await this.#api("POST", "/mls/groups", created.payload);
+      const r = await this.#api("POST", "/mls/groups", body);
       if (r !== null && is2xx(r.status)) break;
+      const refusal = r !== null ? joinRefusal(r) : null;
+      if (r !== null && refusal?.kind === "outdated") {
+        this.#markOutdated(rec, refusal.min);
+        throw serverFailure(r);
+      }
       if (r !== null && r.status === 409) {
         const b = r.body;
         if (
@@ -1092,6 +2575,13 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       groupId: created.group_id,
       generation: created.generation,
     });
+    // S4 (3.14.6 step 1): the creator of a successor writes the bridge
+    // link, holder (G', 0) with no candidates. Never in the create's way.
+    if (supersedes !== null && this.#linksOn()) {
+      this.#background(
+        this.#buildLink(rec, created.group_id, 0, [], rec.historyCtl.signal),
+      );
+    }
     await this.refresh(channelId, "commit");
     return created;
   }
@@ -1119,24 +2609,37 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     if (!ok) throw clientFailure("catch_up_incomplete");
   }
 
-  /** D8 refresh; concurrent calls coalesce. Never rejects (logs). */
+  /**
+   * D8 refresh; concurrent calls coalesce. Never rejects (logs). FX-J2
+   * NEW-5: the pass re-run for coalesced calls takes the strongest reason
+   * seen (`coalescedRefreshReason`), so a stored-admit reason is never
+   * absorbed by a running pass that does not admit.
+   */
   refresh(channelId: string, reason: TextRefreshReason): Promise<void> {
     return this.#register(channelId).then((rec) => {
       if (rec.refreshing) {
         rec.refreshAgain = true;
+        rec.refreshAgainReason =
+          rec.refreshAgainReason === null
+            ? reason
+            : coalescedRefreshReason(rec.refreshAgainReason, reason);
         return rec.refreshing;
       }
+      let pass = reason;
       const run = (async () => {
         try {
-          do {
+          for (;;) {
             rec.refreshAgain = false;
-            await this.#refreshOnce(rec, reason);
-          } while (rec.refreshAgain && !this.#disposed);
+            rec.refreshAgainReason = null;
+            await this.#refreshOnce(rec, pass);
+            if (!rec.refreshAgain || this.#disposed) break;
+            pass = coalescedRefreshReason(pass, rec.refreshAgainReason ?? pass);
+          }
         } catch (err) {
           if (!isDisposed(err)) {
             this.#log("warn", "refresh failed", {
               channelId,
-              reason,
+              reason: pass,
               type: viewTagOf(err),
             });
           }
@@ -1170,20 +2673,60 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       throw toFailure(err);
     }
     rec.ownerChangePending = false;
-    // D15: re-run GET .../seats + _seat_list_verify, then reprocess.
-    await this.refresh(channelId, "owner_confirmed");
-    const parked = rec.parked.splice(0);
+    // OR-10: the next verify tells whether this confirm settled it.
+    rec.confirmedSigner = signer?.same_user === true ? signer.device_id : null;
+    // D15: re-run GET .../seats + _seat_list_verify, then reprocess. FXF:
+    // of the parked Welcomes only the latest for the server's current
+    // group is; the rest are acked and dropped, never replayed.
+    rec.confirmInFlight = true;
+    try {
+      await this.refresh(channelId, "owner_confirmed");
+    } finally {
+      rec.confirmInFlight = false;
+    }
+    await this.#replayParked(rec);
+    // FXF: a join waiting on a parked Welcome looks again within a step.
+    this.#resetJoinBackoff(rec, "confirm");
+    this.#emit(rec);
+  }
+
+  /**
+   * D15 replay of the parked envelopes: a confirm's, or (FXP MJ-3) an owner
+   * change native settled without one (`#replayIfSettled`).
+   */
+  async #replayParked(rec: ChannelRec): Promise<boolean> {
+    rec.parkedUnderPending = false;
+    let reparked = false;
+    const { replay: parked, dropped } = parkedReplay(
+      rec.parked.splice(0),
+      rec.serverGroup?.group_id ?? null,
+    );
+    // FXP F-L7: until the replay settles the join reads its Welcome as
+    // still parked (no intent races the Welcome being replayed).
+    const token = ++this.#replayTokens;
+    rec.replaying.set(token, parked);
     await this.#enqueue(rec.id, async () => {
+      if (dropped.length > 0) {
+        this.#log("info", "stale parked welcomes dropped", {
+          channelId: rec.id,
+          count: dropped.length,
+        });
+        await this.#ack(dropped.map((p) => p.id));
+        for (const p of dropped) this.#markSeen(p.id);
+      }
       for (let i = 0; i < parked.length; i++) {
         const r = await this.#processWire(rec, parked[i], 0);
         if (r === "parked") {
           // Re-parked (a later owner change): keep the rest behind it.
           rec.parked.push(...parked.slice(i + 1));
+          reparked = true;
           return;
         }
       }
+    }).finally(() => {
+      rec.replaying.delete(token);
     });
-    this.#emit(rec);
+    return reparked;
   }
 
   async recreateGroup(channelId: string): Promise<void> {
@@ -1193,7 +2736,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     await this.createGroup(channelId, supersedes);
     rec.welcomeRetriesExhausted = false;
     rec.recreateAvailable = false;
-    rec.signerLeafMissingRetries = 0;
+    this.#resetLeafMissing(rec, "recreate");
     this.#emit(rec);
   }
 
@@ -1232,10 +2775,19 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   // Envelope processing (runs INSIDE the channel lane)
   // -------------------------------------------------------------------------
 
+  /**
+   * `catchUpTip` (b): the server's current epoch while `#catchUpInner`
+   * pages commits; null for a live envelope (native's S1 path).
+   * `caughtUp` (S4): the envelope is a row of a catch-up page (the tip may
+   * be null there too), so its link duty is the batched pass, not a live
+   * one.
+   */
   async #processWire(
     laneRec: ChannelRec | null,
     wire: TextWireEnvelope,
     depth: number,
+    catchUpTip: number | null = null,
+    caughtUp = false,
   ): Promise<ProcessResult> {
     const synth = isSynthTextEnvelopeId(wire.id);
     const ids = { groupId: wire.group_id, envelopeId: wire.id };
@@ -1267,29 +2819,103 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         return "dropped";
       }
     }
+    // FX-R: a second copy of a Welcome this device already processed (the
+    // S2-D29 fetched copy, then the mailbox copy, or the reverse) would be
+    // refused as unsolicited and raise the D22 toast: acked and dropped.
+    if (wire.content_type === "mls_welcome") {
+      const rec = laneRec ?? this.#recForGroup(wire.group_id);
+      if (rec && (await this.#welcomeAlreadyHeld(rec, wire))) {
+        this.#log("info", "duplicate welcome dropped", ids);
+        if (!synth) await this.#ack([wire.id]);
+        this.#markSeen(wire.id);
+        return "dropped";
+      }
+    }
     await this.#ensureOwnPins(false);
-    let pinRetried = false;
+    // Devices pinned in this pass (`pinRetryKey`), and whether a refused
+    // Welcome was already processed once more after its pin (MJ-1).
+    const pinned = new Set<string>();
+    let rerun = false;
     for (;;) {
       let out: TextProcessOutcome;
       try {
         out = await this.#invoke("e2ee_text_process", {
           envelope: wire,
           userId: this.#port.selfUserId,
+          catchUpTip,
         });
       } catch (err) {
-        const verdict = classifyTextEnvelopeError(err);
+        let verdict = classifyTextEnvelopeError(err);
         const native = nativeErrorOf(err);
         if (
           verdict.action === "pin_identities_retry" &&
-          !pinRetried &&
-          native?.type === "identity_pin_required"
+          native?.type === "identity_pin_required" &&
+          pinRetryAllowed(wire.content_type, pinned, native)
         ) {
-          // D18: pin that user's listing and retry ONCE.
-          pinRetried = true;
+          // D18: pin that user's listing and retry: a commit ONCE (D28), a
+          // Welcome once per device native names (FXP F-L6: one unpinned
+          // leaf per refusal; a device named twice ends the pass).
+          pinned.add(pinRetryKey(native));
           await this.#pinFor(native.user_id, [native.device_id]);
           continue;
         }
         const rec = laneRec ?? this.#recForGroup(wire.group_id);
+        // FXP F-L7: a Welcome for the server's current group whose list
+        // signer holds no leaf, while native holds a pending signer, waits
+        // for that confirm (native's step 8 reads the HELD list; the pending
+        // signer's leaf is the one the roster holds). Parked, unacked and
+        // not counted toward 6c: a discard would rejoin, and members would
+        // evict and re-add this device for a Welcome the confirm admits.
+        // Native's state is re-read here (in the lane), never assumed. MJ-3:
+        // only a same-user pending signer parks it (the one a confirm can
+        // settle); another user's keeps the S1 handling (6c, locked notice).
+        if (
+          rec &&
+          verdict.action === "signer_leaf_missing_retry" &&
+          wire.content_type === "mls_welcome" &&
+          rec.serverGroup?.group_id === wire.group_id
+        ) {
+          rec.slmSeen = { groupId: wire.group_id, epoch: wire.epoch };
+          await this.#readStateDirect(rec);
+          if (this.#ownerChangePending(rec)) {
+            this.#log("info", "welcome waits for the owner change", ids);
+            verdict = { ack: false, action: "park_owner_change" };
+            rec.parkedUnderPending = true;
+          }
+        }
+        // FXP F-L6 (MJ-1): `unknown_identity` is native's spent pin budget
+        // for this (group, epoch, device), never a verdict on the device.
+        // The refused device is pinned once now; when its listing answered
+        // (pinned, already pinned or not listed: the pin call does not say
+        // which), `_process` runs once more in this pass and native decides.
+        const refused = welcomeRefusalOf(err, wire);
+        if (
+          refused !== null &&
+          refused.reason === "unknown_identity" &&
+          !rerun &&
+          (await this.#pinFor(refused.userId, [refused.deviceId])) ===
+            "answered"
+        ) {
+          rerun = true;
+          this.#log("info", "refused welcome processed once more", ids);
+          continue;
+        }
+        // FXP F-L6: a refused Welcome is the loud alarm (M2) and the source
+        // of its paced rejoin (M1), persisted with its pace (m-a).
+        if (rec && refused) {
+          this.#noteRefusal(rec, {
+            ...refused,
+            retryable: refusalRetryable(refused.reason),
+          });
+        }
+        if (
+          rec &&
+          verdict.action === "park_owner_change" &&
+          native?.type === "owner_changed" &&
+          native.same_user
+        ) {
+          rec.parkedUnderPending = true;
+        }
         const tag = viewTagOf(err);
         this.#log("warn", "process failed", { ...ids, type: tag });
         this.#recordGroupError(rec, verdict.groupError, tag, wire.group_id);
@@ -1297,23 +2923,44 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
           await this.#ack([wire.id]);
           this.#markSeen(wire.id);
         }
-        return this.#envelopeAction(rec, wire, verdict.action, depth);
+        return this.#envelopeAction(rec, wire, verdict, depth);
       }
       if (!synth) await this.#ack([wire.id]);
       this.#markSeen(wire.id);
-      await this.#onOutcome(out);
+      await this.#onOutcome(out, caughtUp ? "catch_up" : "live");
       return "ok";
     }
   }
 
+  /**
+   * FX-R: native's `_state` holds `wire`'s group, active, at or past the
+   * Welcome's epoch. Native state only (never server data), re-read before
+   * a drop is decided. Any other Welcome (another group, a later epoch,
+   * a group not held) goes to native as before, refusal and toast included.
+   */
+  async #welcomeAlreadyHeld(
+    rec: ChannelRec,
+    wire: TextWireEnvelope,
+  ): Promise<boolean> {
+    const holds = (n: TextChannelState | null) =>
+      n !== null &&
+      n.state === "active" &&
+      n.group_id === wire.group_id &&
+      n.epoch !== null &&
+      n.epoch >= wire.epoch;
+    if (!holds(rec.native)) return false;
+    return holds(await this.#readStateDirect(rec));
+  }
+
+  /** Runs inside the channel lane (`#processWire`'s caller holds it). */
   async #envelopeAction(
     rec: ChannelRec | null,
     wire: TextWireEnvelope,
-    action: ReturnType<typeof classifyTextEnvelopeError>["action"],
+    verdict: TextEnvelopeVerdict,
     depth: number,
   ): Promise<ProcessResult> {
     const ids = { groupId: wire.group_id, envelopeId: wire.id };
-    switch (action) {
+    switch (verdict.action) {
       case "catch_up": {
         // Never skip ahead: gap-refetch to this envelope's epoch, then
         // reprocess it once (a duplicate is acked as processed).
@@ -1348,10 +2995,37 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         return "parked";
       case "rejoin":
       case "join":
-        if (rec) this.#background(this.ensureJoined(rec.id));
+        if (!rec) return "dropped";
+        // (e) S2-D31 `catch_up_leaf_unresolvable`: native rolled back and
+        // did NOT move the group to `left`; `_mark_left` FIRST (in this
+        // lane), or the rejoin would find the group still active.
+        if (verdict.action === "rejoin" && verdict.markLeft !== undefined) {
+          const reason = verdict.markLeft;
+          try {
+            await this.#invoke("e2ee_text_mark_left", {
+              groupId: wire.group_id,
+              reason,
+            });
+            this.#log("warn", "group left", { groupId: wire.group_id, reason });
+          } catch (err) {
+            if (isDisposed(err)) throw err;
+            this.#log("warn", "mark_left failed", {
+              ...ids,
+              type: viewTagOf(err),
+            });
+          }
+          await this.#readStateDirect(rec);
+          this.#emit(rec);
+        }
+        this.#background(this.ensureJoined(rec.id));
         return "dropped";
       case "signer_leaf_missing_retry":
         // The joiner discards the Welcome; its join loop retries the intent.
+        // FXF: counted only toward the budget of that Welcome's group, the
+        // server's current one, under the list signer held now.
+        if (rec && !this.#bindLeafMissing(rec, wire.group_id)) {
+          return "dropped";
+        }
         if (rec) {
           rec.signerLeafMissingRetries += 1;
           this.#emit(rec);
@@ -1411,11 +3085,20 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   }
 
   /** Handle a successful `_process` / `_commit_won` (inside the lane). */
-  async #onOutcome(out: TextProcessOutcome): Promise<void> {
-    const rec =
-      this.#channels.get(out.channel_id) ?? this.#recForGroup(out.group_id);
-    if (!rec) return;
-    this.#clearGroupError(rec, out);
+  async #onOutcome(
+    out: TextProcessOutcome,
+    origin: OutcomeOrigin = "live",
+  ): Promise<void> {
+    // LOW-2: native names the channel. One this manager has not registered
+    // is dropped, never routed by the outcome's group id instead.
+    const rec = this.#channels.get(out.channel_id);
+    if (!rec) {
+      this.#log("warn", "outcome for an unregistered channel dropped", {
+        channelId: out.channel_id,
+        groupId: out.group_id,
+      });
+      return;
+    }
     const now = this.#port.now();
     for (const d of out.new_devices) {
       this.#marker(rec, {
@@ -1453,10 +3136,39 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         atMs: now,
       });
     }
+    // FXP F-L6 (M2): native joined a group by Welcome, or accepted a
+    // Welcome or commit of the refused group: the refusal alarm is over.
+    // For the refused group the join block its sticky tag held ends too (it
+    // came from a Welcome, never from a group held; another group's sticky
+    // tag keeps the X#1 rule).
+    const refusal = rec.welcomeRefusal;
+    if (
+      refusal !== null &&
+      (out.kind === "welcome_joined" || refusal.groupId === out.group_id)
+    ) {
+      rec.welcomeRefusal = null;
+      const sticky = rec.stickyGroupError;
+      if (
+        sticky !== null &&
+        sticky.tag === "mls_leaf_rejected" &&
+        sticky.groupId === out.group_id
+      ) {
+        rec.stickyGroupError = null;
+      }
+    }
     if (out.kind === "welcome_joined") {
-      rec.signerLeafMissingRetries = 0;
+      this.#resetLeafMissing(rec, "joined");
       rec.welcomeRetriesExhausted = false;
       rec.recreateAvailable = false;
+      rec.slmSeen = null;
+      rec.refusalLift = null;
+      rec.newerAddTried = null;
+      // FXP F-L6 (m-c): the refused devices' pace of that group starts over.
+      if (this.#refusalPaces(rec).some((p) => p.groupId === out.group_id)) {
+        this.#writePaces(rec, null, out.group_id);
+      }
+      // (f) Joined: a recorded capacity refusal is over.
+      rec.capacity = null;
       const js = rec.join;
       if (js) {
         // Eviction-loop guard: a processed Welcome cancels every retry.
@@ -1472,7 +3184,14 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     }
     // D26: `_state` after each processed envelope.
     await this.#readStateDirect(rec);
+    // X#1, after the state read so native's generation of a joined group
+    // decides a sticky clear (LOW-2).
+    this.#clearGroupError(rec, out);
     this.#emit(rec);
+    // S4: the history link this device may owe for the new epoch.
+    this.#historyAfterOutcome(rec, out, origin);
+    // (i) An adoption from the commit's embedded list told this owner.
+    this.#noteOwnerNotice(rec, out.owner_notice);
     if (out.removed_self) this.#background(this.ensureJoined(rec.id));
     // W4-3: a fresh leaf commits its Update promptly.
     if (out.kind === "welcome_joined") {
@@ -1500,13 +3219,21 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     let fresh: ProtectedSeatsResponse | null = null;
     if (seatsRes !== null && is2xx(seatsRes.status)) {
       fresh = parseSeats(seatsRes.body);
-      if (fresh) rec.seats = fresh;
+      if (fresh) {
+        this.#reportSeats(rec, fresh);
+        rec.seats = fresh;
+      }
     }
     if (groupRes !== null && is2xx(groupRes.status)) {
       const g = parseTextGroup(groupRes.body);
       if (g) {
+        // (h) A create's 409 names `open_group_id` without a generation
+        // (v0/mls.rs `Conflict`); it is indexed here, by the refresh that
+        // path runs before any join.
+        this.#report(rec.id, g.group_id, g.generation, "text_group");
         rec.serverGroup = g;
         rec.serverGroupMissing = false;
+        this.#noteOwnIntent(rec, g);
       }
     } else if (groupRes !== null && groupRes.status === 404) {
       rec.serverGroup = null;
@@ -1539,6 +3266,17 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       });
       return;
     }
+    // F-L4b: the server's `list.authority` rides along whatever the signer
+    // (the owner flow's `withAuthority` rule): a body naming an authority
+    // verifies only with it, so a recovery list reaches the 4.7 owner-change
+    // review. A malformed one is omitted, never passed: native then refuses
+    // a body naming an authority (authority_invalid, loud).
+    const authority = servedAuthority(list.authority);
+    if (authority === undefined) {
+      this.#log("warn", "seat list authority malformed: omitted", {
+        channelId: rec.id,
+      });
+    }
     const args: TextCommandArgs["e2ee_text_seat_list_verify"] = {
       channelId: rec.id,
       list: {
@@ -1546,17 +3284,24 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         signature: list.signature,
         signer_user_id: list.signer_user_id,
         signer_device_id: list.signer_device_id,
+        ...(authority ? { authority } : {}),
       },
       handovers: Array.isArray(list.handovers) ? list.handovers : [],
       serverOwnerId: owner,
       asOfEpoch: withAsOf ? seats.as_of_epoch : null,
       asOfGroupId: withAsOf ? seats.as_of_group_id : null,
+      asOfGeneration: withAsOf ? (seats.as_of_generation ?? null) : null,
     };
+    // OR-10: only the verify right after a confirm can show it unsettled.
+    const confirmed = rec.confirmedSigner;
+    rec.confirmedSigner = null;
     try {
-      await this.#enqueue(rec.id, () =>
+      const verdict = await this.#enqueue(rec.id, () =>
         this.#invoke("e2ee_text_seat_list_verify", args),
       );
       rec.seatListError = null;
+      rec.ownerChangeUnlisted = null;
+      this.#noteOwnerNotice(rec, verdict.owner_notice);
       return;
     } catch (err) {
       if (isDisposed(err)) throw err;
@@ -1581,6 +3326,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
             await this.#enqueue(rec.id, () =>
               this.#catchUpInner(rec, to, groupId),
             );
+            rec.confirmedSigner = confirmed;
             return this.#verifySeats(
               rec,
               seats,
@@ -1593,6 +3339,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         case "identity_pin_required":
           if (!retried && native?.type === "identity_pin_required") {
             await this.#pinFor(native.user_id, [native.device_id]);
+            rec.confirmedSigner = confirmed;
             return this.#verifySeats(
               rec,
               seats,
@@ -1611,8 +3358,12 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
               const r = await this.#api("GET", `/channels/${rec.id}/seats`);
               const next =
                 r !== null && is2xx(r.status) ? parseSeats(r.body) : null;
-              if (next) rec.seats = next;
+              if (next) {
+                this.#reportSeats(rec, next);
+                rec.seats = next;
+              }
               if (next?.list) {
+                rec.confirmedSigner = confirmed;
                 return this.#verifySeats(
                   rec,
                   next,
@@ -1630,6 +3381,25 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
           break;
         case "owner_changed":
           rec.ownerChangePending = true;
+          // OR-10 (4.7, FX2-D): the confirm resolved, yet the same-user
+          // signer device is again unsettled: it is not on the carried
+          // authority's owner devices. Review is withheld for it until the
+          // list or the pin changes (`#ownerKey`).
+          if (
+            native?.type === "owner_changed" &&
+            native.same_user &&
+            confirmed !== null &&
+            native.signer_device_id === confirmed
+          ) {
+            await this.#readState(rec);
+            rec.ownerChangeUnlisted = {
+              deviceId: confirmed,
+              key: this.#ownerKey(rec),
+            };
+            this.#log("warn", "owner change unsettled after confirm", {
+              channelId: rec.id,
+            });
+          }
           break;
         case "mls_group_not_found":
           // D24: a newer generation exists; take the join path.
@@ -1688,9 +3458,12 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       // a routine Update would re-stage over the pending stage.
       this.#maintain(rec);
     }
+    // S4 floor (a): an outdated client creates and joins nothing here.
+    const outdated = rec.clientOutdated !== null;
     // D21 successor: native poisoned, this device signed the current list,
     // and the server still names the poisoned group as open.
     if (
+      !outdated &&
       n.state === "poisoned" &&
       g &&
       g.group_id === n.group_id &&
@@ -1701,6 +3474,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     // D21 crash recovery: protected, no open text group, this device is
     // the current list signer → create generation 0.
     if (
+      !outdated &&
       !g &&
       rec.serverGroupMissing &&
       n.group_id === null &&
@@ -1712,6 +3486,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     // create once per group per session (a refusal never loops).
     const unaccepted = this.#unacceptedCreate(rec);
     if (
+      !outdated &&
       unaccepted &&
       !rec.successorInFlight &&
       !rec.recreating &&
@@ -1724,20 +3499,99 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       rec.recreating = run;
       this.#background(run);
     }
+    // S2 (c): a superseded group (`active`, verdict `no_group`) is not held.
     const holds =
       g !== null &&
       n.group_id === g.group_id &&
-      (n.state === "active" || n.state === "poisoned");
+      (holdsCurrentGroup(n) || n.state === "poisoned");
+    // FXT2 MAJOR-1: holding the server's group, this device's latest Add
+    // is handled (whichever Welcome joined it): a later wipe or rollback
+    // never takes that Add's stored-Welcome path again.
+    if (g !== null && holdsCurrentGroup(n) && n.group_id === g.group_id) {
+      const own = ownAddedEntry(g, self, this.#port.selfDeviceId);
+      if (own !== null) rec.welcomeDone = own.key;
+    }
+    // S2-D28: a member admits from the server's stored intents.
+    if (
+      g !== null &&
+      holdsCurrentGroup(n) &&
+      n.group_id === g.group_id &&
+      STORED_ADMIT_REASONS.includes(reason)
+    ) {
+      this.#admitStored(rec, g);
+    }
     const seated = n.self_seated && n.seat_list?.seats.includes(self) === true;
+    // FXP F-L6: the alarm survives a reload (m-a); an open, a retryNow, a
+    // commit or an event refresh may lift a refused Welcome's join block
+    // (m-b, MJ-1), every grant under the persisted pace.
+    this.#restoreRefusal(rec);
+    if (REFUSAL_GRANT_REASONS.includes(reason)) {
+      this.#refusalRejoin(rec, reason);
+    }
     // Joining the server's older group would only answer ChannelMismatch.
+    // S2 (f): after a capacity refusal only an open or a
+    // `ProtectedChannelChanged` (which clears it) joins again. S2-D28:
+    // `welcomeRetriesExhausted` no longer stops a join (silence never
+    // does); a verified failure on the server's group does.
     const wantsJoin =
       g !== null &&
+      !this.#joinFailedVerified(rec, g.group_id) &&
       seated &&
       !holds &&
       unaccepted === null &&
-      !rec.welcomeRetriesExhausted &&
+      !outdated &&
+      (rec.capacity === null || reason === "open") &&
       (reason !== "start" || n.state === "left");
     if (wantsJoin && !rec.join) this.#background(this.ensureJoined(rec.id));
+  }
+
+  /**
+   * S2-D28: admit from the server's stored `join_requests` (the refreshes
+   * in `STORED_ADMIT_REASONS`). Every entry goes through `#admit`, the live
+   * `MlsJoinRequested` handler: the same seat check, claim hold, leaf-index
+   * stagger, dedupe against an admission in flight and against a device
+   * already in the group; native verifies the signature and refuses an
+   * off-list user. A malformed entry is dropped whole (OR-6). One pass per
+   * channel at a time, entries in order.
+   */
+  #admitStored(rec: ChannelRec, g: ProtectedTextGroupResponse): void {
+    if (rec.storedAdmit) return;
+    const { requests, dropped } = storedJoinRequests(
+      g.join_requests,
+      g.group_id,
+      rec.id,
+    );
+    if (dropped > 0) {
+      this.#log("warn", "malformed stored join requests dropped", {
+        channelId: rec.id,
+        groupId: g.group_id,
+        count: dropped,
+      });
+    }
+    // FX-J2 NEW-3: a request native refused this session is never claimed
+    // for again from the stored list (a live intent with a new
+    // KeyPackage ref is a new request).
+    const fresh = requests.filter(
+      ({ request }) => !this.#admitRefused.has(admitRefusalKey(request)),
+    );
+    if (fresh.length < requests.length) {
+      this.#log("debug", "refused stored join requests skipped", {
+        channelId: rec.id,
+        groupId: g.group_id,
+        count: requests.length - fresh.length,
+      });
+    }
+    if (fresh.length === 0) return;
+    const run = (async () => {
+      for (const { request, rejoin } of fresh) {
+        if (this.#disposed) return;
+        await this.#admit(request, rejoin);
+      }
+    })().finally(() => {
+      if (rec.storedAdmit === run) rec.storedAdmit = null;
+    });
+    rec.storedAdmit = run;
+    this.#background(run);
   }
 
   /** The routine commits a refresh can reveal, for the group both hold. */
@@ -1745,8 +3599,15 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     if (this.#disposed || rec.stripped) return;
     const n = rec.native;
     const g = rec.serverGroup;
-    if (!n || !g || n.state !== "active" || n.group_id !== g.group_id) return;
-    if (g.pending_removals.length > 0) {
+    if (!n || !g || !holdsCurrentGroup(n) || n.group_id !== g.group_id) return;
+    const self = this.#port.selfUserId;
+    const dev = this.#port.selfDeviceId;
+    const leafPending = pendingDeviceTargetsOf(g, n, self, dev).some((d) =>
+      n.members.some(
+        (m) => m.user_id === d.user_id && m.device_id === d.device_id,
+      ),
+    );
+    if (g.pending_removals.length > 0 || leafPending) {
       this.#background(this.#commitPendingRemovals(rec));
     } else if (n.epoch !== null && n.epoch < g.current_epoch) {
       // W4d X#9: not while an owner change is parked; the catch-up would
@@ -1834,6 +3695,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     if (r === null || !is2xx(r.status)) return;
     const seats = parseSeats(r.body);
     if (!seats) return;
+    this.#reportSeats(rec, seats);
     rec.seats = seats;
     await this.#verifySeats(rec, seats, false);
     await this.#readState(rec);
@@ -1844,12 +3706,20 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   // Join (design 6.3, D19, 9.1 6c/6d)
   // -------------------------------------------------------------------------
 
+  /**
+   * S2-D28: the join runs until this device holds the server's current
+   * group. The intent is re-broadcast with backoff (10 s doubling, held at
+   * 15 min); past `JOIN_RETRIES` unanswered intents the shield reads
+   * "waiting for a member" (6d) while it keeps going. It stops on a held
+   * group, unseated, a capacity refusal, an outdated client, a verified
+   * failure, a strip or dispose; silence never stops it.
+   */
   async #runJoin(rec: ChannelRec, js: JoinState): Promise<void> {
     await this.refresh(rec.id, "commit");
-    let n = rec.native;
+    const n = rec.native;
     let g = rec.serverGroup;
     if (!n) throw clientFailure("state_unavailable");
-    if (n.state === "active" && g && n.group_id === g.group_id) return;
+    if (holdsCurrentGroup(n) && g && n.group_id === g.group_id) return;
     if (n.verdict === "not_seated" || !n.self_seated) {
       throw {
         source: "native",
@@ -1872,25 +3742,155 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     if (n.group_id === g.group_id && n.state === "poisoned") {
       throw clientFailure("poisoned");
     }
-    let attempts = 0;
+    if (this.#parkUnsettleable(rec, g.group_id)) {
+      throw this.#endUnsettleableJoin(rec, g.group_id);
+    }
+    if (this.#joinFailedVerified(rec, g.group_id)) {
+      throw clientFailure("join_failed");
+    }
+    // Intents this run sent (the 6d signal) and consecutive KeyPackage
+    // publish failures (a server failure, bounded; never silence).
+    let sent = 0;
+    let unpublishedRuns = 0;
+    // FX-J2 NEW-2: a Welcome path ran since the last intent. A newer Add
+    // right behind it waits a backoff step first (no fetch per refresh).
+    let pathRan = false;
+    const self = this.#port.selfUserId;
+    const dev = this.#port.selfDeviceId;
     for (;;) {
       if (js.cancelled) return;
       this.#checkAlive();
-      // W4d X#6: before EVERY `_join` (the first of a new run too): re-Added
-      // at/after our last intent means a Welcome is due. Another intent
-      // would read as a rejoin and evict that fresh leaf, so wait for the
-      // Welcome (the mailbox redelivers it) for a bounded window; past it
-      // the join is stalled loud (9.1 6d), never restarted.
-      if (this.#reAdded(rec, g)) {
-        if (await this.#awaitWelcome(js, JOIN_RETRY_MS * JOIN_RETRIES)) {
+      // FXF: a Welcome for the server's group waits, parked, for the
+      // owner-change confirm (D15). Its Add is pending: no re-broadcast and
+      // no rejoin (members would evict and re-add this device each time)
+      // until the confirm resolves it or the server's group moves on.
+      // FXP m3-1: only while that owner change can still settle it (a
+      // same-user pending signer) or a replay of it runs. FXP m4-1: with
+      // neither, nothing this device can do settles the park, and an intent
+      // would only have members evict and re-add it for a Welcome that
+      // parks behind the same head: the join ends loudly instead.
+      if (welcomeParkedFor(rec.parked, g.group_id)) {
+        if (this.#ownerChangePending(rec) || rec.replaying.size > 0) {
+          if (await this.#joinWait(js, joinRebroadcastDelayMs(js.backoff++))) {
+            return;
+          }
+          if (js.cancelled) return;
+          const next = await this.#joinRecheck(rec);
+          if (next === null) return;
+          g = next;
+          continue;
+        }
+        if (this.#parkUnsettleable(rec, g.group_id)) {
+          throw this.#endUnsettleableJoin(rec, g.group_id);
+        }
+      }
+      // W4d X#6 / S2-D29, before EVERY `_join`: re-Added at/after our last
+      // intent means a Welcome is due, and another intent would read as a
+      // rejoin and evict that fresh leaf. Wait for it, then fetch the
+      // stored one (`#welcomeDue`): ONE path per Add. FX-J2 NEW-1: short of
+      // a join (a 404, a Welcome native processed without a join, e.g. a
+      // `signer_leaf_missing` counted toward 6c, a busy hold, nothing
+      // usable) the Add is done and the intent is re-broadcast on the
+      // backoff below; that Add is never fetched again.
+      const added = ownAddedEntry(g, self, dev);
+      // F-L13: with no intent sent this session, an Add of this device not
+      // handled yet is due too, but ONLY while native is `joining`: native
+      // `_join` set it, so an intent of this device (an earlier session's,
+      // or one stored before a reload) is still outstanding and only it
+      // makes a stored Welcome processable. The server keeps `member_added`
+      // for every member device, so a `left` or `none` device (a wiped or
+      // rolled-back leaf) skips this and sends its rejoin intent at once
+      // (FXT2 MAJOR-1: its old Welcome would only be refused as unsolicited).
+      const joining = rec.native?.state === "joining";
+      const fromEpoch =
+        rec.joinFromEpoch ?? (joining ? (added?.epoch ?? null) : null);
+      if (added !== null && welcomePending(added, fromEpoch, rec.welcomeDone)) {
+        if (pathRan) {
+          pathRan = false;
+          if (await this.#joinWait(js, joinRebroadcastDelayMs(js.backoff++))) {
+            return;
+          }
+        } else {
+          const step = await this.#welcomeDue(rec, js, g.group_id);
+          if (step === "joined" || js.cancelled) return;
+          rec.welcomeDone = added.key;
+          pathRan = true;
+          // FXP F-L6 (MJ-2): a newer Add's path ended without a join.
+          this.#endNewerAdd(rec, added.key);
+          // FXP F-L6: native refused that stored Welcome (e.g. on a reload):
+          // its one rejoin per open may start here (`#refusalRejoin`), else
+          // the recheck below ends the join on the sticky refusal.
+          this.#refusalRejoin(rec, "stored");
+          // FXF: a parked Welcome is that Add's path too; the wait above
+          // holds the rejoin until the confirm resolves it.
+          this.#log(
+            "info",
+            step === "parked"
+              ? "stored welcome parked: join waits for the owner change"
+              : "stored welcome path done: rejoin intent",
+            { channelId: rec.id, groupId: g.group_id, why: step },
+          );
+        }
+        if (js.cancelled) return;
+        // A held group or a verified failure (the 6c budget) ends it here.
+        const next = await this.#joinRecheck(rec);
+        if (next === null) return;
+        g = next;
+        continue;
+      }
+      // FXP F-L7: this device's Welcome waits on an owner change (parked or
+      // being replayed by a confirm, or an Add of this device while the
+      // change is pending and an intent of this device is outstanding): no
+      // intent, which members would answer by evicting and re-adding this
+      // device. It ends when the confirm resolves it, or the server's group
+      // moves on; while the user declines, the join waits on the backoff.
+      if (this.#ownerChangeHoldsIntent(rec, g)) {
+        pathRan = false;
+        this.#log("info", "join intent held: an owner change is pending", {
+          channelId: rec.id,
+          groupId: g.group_id,
+        });
+        if (await this.#joinWait(js, joinRebroadcastDelayMs(js.backoff++))) {
           return;
         }
         if (js.cancelled) return;
-        rec.welcomeRetriesExhausted = true;
-        rec.recreateAvailable = this.#isSigner(rec);
-        this.#emit(rec);
-        throw clientFailure("welcome_pending");
+        const next = await this.#joinRecheck(rec);
+        if (next === null) return;
+        g = next;
+        continue;
       }
+      // F-L13: EVERY intent (a run's first one and its re-broadcasts, FXT2
+      // MAJOR-2 b) waits while this device's previous intent may be being
+      // admitted (`joinIntentHeld`): a fresh intent racing that admit lands
+      // after the Add, reads as a rejoin and poisons this device. While the
+      // server lists the own intent, the S2-D28 pace is therefore at least
+      // one `JOIN_ADMIT_WINDOW_MS` per intent.
+      const hold = this.#joinHoldMs(rec, g);
+      if (hold > 0) {
+        pathRan = false;
+        this.#log("info", "join intent held: an admit may be landing", {
+          channelId: rec.id,
+          groupId: g.group_id,
+          waitMs: hold,
+        });
+        if (await this.#joinWait(js, hold)) return;
+        if (js.cancelled) return;
+        const next = await this.#joinRecheck(rec);
+        if (next === null) return;
+        g = next;
+        continue;
+      }
+      // FXP MJ-2b: no intent ever leaves under a newer-Add lift: its path
+      // did not run here, so the block is back and that Add is judged under
+      // the refused device's pace (a grant is counted, else join_failed).
+      if (rec.refusalLift !== null) {
+        this.#endNewerAdd(rec, rec.refusalLift.addKey);
+        const next = await this.#joinRecheck(rec);
+        if (next === null) return;
+        g = next;
+        continue;
+      }
+      pathRan = false;
       rec.joinFromEpoch = g.current_epoch;
       // Every attempt is a fresh `_join`: native mints a new one-time
       // KeyPackage per intent (W3 2026-10-25).
@@ -1925,41 +3925,901 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       );
       if (unpublished !== null) {
         // 5xx / transport / 429 past its budget: back off and retry with a
-        // fresh `_join`, inside the same attempt budget.
-        attempts += 1;
-        if (attempts > JOIN_RETRIES) throw unpublished;
-        await this.#sleep(publishBackoffMs(attempts));
+        // fresh `_join`; `JOIN_RETRIES` consecutive failures end the join.
+        unpublishedRuns += 1;
+        if (unpublishedRuns > JOIN_RETRIES) throw unpublished;
+        await this.#sleep(publishBackoffMs(unpublishedRuns));
         continue;
       }
+      unpublishedRuns = 0;
       if (js.cancelled) return;
-      const r = await this.#api("POST", `/mls/groups/${gid}/join_intent`, {
+      // F-L13 (FXT2 MAJOR-2 a): re-read right before the POST. The minted
+      // KeyPackage stays unclaimed when the intent is not posted (harmless).
+      const pre = await this.#beforeIntentPost(
+        rec,
+        gid,
+        ownAddedEntry(g, self, dev)?.key ?? null,
+      );
+      if (pre === "joined") return;
+      if (pre === "held") {
+        // FXP F-L7: the Welcome parked (or the owner change became pending)
+        // while this intent was minted: not posted; a backoff step, then
+        // the loop's hold takes over (never a tight re-mint).
+        this.#log(
+          "info",
+          "join intent not posted: an owner change is pending",
+          { channelId: rec.id, groupId: gid },
+        );
+        if (await this.#joinWait(js, joinRebroadcastDelayMs(js.backoff++))) {
+          return;
+        }
+        if (js.cancelled) return;
+        const again = await this.#joinRecheck(rec);
+        if (again === null) return;
+        g = again;
+        continue;
+      }
+      if (pre !== "post" && pre !== "unknown") {
+        // An Add of this device appeared: its Welcome path, not an intent.
+        this.#log("info", "join intent not posted: an Add landed", {
+          channelId: rec.id,
+          groupId: gid,
+        });
+        g = pre;
+        continue;
+      }
+      if (pre === "unknown") {
+        this.#log("info", "join intent not posted: text_group unread", {
+          channelId: rec.id,
+          groupId: gid,
+        });
+        if (await this.#joinWait(js, joinRebroadcastDelayMs(js.backoff++))) {
+          return;
+        }
+        if (js.cancelled) return;
+        const again = await this.#joinRecheck(rec);
+        if (again === null) return;
+        g = again;
+        continue;
+      }
+      // S4 floor (a, OR-3): the verified shell protocol, unsigned, beside
+      // native's signed intent (sent as received, never rebuilt).
+      const body: TextJoinIntentBody = {
         ...joined.intent,
-      });
-      attempts += 1;
-      if (r !== null && r.status === 404) {
+        protocol: TEXT_PROTOCOL,
+      };
+      const r = await this.#api("POST", `/mls/groups/${gid}/join_intent`, body);
+      sent += 1;
+      if (r !== null && is2xx(r.status)) {
+        // F-L13: a member may admit it from now on.
+        rec.lastIntentAtMs = this.#port.now();
+        rec.lastIntentRef = joined.intent.key_package_ref;
+        // (f) The server took the intent: no longer over a cap.
+        if (rec.capacity !== null) {
+          rec.capacity = null;
+          this.#emit(rec);
+        }
+      } else if (r !== null && r.status === 404) {
         await this.refresh(rec.id, "commit");
         if (!rec.serverGroup) throw clientFailure("no_group");
       } else if (r !== null && r.status === 429) {
-        await this.#sleep(retryAfterMs(r) ?? publishBackoffMs(attempts));
+        // `InSlowmode` included: its `retry_after` is honoured, never a
+        // notice (inherited L1s).
+        await this.#sleep(retryAfterMs(r) ?? publishBackoffMs(sent));
       } else if (r !== null && is4xx(r.status)) {
+        // (a)(f) `joinRefusal` BEFORE the generic refusal. Neither is a
+        // Welcome retry: the join stops here (never counted toward 6d).
+        const refusal = joinRefusal(r);
+        if (refusal?.kind === "outdated") {
+          this.#markOutdated(rec, refusal.min);
+        } else if (refusal?.kind === "capacity") {
+          rec.capacity = { reason: refusal.reason };
+          this.#log("warn", "join refused for capacity", {
+            channelId: rec.id,
+            reason: refusal.reason,
+          });
+          this.#emit(rec);
+        }
         throw serverFailure(r);
       }
-      const welcomed = await this.#awaitWelcome(js, JOIN_RETRY_MS);
-      if (welcomed || js.cancelled) return;
-      await this.refresh(rec.id, "commit");
-      n = rec.native;
-      g = rec.serverGroup;
-      if (n && g && n.state === "active" && n.group_id === g.group_id) return;
-      if (!g) throw clientFailure("no_group");
+      // S2-D28: re-broadcast after the backoff wait; never a give-up.
+      if (await this.#joinWait(js, joinRebroadcastDelayMs(js.backoff++))) {
+        return;
+      }
+      if (js.cancelled) return;
+      const next = await this.#joinRecheck(rec);
+      if (next === null) return;
+      g = next;
       // design 7.2 member_added: a re-Add at/after our intent is handled at
-      // the top of the loop (wait for the Welcome, never another intent).
-      if (attempts > JOIN_RETRIES && !this.#reAdded(rec, g)) {
-        rec.welcomeRetriesExhausted = true;
-        rec.recreateAvailable = this.#isSigner(rec);
-        this.#emit(rec);
-        throw clientFailure("join_stalled");
+      // the top of the loop (its ONE Welcome path, then the re-broadcast).
+      if (
+        sent > JOIN_RETRIES &&
+        !welcomePending(
+          ownAddedEntry(g, self, dev),
+          rec.joinFromEpoch,
+          rec.welcomeDone,
+        )
+      ) {
+        this.#markJoinStalled(rec);
       }
     }
+  }
+
+  /**
+   * F-L13 (FXT2 MAJOR-2 a): right before an intent POST. Native state is
+   * read FIRST (any wait in the channel's queue happens here, before the
+   * server read), then a fresh `text_group`; nothing awaits between that
+   * GET's answer and the caller's POST. "joined": this device holds `gid`.
+   * A group: an Add of this device appeared since `addedKey` (the Add the
+   * run last read), so the intent would read as a rejoin. "unknown": the
+   * GET failed (no POST this round: a skipped intent costs a backoff step,
+   * a racing one can poison the device). "held" (FXP F-L7): this device's
+   * Welcome now waits on an owner change (`#ownerChangeHoldsIntent`, read
+   * on the fresh state and group). "post": send it.
+   */
+  async #beforeIntentPost(
+    rec: ChannelRec,
+    gid: string,
+    addedKey: string | null,
+  ): Promise<
+    "joined" | "post" | "unknown" | "held" | ProtectedTextGroupResponse
+  > {
+    const n = await this.#readState(rec);
+    if (n && holdsCurrentGroup(n) && n.group_id === gid) return "joined";
+    const r = await this.#api("GET", `/mls/channels/${rec.id}/text_group`);
+    const g = r !== null && is2xx(r.status) ? parseTextGroup(r.body) : null;
+    if (g === null) return "unknown";
+    this.#report(rec.id, g.group_id, g.generation, "text_group");
+    rec.serverGroup = g;
+    this.#noteOwnIntent(rec, g);
+    if (
+      this.#ownerChangeHoldsIntent(rec, g) ||
+      this.#parkUnsettleable(rec, g.group_id)
+    ) {
+      return "held";
+    }
+    const added = ownAddedEntry(
+      g,
+      this.#port.selfUserId,
+      this.#port.selfDeviceId,
+    );
+    return added !== null && added.key !== addedKey ? g : "post";
+  }
+
+  /**
+   * S2-D28: THE join timer of a channel (one at a time). True once a
+   * Welcome is processed; false when `ms` elapse. A backoff reset
+   * (`#resetJoinBackoff`) re-arms it for at most the first backoff step
+   * from now. The timer is cleared on every exit, so a Welcome or a
+   * dispose leaves none behind.
+   */
+  async #joinWait(js: JoinState, ms: number): Promise<boolean> {
+    let until = this.#port.now() + ms;
+    const life = this.#abort.signal;
+    for (;;) {
+      this.#checkAlive();
+      js.wait?.abort();
+      const ctl = new AbortController();
+      js.wait = ctl;
+      js.reset = false;
+      const stop = () => ctl.abort();
+      life.addEventListener("abort", stop, { once: true });
+      let welcomed: boolean;
+      try {
+        welcomed = await Promise.race([
+          js.welcome.promise.then(() => true),
+          this.#port
+            .sleep(Math.max(0, until - this.#port.now()), ctl.signal)
+            .then(
+              () => false,
+              () => false,
+            ),
+        ]);
+      } finally {
+        ctl.abort();
+        life.removeEventListener("abort", stop);
+        if (js.wait === ctl) js.wait = null;
+      }
+      this.#checkAlive();
+      if (welcomed || !js.reset) return welcomed;
+      until = Math.min(until, this.#port.now() + joinRebroadcastDelayMs(0));
+    }
+  }
+
+  /**
+   * S2-D28 (open, `ProtectedChannelChanged`): the backoff restarts at its
+   * first step, and a pending join wait ends at most that step from now.
+   * Never an extra intent at once (an open joins the running join). FX-J2
+   * NEW-2: an event restarts it at most once per `JOIN_EVENT_RESET_GAP_MS`
+   * (`joinEventResetAllowed`); an open always does, and so does an owner
+   * change the user confirmed (FXF: a parked Welcome was replayed) or that
+   * native settled without a confirm (FXP MJ-3, `settled`).
+   */
+  #resetJoinBackoff(
+    rec: ChannelRec,
+    why: "open" | "event" | "confirm" | "settled",
+  ): void {
+    const js = rec.join;
+    if (!js) return;
+    if (why === "event") {
+      const now = this.#port.now();
+      if (!joinEventResetAllowed(rec.joinEventResetAtMs, now)) return;
+      rec.joinEventResetAtMs = now;
+    }
+    js.backoff = 0;
+    if (js.wait) {
+      js.reset = true;
+      js.wait.abort();
+    }
+  }
+
+  /**
+   * F-L13: how long a join run's next intent still waits (0 = send now):
+   * this device's own intent is stored on the server (`g.join_requests`)
+   * and went out or was first seen less than `JOIN_ADMIT_WINDOW_MS` ago.
+   * The later of the two starts the window. A liveness aid only (server
+   * data never decides trust here). Each new own-intent ref (this device's
+   * own re-broadcast, another window of this device, or a server rotating
+   * refs) starts the window again, so a server can keep a join waiting; it
+   * could withhold the Add anyway.
+   */
+  #joinHoldMs(rec: ChannelRec, g: ProtectedTextGroupResponse): number {
+    const self = this.#port.selfUserId;
+    const dev = this.#port.selfDeviceId;
+    const ref = ownStoredIntentRef(g, self, dev);
+    const seen = rec.ownIntentSeen?.ref === ref ? rec.ownIntentSeen : null;
+    // FXT2: the stored row IS this manager's last intent: its window runs
+    // from that POST (first sight is a refresh later). Any other ref (an
+    // earlier session's, another window's) runs from first sight.
+    const sinceMs =
+      ref !== null && ref === rec.lastIntentRef
+        ? rec.lastIntentAtMs
+        : (seen?.atMs ?? null);
+    const nowMs = this.#port.now();
+    const held = joinIntentHeld({
+      ownIntentStored: ref !== null,
+      sinceMs,
+      nowMs,
+    });
+    return held && sinceMs !== null
+      ? sinceMs + JOIN_ADMIT_WINDOW_MS - nowMs
+      : 0;
+  }
+
+  /**
+   * F-L13: track this device's own stored intent by its KeyPackage ref (a
+   * re-broadcast mints a new one): first seen now, kept while unchanged,
+   * cleared once the server lists none.
+   */
+  #noteOwnIntent(rec: ChannelRec, g: ProtectedTextGroupResponse): void {
+    const ref = ownStoredIntentRef(
+      g,
+      this.#port.selfUserId,
+      this.#port.selfDeviceId,
+    );
+    if (ref === null) {
+      rec.ownIntentSeen = null;
+    } else if (rec.ownIntentSeen?.ref !== ref) {
+      rec.ownIntentSeen = { ref, atMs: this.#port.now() };
+    }
+  }
+
+  /** 6d: past the first retries; the shield reads "waiting for a member". */
+  #markJoinStalled(rec: ChannelRec): void {
+    if (rec.welcomeRetriesExhausted) return;
+    rec.welcomeRetriesExhausted = true;
+    rec.recreateAvailable = this.#isSigner(rec);
+    this.#emit(rec);
+  }
+
+  /**
+   * After a join wait: re-read the server group and native state. Null once
+   * this device holds the server's current group; throws on every S2-D28
+   * stop (no open group, unseated, outdated, stripped, poisoned, a verified
+   * failure: a sticky loud error on that group or the 6c budget spent).
+   */
+  async #joinRecheck(
+    rec: ChannelRec,
+  ): Promise<ProtectedTextGroupResponse | null> {
+    await this.refresh(rec.id, "commit");
+    const n = rec.native;
+    const g = rec.serverGroup;
+    if (n && g && holdsCurrentGroup(n) && n.group_id === g.group_id) {
+      return null;
+    }
+    if (!g) throw clientFailure("no_group");
+    if (rec.stripped) throw clientFailure("flag_stripped");
+    if (rec.clientOutdated !== null) throw clientFailure("client_outdated");
+    if (n && (n.verdict === "not_seated" || !n.self_seated)) {
+      throw {
+        source: "native",
+        error: { type: "not_seated", channel_id: rec.id },
+      } satisfies TextFlowFailure;
+    }
+    if (n && n.group_id === g.group_id && n.state === "poisoned") {
+      throw clientFailure("poisoned");
+    }
+    if (this.#parkUnsettleable(rec, g.group_id)) {
+      throw this.#endUnsettleableJoin(rec, g.group_id);
+    }
+    if (this.#joinFailedVerified(rec, g.group_id)) {
+      throw clientFailure("join_failed");
+    }
+    return g;
+  }
+
+  /**
+   * S2-D28: a VERIFIED failure ends the join into `groupId` (and keeps a
+   * refresh from restarting it): a sticky loud error recorded for that
+   * group (X#1), or the 6c `signer_leaf_missing` budget spent on that group
+   * under the list signer held now (`leafMissingSpent`). FXF: that budget
+   * starts over on a successor group, a list from another signer, an open
+   * or a `retryNow` (`#rebindLeafMissing`, `#resetLeafMissing`); never on
+   * a background refresh. Silence is never a failure.
+   */
+  #joinFailedVerified(rec: ChannelRec, groupId: string): boolean {
+    return (
+      rec.stickyGroupError?.groupId === groupId ||
+      this.#parkUnsettleable(rec, groupId) ||
+      leafMissingSpent(
+        rec.signerLeafMissingRetries,
+        rec.signerLeafMissingOn,
+        groupId,
+        leafMissingSigner(rec.native),
+      )
+    );
+  }
+
+  /**
+   * FXP F-L7: an owner change awaits this device's confirm (D15): native
+   * holds a SAME-USER pending signer (`owner_pin.pending_signer`, read
+   * after every verify; MJ-3: another user's is never confirmable, so it
+   * neither parks nor holds). Native's record, never `rec.ownerChangePending`:
+   * native clears it on the confirm AND on any list it adopts, while only a
+   * confirm clears the manager's flag.
+   */
+  #ownerChangePending(rec: ChannelRec): boolean {
+    return rec.native?.owner_pin?.pending_signer?.same_user === true;
+  }
+
+  /**
+   * FXP m4-1: this device's Welcome for `groupId` is parked behind a park
+   * nothing here can settle: no same-user pending signer (a confirm's or
+   * an adopted list's replay would need one, MJ-3), no replay running and
+   * no confirm under way. Only an owner-change park starts the parked
+   * queue, so this is another user's owner change (never an honest
+   * handover: that one records no pending signer). A verified failure
+   * (`#joinFailedVerified`) while it lasts; a reload, or a same-user owner
+   * change the user confirms, ends it.
+   */
+  #parkUnsettleable(rec: ChannelRec, groupId: string): boolean {
+    return (
+      welcomeParkedFor(rec.parked, groupId) &&
+      !this.#ownerChangePending(rec) &&
+      rec.replaying.size === 0 &&
+      !rec.confirmInFlight
+    );
+  }
+
+  /**
+   * FXP m4-1: the join into `groupId` ends with no intent sent: the
+   * owner-change notice (the existing D15 copy) is shown and the join
+   * failure is verified.
+   */
+  #endUnsettleableJoin(rec: ChannelRec, groupId: string): TextFlowFailure {
+    this.#setGroupError(rec, "owner_changed", groupId);
+    this.#log("error", "join ended: welcome parked behind an owner change", {
+      channelId: rec.id,
+      groupId,
+    });
+    return clientFailure("join_failed");
+  }
+
+  /**
+   * FXP F-L7 (`joinIntentHeldByOwnerChange`, m3, MJ-3): no intent into `g`
+   * now. The `signer_leaf_missing` must be of the Welcome of this device's
+   * LATEST Add in `g` (a Welcome's epoch is its Add's epoch).
+   */
+  #ownerChangeHoldsIntent(
+    rec: ChannelRec,
+    g: ProtectedTextGroupResponse,
+  ): boolean {
+    const added = ownAddedEntry(
+      g,
+      this.#port.selfUserId,
+      this.#port.selfDeviceId,
+    );
+    const slm = rec.slmSeen;
+    return joinIntentHeldByOwnerChange({
+      welcomeReplaying: [...rec.replaying.values()].some((l) =>
+        welcomeParkedFor(l, g.group_id),
+      ),
+      welcomeParked: welcomeParkedFor(rec.parked, g.group_id),
+      slmForAdd:
+        slm !== null &&
+        added !== null &&
+        slm.groupId === g.group_id &&
+        slm.epoch === added.epoch,
+      ownerChangePending: this.#ownerChangePending(rec),
+    });
+  }
+
+  /**
+   * FXP F-L7 (MJ-3, m3-1, residual 3): native shows no same-user pending
+   * signer any more (a list was adopted without a confirm) while envelopes
+   * parked under one still wait (`parkedUnderPending`: a Welcome parked for
+   * `signer_leaf_missing`, a commit parked for a same-user `owner_changed`,
+   * or anything parked while a state read showed that signer): the whole
+   * parked queue is replayed as a confirm would (`#replayParked`, minus the
+   * native confirm) and the manager's owner-change flag is cleared. A
+   * confirm's own replay is left to the confirm (`confirmInFlight`). Runs
+   * from every state read.
+   */
+  #replayIfSettled(rec: ChannelRec): void {
+    if (rec.parked.length === 0) return;
+    if (this.#ownerChangePending(rec)) {
+      rec.parkedUnderPending = true;
+      return;
+    }
+    if (rec.settledReplay || rec.confirmInFlight || !rec.parkedUnderPending) {
+      return;
+    }
+    rec.settledReplay = true;
+    rec.ownerChangePending = false;
+    this.#log("info", "owner change settled without a confirm: replayed", {
+      channelId: rec.id,
+    });
+    // m4-5: a replay that re-parked (the owner change pending again)
+    // leaves the join backoff as it was, so a flapping signer cannot
+    // restart it on every state read.
+    let reparked = true;
+    this.#background(
+      this.#replayParked(rec)
+        .then((r) => {
+          reparked = r;
+        })
+        .finally(() => {
+          rec.settledReplay = false;
+          if (!reparked) this.#resetJoinBackoff(rec, "settled");
+          this.#emit(rec);
+        }),
+    );
+  }
+
+  /**
+   * FXP F-L6: a Welcome native refused (`mls_leaf_rejected`, sticky on its
+   * group) blocked the join. On an open, a `retryNow`, a commit or event
+   * refresh, or the Add's stored-Welcome path, `welcomeRefusalRejoin`
+   * decides (m-b; every grant is paced, M1a).
+   * - `newer_add` (MJ-2, MJ-2b): only when that newer Add's Welcome path
+   *   will run, the block lifts for that path only (no intent);
+   *   `#endNewerAdd` restores it if the path ends without a join (or the
+   *   run reaches `_join` with the lift still set), and that Add is then
+   *   judged under the same pace.
+   * - `rejoin`: the block lifts, the refused Add is done (its Welcome never
+   *   fetched again) and the run sends ONE rejoin intent; the grant is
+   *   recorded in the persisted pace.
+   * Neither clears the alarm (M2: `rec.welcomeRefusal` stays until native
+   * accepts that group). True when the block lifted.
+   */
+  #refusalRejoin(rec: ChannelRec, why: string): boolean {
+    const g = rec.serverGroup;
+    const n = rec.native;
+    const sticky = rec.stickyGroupError;
+    const refusal = rec.welcomeRefusal;
+    if (
+      g === null ||
+      n === null ||
+      sticky === null ||
+      sticky.tag !== "mls_leaf_rejected" ||
+      sticky.groupId !== g.group_id ||
+      refusal === null
+    ) {
+      return false;
+    }
+    // n1, defensive: never while native holds that group (an accepted
+    // Welcome or commit of it already cleared the refusal, `#onOutcome`).
+    if (
+      n.group_id === g.group_id &&
+      (n.state === "active" || n.state === "poisoned")
+    ) {
+      return false;
+    }
+    const own = ownAddedEntry(
+      g,
+      this.#port.selfUserId,
+      this.#port.selfDeviceId,
+    );
+    const pace = this.#refusalPace(rec, refusal);
+    // MJ-2b: that Add's Welcome path runs exactly as the join loop reads it.
+    const fromEpoch =
+      rec.joinFromEpoch ?? (n.state === "joining" && own ? own.epoch : null);
+    const step = welcomeRefusalRejoin({
+      refusal,
+      group: g,
+      ownAddEpoch: own?.epoch ?? null,
+      newerAddTried: own !== null && rec.newerAddTried === own.key,
+      newerAddPathRuns:
+        own !== null && welcomePending(own, fromEpoch, rec.welcomeDone),
+      pace,
+      nowMs: this.#port.now(),
+    });
+    // A newer Add judged here (its path cannot run) is tried.
+    if (own !== null && own.epoch > refusal.epoch && step !== "newer_add") {
+      rec.newerAddTried = own.key;
+    }
+    if (step === "none") return false;
+    // The join block lifts; the red stays from the alarm (`#shownGroupError`).
+    rec.stickyGroupError = null;
+    rec.groupError = null;
+    if (step === "newer_add" && own) {
+      rec.newerAddTried = own.key;
+      rec.refusalLift = { addKey: own.key, sticky };
+    }
+    if (step === "rejoin") {
+      this.#notePaceGrant(rec, refusal, pace);
+      // The refused Add is done: its Welcome is never fetched again.
+      if (own) rec.welcomeDone = own.key;
+    }
+    this.#log("warn", "refused welcome: join unblocked", {
+      channelId: rec.id,
+      groupId: g.group_id,
+      why,
+      step,
+      retryable: refusal.retryable,
+    });
+    this.#emit(rec);
+    return true;
+  }
+
+  /**
+   * FXP F-L6 (MJ-2): the Welcome path of the newer Add `addKey` that a
+   * `newer_add` lifted the block for ended without a join: the block is
+   * back (unless that path's own refusal set a new one), and the same
+   * Add is judged now under the refused device's pace.
+   */
+  #endNewerAdd(rec: ChannelRec, addKey: string): void {
+    const lift = rec.refusalLift;
+    if (lift === null || lift.addKey !== addKey) return;
+    rec.refusalLift = null;
+    if (rec.stickyGroupError === null) {
+      rec.stickyGroupError = lift.sticky;
+      rec.groupError = lift.sticky.tag;
+    }
+    this.#refusalRejoin(rec, "newer_add_ended");
+  }
+
+  /**
+   * FXP F-L6 (m-a): after a reload the alarm is rebuilt from the persisted
+   * refusal of the server's current group (native holds no group of it),
+   * and the join block with it (m4-3: whatever Add of this device the
+   * server shows, newer, missing or older); `#refusalRejoin` then judges
+   * it under the group's pace, never letting it through unblocked.
+   */
+  #restoreRefusal(rec: ChannelRec): void {
+    const g = rec.serverGroup;
+    const n = rec.native;
+    if (rec.welcomeRefusal !== null || g === null || n === null) return;
+    if (holdsCurrentGroup(n) && n.group_id === g.group_id) return;
+    const e = [...this.#refusalPaces(rec)]
+      .reverse()
+      .find((p) => p.groupId === g.group_id);
+    if (!e) return;
+    rec.welcomeRefusal = {
+      groupId: e.groupId,
+      epoch: e.epoch,
+      userId: e.userId,
+      deviceId: e.deviceId,
+      reason: e.reason,
+      retryable: refusalRetryable(e.reason),
+    };
+    if (rec.stickyGroupError === null) {
+      this.#setGroupError(rec, "mls_leaf_rejected", g.group_id);
+    }
+    this.#log("info", "refused welcome alarm restored", {
+      channelId: rec.id,
+      groupId: g.group_id,
+    });
+    this.#emit(rec);
+  }
+
+  #refusalPaceKey(rec: ChannelRec): string {
+    return `${PROTECTED_REFUSAL_PACE_KEY_PREFIX}${this.#port.selfUserId}:${rec.id}`;
+  }
+
+  /**
+   * FXP F-L6 (M1a, m-d): the channel's pace entries, the stored copy merged
+   * with the in-memory one (m4-2: the larger grant count and the later
+   * grant, separately, `mergeRefusalPaceEntry`).
+   */
+  #refusalPaces(rec: ChannelRec): RefusalPaceEntry[] {
+    let stored: RefusalPaceEntry[] = [];
+    try {
+      stored = parseRefusalPaces(
+        this.#port.store.get(this.#refusalPaceKey(rec)),
+      );
+    } catch {
+      stored = [];
+    }
+    const out = [...stored];
+    for (const m of this.#refusalPaceMem.get(rec.id) ?? []) {
+      const i = out.findIndex(
+        (e) =>
+          e.groupId === m.groupId &&
+          e.userId === m.userId &&
+          e.deviceId === m.deviceId,
+      );
+      if (i < 0) out.push(m);
+      else out[i] = mergeRefusalPaceEntry(out[i], m);
+    }
+    return out.slice(-REFUSAL_PACE_ENTRIES_MAX);
+  }
+
+  /**
+   * FXP F-L6 (m4-2): the pace of `refusal`'s GROUP, one per group: the most
+   * grants and the latest grant of its entries, taken separately, so never
+   * laxer than any refused device's own (a server alternating which
+   * listing it withholds buys no grant per device). Null when none. A grant
+   * stamped in the future (a clock that ran back) is clamped to now and
+   * stored so (m-c): the window runs from now, never from that time.
+   */
+  #refusalPace(rec: ChannelRec, refusal: WelcomeRefusal): RefusalPace | null {
+    const now = this.#port.now();
+    let found = false;
+    let grants = 0;
+    let atMs = 0;
+    for (const e of this.#refusalPaces(rec)) {
+      if (e.groupId !== refusal.groupId) continue;
+      let at = e.atMs;
+      if (at > now && Number.isFinite(now)) {
+        this.#writePaces(rec, { ...e, atMs: now });
+        at = now;
+      }
+      found = true;
+      grants = Math.max(grants, e.grants);
+      atMs = Math.max(atMs, at);
+    }
+    return found ? { grants, atMs } : null;
+  }
+
+  /**
+   * FXP F-L6: write `entry` in place of the same (group, device) one, or
+   * drop every entry of `dropGroup` (m-c); store first, memory always.
+   */
+  #writePaces(
+    rec: ChannelRec,
+    entry: RefusalPaceEntry | null,
+    dropGroup: string | null = null,
+  ): void {
+    const entries = this.#refusalPaces(rec).filter(
+      (p) =>
+        p.groupId !== dropGroup &&
+        !(
+          entry !== null &&
+          p.groupId === entry.groupId &&
+          p.userId === entry.userId &&
+          p.deviceId === entry.deviceId
+        ),
+    );
+    if (entry !== null) entries.push(entry);
+    const kept = entries.slice(-REFUSAL_PACE_ENTRIES_MAX);
+    let ok = false;
+    try {
+      ok = this.#port.store.set(
+        this.#refusalPaceKey(rec),
+        JSON.stringify({ v: 2, entries: kept }),
+      );
+    } catch {
+      ok = false;
+    }
+    this.#refusalPaceMem.set(rec.id, kept);
+    if (!ok) {
+      this.#log("warn", "refused welcome pace not persisted", {
+        channelId: rec.id,
+      });
+    }
+  }
+
+  /**
+   * FXP F-L6: record a refusal (the alarm) and persist it (m-a). m3-2,
+   * m4-2: the entry carries the group's pace (`#refusalPace`), so a newly
+   * refused device never buys a free grant.
+   */
+  #noteRefusal(rec: ChannelRec, refusal: WelcomeRefusal): void {
+    rec.welcomeRefusal = refusal;
+    const prior = this.#refusalPace(rec, refusal);
+    this.#writePaces(rec, {
+      groupId: refusal.groupId,
+      userId: refusal.userId,
+      deviceId: refusal.deviceId,
+      epoch: refusal.epoch,
+      reason: refusal.reason,
+      grants: prior?.grants ?? 0,
+      atMs: prior?.atMs ?? 0,
+    });
+  }
+
+  /** FXP F-L6: record a grant (M1a). */
+  #notePaceGrant(
+    rec: ChannelRec,
+    refusal: WelcomeRefusal,
+    prior: RefusalPace | null,
+  ): void {
+    this.#writePaces(rec, {
+      groupId: refusal.groupId,
+      userId: refusal.userId,
+      deviceId: refusal.deviceId,
+      epoch: refusal.epoch,
+      reason: refusal.reason,
+      ...refusalPaceAfterGrant(prior, this.#port.now()),
+    });
+  }
+
+  /**
+   * FXF: the 6c budget starts over: a user's open or `retryNow`, a joined
+   * Welcome, a recreate, or (`#rebindLeafMissing`) a new group or signer.
+   */
+  #resetLeafMissing(rec: ChannelRec, why: string): void {
+    if (
+      rec.signerLeafMissingRetries === 0 &&
+      rec.signerLeafMissingOn === null
+    ) {
+      return;
+    }
+    rec.signerLeafMissingRetries = 0;
+    rec.signerLeafMissingOn = null;
+    this.#log("info", "join stall budget reset", { channelId: rec.id, why });
+  }
+
+  /**
+   * FXF: binds the 6c budget to a discarded Welcome for `groupId` before it
+   * is counted: a budget spent on another group or signer starts over.
+   * False (not counted) when the server's current group is known and is
+   * another one: that Welcome says nothing about the join.
+   */
+  #bindLeafMissing(rec: ChannelRec, groupId: string): boolean {
+    const current = rec.serverGroup?.group_id ?? null;
+    if (current !== null && current !== groupId) {
+      this.#log("info", "signer_leaf_missing for an old group not counted", {
+        channelId: rec.id,
+        groupId,
+      });
+      return false;
+    }
+    const signer = leafMissingSigner(rec.native);
+    if (!leafMissingApplies(rec.signerLeafMissingOn, groupId, signer)) {
+      this.#resetLeafMissing(rec, "rebound");
+    }
+    rec.signerLeafMissingOn = { groupId, signer };
+    return true;
+  }
+
+  /**
+   * FXF: the budget does not apply once the server names another current
+   * group (a successor: owner recovery, D21) or native holds a list from
+   * another signer (an owner change confirmed, a recovery list adopted).
+   * An unknown or absent server group keeps it. Runs before every view.
+   */
+  #rebindLeafMissing(rec: ChannelRec): void {
+    const on = rec.signerLeafMissingOn;
+    if (on === null) return;
+    const groupId = rec.serverGroup?.group_id ?? on.groupId;
+    if (!leafMissingApplies(on, groupId, leafMissingSigner(rec.native))) {
+      this.#resetLeafMissing(rec, "moved_on");
+    }
+  }
+
+  /**
+   * S2-D29: `member_added` shows this device and no Welcome came: wait
+   * `WELCOME_FETCH_AFTER_MS`, then fetch the stored Welcome of the server's
+   * CURRENT group (re-read here). "rejoin" only for the route's 404.
+   */
+  async #welcomeDue(
+    rec: ChannelRec,
+    js: JoinState,
+    groupId: string,
+  ): Promise<StoredWelcomeResult> {
+    if (await this.#joinWait(js, WELCOME_FETCH_AFTER_MS)) return "joined";
+    if (js.cancelled) return "unavailable";
+    await this.refresh(rec.id, "commit");
+    const n = rec.native;
+    if (n && holdsCurrentGroup(n) && n.group_id === groupId) return "joined";
+    if (rec.serverGroup?.group_id !== groupId) return "unavailable";
+    // FXF: a Welcome for this group already waits behind an owner change.
+    if (welcomeParkedFor(rec.parked, groupId)) return "parked";
+    return this.#fetchStoredWelcome(rec, groupId);
+  }
+
+  /** S2-D29: one stored-Welcome fetch in flight per channel. */
+  #fetchStoredWelcome(
+    rec: ChannelRec,
+    groupId: string,
+  ): Promise<StoredWelcomeResult> {
+    if (rec.welcomeFetch) return rec.welcomeFetch;
+    const run = this.#fetchStoredWelcomeOnce(rec, groupId).finally(() => {
+      if (rec.welcomeFetch === run) rec.welcomeFetch = null;
+    });
+    rec.welcomeFetch = run;
+    return run;
+  }
+
+  /**
+   * `GET /mls/groups/:id/welcome?device_id=<this device>` with the answer
+   * read by `welcomeFetchStep`: 429 / 5xx / transport retried (bounded), a
+   * 404 is "rejoin", a usable 2xx goes to native, anything else gives up.
+   */
+  async #fetchStoredWelcomeOnce(
+    rec: ChannelRec,
+    groupId: string,
+  ): Promise<StoredWelcomeResult> {
+    const device = encodeURIComponent(this.#port.selfDeviceId);
+    const path = `/mls/groups/${groupId}/welcome?device_id=${device}`;
+    const ids = { channelId: rec.id, groupId };
+    for (let failures = 0; ; failures++) {
+      const r = await this.#api("GET", path);
+      const step = welcomeFetchStep(
+        r === null
+          ? { kind: "transport_error" }
+          : { kind: "response", response: r },
+        { groupId, failures },
+      );
+      switch (step.kind) {
+        case "retry":
+          await this.#sleep(step.delayMs);
+          break;
+        case "rejoin":
+          this.#log("warn", "stored welcome not found", ids);
+          return "rejoin";
+        case "give_up":
+          this.#log("warn", "stored welcome unavailable", {
+            ...ids,
+            why: step.why,
+          });
+          return "unavailable";
+        case "process":
+          return this.#processStoredWelcome(rec, step.welcome);
+      }
+    }
+  }
+
+  /**
+   * S2-D29: a fetched Welcome takes the envelope path (`#processWire`):
+   * `_process` decides exactly as for a mailbox Welcome, no other trust
+   * path. Its synthetic id is never acked. Skipped when this device
+   * already holds the group (a mailbox Welcome won the race; a second one
+   * would only be refused as unsolicited). FXF: one parked behind an owner
+   * change is "parked": its Add stays pending until the confirm.
+   */
+  async #processStoredWelcome(
+    rec: ChannelRec,
+    w: StoredWelcome,
+  ): Promise<StoredWelcomeResult> {
+    const ref = this.#index.get(w.group_id);
+    if (!ref || ref.channelId !== rec.id) {
+      this.#log("warn", "stored welcome for another channel", {
+        channelId: rec.id,
+      });
+      return "unavailable";
+    }
+    const wire: TextWireEnvelope = {
+      id: `${TEXT_SYNTH_ID_PREFIX}welcome:${w.group_id}:${w.epoch}`,
+      content_type: "mls_welcome",
+      group_id: w.group_id,
+      epoch: w.epoch,
+      ciphertext: w.welcome,
+    };
+    let held = false;
+    await this.#enqueue(rec.id, async () => {
+      const n = await this.#readStateDirect(rec);
+      if (n && holdsCurrentGroup(n) && n.group_id === w.group_id) return;
+      held = (await this.#processWire(rec, wire, 0)) === "held";
+    });
+    const n = rec.native;
+    if (n && holdsCurrentGroup(n) && n.group_id === w.group_id) {
+      return "joined";
+    }
+    if (welcomeParkedFor(rec.parked, w.group_id)) return "parked";
+    return held ? "held" : "processed";
   }
 
   /**
@@ -1992,24 +4852,6 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     }
   }
 
-  async #awaitWelcome(js: JoinState, ms: number): Promise<boolean> {
-    return Promise.race([
-      js.welcome.promise.then(() => true),
-      this.#sleep(ms).then(() => false),
-    ]);
-  }
-
-  #reAdded(rec: ChannelRec, g: ProtectedTextGroupResponse): boolean {
-    const from = rec.joinFromEpoch;
-    if (from === null) return false;
-    return g.member_added.some(
-      (a) =>
-        a.user_id === this.#port.selfUserId &&
-        a.device_id === this.#port.selfDeviceId &&
-        a.epoch >= from,
-    );
-  }
-
   // -------------------------------------------------------------------------
   // Admission (D19)
   // -------------------------------------------------------------------------
@@ -2033,7 +4875,15 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     try {
       await this.#readState(rec);
       let n = rec.native;
-      if (!n || n.state !== "active" || n.group_id !== req.group_id) return;
+      // S2 (c): never admit into a superseded group.
+      if (!n || !holdsCurrentGroup(n) || n.group_id !== req.group_id) return;
+      const held = this.#claimHold.get(req.group_id);
+      if (held !== undefined && this.#port.now() < held) {
+        this.#log("debug", "admission held: claims rate limited", {
+          groupId: req.group_id,
+        });
+        return;
+      }
       if (!rejoin) {
         if (!rec.seats) await this.refresh(rec.id, "commit");
         const seated = rec.seats?.seats.some((s) => s.user_id === req.user_id);
@@ -2047,7 +4897,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       await this.#sleep(leafStaggerMs(ownLeafIndex(n, self, dev)));
       await this.#readState(rec);
       n = rec.native;
-      if (!n || n.state !== "active" || n.group_id !== req.group_id) return;
+      if (!n || !holdsCurrentGroup(n) || n.group_id !== req.group_id) return;
       const present = n.members.some(
         (m) => m.user_id === req.user_id && m.device_id === req.device_id,
       );
@@ -2099,8 +4949,21 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
           await this.#pinFor(native.user_id, [native.device_id]);
           continue;
         }
+        if (admitRefusedByNative(err)) this.#noteAdmitRefused(request);
         throw err;
       }
+    }
+  }
+
+  /** FX-J2 NEW-3: remember a refused request (bounded, oldest first out). */
+  #noteAdmitRefused(request: MlsJoinRequest): void {
+    const key = admitRefusalKey(request);
+    this.#admitRefused.delete(key);
+    this.#admitRefused.add(key);
+    while (this.#admitRefused.size > ADMIT_REFUSED_CAP) {
+      const oldest = this.#admitRefused.values().next().value;
+      if (oldest === undefined) break;
+      this.#admitRefused.delete(oldest);
     }
   }
 
@@ -2110,6 +4973,15 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       group_id: req.group_id,
       targets: [{ user_id: req.user_id, device_id: req.device_id }],
     });
+    if (r !== null && r.status === 429) {
+      // Inherited L1s: `InSlowmode` (or the limiter) on a claim: no claim
+      // into this group before its `retry_after`; the joiner's intent is
+      // admitted after it. Never a notice.
+      const wait = retryAfterMs(r) ?? publishBackoffMs(0);
+      this.#claimHold.set(req.group_id, this.#port.now() + wait);
+      this.#log("info", "claim rate limited", { groupId: req.group_id });
+      return null;
+    }
     if (r === null || !is2xx(r.status) || !isRecord(r.body)) return null;
     const results = r.body.results;
     const c = Array.isArray(results) ? results[0] : null;
@@ -2144,15 +5016,22 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     for (let stage = 0; stage < 2; stage++) {
       await this.#readState(rec);
       const n = rec.native;
-      if (!n || n.state !== "active" || n.group_id === null) {
+      if (!n || !holdsCurrentGroup(n) || n.group_id === null) {
         throw clientFailure("no_group");
       }
       const groupId = n.group_id;
-      // D24 / W3 D13: pending_removal_users from GET .../text_group.
-      const pendingRemovalUsers =
-        rec.serverGroup?.group_id === groupId
-          ? rec.serverGroup.pending_removals.map((p) => p.user_id)
-          : [];
+      // D24 / W3 D13: pending_removal_users from GET .../text_group; S2
+      // rule 3a: pending_device_removals minus self and the signer device.
+      const g = rec.serverGroup?.group_id === groupId ? rec.serverGroup : null;
+      const pendingRemovalUsers = g
+        ? g.pending_removals.map((p) => p.user_id)
+        : [];
+      const pendingDeviceTargets = pendingDeviceTargetsOf(
+        g,
+        n,
+        this.#port.selfUserId,
+        this.#port.selfDeviceId,
+      );
       const r = await this.#staged(rec, groupId, async () => {
         try {
           return await this.#enqueue(rec.id, () =>
@@ -2161,6 +5040,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
               targets,
               rejoinIntent,
               pendingRemovalUsers,
+              pendingDeviceTargets,
             }),
           );
         } catch (err) {
@@ -2173,7 +5053,11 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     throw clientFailure("commit_restage_exhausted");
   }
 
-  /** Rule 4a: any member device removes every device of pending users. */
+  /**
+   * Rule 4a: any member device removes every device of pending users; S2
+   * rule 3a: and every pending device the server reports that holds a
+   * leaf (never this device or the held list's signer device).
+   */
   async #commitPendingRemovals(rec: ChannelRec): Promise<void> {
     if (rec.removalInFlight) return;
     rec.removalInFlight = true;
@@ -2187,17 +5071,26 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       const r = await this.#api("GET", `/mls/channels/${rec.id}/text_group`);
       if (r !== null && is2xx(r.status)) {
         const g = parseTextGroup(r.body);
-        if (g) rec.serverGroup = g;
+        if (g) {
+          this.#report(rec.id, g.group_id, g.generation, "text_group");
+          rec.serverGroup = g;
+        }
       }
       await this.#readState(rec);
       const n = rec.native;
       const g = rec.serverGroup;
-      if (!n || !g || n.state !== "active" || n.group_id !== g.group_id) return;
+      if (!n || !g || !holdsCurrentGroup(n) || n.group_id !== g.group_id) {
+        return;
+      }
       const users = new Set(g.pending_removals.map((p) => p.user_id));
+      const devices = pendingDeviceTargetsOf(g, n, self, dev);
       const targets = n.members
         .filter(
           (m) =>
-            users.has(m.user_id) &&
+            (users.has(m.user_id) ||
+              devices.some(
+                (d) => d.user_id === m.user_id && d.device_id === m.device_id,
+              )) &&
             !(m.user_id === self && m.device_id === dev),
         )
         .map((m) => ({ user_id: m.user_id, device_id: m.device_id }));
@@ -2244,7 +5137,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       for (let stage = 0; stage < 2; stage++) {
         await this.#readState(rec);
         const n = rec.native;
-        if (!n || n.state !== "active" || n.group_id === null) return;
+        if (!n || !holdsCurrentGroup(n) || n.group_id === null) return;
         if (!force && !n.update_due && !n.update_required) return;
         const groupId = n.group_id;
         const r = await this.#staged(rec, groupId, () =>
@@ -2318,8 +5211,21 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       this.#log("warn", "unaccepted group has a staged commit", ids);
       throw clientFailure("create_staged");
     }
-    const supersedes =
-      c.generation === 0 ? null : await textGroupId(rec.id, c.generation - 1);
+    // S2 (c, OR-7/8): the re-run names the SAME predecessor the first
+    // create did, never a re-derived id (v1 derivation stops at g 63 and
+    // a v2 id cannot be derived here). That predecessor is the open group
+    // the server still holds at generation - 1; native accepts the re-run
+    // only when that row's `superseded_by` is this group. Anything else
+    // is unknown: nothing is re-run.
+    const g = rec.serverGroup;
+    let supersedes: string | null = null;
+    if (c.generation > 0) {
+      if (g === null || g.generation !== c.generation - 1) {
+        this.#log("warn", "unaccepted group: predecessor unknown", ids);
+        throw clientFailure("create_predecessor_unknown");
+      }
+      supersedes = g.group_id;
+    }
     this.#log("info", "re-running an unaccepted group create", ids);
     const created = await this.createGroup(rec.id, supersedes);
     if (created.group_id !== c.groupId) {
@@ -2331,6 +5237,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     if (rec.successorInFlight) return;
     rec.successorInFlight = true;
     try {
+      // The held (poisoned) group's own id, never a derivation.
       const n = rec.native;
       const supersedes = n && n.state === "poisoned" ? n.group_id : null;
       await this.createGroup(rec.id, supersedes);
@@ -2392,7 +5299,12 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     groupId: string,
     payload: TextSubmitCommitPayload,
   ): Promise<SubmitResult> {
-    const ctx: SubmitContext = this.#submitCtx(groupId, payload, false);
+    const ctx: SubmitContext = this.#submitCtx(
+      groupId,
+      payload,
+      false,
+      payload.removed ?? [],
+    );
     this.#persistStage(groupId, payload);
     const r = await this.#api(
       "POST",
@@ -2443,10 +5355,16 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     }
   }
 
+  /**
+   * `ownRemoved` (OR-5): the submitted body's `removed` (`[]` when it has
+   * none); null when the body is unknown (a resume without the stored full
+   * body), so a plain 2xx then reads the stored row for its labels.
+   */
   #submitCtx(
     groupId: string,
     payload: TextSubmitCommitPayload,
     resubmit: boolean,
+    ownRemoved: readonly MlsMemberDevice[] | null,
   ): SubmitContext {
     return {
       groupId,
@@ -2456,6 +5374,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       ownCommitB64: payload.commit,
       resubmit,
       failures: 0,
+      ownRemoved,
     };
   }
 
@@ -2485,7 +5404,10 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
             str(c.committer.user_id) &&
             str(c.committer.device_id),
         );
-        if (row) {
+        // OR-5: the stored row's labels, by the router's rule; a malformed
+        // vector is read again (never defaulted to `[]`).
+        const labels = row ? labelsOf(row.removed_reasons) : null;
+        if (row && labels !== null) {
           const own =
             row.committer.user_id === this.#port.selfUserId &&
             row.committer.device_id === this.#port.selfDeviceId;
@@ -2496,10 +5418,15 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
                 rejoinIntents: Array.isArray(row.rejoin_intents)
                   ? row.rejoin_intents
                   : [],
+                removedReasons: labels,
               }
             : { kind: "lost", winner: row, then: "process_winner" };
         }
-        this.#log("warn", "won row missing", { groupId, epoch });
+        if (row) {
+          this.#log("warn", "won row labels malformed", { groupId, epoch });
+        } else {
+          this.#log("warn", "won row missing", { groupId, epoch });
+        }
       } else if (r !== null && r.status === 429) {
         wait = retryAfterMs(r) ?? wait;
       } else if (r !== null && r.status < 500) {
@@ -2567,8 +5494,13 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
                 wonEpoch: ctx.epoch,
                 storedCommitB64: won.storedCommitB64,
                 rejoinIntents,
+                // OR-5: the stored row's labels (`#readWonRow` / policy).
+                removedReasons: won.removedReasons,
               });
-              await this.#onOutcome(out);
+              await this.#onOutcome(out, "won");
+              // S4: the committer's link, after the outcome is handled.
+              // Not awaited: it can neither hold up nor fail the commit.
+              this.#putWonLink(rec, out);
             });
           } catch (err) {
             if (viewTagOf(err) === "own_commit_mismatch") {
@@ -2624,6 +5556,20 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         }
         case "refetch": {
           const purpose = action.purpose;
+          if (purpose.kind === "labels") {
+            // OR-5: a plain 2xx that may have removed devices. The commit
+            // WON; `#readWonRow` owns the read budget, the park and the
+            // log, and returns the stored row's labels.
+            await this.#sleep(action.delayMs);
+            const read = await this.#readWonRow(ctx);
+            if (read === null) {
+              this.#log("warn", "won row unread, commit parked", ids);
+              return "parked";
+            }
+            action = read;
+            plain = false;
+            break;
+          }
           await this.#sleep(action.delayMs);
           const r = await this.#api(
             "GET",
@@ -2875,7 +5821,12 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       fullBody: full !== null,
     });
     try {
-      const ctx = this.#submitCtx(groupId, payload, false);
+      const ctx = this.#submitCtx(
+        groupId,
+        payload,
+        false,
+        full === null ? null : (full.removed ?? []),
+      );
       const first: SubmitAction = {
         kind: "refetch",
         purpose: { kind: "unknown_outcome" },
@@ -2909,6 +5860,19 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     toEpoch: number,
     groupId: string,
   ): Promise<boolean> {
+    try {
+      return await this.#catchUpRounds(rec, toEpoch, groupId);
+    } finally {
+      // S4 (R-W4-8): ONE link duty pass over what this catch-up applied.
+      this.#dutyAfterCatchUp(rec);
+    }
+  }
+
+  async #catchUpRounds(
+    rec: ChannelRec,
+    toEpoch: number,
+    groupId: string,
+  ): Promise<boolean> {
     let failures = 0;
     for (let round = 0; round < CATCH_UP_ROUND_BUDGET; round++) {
       const n = await this.#readStateDirect(rec);
@@ -2938,6 +5902,12 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         this.#log("warn", "catch-up answer malformed", ids);
         return false;
       }
+      // (b) The server tip of THIS page (`ResponseFetchMlsCommits`); only
+      // ever passed to `_process` for rows fetched here. Absent: null.
+      const tip =
+        isRecord(r.body) && int(r.body.current_epoch)
+          ? r.body.current_epoch
+          : null;
       if (rows.length === 0) return false;
       if (
         isCatchUpDesync(from, rows) ||
@@ -2968,7 +5938,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
           });
           return false;
         }
-        const res = await this.#processWire(rec, wire, 1);
+        const res = await this.#processWire(rec, wire, 1, tip, true);
         if (res !== "ok") return false;
       }
     }
@@ -3138,6 +6108,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         seats: null,
         rosterMismatchSinceMs: null,
         signerLeafMissingRetries: 0,
+        signerLeafMissingOn: null,
         welcomeRetriesExhausted: false,
         ownerChangePending: false,
         recreateAvailable: false,
@@ -3145,16 +6116,58 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         maybeUnsent: false,
         stripped: false,
         parked: [],
+        replaying: new Map(),
+        welcomeRefusal: null,
+        slmSeen: null,
+        parkedUnderPending: false,
+        confirmInFlight: false,
+        settledReplay: false,
+        refusalLift: null,
+        newerAddTried: null,
         openCtl: null,
         join: null,
         joinFromEpoch: null,
         refreshing: null,
         refreshAgain: false,
+        refreshAgainReason: null,
         removalInFlight: false,
         updating: null,
         successorInFlight: false,
         recreating: null,
         seeded: false,
+        capacity: null,
+        clientOutdated: null,
+        ownerNotice: null,
+        resecuringSinceMs: null,
+        confirmedSigner: null,
+        ownerChangeUnlisted: null,
+        changePending: false,
+        manualPending: false,
+        welcomeDone: null,
+        joinEventResetAtMs: null,
+        welcomeFetch: null,
+        storedAdmit: null,
+        lastIntentAtMs: null,
+        lastIntentRef: null,
+        ownIntentSeen: null,
+        recoverySignedOver: null,
+        historyCtl: new AbortController(),
+        walk: null,
+        historyWalk: "idle",
+        walkFloor: null,
+        floorMarker: null,
+        oldestHeld: new Map(),
+        walkRetry: null,
+        historyEpoch: null,
+        historyLineKept: null,
+        historyUpdateTries: new Map(),
+        historyUpdateBusy: false,
+        oldestOkMs: null,
+        policySent: null,
+        rowInputs: null,
+        duties: new Set(),
+        caughtUp: null,
+        ownerCheck: false,
       };
       this.#channels.set(channelId, rec);
     }
@@ -3216,7 +6229,10 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   /**
    * A processed outcome clears `groupError`, except a sticky one, which
    * only a `welcome_joined` into a HIGHER generation of the channel than
-   * the poisoned group clears (X#1).
+   * the poisoned group clears (X#1). LOW-2: the generation is native's
+   * (`_state`, read after the outcome, naming the joined group); the
+   * index, whose first reporter may be the server, only when native does
+   * not name it.
    */
   #clearGroupError(rec: ChannelRec, out: TextProcessOutcome): void {
     const sticky = rec.stickyGroupError;
@@ -3224,7 +6240,14 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       if (out.kind !== "welcome_joined") return;
       const ref = this.#index.get(out.group_id);
       if (!ref || ref.channelId !== rec.id) return;
-      if (ref.generation <= sticky.generation) return;
+      const n = rec.native;
+      const generation =
+        n !== null &&
+        n.group_id === out.group_id &&
+        typeof n.generation === "number"
+          ? n.generation
+          : ref.generation;
+      if (generation <= sticky.generation) return;
       rec.stickyGroupError = null;
       this.#log("info", "sticky group error cleared by a successor", {
         channelId: rec.id,
@@ -3254,12 +6277,18 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   async #readStateDirect(rec: ChannelRec): Promise<TextChannelState | null> {
     try {
       const n = await this.#invoke("e2ee_text_state", { channelId: rec.id });
+      this.#report(rec.id, n.group_id, n.generation, "state");
       rec.native = n;
       if (n.verdict === "roster_mismatch") {
         rec.rosterMismatchSinceMs ??= this.#port.now();
       } else {
         rec.rosterMismatchSinceMs = null;
       }
+      this.#replayIfSettled(rec);
+      // S4: only here, on a state native just answered; a failed read
+      // (below) reports no history policy at all.
+      this.#syncHistory(rec);
+      this.#historyUpdateOwed(rec);
     } catch (err) {
       if (isDisposed(err)) throw err;
       this.#log("warn", "state read failed", {
@@ -3270,29 +6299,62 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     return rec.native;
   }
 
-  /** D18: own devices pinned with the COMPLETE listing when it changes. */
-  async #ensureOwnPins(force: boolean): Promise<void> {
+  /**
+   * D18: own devices pinned with the COMPLETE listing when it changes.
+   * FXP F-L6 (MJ-1): resolves how it went; callers that ignore it behave as
+   * before (a failure is logged, never thrown). A listing the bridge served
+   * from its cache past its freshness (its `at`, read only if present) came
+   * after a failed fetch: `transport`, though it is still pinned as before.
+   * F-R8: `force` (a pin native asked for) also asks the bridge for a fresh
+   * listing, and `want` names the devices it must list: a cached listing
+   * from before a new own device registered cannot pin it. The bridge
+   * marks the listing it fell back to for such a request (`stale`, read
+   * only if present) when the fresh fetch failed: `transport` too, however
+   * young its `at`.
+   */
+  async #ensureOwnPins(
+    force: boolean,
+    want?: readonly string[],
+  ): Promise<PinOutcome> {
     try {
-      const { hash, listing } = await this.#port.ownDeviceListing();
-      if (!force && hash === this.#ownPinsHash) return;
+      const own = await this.#port.ownDeviceListing({ force, want });
+      const { hash, listing } = own;
+      if (!force && hash === this.#ownPinsHash) return "answered";
       await this.#invoke("e2ee_text_pin_own_devices", {
         userId: this.#port.selfUserId,
         devices: listing,
       });
       this.#ownPinsHash = hash;
+      const at: unknown = (own as { at?: unknown }).at;
+      if ((own as { stale?: unknown }).stale === true) return "transport";
+      return typeof at === "number" &&
+        this.#port.now() - at >= OWN_LISTING_FRESH_MS
+        ? "transport"
+        : "answered";
     } catch (err) {
       if (isDisposed(err)) throw err;
       this.#log("warn", "own device pin failed", { type: viewTagOf(err) });
+      return pinFailureOutcome(err);
     }
   }
 
-  /** D18: pin a user's devices (own user: the own-device listing). */
-  async #pinFor(userId: string, deviceIds: string[]): Promise<void> {
-    if (userId === this.#port.selfUserId) return this.#ensureOwnPins(true);
+  /**
+   * D18: pin a user's devices (own user: the own-device listing). FXP F-L6
+   * (MJ-1): resolves how it went: `answered` once the listing reached
+   * native (the call returns only NEW pins, so "already pinned" and "not
+   * listed" look alike; only a `_process` re-run tells), else
+   * `pinFailureOutcome`. Callers that ignore it behave as before.
+   */
+  async #pinFor(userId: string, deviceIds: string[]): Promise<PinOutcome> {
+    if (userId === this.#port.selfUserId) {
+      return this.#ensureOwnPins(true, deviceIds);
+    }
     try {
       await this.#port.pinCallIdentities(userId, deviceIds);
+      return "answered";
     } catch (err) {
       this.#log("warn", "identity pin failed", { type: viewTagOf(err) });
+      return pinFailureOutcome(err);
     }
   }
 
@@ -3307,11 +6369,24 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     }
   }
 
+  /**
+   * FXP F-L6 (M2): the view's `groupError`. A refused Welcome's alarm
+   * (`rec.welcomeRefusal`) shows as the loud `mls_leaf_rejected` until
+   * native accepts that group, even after a rejoin grant cleared the join
+   * block; only another sticky loud tag (the X#1 record) is shown instead.
+   */
+  #shownGroupError(rec: ChannelRec): ViewErrorTag | null {
+    if (rec.welcomeRefusal === null || rec.stickyGroupError !== null) {
+      return rec.groupError;
+    }
+    return "mls_leaf_rejected";
+  }
+
   #view(rec: ChannelRec): ProtectedChannelView {
     return {
       channelId: rec.id,
       seatListError: rec.seatListError,
-      groupError: rec.groupError,
+      groupError: this.#shownGroupError(rec),
       native: rec.native,
       serverGroup: rec.serverGroup,
       seats: rec.seats,
@@ -3322,15 +6397,1630 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       recreateAvailable: rec.recreateAvailable,
       publishInFlight: rec.publishInFlight,
       maybeUnsent: rec.maybeUnsent,
+      capacity: rec.capacity,
+      clientOutdated: rec.clientOutdated,
+      ownerNotice: rec.ownerNotice,
+      resecuringSinceMs: rec.resecuringSinceMs,
+      ownerChangeUnlisted:
+        rec.ownerChangeUnlisted !== null &&
+        rec.native?.owner_pin?.pending_signer?.device_id ===
+          rec.ownerChangeUnlisted.deviceId,
+      historyWalk: rec.historyWalk,
     };
   }
 
   #emit(rec: ChannelRec): void {
     if (this.#disposed) return;
+    // OR-10: a new list or pin state offers Review again.
+    if (
+      rec.ownerChangeUnlisted !== null &&
+      rec.ownerChangeUnlisted.key !== this.#ownerKey(rec)
+    ) {
+      rec.ownerChangeUnlisted = null;
+    }
+    // FXF: the 6c count shown is only ever the current group's.
+    this.#rebindLeafMissing(rec);
+    this.#trackResecuring(rec);
     try {
       this.#cb.onView(rec.id, this.#view(rec));
     } catch {
       this.#log("error", "onView threw", { channelId: rec.id });
+    }
+  }
+
+  /**
+   * S2-D36 input: the shield this view yields (flags from the client cache;
+   * this manager only runs where the text plane is capable). Entering
+   * `resecuring` stamps `port.now()`, leaving it clears the stamp. Never a
+   * security input: it only times the amber escalation.
+   */
+  #trackResecuring(rec: ChannelRec): void {
+    let state: string | null = null;
+    try {
+      const info = this.#port.channelInfo(rec.id);
+      state = computeShieldState(
+        shieldInputsFromView(
+          this.#view(rec),
+          {
+            serverProtected: info ? info.serverProtected : !rec.stripped,
+            locallyPinned: info ? info.locallyPinned : true,
+            capable: true,
+          },
+          this.#port.now(),
+        ),
+      );
+    } catch {
+      state = null;
+    }
+    if (state === "resecuring") {
+      rec.resecuringSinceMs ??= this.#port.now();
+    } else {
+      rec.resecuringSinceMs = null;
+    }
+  }
+
+  /** OR-10: the list and pin state a withheld Review is bound to. */
+  #ownerKey(rec: ChannelRec): string {
+    const l = rec.seats?.list ?? null;
+    const pin = rec.native?.owner_pin ?? null;
+    return JSON.stringify([
+      l?.version ?? null,
+      l?.signature ?? null,
+      pin?.status ?? null,
+      pin?.owner_device_id ?? null,
+      pin?.pending_signer?.device_id ?? null,
+    ]);
+  }
+
+  /**
+   * S2 (h): index a group id native or the server reported for `channelId`
+   * (both indexes: this manager's, then the bridge's through
+   * `onGroupReported`), BEFORE any join or process for it. A malformed id
+   * or generation (`RangeError`) is logged and skipped; one that maps
+   * elsewhere is logged without ids and never re-routed.
+   */
+  #report(
+    channelId: string,
+    groupId: unknown,
+    generation: unknown,
+    source: string,
+  ): void {
+    if (groupId === null || groupId === undefined) return;
+    if (generation === null || generation === undefined) return;
+    try {
+      this.#index.addReported(
+        groupId as string,
+        channelId,
+        generation as number,
+      );
+    } catch (err) {
+      if (err instanceof RangeError) {
+        this.#log("warn", "reported group id malformed", { channelId, source });
+      } else {
+        this.#log("warn", "reported group id conflict", { source });
+      }
+      return;
+    }
+    const extra = this.#cb as Partial<ProtectedTextManagerExtraCallbacks>;
+    try {
+      extra.onGroupReported?.(
+        channelId,
+        groupId as string,
+        generation as number,
+      );
+    } catch {
+      this.#log("error", "onGroupReported threw", { channelId });
+    }
+  }
+
+  /** (h) The `as_of_*` group of a seats snapshot (skipped without both). */
+  #reportSeats(rec: ChannelRec, seats: ProtectedSeatsResponse): void {
+    this.#report(rec.id, seats.as_of_group_id, seats.as_of_generation, "seats");
+  }
+
+  /**
+   * S2 (i): an `owner_notice` of a verify verdict or a process outcome:
+   * the view keeps the latest, and ONE `owner_notice` toast is raised.
+   * Neither changes the shield.
+   */
+  #noteOwnerNotice(rec: ChannelRec, raw: unknown): void {
+    if (raw === undefined || raw === null) return;
+    const notice = ownerNoticeOf(raw);
+    if (notice === null) {
+      this.#log("warn", "owner notice malformed", { channelId: rec.id });
+      return;
+    }
+    rec.ownerNotice = notice;
+    this.#log("info", "owner notice", { channelId: rec.id, kind: notice.kind });
+    this.#emit(rec);
+    try {
+      this.#port.notify("owner_notice");
+    } catch {
+      this.#log("error", "notify threw", { channelId: rec.id });
+    }
+  }
+
+  /**
+   * S4 floor (a): the server refused this client's text protocol. Join and
+   * create stop for the channel until reload (no retry loop). Ids only.
+   */
+  #markOutdated(rec: ChannelRec, min: number): void {
+    rec.clientOutdated = min;
+    this.#log("warn", "client outdated for this channel", {
+      channelId: rec.id,
+    });
+    this.#emit(rec);
+  }
+
+  // -------------------------------------------------------------------------
+  // S4 history: the flag, links out, the duty, the owner check (L2m)
+  // -------------------------------------------------------------------------
+
+  /**
+   * The server's `history_setting` advert as the bridge holds it, read at
+   * call time (R-W4-9). Anything but a literal true is off, and so is a
+   * port that has no such member or throws. It gates writes and new
+   * activity only (R-W4-31), never the policy callback or a row decision.
+   */
+  #historyOn(): boolean {
+    try {
+      return this.#port.historySetting?.() === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * History activity that needs the S4 native commands (the walk, a link
+   * build): the flag on, and no such command found missing (R-W4-33).
+   */
+  #historyRuns(): boolean {
+    return !this.#noHistoryCommands && this.#historyOn();
+  }
+
+  /** Link writes: `#historyRuns`, and no PUT answered `disabled` / `outdated`. */
+  #linksOn(): boolean {
+    return !this.#linksOff && this.#historyRuns();
+  }
+
+  /**
+   * R-W4-33: an S2-era shell answered a history command as missing
+   * (`isMissingCommandError`). History is off for the session: no walk, no
+   * link build. Rows a walk left pending are decided again and get the S2
+   * markers (`#requestWalk` answers `floor`).
+   */
+  #latchNoHistoryCommands(command: TextCommand): void {
+    if (this.#noHistoryCommands) return;
+    this.#noHistoryCommands = true;
+    this.#log("error", "history command missing: history off this session", {
+      command,
+    });
+    for (const rec of this.#channels.values()) this.#rerunPending(rec);
+  }
+
+  /** Refuse a history owner call while the flag is off, before anything. */
+  #requireHistory(channelId: string): void {
+    if (this.#historyOn()) return;
+    this.#log("error", "history call with history_setting off", { channelId });
+    throw clientFailure("history_setting_off");
+  }
+
+  /**
+   * A wait of the history plane (a duty stagger, a link PUT backoff) on the
+   * channel's own signal. False when it was cut short or the manager is
+   * gone: the caller stops there.
+   */
+  async #historyWait(signal: AbortSignal, ms: number): Promise<boolean> {
+    if (this.#disposed || signal.aborted) return false;
+    if (ms > 0) {
+      try {
+        await this.#port.sleep(ms, signal);
+      } catch {
+        return false;
+      }
+    }
+    return !this.#disposed && !signal.aborted;
+  }
+
+  /** This device is one of the user native pinned as the channel's owner. */
+  #ownerDevice(rec: ChannelRec): boolean {
+    const owner = rec.native?.owner_pin?.owner_user_id ?? null;
+    return owner !== null && owner === this.#port.selfUserId;
+  }
+
+  /** This device's leaf position in `groupId`, null when it is not known. */
+  #ownLeaf(rec: ChannelRec, groupId: string): number | null {
+    const n = rec.native;
+    if (n === null || n.group_id !== groupId) return null;
+    const i = n.members.findIndex(
+      (m) =>
+        m.user_id === this.#port.selfUserId &&
+        m.device_id === this.#port.selfDeviceId,
+    );
+    return i < 0 ? null : i;
+  }
+
+  /** A link duty is still owed: `groupId` is the group held and current. */
+  #dutyOwed(rec: ChannelRec, groupId: string): boolean {
+    const n = rec.native;
+    return n !== null && n.group_id === groupId && holdsCurrentGroup(n);
+  }
+
+  /**
+   * S4 (design 8.5 "Refresh", OPEN 3): count new epoch rows and ask the
+   * bridge for a backup refresh every `BACKUP_REFRESH_EPOCHS` of them.
+   * Callers check the flag.
+   */
+  #countEpochs(n: number): void {
+    this.#epochsSinceBackup += n;
+    if (this.#epochsSinceBackup < BACKUP_REFRESH_EPOCHS) return;
+    this.#epochsSinceBackup = 0;
+    try {
+      this.#deps.requestBackupRefresh();
+    } catch {
+      this.#log("warn", "backup refresh request threw", {});
+    }
+  }
+
+  /**
+   * After a processed outcome: the epoch count, and the link this device
+   * may owe for the new epoch (R-W4-8). A committer writes its own link
+   * from `_commit_won` (`#putWonLink`); a catch-up row is noted for the one
+   * pass after the catch-up; a live commit is `memberDuty`'s to decide.
+   */
+  #historyAfterOutcome(
+    rec: ChannelRec,
+    out: TextProcessOutcome,
+    origin: OutcomeOrigin,
+  ): void {
+    if (!this.#historyOn()) return;
+    if (out.kind !== "duplicate") this.#countEpochs(1);
+    // A device the commit removed holds no key of the new epoch: no link.
+    if (out.removed_self === true) return;
+    if (origin === "won") return;
+    if (origin === "catch_up") {
+      if (out.kind !== "commit_applied" || !int(out.epoch)) return;
+      const span = rec.caughtUp;
+      if (span === null || span.groupId !== out.group_id) {
+        rec.caughtUp = {
+          groupId: out.group_id,
+          from: out.epoch,
+          to: out.epoch,
+        };
+      } else {
+        span.from = Math.min(span.from, out.epoch);
+        span.to = Math.max(span.to, out.epoch);
+      }
+      return;
+    }
+    const duty = memberDuty({
+      outcomeKind: out.kind,
+      historySetting: this.#historyOn(),
+      sessionDisabled: this.#linksOff || this.#noHistoryCommands,
+      groupId: out.group_id,
+      epoch: out.epoch,
+      ownLeaf: this.#ownLeaf(rec, out.group_id),
+    });
+    if (!duty.run) return;
+    this.#background(
+      this.#runDuty(rec, duty.holder.groupId, duty.holder.epoch, duty.delayMs),
+    );
+  }
+
+  /**
+   * One member duty (design 3.14.6 step 2): after the leaf stagger, the
+   * stored candidates of the holder, native's build over them, then the
+   * PUT it asks for. Dropped when the wait was cut short or the group was
+   * left or superseded meanwhile.
+   */
+  async #runDuty(
+    rec: ChannelRec,
+    groupId: string,
+    epoch: number,
+    delayMs: number,
+  ): Promise<void> {
+    const key = `${groupId}:${epoch}`;
+    if (rec.duties.has(key)) return;
+    rec.duties.add(key);
+    const signal = rec.historyCtl.signal;
+    try {
+      if (!(await this.#historyWait(signal, delayMs))) return;
+      // A8: the flag is read again after the wait, before the link GET.
+      if (!this.#linksOn()) return;
+      if (!this.#dutyOwed(rec, groupId)) {
+        this.#log("info", "history duty dropped: group left or superseded", {
+          channelId: rec.id,
+          groupId,
+          epoch,
+        });
+        return;
+      }
+      const candidates = await this.#candidatesOf(groupId, epoch);
+      if (candidates === null) return;
+      await this.#buildLink(rec, groupId, epoch, candidates, signal);
+    } finally {
+      rec.duties.delete(key);
+    }
+  }
+
+  /** After `#catchUpInner`: the one batched duty pass (R-W4-8). */
+  #dutyAfterCatchUp(rec: ChannelRec): void {
+    const span = rec.caughtUp;
+    rec.caughtUp = null;
+    if (span === null || !this.#linksOn()) return;
+    this.#background(this.#runCatchUpDuty(rec, span));
+  }
+
+  /**
+   * The holders a catch-up applied, newest first, at most
+   * `DUTY_BATCH_MAX` (`catchUpDuty`); the older ones are left to other
+   * members. One leaf stagger before the pass, then holder by holder, the
+   * link pages shared between them.
+   */
+  async #runCatchUpDuty(
+    rec: ChannelRec,
+    span: { groupId: string; from: number; to: number },
+  ): Promise<void> {
+    const { groupId } = span;
+    const { holders, skipped } = catchUpDuty(
+      { groupId, fromEpoch: span.from, toEpoch: span.to },
+      this.#linksOn(),
+    );
+    if (holders.length === 0) return;
+    const leaf = this.#ownLeaf(rec, groupId);
+    if (leaf === null) return;
+    if (skipped > 0) {
+      this.#log("info", "history duty: older holders left to other members", {
+        channelId: rec.id,
+        groupId,
+        count: skipped,
+      });
+    }
+    const signal = rec.historyCtl.signal;
+    if (!(await this.#historyWait(signal, leafStaggerMs(leaf)))) return;
+    let before = holders[0] + 1;
+    let ended = false;
+    const byEpoch = new Map<number, HistoryLinkWire[]>();
+    for (const epoch of holders) {
+      if (!this.#linksOn() || signal.aborted) return;
+      if (!this.#dutyOwed(rec, groupId)) {
+        this.#log("info", "history duty dropped: group left or superseded", {
+          channelId: rec.id,
+          groupId,
+          epoch,
+        });
+        return;
+      }
+      while (!ended && epoch < before) {
+        const top = before;
+        const page = await this.#linkPage(groupId, top, HISTORY_LINK_PAGE);
+        if (page === "failed") return;
+        if (page === "end") {
+          ended = true;
+          break;
+        }
+        for (const link of page) {
+          const l: unknown = link;
+          if (
+            !isRecord(l) ||
+            l.group_id !== groupId ||
+            !int(l.epoch) ||
+            l.epoch >= top
+          ) {
+            continue;
+          }
+          const bucket = byEpoch.get(l.epoch);
+          if (bucket) bucket.push(link);
+          else byEpoch.set(l.epoch, [link]);
+          if (l.epoch < before) before = l.epoch;
+        }
+        // A page that brought nothing below `top` is the end of the list.
+        if (before === top) ended = true;
+      }
+      await this.#buildLink(
+        rec,
+        groupId,
+        epoch,
+        byEpoch.get(epoch) ?? [],
+        signal,
+      );
+      byEpoch.delete(epoch);
+    }
+  }
+
+  /**
+   * One page of `GET /mls/groups/:id/history_links`: the links whose holder
+   * epoch is below `before`, newest holder first. `"end"` is an EMPTY page,
+   * the only end there is; `"failed"` is every answer that is not a
+   * readable 2xx. The rows are handed on as the server sent them.
+   */
+  async #linkPage(
+    groupId: string,
+    before: number | null,
+    limit: number,
+  ): Promise<HistoryLinkWire[] | "end" | "failed"> {
+    const query =
+      before === null ? `limit=${limit}` : `before=${before}&limit=${limit}`;
+    const r = await this.#api(
+      "GET",
+      `/mls/groups/${encodeURIComponent(groupId)}/history_links?${query}`,
+    );
+    const links: unknown =
+      r !== null && is2xx(r.status) && isRecord(r.body) ? r.body.links : null;
+    if (!Array.isArray(links)) {
+      this.#log("warn", "history links unread", {
+        groupId,
+        status: r === null ? null : r.status,
+      });
+      return "failed";
+    }
+    return links.length === 0 ? "end" : (links as HistoryLinkWire[]);
+  }
+
+  /** The stored candidates of ONE holder; null when they could not be read. */
+  async #candidatesOf(
+    groupId: string,
+    epoch: number,
+  ): Promise<HistoryLinkWire[] | null> {
+    const page = await this.#linkPage(
+      groupId,
+      epoch + 1,
+      HISTORY_LINK_PAGE_ONE,
+    );
+    if (page === "failed") return null;
+    if (page === "end") return [];
+    return page.filter((link) => {
+      const l: unknown = link;
+      return isRecord(l) && l.group_id === groupId && l.epoch === epoch;
+    });
+  }
+
+  /**
+   * `_history_link_build` for one holder, then what L1k's `buildAnswer`
+   * makes of it: a PUT, a log line, an owner toast, or nothing. A link
+   * native refused is never sent, and the writer ids native lists stay
+   * inside `buildAnswer`. Never rejects except on dispose.
+   */
+  async #buildLink(
+    rec: ChannelRec,
+    groupId: string,
+    epoch: number,
+    candidates: HistoryLinkWire[],
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (!this.#linksOn() || signal.aborted) return;
+    const ids = { channelId: rec.id, groupId, epoch };
+    let built: HistoryLinkBuilt;
+    try {
+      built = await this.#invoke("e2ee_text_history_link_build", {
+        groupId,
+        epoch,
+        candidates,
+      });
+    } catch (err) {
+      if (isDisposed(err)) throw err;
+      if (isMissingCommandError(err)) {
+        this.#latchNoHistoryCommands("e2ee_text_history_link_build");
+        return;
+      }
+      this.#log("warn", "history link build failed", {
+        ...ids,
+        type: viewTagOf(err),
+      });
+      return;
+    }
+    const answer = buildAnswer(built);
+    const holder = `${groupId}:${epoch}`;
+    if (answer.log === "too_large") {
+      this.#log("error", "history link not built: too large", ids);
+      this.#ownerToast(rec, "history_too_large", [holder]);
+    } else if (answer.log === "hidden") {
+      this.#log("debug", "history link not built: hidden", ids);
+    } else if (answer.log === "not_derived") {
+      // A stored candidate that already carries this device's keys answers
+      // no link and no reason (3.14.6 step 2): the duty is done, not failed.
+      const discharged =
+        isRecord(built) &&
+        built.link === null &&
+        built.refused === null &&
+        candidates.length > 0;
+      this.#log(
+        discharged ? "debug" : "error",
+        discharged
+          ? "history link already stored"
+          : "history link not built: not derived",
+        ids,
+      );
+    }
+    if (answer.ownerNotice) this.#ownerToast(rec, "history_mismatch", [holder]);
+    if (answer.put === null) return;
+    await this.#putLink(rec, answer.put.link, answer.put.contest, signal);
+  }
+
+  /**
+   * PUT one history link (design 3.14.6; L1k `classifyLinkPut`). `link` is
+   * the object native returned: it is the body of every attempt, never
+   * rebuilt. 204 and `HistoryLinkExists` end it; `disabled` / `outdated`
+   * end every link write of this session; 5xx, 429 and no answer wait and
+   * send the same object again; anything else drops this link. Never
+   * rejects except on dispose.
+   */
+  async #putLink(
+    rec: ChannelRec,
+    link: HistoryLinkWire,
+    contest: boolean,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const path = linkPutPath(link, contest);
+    const ids = {
+      channelId: rec.id,
+      groupId: link.group_id,
+      epoch: link.epoch,
+    };
+    // Design 3.14.6 step 3: the contesting bridge says so loudly, ids only.
+    if (contest) this.#log("error", "history link contested", ids);
+    for (let attempt = 1; ; attempt++) {
+      if (!this.#linksOn() || signal.aborted) return;
+      const r = await this.#api("PUT", path, link);
+      const answer = classifyLinkPut(
+        r === null
+          ? "transport"
+          : {
+              status: r.status,
+              errorType: errorTypeOf(r.body),
+              feature:
+                isRecord(r.body) && str(r.body.feature) ? r.body.feature : null,
+            },
+        attempt,
+      );
+      switch (answer.kind) {
+        case "done":
+        case "exists":
+          return;
+        case "disabled":
+        case "outdated":
+          this.#linksOff = true;
+          this.#log(
+            answer.kind === "outdated" ? "error" : "warn",
+            "history links stopped for this session",
+            { ...ids, reason: answer.kind },
+          );
+          return;
+        case "retry":
+          if (!(await this.#historyWait(signal, answer.afterMs))) return;
+          break;
+        case "refused":
+          this.#log("error", "history link PUT refused", {
+            ...ids,
+            status: r === null ? null : r.status,
+            attempts: attempt,
+          });
+          return;
+        default: {
+          const _x: never = answer;
+          return;
+        }
+      }
+    }
+  }
+
+  /**
+   * The committer's link (design 3.14.6 step 1): `history_link` of a
+   * `_commit_won` answer, a `duplicate` one included, PUT as native
+   * returned it. Called after the outcome was handled; the PUT is not
+   * awaited and nothing here can fail the won commit.
+   */
+  #putWonLink(rec: ChannelRec, out: TextProcessOutcome): void {
+    try {
+      if (!this.#linksOn() || out.removed_self === true) return;
+      const link: unknown = out.history_link;
+      if (link === undefined || link === null) return;
+      // The same shape check a built link gets before it can address a PUT.
+      const answer = buildAnswer({
+        link: link as HistoryLinkWire,
+        contest: false,
+        mismatched_writers: [],
+        refused: null,
+      });
+      if (answer.put === null) {
+        this.#log("error", "won commit: history link unreadable", {
+          channelId: rec.id,
+          groupId: out.group_id,
+          epoch: out.epoch,
+        });
+        return;
+      }
+      this.#background(
+        this.#putLink(rec, answer.put.link, false, rec.historyCtl.signal),
+      );
+    } catch {
+      this.#log("error", "won commit: history link not sent", {
+        channelId: rec.id,
+      });
+    }
+  }
+
+  /**
+   * An owner history notice (L1s `historyOwnerNotice`): only on a device of
+   * the user native pinned as the owner, and once per session for a holder.
+   * It names no writer, channel or time.
+   */
+  #ownerToast(
+    rec: ChannelRec,
+    kind: "history_mismatch" | "history_too_large",
+    holders: readonly string[],
+  ): void {
+    if (!this.#ownerDevice(rec)) return;
+    const fresh = holders
+      .map((holder) => `${kind}:${rec.id}:${holder}`)
+      .filter((key) => !this.#ownerToasted.has(key));
+    if (fresh.length === 0) return;
+    for (const key of fresh) this.#ownerToasted.add(key);
+    const where = historyOwnerNotice(kind);
+    if (where === "inline") return;
+    try {
+      this.#port.notify(where);
+    } catch {
+      this.#log("error", "notify threw", { channelId: rec.id });
+    }
+  }
+
+  /**
+   * A failed history owner call. The three client reasons of design 9.2
+   * "S4" are placed by L1s `historyOwnerNotice`: all three are inline
+   * errors of the settings page, so the rejection the caller gets is the
+   * notice and nothing is raised here; a kind L1s places as a toast would
+   * be. The failure itself is passed on unchanged by the caller.
+   */
+  #ownerHistoryFailed(rec: ChannelRec, err: unknown): void {
+    if (!isFlowFailure(err) || err.source !== "client") return;
+    const kind = OWNER_HISTORY_REASONS.find((k) => k === err.reason);
+    if (kind === undefined) return;
+    this.#log("warn", "history owner call failed", {
+      channelId: rec.id,
+      reason: kind,
+    });
+    const where = historyOwnerNotice(kind);
+    if (where === "inline") return;
+    try {
+      this.#port.notify(where);
+    } catch {
+      this.#log("error", "notify threw", { channelId: rec.id });
+    }
+  }
+
+  /**
+   * The owner's contest check (design 3.14.6 step 3), on a
+   * `ProtectedChannelChanged` naming `history`: re-read the native state,
+   * then, on an owner-user device only, open the stored candidates of the
+   * newest holders (at most `OWNER_CHECK_HOLDERS`) with native's build. A
+   * signed mismatch raises ONE `history_mismatch` toast, `too_large` one
+   * `history_too_large`. Nothing is PUT from here and no writer is named.
+   */
+  #ownerHistoryCheck(rec: ChannelRec): void {
+    if (rec.ownerCheck) return;
+    rec.ownerCheck = true;
+    this.#background(
+      (async () => {
+        try {
+          const n = await this.#readState(rec);
+          // A8: the flag is read again after the wait, before the link GET.
+          if (!this.#historyRuns()) return;
+          if (n === null || !this.#ownerDevice(rec)) return;
+          if (n.group_id === null || !int(n.epoch)) return;
+          const groupId = n.group_id;
+          const page = await this.#linkPage(
+            groupId,
+            n.epoch + 1,
+            OWNER_CHECK_HOLDERS * HISTORY_LINK_PAGE_ONE,
+          );
+          if (!Array.isArray(page)) return;
+          const byEpoch = new Map<number, HistoryLinkWire[]>();
+          for (const link of page) {
+            const l: unknown = link;
+            if (!isRecord(l) || l.group_id !== groupId || !int(l.epoch)) {
+              continue;
+            }
+            const bucket = byEpoch.get(l.epoch);
+            if (bucket) bucket.push(link);
+            else byEpoch.set(l.epoch, [link]);
+          }
+          const holders = [...byEpoch.keys()]
+            .sort((a, b) => b - a)
+            .slice(0, OWNER_CHECK_HOLDERS);
+          const mismatched: string[] = [];
+          const tooLarge: string[] = [];
+          for (const epoch of holders) {
+            if (!this.#historyRuns()) return;
+            let built: HistoryLinkBuilt;
+            try {
+              built = await this.#invoke("e2ee_text_history_link_build", {
+                groupId,
+                epoch,
+                candidates: byEpoch.get(epoch) ?? [],
+              });
+            } catch (err) {
+              if (isDisposed(err)) throw err;
+              if (isMissingCommandError(err)) {
+                this.#latchNoHistoryCommands("e2ee_text_history_link_build");
+                return;
+              }
+              this.#log("warn", "history owner check: build failed", {
+                channelId: rec.id,
+                groupId,
+                epoch,
+                type: viewTagOf(err),
+              });
+              continue;
+            }
+            const answer = buildAnswer(built);
+            if (answer.ownerNotice) mismatched.push(`${groupId}:${epoch}`);
+            if (answer.log === "too_large") {
+              tooLarge.push(`${groupId}:${epoch}`);
+            }
+          }
+          if (mismatched.length > 0) {
+            this.#log("error", "history links differ from this device's", {
+              channelId: rec.id,
+              groupId,
+              count: mismatched.length,
+            });
+            this.#ownerToast(rec, "history_mismatch", mismatched);
+          }
+          if (tooLarge.length > 0) {
+            this.#ownerToast(rec, "history_too_large", tooLarge);
+          }
+        } finally {
+          rec.ownerCheck = false;
+        }
+      })(),
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // S4 history: the walk (design 3.14.8; L1w `runWalk`)
+  // -------------------------------------------------------------------------
+
+  /** `TextChannelState.history_floor`, shape-checked; null when none. */
+  #floorOf(
+    n: TextChannelState,
+  ): { groupId: string; epoch: number; stopped: string | null } | null {
+    const f: unknown = n.history_floor;
+    if (!isRecord(f) || !str(f.group_id) || f.group_id === "") return null;
+    if (!int(f.epoch)) return null;
+    return {
+      groupId: f.group_id,
+      epoch: f.epoch,
+      stopped: str(f.stopped) ? f.stopped : null,
+    };
+  }
+
+  /**
+   * A4: remember `oldest_held` of an `unknown_epoch` a row decrypt of
+   * `channelId` answered (native `message.rs` `unknown_epoch`: the first
+   * epoch of this device's current membership run in that group; null
+   * when it holds none). `#walkStart` reads it. Never throws.
+   */
+  #noteOldestHeld(channelId: unknown, err: unknown): void {
+    try {
+      const e = nativeErrorOf(err) as Record<string, unknown> | null;
+      if (e === null || e.type !== "unknown_epoch") return;
+      if (!str(channelId) || !str(e.group_id) || e.group_id === "") return;
+      const rec = this.#channels.get(channelId);
+      if (!rec) return;
+      rec.oldestHeld.delete(e.group_id);
+      if (!int(e.oldest_held)) return;
+      rec.oldestHeld.set(e.group_id, e.oldest_held);
+      if (rec.oldestHeld.size > OLDEST_HELD_MAX) {
+        const first = rec.oldestHeld.keys().next().value;
+        if (first !== undefined) rec.oldestHeld.delete(first);
+      }
+    } catch {
+      // a refusal this cannot read starts no walk differently
+    }
+  }
+
+  /**
+   * R-W4-39: native refused the decrypt of `messageId` for a key it does
+   * not hold. The group and epoch on record are the ones NATIVE named
+   * (`unknown_epoch`; `mls_group_not_found` names a group only), never the
+   * row's own `encrypted`. Any other answer, and a row sent after this
+   * device's removal (`removed_self`), leaves no record. Never throws.
+   */
+  #noteRefused(messageId: unknown, err: unknown): void {
+    try {
+      if (!str(messageId) || messageId === "") return;
+      this.#floorRefused.delete(messageId);
+      const e = nativeErrorOf(err) as Record<string, unknown> | null;
+      if (e === null || !str(e.group_id) || e.group_id === "") return;
+      let epoch: number | null = null;
+      if (e.type === "unknown_epoch") {
+        if (e.removed_self === true || !int(e.epoch)) return;
+        epoch = e.epoch;
+      } else if (e.type !== "mls_group_not_found") {
+        return;
+      }
+      this.#floorRefused.set(messageId, { groupId: e.group_id, epoch });
+      if (this.#floorRefused.size > VIEW_CACHE_MAX) {
+        const first = this.#floorRefused.keys().next().value;
+        if (first !== undefined) this.#floorRefused.delete(first);
+      }
+    } catch {
+      // a refusal this cannot read places no marker
+    }
+  }
+
+  /**
+   * R-W4-39: native decrypted `messageId`. It is no floor row any more,
+   * and the floor marker may not stand above the oldest such row: one
+   * raised above it is placed again, lower, when a row is there to place
+   * it by. Never throws.
+   */
+  #noteDecrypted(channelId: unknown, messageId: unknown): void {
+    try {
+      if (!str(channelId) || !str(messageId)) return;
+      this.#floorRefused.delete(messageId);
+      const rec = this.#channels.get(channelId);
+      const at = ulidTimeMs(messageId);
+      if (!rec || at === null) return;
+      if (rec.oldestOkMs !== null && rec.oldestOkMs <= at) return;
+      rec.oldestOkMs = at;
+      const raised = rec.floorMarker?.atMs ?? null;
+      if (raised !== null && raised > at && !this.#disposed) {
+        this.#placeFloor(rec);
+      }
+    } catch {
+      // nothing is placed by an answer this cannot read
+    }
+  }
+
+  /**
+   * Where the walk for a missing epoch starts: the lowest held epoch above
+   * it. A miss below the floor native reports (the bottom of the run an
+   * earlier walk ended in), or in a group that is neither the floor's nor
+   * the held one (reached through the chain only), starts AT the floor.
+   * Any other miss below `oldest_held` of its group starts AT `oldest_held`
+   * (A4: the first epoch of this device's current membership run, which
+   * native named in the row's `unknown_epoch`): there is no floor before
+   * the first walk, and a floor may be an older run below the gap. Only a
+   * hole inside the held run is left to a guess, one above it, which
+   * `runWalk` steps up while native refuses it. `"unknown"`: no state yet.
+   * `"none"`: nothing to start from.
+   */
+  #walkStart(
+    rec: ChannelRec,
+    groupId: string,
+    epoch: number,
+  ): { groupId: string; holderEpoch: number } | "none" | "unknown" {
+    const n = rec.native;
+    if (n === null) return "unknown";
+    const floor = this.#floorOf(n);
+    if (floor !== null) {
+      const below =
+        groupId === floor.groupId
+          ? epoch < floor.epoch
+          : groupId !== n.group_id;
+      if (below) return { groupId: floor.groupId, holderEpoch: floor.epoch };
+    } else if (groupId !== n.group_id) {
+      return "none";
+    }
+    const oldest = rec.oldestHeld.get(groupId);
+    if (oldest !== undefined && epoch < oldest) {
+      return { groupId, holderEpoch: oldest };
+    }
+    return { groupId, holderEpoch: epoch + 1 };
+  }
+
+  /** `epoch` of `groupId` lies below the stop a walk of this session found. */
+  #belowFloor(rec: ChannelRec, groupId: string, epoch: number): boolean {
+    const floor = rec.walkFloor;
+    if (floor === null) return false;
+    return groupId === floor.groupId
+      ? epoch < floor.epoch
+      : groupId !== (rec.native?.group_id ?? null);
+  }
+
+  /**
+   * B4's `HistoryOps.requestWalk`: run (or join) the channel's history walk
+   * for a missing epoch and answer only once a walk ENDED or has to be
+   * retried later. One walk per channel at a time: a request that finds one
+   * running waits for it, and starts its own only when that walk neither
+   * brought its epoch nor stopped above it. `imported`: the key is there
+   * now. `floor`: a walk ended without it, or none may run (the history
+   * flag is off, R-W4-31: the row then gets its S2 marker instead of
+   * waiting; the shell has no history commands, R-W4-33). `retry_later`:
+   * nothing final.
+   */
+  async #requestWalk(
+    channelId: string,
+    groupId: string,
+    epoch: number,
+  ): Promise<WalkAnswer> {
+    const rec = this.#channels.get(channelId);
+    if (this.#disposed) return "retry_later";
+    if (!this.#historyRuns()) return "floor";
+    if (!rec) return "retry_later";
+    const key = `${groupId}:${epoch}`;
+    for (let round = 0; round < WALK_JOIN_ROUNDS; round++) {
+      if (this.#noHistoryCommands) return "floor";
+      if (this.#walked.has(key)) return "imported";
+      if (this.#belowFloor(rec, groupId, epoch)) return "floor";
+      let walk = rec.walk;
+      let own = false;
+      if (walk === null) {
+        if (rec.native === null) await this.#readState(rec);
+        // Another request may have started one while the state was read.
+        walk = rec.walk;
+        if (walk === null) {
+          const start = this.#walkStart(rec, groupId, epoch);
+          if (start === "unknown") return "retry_later";
+          if (start === "none") return "floor";
+          walk = this.#startWalk(rec, start);
+          own = true;
+        }
+      }
+      const end = await walk;
+      if (end.kind === "unsupported") return "floor";
+      if (end.kind === "retry_later") return "retry_later";
+      if (this.#walked.has(key)) return "imported";
+      if (own) return "floor";
+    }
+    return "retry_later";
+  }
+
+  /**
+   * Start the channel's walk (callers checked none is running). The
+   * promise never rejects; it settles after the result was applied.
+   */
+  #startWalk(
+    rec: ChannelRec,
+    start: { groupId: string; holderEpoch: number },
+  ): Promise<WalkEnd> {
+    rec.historyWalk = "running";
+    this.#emit(rec);
+    const signal = rec.historyCtl.signal;
+    const run = (async (): Promise<WalkEnd> => {
+      let result: WalkResult;
+      try {
+        result = await runWalk(this.#walkPorts(rec, signal), start);
+      } catch {
+        // `runWalk` never rejects; nothing is read into it if it does.
+        result = {
+          end: { kind: "retry_later", reason: "transport" },
+          imported: [],
+          refused: [],
+        };
+      }
+      // C4: `walkHistory` takes a walk that could not finish up from here.
+      rec.walkRetry = result.end.kind === "retry_later" ? start : null;
+      try {
+        await this.#afterWalk(rec, result);
+      } catch (err) {
+        if (!isDisposed(err)) {
+          this.#log("warn", "history walk result not applied", {
+            channelId: rec.id,
+            type: viewTagOf(err),
+          });
+        }
+      }
+      return result.end;
+    })();
+    const done = run.finally(() => {
+      if (rec.walk === done) rec.walk = null;
+    });
+    rec.walk = done;
+    // Rows an earlier walk left pending are decided by this result.
+    void done.then((end) => {
+      if (end.kind !== "retry_later") this.#rerunPending(rec);
+    });
+    return done;
+  }
+
+  /** L1w's ports over the real courier, native and listing pin. */
+  #walkPorts(rec: ChannelRec, signal: AbortSignal): WalkPorts {
+    // Stored commit rows of this walk by `group:epoch`; null = none stored.
+    const commits = new Map<string, unknown>();
+    const alive = () => {
+      if (signal.aborted) throw clientFailure("history_stopped");
+    };
+    return {
+      links: async (groupId, before) => {
+        if (signal.aborted) return "failed";
+        return this.#linkPage(groupId, before, HISTORY_LINK_PAGE);
+      },
+      commit: async (groupId, epoch) => {
+        alive();
+        return this.#walkCommit(commits, groupId, epoch);
+      },
+      probeRows: async (groupId, epoch) => this.#probeRows(rec, groupId, epoch),
+      importSteps: (groupId, session, steps) => {
+        alive();
+        return this.#enqueue(rec.id, () =>
+          this.#invoke("e2ee_text_history_import", {
+            groupId,
+            session,
+            steps,
+          }),
+        );
+      },
+      pin: async (userId, deviceId) =>
+        (await this.#pinFor(userId, [deviceId])) === "answered",
+      log: (level, msg, ids) => this.#log(level, msg, ids),
+    };
+  }
+
+  /**
+   * The stored commit row of `epoch` for the walk, or null when the server
+   * holds none (pruned). The walk goes down and asks for h, then h - 1, so
+   * a miss reads a window ending at `epoch` and keeps every row of it.
+   * Each row passes `parseCommitInfo` (R-W4-7: a `created_at` that is not
+   * a safe integer is left out, logged here); `runWalk` checks it again.
+   * Rejects when the request failed: the walk then retries later.
+   */
+  async #walkCommit(
+    cache: Map<string, unknown>,
+    groupId: string,
+    epoch: number,
+  ): Promise<unknown> {
+    const key = (e: number) => `${groupId}:${e}`;
+    if (cache.has(key(epoch))) return cache.get(key(epoch)) ?? null;
+    const window = Math.max(0, epoch - (WALK_COMMIT_WINDOW - 1));
+    for (const from of window === epoch ? [epoch] : [window, epoch]) {
+      const r = await this.#api(
+        "GET",
+        `/mls/groups/${encodeURIComponent(groupId)}/commits?from_epoch=${from}`,
+      );
+      if (r === null) throw { source: "transport" } satisfies TextFlowFailure;
+      if (!is2xx(r.status)) throw serverFailure(r);
+      const rows: unknown = isRecord(r.body) ? r.body.commits : null;
+      if (!Array.isArray(rows)) throw clientFailure("history_commits_unread");
+      let top = -1;
+      for (const raw of rows) {
+        const parsed = parseCommitInfo(raw);
+        if (parsed === null || parsed.row.group_id !== groupId) {
+          this.#log("error", "history walk: stored commit unreadable", {
+            groupId,
+          });
+          continue;
+        }
+        if (parsed.droppedCreatedAt) {
+          this.#log("error", "history walk: commit created_at dropped", {
+            groupId,
+            epoch: parsed.row.epoch,
+          });
+        }
+        cache.set(key(parsed.row.epoch), parsed.row);
+        top = Math.max(top, parsed.row.epoch);
+      }
+      // The page ascends from `from`. Once it reached `epoch` (or is
+      // empty), an epoch it passed without a row has none stored.
+      if (rows.length === 0 || top >= epoch) {
+        for (let e = from; e <= epoch; e++) {
+          if (!cache.has(key(e))) cache.set(key(e), null);
+        }
+        break;
+      }
+    }
+    return cache.get(key(epoch)) ?? null;
+  }
+
+  /**
+   * Probe candidates of one walk step: the encrypted rows of that group and
+   * epoch among the rows this channel has loaded (no extra message fetch in
+   * S4a). L1w picks at most 3, from distinct authors, none a writer of the
+   * step above; fewer or none is fine.
+   */
+  #probeRows(rec: ChannelRec, groupId: string, epoch: number): ProbeSource[] {
+    const out: ProbeSource[] = [];
+    for (const row of this.#rows.values()) {
+      const e = row.encrypted;
+      if (row.channelId !== rec.id || e === null) continue;
+      if (e.group_id !== groupId || e.epoch !== epoch) continue;
+      out.push({
+        id: row.id,
+        authorId: row.authorId,
+        nonce: row.nonce,
+        encrypted: e,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Apply a walk result: remember what was imported, re-read the native
+   * state (its floor, and the policy if it moved), raise the floor marker
+   * of a stop, publish `historyWalk`, and decrypt again the rows whose
+   * epochs arrived.
+   */
+  async #afterWalk(rec: ChannelRec, result: WalkResult): Promise<void> {
+    const held = rec.native?.group_id ?? null;
+    for (const ref of result.imported) {
+      this.#noteWalked(rec, ref.group_id, ref.epoch, held);
+    }
+    if (result.imported.length > 0 && this.#historyOn()) {
+      this.#countEpochs(result.imported.length);
+    }
+    await this.#readState(rec);
+    const end = result.end;
+    if (end.kind === "unsupported") {
+      // R-W4-33: nothing to retry in this shell; no floor marker either
+      // (nothing was walked), the rows get their S2 markers.
+      rec.historyWalk = "idle";
+      this.#latchNoHistoryCommands("e2ee_text_history_import");
+    } else if (end.kind === "retry_later") {
+      // Retried only by the next `walkHistory` or the next paging that
+      // needs it: no timer.
+      rec.historyWalk = "retry_later";
+      this.#log("info", "history walk to be retried", {
+        channelId: rec.id,
+        reason: end.reason,
+      });
+    } else {
+      rec.historyWalk = "idle";
+      if (end.kind === "stopped") {
+        this.#noteFloor(
+          rec,
+          end.stop,
+          end.floor === null
+            ? null
+            : { groupId: end.floor.group_id, epoch: end.floor.epoch },
+        );
+      }
+    }
+    this.#emit(rec);
+    if (result.imported.length > 0) {
+      this.#redecryptImported(rec, result.imported);
+    }
+  }
+
+  #noteWalked(
+    rec: ChannelRec,
+    groupId: string,
+    epoch: number,
+    held: string | null,
+  ): void {
+    this.#walked.add(`${groupId}:${epoch}`);
+    if (this.#walked.size > WALKED_MAX) {
+      const oldest = this.#walked.values().next().value;
+      if (oldest !== undefined) this.#walked.delete(oldest);
+    }
+    if (groupId !== held) this.#notePredecessor(rec, groupId);
+  }
+
+  /** A group native reached below the held one in a walk of this channel. */
+  #notePredecessor(rec: ChannelRec, groupId: string): void {
+    const known = this.#predecessors.get(rec.id);
+    if (known) known.add(groupId);
+    else this.#predecessors.set(rec.id, new Set([groupId]));
+  }
+
+  /**
+   * A walk stopped: remember the floor and raise the `history_floor`
+   * timeline marker. There is one per channel; a later stop replaces it
+   * only when it is lower (another group, or a lower epoch of the same
+   * one) or gives another reason for the same floor. A stop this build
+   * does not know is passed on as it came and reads loud (L1s
+   * `historyFloorNotice`). Where and when the marker is raised is
+   * `#placeFloor`'s (R-W4-32).
+   */
+  #noteFloor(
+    rec: ChannelRec,
+    stop: HistoryStop,
+    reported: { groupId: string; epoch: number } | null,
+  ): void {
+    const native = rec.native === null ? null : this.#floorOf(rec.native);
+    const floor =
+      reported ??
+      (native === null
+        ? null
+        : { groupId: native.groupId, epoch: native.epoch });
+    const loud = historyFloorNotice(stop).tone === "loud";
+    if (floor === null) {
+      this.#log("error", "history walk stopped without a floor", {
+        channelId: rec.id,
+      });
+      return;
+    }
+    this.#log(loud ? "error" : "info", "history walk stopped", {
+      channelId: rec.id,
+      groupId: floor.groupId,
+      epoch: floor.epoch,
+      loud,
+    });
+    rec.walkFloor = floor;
+    if (floor.groupId !== (rec.native?.group_id ?? null)) {
+      this.#notePredecessor(rec, floor.groupId);
+    }
+    const last = rec.floorMarker;
+    if (
+      last !== null &&
+      last.groupId === floor.groupId &&
+      (floor.epoch > last.epoch ||
+        (floor.epoch === last.epoch && last.stop === stop))
+    ) {
+      return;
+    }
+    rec.floorMarker = { ...floor, stop, atMs: null };
+    this.#placeFloor(rec);
+  }
+
+  /**
+   * The keys native refused a row for lie at or below the floor `m` of
+   * `rec` (R-W4-32). `epoch` null: native named the group only.
+   */
+  #atOrBelowFloor(
+    rec: ChannelRec,
+    m: { groupId: string; epoch: number },
+    groupId: string,
+    epoch: number | null,
+  ): boolean {
+    if (groupId === m.groupId) return int(epoch) && epoch <= m.epoch;
+    // Another group: the held one and the ones a walk passed on its way
+    // down are above the floor; one no walk reached is below it.
+    if (groupId === (rec.native?.group_id ?? null)) return false;
+    return this.#predecessors.get(rec.id)?.has(groupId) !== true;
+  }
+
+  /**
+   * R-W4-32: raise the channel's `history_floor` marker where the list can
+   * place it: `atMs` is the ULID time of the newest loaded row at or below
+   * the floor epoch, plus 1 ms, so the marker sorts directly after that
+   * row. While no such row is loaded the marker is not raised; it is when
+   * one arrives (`#decryptOne`, `decryptHistory`), and it is raised again,
+   * later, when a newer such row is loaded (the list places the latest
+   * floor marker only). Never the wall clock: that would sort it under the
+   * newest message. `only`: look at this one row instead of every row.
+   *
+   * R-W4-39: a row counts only by what NATIVE answered for it: its decrypt
+   * was refused for a key native does not hold, and the group and epoch
+   * native named lie at or below the floor (`#floorRefused`). The row's
+   * own `encrypted` is the server's claim and places nothing: one made-up
+   * row with a late id would pin the marker under the newest messages. An
+   * epoch a walk brought since is no floor row either. And the marker
+   * never stands above the oldest row native decrypted (`oldestOkMs`): a
+   * row at or after it is not counted, and a marker raised above it
+   * earlier is placed again, lower.
+   */
+  #placeFloor(rec: ChannelRec, only?: ProtectedMessageRow): void {
+    const m = rec.floorMarker;
+    if (m === null) return;
+    const cap = rec.oldestOkMs;
+    let newest: number | null = null;
+    for (const row of only ? [only] : this.#rows.values()) {
+      if (row.channelId !== rec.id) continue;
+      const refused = this.#floorRefused.get(row.id);
+      if (refused === undefined) continue;
+      if (this.#walked.has(`${refused.groupId}:${refused.epoch}`)) continue;
+      if (!this.#atOrBelowFloor(rec, m, refused.groupId, refused.epoch)) {
+        continue;
+      }
+      const at = ulidTimeMs(row.id);
+      if (at === null || (cap !== null && at >= cap)) continue;
+      if (newest === null || at > newest) newest = at;
+    }
+    if (newest === null) return;
+    const atMs = newest + 1;
+    // Moved up by a newer row; moved down only from above the cap.
+    const tooHigh = m.atMs !== null && cap !== null && m.atMs > cap;
+    if (m.atMs !== null && atMs <= m.atMs && !tooHigh) return;
+    if (atMs === m.atMs) return;
+    m.atMs = atMs;
+    this.#marker(rec, {
+      kind: "history_floor",
+      channelId: rec.id,
+      groupId: m.groupId,
+      epoch: m.epoch,
+      stop: m.stop,
+      atMs,
+    });
+  }
+
+  /**
+   * Rows whose view is a marker for a key that was missing, and whose
+   * epoch a walk just imported: decrypt them again (never a live view:
+   * native's live-only checks ran on that one).
+   */
+  #redecryptImported(
+    rec: ChannelRec,
+    imported: readonly { group_id: string; epoch: number }[],
+  ): void {
+    const got = new Set(imported.map((r) => `${r.group_id}:${r.epoch}`));
+    const batch = newWalkBatch();
+    for (const [id, view] of [...this.#views]) {
+      if (view.status !== "marker" || this.#viewLive.has(id)) continue;
+      const row = this.#rows.get(id);
+      const e = row?.encrypted ?? null;
+      if (!row || row.channelId !== rec.id || e === null) continue;
+      if (!got.has(`${e.group_id}:${e.epoch}`)) continue;
+      this.#views.delete(id);
+      this.#background(this.#decryptOne(row, false, false, batch));
+    }
+  }
+
+  /** Decrypt again the rows of `rec` a walk left pending. */
+  #rerunPending(rec: ChannelRec): void {
+    if (this.#disposed) return;
+    const batch = newWalkBatch();
+    for (const [id, entry] of [...this.#walkPending]) {
+      if (entry.row.channelId !== rec.id) continue;
+      this.#walkPending.delete(id);
+      this.#background(this.#decryptOne(entry.row, entry.live, false, batch));
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // S4 history: the policy callback and the row views (design 9.5)
+  // -------------------------------------------------------------------------
+
+  /** The local pin's history record, as the bridge's dep answers it. */
+  #pinHistory(channelId: string): { boundary: string; wiped: boolean } | null {
+    const deps = this.#deps as Partial<ProtectedTextHistoryDeps>;
+    if (typeof deps.pinHistory !== "function") return null;
+    // Handed on unchecked: B4's `plainRowInput` refuses a malformed answer.
+    return deps.pinHistory(channelId) ?? null;
+  }
+
+  /**
+   * The SDK's conflict and wipe latches for the channel. Without the dep
+   * they are unknown, which is answered as conflicted: every row without
+   * `encrypted` then stays red (R-W4-26).
+   */
+  #preHistoryState(channelId: string): { conflicted: boolean; wiped: boolean } {
+    const deps = this.#deps as Partial<ProtectedTextHistoryDeps>;
+    if (typeof deps.preHistoryState !== "function") {
+      if (!this.#preStateMissingLogged) {
+        this.#preStateMissingLogged = true;
+        this.#log("error", "pre-history state unavailable: rows stay red", {});
+      }
+      return { conflicted: true, wiped: false };
+    }
+    return deps.preHistoryState(channelId);
+  }
+
+  /**
+   * The state native just answered is NOT verified, for a reason native
+   * itself gave: its verdict is `owner_changed`, or the last list verify
+   * was one of the loud refusals. Every other way to be "not verified" (no
+   * list held yet or any more, as while joining or rejoining; a verify that
+   * could not run; a list that is only behind; a verdict this build does
+   * not know) is not known to be one.
+   */
+  #knownUnverified(rec: ChannelRec, n: TextChannelState): boolean {
+    if (n.verdict === "owner_changed") return true;
+    const error = rec.seatListError;
+    return (
+      error !== null &&
+      (SHIELD_LOUD_SEAT_LIST_ERRORS as readonly string[]).includes(error)
+    );
+  }
+
+  /**
+   * After a native state read that succeeded (the only caller is
+   * `#readStateDirect`'s success path): report the history policy when it
+   * changed, then have the row views that rest on it decided again.
+   *
+   * The policy is `nativeHistoryInput` of exactly what the row policy
+   * reads, so the two cannot disagree. `verified: false` goes out ONLY
+   * when native is known not to be verified (`#knownUnverified`): after a
+   * reveal the bridge answers it by stripping the channel for the session,
+   * so a state that is merely not usable right now reports nothing and the
+   * last report stands.
+   *
+   * R-W4-31: the server's history flag is NOT read here. It is server
+   * controlled and reads off after a failed fetch; gating this on it would
+   * keep a reveal and the cached plain views alive after native withdrew
+   * what they rest on (owner changed, a loud verify failure, a wipe). The
+   * flag also never reports by itself: only a state read gets here.
+   */
+  #syncHistory(rec: ChannelRec): void {
+    const n = rec.native;
+    const input = nativeHistoryInput(n, { seatListError: rec.seatListError });
+    if (n === null || input === null) return;
+    if (input.verified || this.#knownUnverified(rec, n)) {
+      const policy = {
+        verified: input.verified,
+        boundary: input.boundary,
+        preHistory: input.preHistory,
+        timeLimit: input.timeLimit,
+      };
+      const sent = JSON.stringify(policy);
+      if (sent !== rec.policySent) {
+        rec.policySent = sent;
+        try {
+          this.#cb.onHistoryPolicy(rec.id, policy);
+        } catch {
+          this.#log("error", "onHistoryPolicy threw", { channelId: rec.id });
+        }
+      }
+    }
+    // After the callback: the bridge may just have moved the pin or the
+    // SDK's latches, and the rows are decided on what holds now.
+    let pin: unknown = null;
+    let pre: unknown = null;
+    try {
+      pin = this.#pinHistory(rec.id);
+      pre = this.#preHistoryState(rec.id);
+    } catch {
+      pin = "unread";
+    }
+    const inputs = JSON.stringify([input, pin, pre]);
+    if (inputs === rec.rowInputs) return;
+    rec.rowInputs = inputs;
+    this.#redecideRows(rec);
+  }
+
+  #historyEpochKey(rec: ChannelRec): string {
+    return this.#historyEpochKeyOf(rec.id);
+  }
+
+  #historyEpochKeyOf(channelId: string): string {
+    return `${PROTECTED_HISTORY_EPOCH_KEY_PREFIX}${this.#port.selfUserId}:${channelId}`;
+  }
+
+  /** The stored line of `groupId` (B6), null when none or unreadable. */
+  #storedHistoryLine(rec: ChannelRec, groupId: string): string | null {
+    try {
+      const v: unknown = JSON.parse(
+        this.#port.store.get(this.#historyEpochKey(rec)) ?? "null",
+      );
+      if (!isRecord(v) || v.g !== groupId) return null;
+      return v.s === "visible" || v.s === "hidden" ? v.s : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * B6 (design 6.3, 3.14.3), after a native state read that succeeded: the
+   * held list's `history` line differs from the one the current epoch
+   * began under, so this device commits ONE self-Update and the next epoch
+   * starts under the new setting. It covers every way the list can change
+   * under this device: `setHistoryVisible`, a flow that rejected after its
+   * list landed, a stored publish another owner action finished, and (the
+   * line is stored) a change that landed just before a restart.
+   *
+   * Only on a device of the owner user, only for a list THIS device
+   * signed (one committer, not one per owner device), and only while the
+   * history flag is on (an Update is a write, R-W4-31).
+   *
+   * R-W4-41. The line an epoch began under goes on record (in memory)
+   * BEFORE those gates: a read while the flag reads off, or before the
+   * owner pin is there, would otherwise leave the epoch to be first seen
+   * under the new line, and the Update would be skipped. The stored copy
+   * is a write and stays behind the flag and the owner gate; it is written
+   * whenever the store does not hold this group and line (a new group
+   * too). An Update that failed is started again on a later state read, at
+   * most `HISTORY_UPDATE_TRIES` times per `group:epoch:setting` in a
+   * session, and never while another Update of the channel is in flight
+   * (that one would swallow it). Never a loop: an Update's own state reads
+   * start none, the Update it commits moves the epoch, and the new epoch
+   * is on record under the new line. Called inside the channel's lane, so
+   * the Update runs in the background.
+   */
+  #historyUpdateOwed(rec: ChannelRec): void {
+    const n = rec.native;
+    if (n === null || n.group_id === null || !int(n.epoch)) return;
+    const groupId = n.group_id;
+    const setting =
+      n.history_setting === "visible" || n.history_setting === "hidden"
+        ? n.history_setting
+        : null;
+    let seen = rec.historyEpoch;
+    if (seen === null || seen.groupId !== groupId || seen.epoch !== n.epoch) {
+      // A new epoch began under the list held now. The first read of a
+      // session cannot tell, so it takes the line an earlier one stored.
+      const first = seen === null;
+      const stored = first ? this.#storedHistoryLine(rec, groupId) : null;
+      if (stored !== null) rec.historyLineKept = `${groupId}:${stored}`;
+      seen = { groupId, epoch: n.epoch, setting: stored ?? setting };
+      rec.historyEpoch = seen;
+    } else if (seen.setting === null && setting !== null) {
+      seen.setting = setting;
+    }
+    if (!this.#historyOn() || !this.#ownerDevice(rec)) return;
+    const began = seen.setting;
+    if (began !== null) this.#keepHistoryLine(rec, groupId, began);
+    if (n.seat_list === null) return;
+    if (setting === null || seen.setting === null) return;
+    if (seen.setting === setting) return;
+    const list = n.seat_list;
+    if (
+      list.signer_user_id !== this.#port.selfUserId ||
+      list.signer_device_id !== this.#port.selfDeviceId
+    ) {
+      return;
+    }
+    if (!holdsCurrentGroup(n)) return;
+    // Not counted and not started behind another Update or its own.
+    if (rec.historyUpdateBusy || rec.updating !== null) return;
+    const key = `${groupId}:${n.epoch}:${setting}`;
+    const tried = rec.historyUpdateTries.get(key) ?? 0;
+    if (tried >= HISTORY_UPDATE_TRIES) return;
+    rec.historyUpdateTries.delete(key);
+    rec.historyUpdateTries.set(key, tried + 1);
+    if (rec.historyUpdateTries.size > HISTORY_UPDATE_STATES_MAX) {
+      const first = rec.historyUpdateTries.keys().next().value;
+      if (first !== undefined) rec.historyUpdateTries.delete(first);
+    }
+    this.#log(
+      tried + 1 < HISTORY_UPDATE_TRIES ? "info" : "warn",
+      "history setting changed: own update",
+      { channelId: rec.id, attempt: tried + 1 },
+    );
+    rec.historyUpdateBusy = true;
+    this.#background(
+      this.#commitUpdate(rec, true).finally(() => {
+        rec.historyUpdateBusy = false;
+      }),
+    );
+  }
+
+  /** Store the line of `groupId` unless the store is known to hold it. */
+  #keepHistoryLine(rec: ChannelRec, groupId: string, line: string): void {
+    const kept = `${groupId}:${line}`;
+    if (rec.historyLineKept === kept || this.#historyLinesOff) return;
+    const ok = this.#port.store.set(
+      this.#historyEpochKey(rec),
+      JSON.stringify({ g: groupId, s: line }),
+    );
+    if (ok) {
+      rec.historyLineKept = kept;
+    } else {
+      this.#log("warn", "history line not stored", { channelId: rec.id });
+    }
+  }
+
+  /**
+   * Remember a row (probes, pending re-runs, re-decided views, the floor
+   * marker's place once native answered for it).
+   */
+  #noteRow(row: ProtectedMessageRow): void {
+    this.#rows.delete(row.id);
+    this.#rows.set(row.id, row);
+    if (this.#rows.size > VIEW_CACHE_MAX) {
+      const oldest = this.#rows.keys().next().value;
+      if (oldest !== undefined) this.#rows.delete(oldest);
+    }
+  }
+
+  /**
+   * The cached view of a row as it holds now (B4 `redecide` over
+   * `plainRowInput` read now): the view itself, the `ok` view with the
+   * below-boundary note added (that note is only ever added, so the row is
+   * not decrypted again for it), or null when the row has to go through
+   * `decryptRow` again.
+   */
+  #currentView(
+    row: ProtectedMessageRow,
+    view: ProtectedMessageView,
+  ): ProtectedMessageView | null {
+    const input = plainRowInput(this.#rowOps, row.channelId, row.id);
+    if (!redecide(view, input)) return view;
+    if (view.status !== "ok") {
+      this.#views.delete(row.id);
+      return null;
+    }
+    const noted: ProtectedMessageView = { ...view, belowBoundary: true };
+    this.#views.set(row.id, noted);
+    return noted;
+  }
+
+  /**
+   * The native state, the pin or the SDK's latches of `rec` changed: every
+   * cached view of its rows that no longer holds is decided again. A row
+   * without `encrypted` costs no native call.
+   */
+  #redecideRows(rec: ChannelRec): void {
+    for (const [id, view] of [...this.#views]) {
+      const row = this.#rows.get(id);
+      if (!row || row.channelId !== rec.id) continue;
+      const next = this.#currentView(row, view);
+      if (next === view) continue;
+      if (next !== null) {
+        this.#setMessageView(id, next);
+        continue;
+      }
+      this.#background(this.#decryptOne(row, this.#viewLive.has(id)));
     }
   }
 

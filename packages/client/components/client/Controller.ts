@@ -5,6 +5,11 @@ import { detect } from "detect-browser";
 import { API, Client, ConnectionState } from "stoat.js";
 import { ProtocolV1 } from "stoat.js/lib/events/v1";
 
+import {
+  KEPT_SESSION_DROPPED,
+  SESSION_IN_USE,
+  passkeyFinishRefusal,
+} from "@revolt/auth/src/flows/passkeySignup";
 import { CONFIGURATION } from "@revolt/common";
 import { ModalControllerExtended } from "@revolt/modal";
 import { loadServerCallRingSecs } from "@revolt/rtc/serverRingLength";
@@ -17,6 +22,8 @@ import {
   probeConfirmsRevoked,
 } from "./connectionPolicy";
 import { E2EEBridge, nativeE2EEAvailable } from "./e2ee";
+import { installPlainWriteGuard } from "./encryptedOnlyGuard";
+import { bindLatchAccount } from "./encryptedOnlyLatch";
 import {
   type LoggingInEvent,
   helloFailureError,
@@ -118,6 +125,9 @@ class Lifecycle {
   /** Callbacks that run on sign-out, before the client is torn down. */
   #signOutHooks = createSignOutHooks();
 
+  /** Removes the plain write guard's listeners from the current client. */
+  #uninstallGuard: (() => void) | undefined;
+
   constructor(controller: ClientController) {
     this.#controller = controller;
 
@@ -183,7 +193,12 @@ class Lifecycle {
       this.client.on("error", () => {}); // suppress stale unhandled errors
       // The E2EE bridge's iOS plugin listener outlives the client; a stale
       // bridge must never take a recovery bundle for the new one (IE Stage 6).
-      if (this.client.e2ee instanceof E2EEBridge) void this.client.e2ee.dispose();
+      if (this.client.e2ee instanceof E2EEBridge) {
+        void this.client.e2ee.dispose();
+      }
+      // A stale client must not feed the latch or the memory any more
+      this.#uninstallGuard?.();
+      this.#uninstallGuard = undefined;
     }
 
     this.client = new Client({
@@ -233,6 +248,12 @@ class Lifecycle {
     if (nativeE2EEAvailable()) {
       this.client.e2ee = new E2EEBridge(this.client);
     }
+
+    // Encrypted-only chats: refuse unencrypted writes the policy does not
+    // allow, on every platform including the website. Installed here, before
+    // this client can make a request; its listeners are removed when the
+    // client is replaced.
+    this.#uninstallGuard = installPlainWriteGuard(this.client);
 
     this.client.events.on("state", this.onState);
     this.client.events.on("event", this.onEvent);
@@ -325,6 +346,9 @@ class Lifecycle {
         const previous = this.client;
         this.dispose();
         previous.events.disconnect();
+        // Unbound only once the old client is gone, so it never runs
+        // unbound; the next sign-in binds its own account
+        bindLatchAccount(undefined);
         // A fresh login starts its reconnect backoff from the bottom.
         this.#connectionFailures = 0;
         this.#setConnectionFailures(this.#connectionFailures);
@@ -471,6 +495,15 @@ class Lifecycle {
     const currentState = this.state();
     switch (currentState) {
       case State.Ready:
+        if (
+          transition.type === TransitionType.LoginUncached ||
+          transition.type === TransitionType.LoginCached
+        ) {
+          // Encrypted-only chats: the latch follows the stored session's
+          // account, bound before this client can send anything.
+          bindLatchAccount(transition.session.userId);
+        }
+
         if (transition.type === TransitionType.LoginUncached) {
           this.client.useExistingSession({
             ...transition.session,
@@ -777,6 +810,64 @@ function apiErrorType(error: unknown): string | undefined {
 }
 
 /**
+ * Friendly name for a new session on this device, sent with every kind of
+ * login
+ */
+export function sessionFriendlyName(): string {
+  const browser = detect();
+
+  // Generate a friendly name for this browser
+  let friendly_name;
+  if (Capacitor.isNativePlatform() && Capacitor.getPlatform() === "ios") {
+    // The iOS app is a native shell, not a browser. Peers see this name in
+    // their device lists and in new-device notes on encrypted
+    // conversations, so it must not read as a web session.
+    friendly_name = "Sloga for iOS";
+  } else if (browser) {
+    let { name, os } = browser as { name: string; os: string };
+    if (name === "ios") {
+      name = "safari";
+    } else if (name === "fxios") {
+      name = "firefox";
+    } else if (name === "crios") {
+      name = "chrome";
+    } else if (os === "Mac OS" && navigator.maxTouchPoints > 0) {
+      os = "iPadOS";
+    }
+
+    friendly_name = `Sloga for Web (${name} on ${os})`;
+  } else {
+    friendly_name = "Sloga for Web (Unknown Device)";
+  }
+
+  return friendly_name;
+}
+
+/**
+ * Thrown by `completeLogin` when this page cannot take a new session: one is
+ * already in use, or another login is under way. The new session was not
+ * stored.
+ */
+export class SessionInUseError extends Error {
+  constructor() {
+    super("This page already has a session in use");
+    this.name = SESSION_IN_USE;
+  }
+}
+
+/**
+ * Thrown by `passkeyLogin` when the client held a session that an earlier
+ * attempt kept and never stored, and dropped it. Nobody is signed in: the
+ * page shows a plain failure, and the next attempt starts clean.
+ */
+export class KeptSessionDroppedError extends Error {
+  constructor() {
+    super("A session that was kept and never stored was dropped");
+    this.name = KEPT_SESSION_DROPPED;
+  }
+}
+
+/**
  * Controls lifecycle of clients
  */
 export default class ClientController {
@@ -812,7 +903,9 @@ export default class ClientController {
     this.lifecycle = new Lifecycle(this);
 
     this.login = this.login.bind(this);
+    this.passkeyLogin = this.passkeyLogin.bind(this);
     this.completeOauth = this.completeOauth.bind(this);
+    this.completeLogin = this.completeLogin.bind(this);
     this.logout = this.logout.bind(this);
     this.selectUsername = this.selectUsername.bind(this);
     this.isLoggedIn = this.isLoggedIn.bind(this);
@@ -861,33 +954,16 @@ export default class ClientController {
   /**
    * Login given a set of credentials
    * @param credentials Credentials
+   * @param options `mfaPrompt: false` throws `{ type: "MfaRequired" }`
+   *   instead of opening the MFA dialog, for a sign-in the person did not
+   *   start by hand (the wait on a new account's email confirmation)
    */
-  async login(credentials: API.DataLogin, modals: ModalControllerExtended) {
-    const browser = detect();
-
-    // Generate a friendly name for this browser
-    let friendly_name;
-    if (Capacitor.isNativePlatform() && Capacitor.getPlatform() === "ios") {
-      // The iOS app is a native shell, not a browser. Peers see this name in
-      // their device lists and in new-device notes on encrypted
-      // conversations, so it must not read as a web session.
-      friendly_name = "Sloga for iOS";
-    } else if (browser) {
-      let { name, os } = browser as { name: string; os: string };
-      if (name === "ios") {
-        name = "safari";
-      } else if (name === "fxios") {
-        name = "firefox";
-      } else if (name === "crios") {
-        name = "chrome";
-      } else if (os === "Mac OS" && navigator.maxTouchPoints > 0) {
-        os = "iPadOS";
-      }
-
-      friendly_name = `Sloga for Web (${name} on ${os})`;
-    } else {
-      friendly_name = "Sloga for Web (Unknown Device)";
-    }
+  async login(
+    credentials: API.DataLogin,
+    modals: ModalControllerExtended,
+    options?: { mfaPrompt?: boolean },
+  ) {
+    const friendly_name = sessionFriendlyName();
 
     // Try to login with given credentials
     const session = await this.api.post("/auth/session/login", {
@@ -895,7 +971,132 @@ export default class ClientController {
       friendly_name,
     });
 
-    await this.completeLoginResponse(session, modals, friendly_name);
+    await this.completeLoginResponse(
+      session,
+      modals,
+      friendly_name,
+      options?.mfaPrompt ?? true,
+    );
+  }
+
+  /**
+   * Login with a passkey: ask the server for a challenge, run the prompt,
+   * send the result, then enter the app as a password login does. There is
+   * never an MFA step after a passkey.
+   *
+   * Rejects with whatever `ceremony` rejects with, or with the API error.
+   * Nothing here is logged: the options and the credential stay out of the
+   * console.
+   * @param ceremony Runs the passkey prompt for the server's options and
+   * resolves with the credential to send back
+   */
+  async passkeyLogin(
+    ceremony: (options: Record<string, unknown>) => Promise<unknown>,
+    modals: ModalControllerExtended,
+  ) {
+    const friendly_name = sessionFriendlyName();
+
+    const client = this.lifecycle.client;
+    const challenge = await client.passkeyLoginStart();
+    const credential = await ceremony(challenge.options);
+
+    // Another login finished while the prompt was open: its session stands,
+    // and no second one is asked for
+    if (this.lifecycle.state() !== State.Ready) return;
+
+    let session;
+    try {
+      session = await client.passkeyLoginFinish(
+        challenge.challenge_id,
+        credential as Record<string, unknown>,
+        friendly_name,
+      );
+    } catch (error) {
+      // The SDK client never replaces a session it holds: it throws instead.
+      // What that means here is decided in passkeySignup.ts, where it is
+      // tested.
+      const refusal = passkeyFinishRefusal(
+        error,
+        this.lifecycle.state() === State.Ready,
+      );
+      switch (refusal) {
+        case "rethrow":
+          throw error;
+        // A login that finished during the request above: its session stands
+        case "stands":
+          return;
+        // No login is under way, yet the client holds a session: one that an
+        // earlier attempt kept and never stored (see `storeKept`). Never
+        // quiet: drop it and report a failure, and the next attempt starts
+        // clean. Not "already signed in": nobody is.
+        case "drop":
+          this.dropKeptSession();
+          throw new KeptSessionDroppedError();
+        default: {
+          const exhaustive: never = refusal;
+          throw exhaustive;
+        }
+      }
+    }
+
+    // The same, for a login that got in between the reply and here. A
+    // disabled account is still reported.
+    if (
+      session.result !== "Disabled" &&
+      this.lifecycle.state() !== State.Ready
+    ) {
+      return;
+    }
+
+    await this.storeKept(session, () =>
+      this.completeLoginResponse(session, modals, friendly_name),
+    );
+  }
+
+  /**
+   * Run the step that stores a session the SDK client already keeps: the
+   * last request of a passkey flow keeps its session the moment the server
+   * answers. If the step throws while the lifecycle is still `Ready`,
+   * nothing owns the token the client holds, and the client would refuse
+   * every later passkey attempt on this page until a reload. So the client
+   * is replaced, and the error is thrown on as it is.
+   * @param session Reply the client kept
+   * @param store The step
+   * @returns What the step returns
+   */
+  private async storeKept<T>(
+    session: API.ResponseLogin,
+    store: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await store();
+    } catch (error) {
+      // Only a session reply was kept, and only `Ready` has no owner for it
+      if (
+        session.result === "Success" &&
+        this.lifecycle.state() === State.Ready
+      ) {
+        this.dropKeptSession();
+      }
+
+      throw error;
+    }
+  }
+
+  /**
+   * Replace a client that holds a session no lifecycle state owns. Only for
+   * `Ready`, where no login is under way. The session stays on the server,
+   * unused, like any session of a device that never came back.
+   *
+   * The encrypted-only latch needs no unbinding: `Ready` never has an
+   * account bound. It is bound only on the way out of `Ready` (a login
+   * transition, which leaves the state in the same call) and unbound in
+   * `Dispose`, before `Ready` is entered again.
+   */
+  private dropKeptSession() {
+    if (this.lifecycle.state() !== State.Ready) return;
+
+    this.dispose();
   }
 
   /**
@@ -924,16 +1125,59 @@ export default class ClientController {
   }
 
   /**
+   * Enter the app with a login response that was made outside the login
+   * form: the end of a passkey sign-up or of a lost-passkey recovery. Does
+   * with it what `login` does with the server's answer, and keeps the device
+   * signed in, as the login form does unless its box is unticked.
+   *
+   * The caller has no login form to fall back on, so a response that is not
+   * stored is an error here, never a silent return.
+   * @param session Login response
+   * @param friendly_name Session name the response was asked for with
+   * @throws {SessionInUseError} When this page cannot take a new session
+   */
+  async completeLogin(
+    session: API.ResponseLogin,
+    modals: ModalControllerExtended,
+    friendly_name?: string,
+  ) {
+    // Before anything is written. A disabled account is still reported.
+    if (
+      session.result !== "Disabled" &&
+      this.lifecycle.state() !== State.Ready
+    ) {
+      throw new SessionInUseError();
+    }
+
+    // The SDK client kept this session when the server answered
+    const stored = await this.storeKept(session, async () => {
+      this.state.auth.setRemember(true);
+      return this.completeLoginResponse(session, modals, friendly_name);
+    });
+
+    if (!stored) {
+      throw new SessionInUseError();
+    }
+  }
+
+  /**
    * Handle a login response: walk the MFA flow if required, then store
    * the session and transition into the logged-in lifecycle.
+   * @returns Whether the session was stored; false when another login got
+   * there first
    */
   private async completeLoginResponse(
     session: API.ResponseLogin,
     modals: ModalControllerExtended,
     friendly_name?: string,
-  ) {
+    mfaPrompt = true,
+  ): Promise<boolean> {
     // Prompt for MFA verification if necessary
     if (session.result === "MFA") {
+      if (!mfaPrompt) {
+        throw { type: "MfaRequired" };
+      }
+
       const { allowed_methods } = session;
       // Every response sent counts against the ticket on the server, whatever
       // the outcome
@@ -995,6 +1239,12 @@ export default class ClientController {
       };
     }
 
+    // Only `Ready` takes a new login (see `transition`). In any other state
+    // another login got there first, while this one waited on the server or
+    // on its MFA step: that session stands and this one is not stored over
+    // it.
+    if (this.lifecycle.state() !== State.Ready) return false;
+
     const createdSession = {
       _id: session._id,
       token: session.token,
@@ -1007,6 +1257,8 @@ export default class ClientController {
       type: TransitionType.LoginUncached,
       session: createdSession,
     });
+
+    return true;
   }
 
   async selectUsername(

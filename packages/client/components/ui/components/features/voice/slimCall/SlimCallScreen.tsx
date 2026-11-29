@@ -14,6 +14,7 @@ import { createResizeObserver } from "@solid-primitives/resize-observer";
 import { TrackLoop } from "solid-livekit-components";
 import { styled } from "styled-system/jsx";
 
+import { excludeBackGesture } from "@revolt/client/AndroidBackWorker";
 import { useSlimMode } from "@revolt/client/useSlimMode";
 import { useWindowCtx } from "@revolt/client/windowCtx";
 import { CONFIGURATION } from "@revolt/common";
@@ -27,6 +28,7 @@ import { type CameraDevice, cameraFlipTarget } from "@revolt/rtc/cameraFlip";
 import { Button, IconButton } from "@revolt/ui/components/design";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
+import { CameraEffectNotice } from "../callCard/CameraEffectNotice";
 import { ParticipantTile } from "../callCard/ParticipantTile";
 import { VoiceCallAudioBlockedBanner } from "../callCard/VoiceCallAudioBlockedBanner";
 import {
@@ -171,6 +173,10 @@ function CallScreen() {
           <VoiceCallAudioBlockedBanner />
           <VoiceCallRecordingBanner />
           <VoiceCallWhisperBanner />
+          {/* Last, so the notices above keep their places when it comes and
+              goes. Here and not in a snackbar: this is the one place a call
+              on this screen is sure to show it. */}
+          <CameraEffectNotice />
         </Notices>
       </Top>
       <Stage video={video()}>
@@ -201,6 +207,8 @@ const TILE_FALLBACK_WIDTH = "min(100%, 250px)";
 const SCREEN_SHARE_SOURCE = "screen_share";
 /** The closest a dragged corner tile gets to the edges of its area, in px. */
 const CORNER_MARGIN = 8;
+/** How long the corner tile has been still before its place counts as new. */
+const CORNER_REST_MS = 150;
 
 /**
  * The participants. Every tile is the call card's `ParticipantTile`, fed by
@@ -330,6 +338,7 @@ function Tiles(props: { onVideo: (video: boolean) => void }) {
       }
     | undefined;
   let swallowClick = false;
+  let fingerPress = false;
   let cornerEl: HTMLDivElement | undefined;
 
   /**
@@ -340,9 +349,49 @@ function Tiles(props: { onVideo: (video: boolean) => void }) {
    */
   function cornerMounted(el: HTMLDivElement) {
     cornerEl = el;
-    el.addEventListener("pointerdown", () => (swallowClick = false), true);
+    el.addEventListener(
+      "pointerdown",
+      (event) => {
+        swallowClick = false;
+        fingerPress = event.pointerType === "touch";
+      },
+      true,
+    );
     el.addEventListener("click", cornerClick, true);
+    el.addEventListener("contextmenu", cornerMenu, true);
   }
+
+  /**
+   * A finger resting on the corner tile is about to drag it, and the press
+   * and hold that opens the user menu fires under it after half a second. On
+   * this tile a finger never opens that menu; the large tile still does, and
+   * so does a right click here.
+   */
+  function cornerMenu(event: MouseEvent) {
+    if (!fingerPress) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  // Android takes a swipe in from the side of the screen as Back, and the
+  // corner tile starts against that side: a drag begun on its outer edge
+  // never reached the page. The tile's box is handed to the shell once it has
+  // come to rest (a touch is claimed where it lands, so a drag under way does
+  // not need it), and handed back when the tile goes.
+  createEffect(() => {
+    cornerAt();
+    size();
+    const shown = !!videoLayout() && !cornerHidden();
+    const timer = setTimeout(() => {
+      const box =
+        shown && cornerEl?.isConnected
+          ? cornerEl.getBoundingClientRect()
+          : undefined;
+      excludeBackGesture(box ? [box] : []);
+    }, CORNER_REST_MS);
+    onCleanup(() => clearTimeout(timer));
+  });
+  onCleanup(() => excludeBackGesture([]));
 
   function cornerDown(event: PointerEvent & { currentTarget: HTMLElement }) {
     const areaEl = area();
@@ -393,6 +442,17 @@ function Tiles(props: { onVideo: (video: boolean) => void }) {
 
   function cornerUp(event: PointerEvent) {
     if (drag?.pointer === event.pointerId) drag = undefined;
+  }
+
+  /**
+   * The tile itself lost the pointer. A finger is captured by whatever it
+   * first touched, the picture inside the tile, so taking the capture for
+   * the tile makes that element report the loss, and the report bubbles up
+   * here. Ending the drag on it stopped every drag by finger after its first
+   * step.
+   */
+  function cornerLostCapture(event: PointerEvent) {
+    if (event.target === event.currentTarget) cornerUp(event);
   }
 
   /** In the capture phase, so the tile under the pointer never hears it. */
@@ -525,7 +585,7 @@ function Tiles(props: { onVideo: (video: boolean) => void }) {
                   onPointerMove={cornerMove}
                   onPointerUp={cornerUp}
                   onPointerCancel={cornerUp}
-                  onLostPointerCapture={cornerUp}
+                  onLostPointerCapture={cornerLostCapture}
                 >
                   <ParticipantTile />
                   <CornerHide
@@ -536,7 +596,7 @@ function Tiles(props: { onVideo: (video: boolean) => void }) {
                     }
                     onClick={() => showCorner(false)}
                   >
-                    <Symbol size={16}>visibility_off</Symbol>
+                    <Symbol size={20}>visibility_off</Symbol>
                   </CornerHide>
                 </VideoCorner>
               )}
@@ -701,7 +761,10 @@ function Controls() {
               : t`Start camera`
             : t`Coming soon! 👀`
         }
-        isDisabled={!enableVideo}
+        // Off while a press is still being carried out (a background effect
+        // can take seconds to start): a second press would only queue the
+        // opposite of the first.
+        isDisabled={!enableVideo || voice.cameraPending()}
       >
         <Symbol>camera_video</Symbol>
       </IconButton>
@@ -712,7 +775,7 @@ function Controls() {
           variant="tonal"
           onPress={() => void flip()}
           aria-label={t`Flip camera`}
-          isDisabled={flipBusy()}
+          isDisabled={flipBusy() || voice.cameraPending()}
         >
           <Symbol>cameraswitch</Symbol>
         </IconButton>
@@ -1030,6 +1093,9 @@ const VideoCorner = styled("div", {
     touchAction: "none",
     userSelect: "none",
 
+    // At its widest the tile is 200px tall, which is all the height Android
+    // lets one side of the screen keep from the Back swipe: a larger tile
+    // would have a strip a finger cannot pick it up by
     width: "clamp(88px, 28%, 150px)",
     aspectRatio: "3/4",
     // Never taller than the stage: a clipped picture stops being received
@@ -1065,8 +1131,9 @@ const CornerHide = styled("button", {
     display: "flex",
     alignItems: "center",
     justifyContent: "center",
-    width: "28px",
-    height: "28px",
+    // Big enough for a thumb: a miss lands on the tile and swaps the pictures
+    width: "36px",
+    height: "36px",
 
     border: "none",
     borderRadius: "var(--borderRadius-full)",

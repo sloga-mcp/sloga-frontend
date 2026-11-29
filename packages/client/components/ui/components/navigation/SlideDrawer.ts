@@ -8,6 +8,8 @@ import {
 
 import { useDevice } from "@revolt/common";
 
+import { backPressIsTakenSwipe, swipeWasOpeningNav } from "./systemSwipePolicy";
+
 const ANIM_MS = 150,
   VEL_MS = 33, //30Hz velocity update
   VEL_AVG = 5, //Moving avg smoothing
@@ -74,6 +76,8 @@ export class SlideDrawer {
   private vTmr: NodeJS.Timeout | null = null;
   private lShow = true;
   private ofs = 0;
+  //When the system last took a swipe toward the navigation column
+  private navSwipeTakenAt: number | undefined;
 
   private dispose!: () => void;
   private eGet!: Accessor<boolean>;
@@ -116,6 +120,9 @@ export class SlideDrawer {
   }
 
   private start(e: TouchEvent) {
+    //A new touch means any later back press is not the taken swipe's
+    this.navSwipeTakenAt = undefined;
+
     //`touches` lists every finger on the screen now. If the one being tracked
     //is not among them it lifted without an end or cancel reaching us, and
     //holding on to it would refuse every later swipe and `setShown` call
@@ -270,10 +277,35 @@ export class SlideDrawer {
    * follows a `touchcancel`, so without this the drawer kept the touch
    * forever: every later swipe was ignored and `setShown` refused, leaving
    * the phone stuck on whichever pane was showing until the app restarted.
+   *
+   * An edge back-swipe heading for the navigation column is remembered, so
+   * the back press it turns into opens the channel list (see
+   * `takeSystemSwipe` and `systemSwipePolicy.ts`).
    */
   private cancel(e: TouchEvent) {
-    if (this.touch && hasTouch(e.changedTouches, this.touch.id))
-      this.abandonTouch();
+    const t = this.touch;
+    if (!t) return;
+    let tNew;
+    for (const c of e.changedTouches)
+      if (c.identifier === t.id) {
+        tNew = c;
+        break;
+      }
+    if (!tNew) return;
+
+    const opening = swipeWasOpeningNav(this.ofs !== 0, tNew.screenX - t.x);
+    this.navSwipeTakenAt = opening ? performance.now() : undefined;
+    this.abandonTouch();
+  }
+
+  /**
+   * Whether the back press arriving now is the system's edge back-swipe that
+   * was heading for the navigation column. Answers once per swipe.
+   */
+  takeSystemSwipe() {
+    const takenAt = this.navSwipeTakenAt;
+    this.navSwipeTakenAt = undefined;
+    return backPressIsTakenSwipe(takenAt, performance.now());
   }
 
   /**

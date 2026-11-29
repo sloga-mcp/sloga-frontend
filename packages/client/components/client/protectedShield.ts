@@ -6,10 +6,12 @@
  * maps each kind to a lingui string.
  *
  * - `computeShieldState` / `explainShield`: design 9.1, first match wins,
- *   steps 1-9 including 6c, 6d and 6e. GREEN (`protected`) comes only from
+ *   steps 1-9 including 6c, 6d and 6e, plus S2's 3c (client outdated) and
+ *   5b (`capacity`). GREEN (`protected`) comes only from
  *   step 8, which needs the native verdict `ok`; it is never derived from a
  *   server field, and never shown while any leaf is off the signed list or
- *   locally removed.
+ *   locally removed. A step 3 owner change also says whether Review is
+ *   offered (`reviewOffered`, S2 OR-10); that never changes the state.
  * - `shieldPresentation`: plan D14 glyph, hue variable, name tint, composer
  *   mode and default notice per state.
  * - `protectedNoticeForError`: plan D17, total over every text-plane native
@@ -17,10 +19,22 @@
  *   every design 7.6 server type and the D17 extras; anything else fails
  *   closed (red marker for a message, `unverified` otherwise).
  * - `protectedActionsBlocked`: plan D11.
+ * - S4: an `unknown_epoch` row answers `removed_self` or asks for the history
+ *   walk (`walk: true`); `historyFloorNotice`, `historyOwnerNotice` and
+ *   `rowNotes` route the walk's stop, the owner's history failures and the
+ *   per-row notes (design 9.2 / 9.3 "S4").
+ * - S5b (Prot tanks): `tankStage` drives step 3d (`frozen`) and the step 8
+ *   `grace` split; `effectiveTankStage` adds the `ProtTankFrozen` refusal
+ *   latch (contracts 22.1 item 3).
  *
  * Nothing here holds key material or message text.
  */
+import type { ProtTankStage } from "stoat.js";
+
+import { isProtectedSendError } from "./protectedSendError.ts";
+import { holdsCurrentGroup } from "./protectedTextPolicy.ts";
 import type {
+  HistoryStop,
   NativeErrorTag,
   ProtectedChannelView,
   ProtectedMarkerKind,
@@ -43,6 +57,7 @@ export const PROTECTED_SHIELD_STATES = [
   "protected",
   "resecuring",
   "not_seated",
+  "capacity",
   "not_available",
   "unverified",
   "grace",
@@ -50,8 +65,10 @@ export const PROTECTED_SHIELD_STATES = [
 ] as const;
 
 /**
- * `grace` and `frozen` are reserved for S5: typed and presented, never
- * produced in S1.
+ * `grace` and `frozen` come only from the S5b tank stage (`tankStage`):
+ * `frozen` from step 3d, `grace` from step 8 (green prerequisites). Without
+ * a tank stage they are never produced (S1 behaviour). `capacity` (S2 D35)
+ * is read-only and not alarming.
  */
 export type ProtectedShieldState = (typeof PROTECTED_SHIELD_STATES)[number];
 
@@ -70,7 +87,10 @@ export const SHIELD_LOUD_SEAT_LIST_ERRORS = [
   "seat_list_invalid",
 ] as const satisfies readonly NativeErrorTag[];
 
-/** Step 3: a `groupError` in this set is `unverified`. */
+/**
+ * Step 3: a `groupError` in this set is `unverified`. The design 9.1 list
+ * plus S2's `seat_list_rollback` (the commit-AD pre-check, 3.12.3 "S2").
+ */
 export const SHIELD_LOUD_GROUP_ERRORS = [
   "channel_mismatch",
   "roster_mismatch",
@@ -85,6 +105,7 @@ export const SHIELD_LOUD_GROUP_ERRORS = [
   "commit_declaration_mismatch",
   "duplicate_leaf",
   "replayed_rejoin_intent",
+  "seat_list_rollback",
 ] as const satisfies readonly NativeErrorTag[];
 
 /** Step 6e: never `unverified` by themselves; they fall through. */
@@ -112,6 +133,8 @@ export const SHIELD_BENIGN_GROUP_ERRORS = [
   "mls_unsolicited_welcome",
   "seat_list_behind",
   "declined",
+  // S2: the bridge marks the group left and rejoins (design 9.2).
+  "catch_up_leaf_unresolvable",
 ] as const satisfies readonly NativeErrorTag[];
 
 /**
@@ -125,6 +148,38 @@ export const SHIELD_BENIGN_SEAT_LIST_ERRORS = [
   "seat_list_behind",
   "declined",
 ] as const satisfies readonly NativeErrorTag[];
+
+/**
+ * S5b step 3d: tank stages that stop text traffic (the server refuses
+ * sends with `ProtTankFrozen`). `Launching`, `Active` and `Grace` send.
+ */
+export const PROT_TANK_STOPPED_STAGES = [
+  "Frozen",
+  "Settling",
+  "Deleted",
+  "Terminated",
+] as const satisfies readonly ProtTankStage[];
+
+/** S5b: the tank stages that keep text traffic (D14 for `Grace`). */
+export const PROT_TANK_SENDING_STAGES = [
+  "Launching",
+  "Active",
+  "Grace",
+] as const satisfies readonly ProtTankStage[];
+
+/**
+ * Step 3d's test. A stage outside `PROT_TANK_SENDING_STAGES` stops the
+ * channel: the stopped stages, and (fail closed) any value this client
+ * does not recognise, e.g. a stage a newer server added. Null, undefined
+ * and the empty string are "no tank".
+ */
+function tankStopsText(stage: unknown): boolean {
+  if (stage === null || stage === undefined || stage === "") return false;
+  return !(
+    typeof stage === "string" &&
+    (PROT_TANK_SENDING_STAGES as readonly string[]).includes(stage)
+  );
+}
 
 /** The design 9.1 inputs plus `capable` per plan D3. */
 export interface ShieldInputs {
@@ -145,20 +200,48 @@ export interface ShieldInputs {
   rosterMismatchAgeMs: number;
   signerLeafMissingRetries: number;
   welcomeRetriesExhausted: boolean;
+  /**
+   * S2 D35: this device's own join or Add was refused for capacity (the
+   * bridge's recorded `joinRefusal`, OR-11); null otherwise. The ONLY source
+   * of the `capacity` state.
+   */
+  capacity: ProtectedChannelView["capacity"];
+  /** S2 OR-4: `ProtectedClientOutdated.min` from the server; null otherwise. */
+  clientOutdated: number | null;
   /** Notice only (never the state): D3 `enable_e2ee` vs `not_available`. */
   tauriE2eeOff?: boolean;
   /** Notice only (never the state): D15 "Review owner change" is offered. */
   ownerChangePending?: boolean;
+  /**
+   * Notice only (never the state), S2 OR-10: the manager's
+   * `view.ownerChangeUnlisted`. A same-user owner change this device already
+   * confirmed stayed unsettled, so it shows `owner_changed_unlisted` and
+   * Review is not offered. Absent = false.
+   */
+  ownerChangeUnlisted?: boolean;
+  /**
+   * S5b: the channel's Prot tank stage (`effectiveTankStage`); null or
+   * absent when there is no tank. Never makes a shield green: it only
+   * stops (step 3d; an unrecognised stage stops too) or splits green into
+   * `grace` (step 8).
+   */
+  tankStage?: ProtTankStage | null;
 }
 
-/** Which design 9.1 step decided (`3b` is the fail-closed error catch-all). */
+/**
+ * Which design 9.1 step decided (`3b` is the fail-closed error catch-all,
+ * `3c` S2's outdated client, `3d` the S5b stopped tank).
+ */
 export type ShieldStep =
   | "1"
   | "2"
   | "3"
   | "3b"
+  | "3c"
+  | "3d"
   | "4"
   | "5"
+  | "5b"
   | "6"
   | "6c"
   | "6d"
@@ -171,6 +254,14 @@ export interface ShieldExplanation {
   step: ShieldStep;
   /** The most specific notice for this state; null only for `protected`. */
   notice: ProtectedNoticeKind | null;
+  /**
+   * Presentation only (S2 OR-10): whether the UI may offer "Review owner
+   * change". Set only on a step 3 owner change and true exactly when the
+   * notice is `owner_changed_review`; absent anywhere else, so read it as
+   * `=== true`. It can only withhold: the pill keeps its own D15
+   * precondition (`pillOwnerChangeReviewable`) and ANDs this in.
+   */
+  reviewOffered?: boolean;
 }
 
 const has = (list: readonly string[], tag: string | null): boolean =>
@@ -209,10 +300,26 @@ function serverSaysResecuring(
   return !((n.epoch ?? Number.NaN) >= g.current_epoch);
 }
 
+/**
+ * Step 5b's gate (audit LOW-1): this device holds the server's CURRENT text
+ * group, i.e. `holdsCurrentGroup` (OR-8) and, once the server's group is
+ * known, the same group id. A group the server has moved on from is not it.
+ */
+function holdsServerCurrentGroup(
+  n: TextChannelState,
+  g: ProtectedTextGroupResponse | null,
+): boolean {
+  return holdsCurrentGroup(n) && (g === null || n.group_id === g.group_id);
+}
+
 function ownerChangeNotice(i: ShieldInputs): ProtectedNoticeKind {
   const signer = i.native?.owner_pin?.pending_signer ?? null;
   if (i.ownerChangePending === true || signer?.same_user === true) {
-    return "owner_changed_review";
+    // OR-10: the signer is not on the carried authority's owner devices,
+    // so another confirm can't settle it. Same user only; the state stays.
+    return i.ownerChangeUnlisted === true && signer?.same_user === true
+      ? "owner_changed_unlisted"
+      : "owner_changed_review";
   }
   if (signer !== null && signer.same_user === false) {
     return "owner_changed_locked";
@@ -220,22 +327,22 @@ function ownerChangeNotice(i: ShieldInputs): ProtectedNoticeKind {
   return "unverified";
 }
 
+const ownerChanged = (i: ShieldInputs): boolean =>
+  i.seatListError === "owner_changed" ||
+  i.groupError === "owner_changed" ||
+  i.native?.verdict === "owner_changed";
+
 /** The step 3 notice: the most specific cause, seat list first. */
 function loudNotice(i: ShieldInputs): ProtectedNoticeKind {
   const s = i.seatListError;
   const g = i.groupError;
-  if (
-    s === "owner_changed" ||
-    g === "owner_changed" ||
-    i.native?.verdict === "owner_changed"
-  ) {
-    return ownerChangeNotice(i);
-  }
+  if (ownerChanged(i)) return ownerChangeNotice(i);
   if (has(SHIELD_LOUD_SEAT_LIST_ERRORS, s)) return "seat_list_failed";
   switch (g) {
     case "bad_sig":
     case "seat_list_invalid":
     case "seat_list_equivocation":
+    case "seat_list_rollback":
       return "seat_list_failed";
     case "channel_mismatch":
     case "wrong_group_kind":
@@ -275,7 +382,11 @@ export function explainShield(i: ShieldInputs): ShieldExplanation | null {
     has(SHIELD_LOUD_GROUP_ERRORS, i.groupError) ||
     i.native?.verdict === "owner_changed"
   ) {
-    return { state: "unverified", step: "3", notice: loudNotice(i) };
+    const notice = loudNotice(i);
+    if (!ownerChanged(i)) return { state: "unverified", step: "3", notice };
+    // The Review offer is derived from the notice, so they never disagree.
+    const reviewOffered = notice === "owner_changed_review";
+    return { state: "unverified", step: "3", notice, reviewOffered };
   }
   // 3b. Any other error tag (incl. "unknown") fails closed.
   if (
@@ -285,6 +396,27 @@ export function explainShield(i: ShieldInputs): ShieldExplanation | null {
   ) {
     return { state: "unverified", step: "3b", notice: "unverified" };
   }
+  // 3c. S2 OR-4: the server refused this client's text protocol; nothing
+  // here can join until Sloga is updated. After 3 / 3b on purpose: it
+  // comes only from a server 4xx, so it never masks a verified red.
+  if ((i.clientOutdated ?? null) !== null) {
+    return { state: "not_available", step: "3c", notice: "client_outdated" };
+  }
+  // 3d. S5b: a stopped tank. After 1-3c, so a security alert (or the
+  // "update Sloga" notice) is never hidden; before 4-9, so a stopped
+  // channel never reads as sendable. An unrecognised stage stops too
+  // (fail closed) and reads as frozen.
+  const tank = i.tankStage ?? null;
+  if (tankStopsText(tank)) {
+    return {
+      state: "frozen",
+      step: "3d",
+      notice:
+        tank === "Deleted" || tank === "Terminated"
+          ? "tank_deleted"
+          : "tank_frozen",
+    };
+  }
   const n = i.native;
   // 4. Still loading.
   if (!n) {
@@ -293,6 +425,24 @@ export function explainShield(i: ShieldInputs): ShieldExplanation | null {
   // 5.
   if (n.verdict === "not_seated") {
     return { state: "not_seated", step: "5", notice: "not_seated" };
+  }
+  // 5b. S2 D35: this device's own join was refused for capacity. Only
+  // from `i.capacity` (the recorded refusal), never from a server field.
+  // Only while this device does not hold the server's current group
+  // (audit LOW-1): a device that holds it never shows "At capacity" and
+  // falls through to steps 6-9. Deliberate (design 9.1 S2 precedence):
+  // otherwise it outranks the step 6 off-list red past 60 s, the 6c red
+  // and the step 9 fail-closed red.
+  const cap = i.capacity ?? null;
+  if (cap !== null && !holdsServerCurrentGroup(n, i.serverGroup)) {
+    return {
+      state: "capacity",
+      step: "5b",
+      notice:
+        cap.reason === "group_full"
+          ? "capacity_group_full"
+          : "capacity_device_cap",
+    };
   }
   // 6. An off-list leaf: brief during a legitimate unseat, hostile after.
   if (n.verdict === "roster_mismatch") {
@@ -304,9 +454,11 @@ export function explainShield(i: ShieldInputs): ShieldExplanation | null {
   if (!(i.signerLeafMissingRetries < SIGNER_LEAF_MISSING_UNVERIFIED_RETRIES)) {
     return { state: "unverified", step: "6c", notice: "join_stalled" };
   }
-  // 6d. The R5 stranded Welcome is never an endless `resecuring`.
+  // 6d. S2 replaces S1's red: with async join (design 6.3) a missing
+  // Welcome is silence, not a verified failure; the joiner keeps
+  // re-broadcasting. `unverified` comes only from a VERIFIED failure.
   if (i.welcomeRetriesExhausted === true) {
-    return { state: "unverified", step: "6d", notice: "join_stalled" };
+    return { state: "resecuring", step: "6d", notice: "waiting_for_member" };
   }
   // 6e. `own_commit_mismatch`, `already_member`, `unexpected_mls_content`
   // fell through step 3 / 3b on purpose (SHIELD_BENIGN_GROUP_ERRORS).
@@ -323,9 +475,12 @@ export function explainShield(i: ShieldInputs): ShieldExplanation | null {
   ) {
     return { state: "resecuring", step: "7", notice: "resecuring" };
   }
-  // 8. The ONLY source of green.
+  // 8. The ONLY source of green, and of `grace` (S5b D14: Grace keeps
+  // sending, encrypted as ever; only new members wait).
   if (nativeConsistentlyOk(n)) {
-    return { state: "protected", step: "8", notice: null };
+    return i.tankStage === "Grace"
+      ? { state: "grace", step: "8", notice: "tank_grace" }
+      : { state: "protected", step: "8", notice: null };
   }
   // 9. Fail closed.
   return { state: "unverified", step: "9", notice: "unverified" };
@@ -350,6 +505,8 @@ export function shieldInputsFromView(
     locallyPinned: boolean;
     capable: boolean;
     tauriE2eeOff?: boolean;
+    /** S5b: `effectiveTankStage(...)`; null or absent without a tank. */
+    tankStage?: ProtTankStage | null;
   },
   nowMs: number,
 ): ShieldInputs {
@@ -366,7 +523,11 @@ export function shieldInputsFromView(
     rosterMismatchAgeMs: since === null ? 0 : Math.max(0, nowMs - since),
     signerLeafMissingRetries: view?.signerLeafMissingRetries ?? 0,
     welcomeRetriesExhausted: view?.welcomeRetriesExhausted ?? false,
+    capacity: view?.capacity ?? null,
+    clientOutdated: view?.clientOutdated ?? null,
     ownerChangePending: view?.ownerChangePending ?? false,
+    ownerChangeUnlisted: view?.ownerChangeUnlisted === true,
+    tankStage: flags.tankStage ?? null,
   };
 }
 
@@ -390,7 +551,7 @@ export type ProtectedHueVar =
   | "--sloga-protected-grace"
   | "--sloga-protected-frozen";
 
-/** `enabled` only in `protected` (design 9.1). */
+/** `enabled` only in `protected` (design 9.1) and S5b `grace` (D14). */
 export type ProtectedComposerMode = "enabled" | "disabled" | "hidden";
 
 export interface ShieldPresentation {
@@ -436,6 +597,16 @@ export function shieldPresentation(
         composer: "hidden",
         notice: "not_seated",
       };
+    // S2 D35: read-only, neutral hue, no tint. `explainShield` names the
+    // reason; the default copy holds for either.
+    case "capacity":
+      return {
+        glyph: "shield",
+        hueVar: "--sloga-protected-unavailable",
+        tintName: false,
+        composer: "hidden",
+        notice: "capacity_device_cap",
+      };
     case "not_available":
       return {
         glyph: "remove_moderator",
@@ -452,22 +623,24 @@ export function shieldPresentation(
         composer: "hidden",
         notice: "unverified",
       };
-    // S5 reserved: read-only until S5 defines them.
+    // S5b D14: Grace sends work (only from step 8, so still encrypted and
+    // verified); new members wait for a top-up.
     case "grace":
       return {
         glyph: "verified_user",
         hueVar: "--sloga-protected-grace",
         tintName: false,
-        composer: "hidden",
-        notice: "not_available",
+        composer: "enabled",
+        notice: "tank_grace",
       };
+    // S5b step 3d: read-only; the server refuses sends (`ProtTankFrozen`).
     case "frozen":
       return {
         glyph: "shield",
         hueVar: "--sloga-protected-frozen",
         tintName: false,
         composer: "hidden",
-        notice: "not_available",
+        notice: "tank_frozen",
       };
     default: {
       const _x: never = state;
@@ -488,6 +661,17 @@ export const PROTECTED_NOTICE_KINDS = [
   "not_available",
   "enable_e2ee",
   "unverified",
+  // S2 shield causes (D35, OR-4, 6d)
+  "capacity_device_cap",
+  "capacity_group_full",
+  "client_outdated",
+  "waiting_for_member",
+  // S2 owner signing device (9.2; `owner_device_dropped` is the alert)
+  "owner_device_lost",
+  "owner_account_unavailable",
+  "owner_device_dropped",
+  "owner_changed_unlisted",
+  "revoked_owner_devices",
   // specific `unverified` causes
   "flag_stripped",
   "seat_list_failed",
@@ -498,6 +682,10 @@ export const PROTECTED_NOTICE_KINDS = [
   "owner_changed_review",
   "owner_changed_locked",
   "join_stalled",
+  // S5b Prot tank (step 3d, step 8 grace, `ProtTankFrozen`)
+  "tank_grace",
+  "tank_frozen",
+  "tank_deleted",
   // flows
   "channel_full",
   "seat_cap_reached",
@@ -513,6 +701,15 @@ export const PROTECTED_NOTICE_KINDS = [
   "send_refused",
   "maybe_unsent",
   "network_error",
+  // S2 flows
+  "removal_reason_required",
+  "resecured_too_often",
+  "handover_target_not_joined",
+  // S2 client failure reasons (`PROTECTED_CLIENT_REASONS`, audit LOW-3)
+  "recovery_unavailable",
+  "publish_in_flight",
+  "invalid_reason",
+  "create_predecessor_unknown",
 ] as const;
 
 export type ProtectedNoticeKind = (typeof PROTECTED_NOTICE_KINDS)[number];
@@ -542,7 +739,10 @@ export interface ProtectedErrorContext {
 
 /**
  * - `notice`: show this notice (`max` fills `{max}`, null when absent);
- * - `marker`: render this marker instead of the message body;
+ * - `marker`: render this marker instead of the message body. S4: `walk`
+ *   is present (and true) only on an `unknown_epoch` row the history walk may
+ *   still open; the marker is what the row shows until the walk imports its
+ *   epoch, and what it keeps when the walk does not;
  * - `toast`: raise this toast;
  * - `none`: no UI; the bridge handles it (retry, catch-up, ack + drop) or
  *   the user cancelled a native dialog.
@@ -562,7 +762,7 @@ export type ProtectedErrorUi =
        */
       users?: readonly string[];
     }
-  | { kind: "marker"; marker: ProtectedMarkerKind; tag: string }
+  | { kind: "marker"; marker: ProtectedMarkerKind; tag: string; walk?: true }
   | { kind: "toast"; toast: ProtectedToastKind; tag: string }
   | { kind: "none"; tag: string };
 
@@ -616,24 +816,54 @@ function catchAll(ctx: ProtectedErrorContext): ProtectedErrorUi {
     : notice("unverified", "unknown");
 }
 
-/** Message rows: everything not listed is the red `error` marker. */
+/**
+ * `UnknownEpoch.current`: native sends -1 for a group it holds no epoch of
+ * (design 3.9 "S4", as built), so -1 is a value here and not a malformed one.
+ */
+function currentEpoch(v: unknown): number | null {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= -1 ? v : null;
+}
+
+/**
+ * Message rows: everything not listed is the red `error` marker.
+ *
+ * `unknown_epoch` (design 3.9 "S4" step 4, first match wins):
+ * 1. `removed_self === true`: the gray `removed_self` marker and no walk,
+ *    whatever the epochs say. An older shell sends no key, which is false.
+ * 2. `epoch > current`: the S1 path, one catch-up and one retry.
+ * 3. `epoch < current`: the row may be opened by the history walk. It shows
+ *    `sent_before_join` meanwhile and carries `walk: true`. `oldest_held` is
+ *    not read: a key can be missing below it or inside the held run, and
+ *    null only means nothing is held.
+ * 4. `epoch === current`, or an epoch this cannot read: red, no walk.
+ * This cannot see the group, so a closed or `left` group's rows above its
+ * last held epoch are the caller's (`walkTrigger` in protectedHistoryWalk).
+ */
 function onMessage(
   tag: TextNativeErrorTag,
   f: Fields,
   ctx: ProtectedErrorContext,
-) {
+): ProtectedErrorUi {
   switch (tag) {
     case "unknown_epoch": {
+      if (f.removed_self === true) return marker("removed_self", tag);
       const epoch = count(f.epoch);
-      const oldest = count(f.oldest_held);
-      const current = count(f.current);
-      if (epoch !== null && oldest !== null && epoch < oldest) {
-        return marker("sent_before_join", tag);
+      const current = currentEpoch(f.current);
+      if (epoch === null || current === null) {
+        return marker("decrypt_failed", tag);
       }
-      if (epoch !== null && current !== null && epoch > current) {
+      if (epoch > current) {
         return ctx.catchUpDone === true
           ? marker("decrypt_failed", tag)
           : none(tag);
+      }
+      if (epoch < current) {
+        return {
+          kind: "marker",
+          marker: "sent_before_join",
+          tag,
+          walk: true,
+        };
       }
       return marker("decrypt_failed", tag);
     }
@@ -646,6 +876,10 @@ function onMessage(
       return marker("replay", tag);
     case "malformed_text_payload":
       return marker("malformed", tag);
+    // S3-N0 (OR-19): a newer envelope format. Grey, never the red
+    // `malformed`; `v` is never shown.
+    case "unsupported_envelope_version":
+      return marker("unsupported_version", tag);
     case "mls_group_not_found":
       return marker("unknown_key", tag);
     default:
@@ -703,8 +937,16 @@ const NATIVE_RULES: Record<TextNativeErrorTag, Rule> = {
   wrong_group_kind: () => notice("security_check_failed", ""),
   // Retried once after a pin (D18); a second one is a bounded failure.
   identity_pin_required: () => notice("unverified", ""),
-  // Handover UI is S2; an S1 caller fails closed.
-  handover_target_invalid: () => notice("unverified", ""),
+  // S2-D42 "Move ownership key" (owner op): the target holds no leaf in
+  // the active group yet (the page has ruled out self and another user).
+  // Any other op never expects it, so it fails closed. A notice only.
+  handover_target_invalid: (_f, c) =>
+    notice(c.op === "owner" ? "handover_target_not_joined" : "unverified", ""),
+  // S2: the bridge marks the group left and rejoins (design 9.2).
+  catch_up_leaf_unresolvable: resecuring,
+  // A decrypt error: rows get the grey marker in `onMessage`. Any other
+  // op never expects it, so it fails closed.
+  unsupported_envelope_version: () => notice("unverified", ""),
   mls_group_not_found: resecuring,
   mls_unsolicited_welcome: () => ({
     kind: "toast",
@@ -729,13 +971,27 @@ export const PROTECTED_SERVER_ERROR_TYPES = [
   "FeatureDisabled",
   "MlsCallFull",
   "SeatListNamesRemovedUsers",
+  "RemovalReasonRequired",
+  "ProtectedClientOutdated",
+  "InSlowmode",
+  // S4 (design 9.2). `FeatureDisabled` stays the general type above: its
+  // history meaning is in `feature`, which the link write policy reads.
+  "ProtectHistoryMoved",
+  "HistoryLinkExists",
+  // S5b: send / react / pin refused while the tank is stopped
+  "ProtTankFrozen",
 ] as const;
 
 export type ProtectedServerErrorType =
   (typeof PROTECTED_SERVER_ERROR_TYPES)[number];
 
 const SERVER_RULES: Record<ProtectedServerErrorType, Rule> = {
-  ProtectedChannelResecuring: () => notice("resecuring", ""),
+  // S2: the owner's signing device was signed out (`signer_lost`).
+  ProtectedChannelResecuring: (f) =>
+    notice(
+      f.reason === "owner_device_lost" ? "owner_device_lost" : "resecuring",
+      "",
+    ),
   NotSeated: () => notice("not_seated", ""),
   SeatCapReached: (f) => notice("seat_cap_reached", "", count(f.max)),
   ChannelProtected: (_f, c) =>
@@ -766,12 +1022,43 @@ const SERVER_RULES: Record<ProtectedServerErrorType, Rule> = {
     ...notice("seat_list_names_removed_users", ""),
     users: userIds(f.users),
   }),
+  // S2 D40: kick, ban or unseat of a protected member needs a reason.
+  RemovalReasonRequired: () => notice("removal_reason_required", ""),
+  // S2 OR-4: the copy has no number, so `min` is never read here.
+  ProtectedClientOutdated: () => notice("client_outdated", ""),
+  // OR-21: a generic server type. Protected copy only on the owner's
+  // successor create; any other op keeps the catch-all it had before.
+  InSlowmode: (_f, c) =>
+    c.op === "owner" ? notice("resecured_too_often", "") : catchAll(c),
+  // S4: the boundary moved under a protect. The bridge re-signs and retries
+  // (at most 5) and then reports the client reason `protect_busy`
+  // (`historyOwnerNotice`), so a raw one reaching the owner UI is a protect
+  // that did not land. Any other op never expects it and fails closed.
+  ProtectHistoryMoved: (_f, c) =>
+    c.op === "owner" ? notice("protect_failed", "") : catchAll(c),
+  // S4: this user's history link already stands, or the slots are taken.
+  // Done, logged by the bridge and never retried: nothing to show on the two
+  // ops that write links. Any other op never expects it and fails closed.
+  HistoryLinkExists: (_f, c) =>
+    c.op === "channel" || c.op === "owner" ? none("") : catchAll(c),
+  // S5b: the shield follows through `noteProtTankRefusal` (the latch).
+  ProtTankFrozen: () => notice("tank_frozen", ""),
 };
 
-/** `TextFlowFailure.source === "client"` reasons that carry a notice. */
+/**
+ * `TextFlowFailure.source === "client"` reasons that carry a notice of the
+ * same name. S2 (audit LOW-3): the manager's own refusals, so the owner UI
+ * names the cause instead of the catch-all; `client_outdated` is the S4
+ * floor's refusal and reuses the step 3c notice.
+ */
 export const PROTECTED_CLIENT_REASONS = [
   "protect_failed",
   "maybe_unsent",
+  "recovery_unavailable",
+  "publish_in_flight",
+  "client_outdated",
+  "invalid_reason",
+  "create_predecessor_unknown",
 ] as const satisfies readonly ProtectedNoticeKind[];
 
 const isRecord = (v: unknown): v is Fields =>
@@ -851,6 +1138,198 @@ export function protectedNoticeForError(
   return isNativeTag(err.type)
     ? mapNative(err, ctx)
     : mapServer(err.type, err, ctx);
+}
+
+// ---------------------------------------------------------------------------
+// S4 history: the walk's floor, owner failures, row notes (design 9.2, 9.3)
+// ---------------------------------------------------------------------------
+
+/**
+ * How the `history_floor` timeline marker reads. `gray` and `before_join`
+ * are quiet lines (`before_join` reuses the S1 "Sent before this device
+ * joined." wording); `loud` names which of the three 9.2 notices to show.
+ */
+export type HistoryFloorNotice =
+  | { tone: "gray"; loud: null }
+  | { tone: "before_join"; loud: null }
+  | {
+      tone: "loud";
+      loud: "history_invalid" | "history_anchor" | "history_conflict";
+    };
+
+/**
+ * Where the history walk stopped, as the floor marker's tone. A stop this
+ * build does not know (a newer shell) is loud: earlier history was not
+ * loaded and that is never shown as an ordinary "before you joined" line.
+ */
+export function historyFloorNotice(stop: HistoryStop): HistoryFloorNotice {
+  switch (stop) {
+    case "hidden":
+      return { tone: "gray", loud: null };
+    case "missing":
+    case "genesis":
+      return { tone: "before_join", loud: null };
+    case "invalid":
+      return { tone: "loud", loud: "history_invalid" };
+    case "anchor_mismatch":
+    case "unanchored":
+      return { tone: "loud", loud: "history_anchor" };
+    case "conflict":
+      return { tone: "loud", loud: "history_conflict" };
+    default: {
+      const _x: never = stop;
+      return { tone: "loud", loud: "history_invalid" };
+    }
+  }
+}
+
+/** The owner's S4 history failures (design 9.2 "S4" owner rows). */
+export type HistoryOwnerNoticeKind =
+  | "protect_busy"
+  | "wipe_refused"
+  | "clock_behind"
+  | "history_mismatch"
+  | "history_too_large";
+
+/**
+ * Where an owner history failure shows. `protect_busy` (five
+ * `ProtectHistoryMoved` in a row), `wipe_refused` (a plain
+ * `InvalidOperation` on the wipe route: a legal hold, or not the owner) and
+ * `clock_behind` (`seat_list_invalid{reason: future_boundary}`) answer an
+ * action in the channel's protected settings, so they are inline errors
+ * there. The other two come from background link work and are toasts. A
+ * kind this build does not know stays an inline error: never a toast it has
+ * no copy for, never nothing.
+ */
+export function historyOwnerNotice(
+  kind: HistoryOwnerNoticeKind,
+): ProtectedToastKind | "inline" {
+  switch (kind) {
+    case "protect_busy":
+    case "wipe_refused":
+    case "clock_behind":
+      return "inline";
+    case "history_mismatch":
+      return "history_mismatch";
+    case "history_too_large":
+      return "history_too_large";
+    default: {
+      const _x: never = kind;
+      return "inline";
+    }
+  }
+}
+
+/** A note under a decrypted row, in display order. */
+export type RowNote =
+  | "sender_unverified"
+  | "sender_unverified_history"
+  | "timing_unverified"
+  | "below_boundary";
+
+/**
+ * The notes a decrypted row carries, in display order.
+ *
+ * - The sender note shows unless `sender_verified` is literally true. It is
+ *   the "(history)" variant when the row's epoch came from this session's
+ *   history walk (`fromHistory`) or native says `timing_unverified`; a live
+ *   unverified sender keeps the S1 note. Native reports no provenance, so
+ *   this is the closest the bridge can tell.
+ * - `timing_unverified`: only a literal true (an older shell sends no key).
+ * - `below_boundary`: an encrypted row listed at or below the boundary.
+ */
+export function rowNotes(
+  d: { sender_verified: boolean; timing_unverified: boolean },
+  ctx: { belowBoundary: boolean; fromHistory: boolean },
+): RowNote[] {
+  const notes: RowNote[] = [];
+  const timing = d.timing_unverified === true;
+  if (d.sender_verified !== true) {
+    notes.push(
+      ctx.fromHistory === true || timing
+        ? "sender_unverified_history"
+        : "sender_unverified",
+    );
+  }
+  if (timing) notes.push("timing_unverified");
+  if (ctx.belowBoundary === true) notes.push("below_boundary");
+  return notes;
+}
+
+// ---------------------------------------------------------------------------
+// Prot tank stage (S5b BR3, contracts 22.1 item 3)
+// ---------------------------------------------------------------------------
+
+/**
+ * Whether `err` is the server's `ProtTankFrozen` refusal: a
+ * `ProtectedSendError` wrapping it, a server `TextFlowFailure`
+ * (`type`, else `body.type`) or a bare server body. A native or transport
+ * failure never is.
+ */
+export function isProtTankFrozenRefusal(err: unknown): boolean {
+  const cause = isProtectedSendError(err) ? err.failure : err;
+  if (!isRecord(cause)) return false;
+  if (cause.source !== undefined && cause.source !== "server") return false;
+  const body = isRecord(cause.body) ? cause.body : {};
+  return (cause.type ?? body.type) === "ProtTankFrozen";
+}
+
+/**
+ * A `ProtTankFrozen` refusal held until the next tank read (22.1 item 3:
+ * with no fresh summary the shield would stay green on a frozen channel).
+ */
+export interface ProtTankRefusalLatch {
+  /**
+   * `client.protTanks.get(channelId)` when the refusal landed (null when
+   * absent). Any later read or `ProtTankUpdate` stores a new object, which
+   * ends the latch.
+   */
+  summary: unknown;
+  /** When the refusal landed. */
+  atMs: number;
+}
+
+/**
+ * Upper bound of a latch: a `NotFound` re-read changes nothing observable,
+ * so the latch also ends after one tank poll period (`ProtBanner`, 5 min).
+ * The next refused send latches again; the server refuses either way.
+ */
+export const PROT_TANK_REFUSAL_LATCH_MS = 5 * 60_000;
+
+/** Whether `latch` still holds for the summary now stored. */
+export function protTankRefusalLatched(
+  latch: ProtTankRefusalLatch | null | undefined,
+  summary: unknown,
+  nowMs: number,
+): boolean {
+  if (!latch || latch.summary !== (summary ?? null)) return false;
+  // A clock that went backwards reads as age 0 (still latched).
+  return Math.max(0, nowMs - latch.atMs) < PROT_TANK_REFUSAL_LATCH_MS;
+}
+
+/** Milliseconds until a holding latch ends, or null when none holds. */
+export function protTankRefusalRecheckInMs(
+  latch: ProtTankRefusalLatch | null | undefined,
+  summary: unknown,
+  nowMs: number,
+): number | null {
+  if (!latch || !protTankRefusalLatched(latch, summary, nowMs)) return null;
+  return Math.max(1, latch.atMs + PROT_TANK_REFUSAL_LATCH_MS - nowMs);
+}
+
+/**
+ * The `tankStage` shield input: the stored summary's stage (null without
+ * a tank), or `Frozen` while a refusal latch holds. A stored stopped stage
+ * always wins (its notice is more specific).
+ */
+export function effectiveTankStage(
+  summary: { stage: ProtTankStage } | null | undefined,
+  latch: ProtTankRefusalLatch | null | undefined,
+  nowMs: number,
+): ProtTankStage | null {
+  const stored = summary?.stage ?? null;
+  if (has(PROT_TANK_STOPPED_STAGES, stored)) return stored;
+  return protTankRefusalLatched(latch, summary, nowMs) ? "Frozen" : stored;
 }
 
 // ---------------------------------------------------------------------------

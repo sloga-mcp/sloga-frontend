@@ -152,7 +152,17 @@ function takeNewProtectedToasts(
  */
 function protectedToastIsAlert(kind: ProtectedToastKind): boolean {
   switch (kind) {
+    // S2 (OR-9): `owner_notice` is raised by the manager when another of
+    // this account's devices changed a channel's signing devices or seats;
+    // an alert like the blocked invitation.
     case "unsolicited_welcome":
+    case "owner_notice":
+      return true;
+    // S4 (design 9.2): both history toasts are owner notices, raised only
+    // on the owner's devices when history keys can't be shared as expected;
+    // alerts like `owner_notice`.
+    case "history_mismatch":
+    case "history_too_large":
       return true;
     default: {
       const _exhaustive: never = kind;

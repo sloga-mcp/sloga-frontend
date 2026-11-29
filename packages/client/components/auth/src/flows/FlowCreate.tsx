@@ -8,10 +8,31 @@ import { Button, Row, Text, iconSize } from "@revolt/ui";
 
 import MdArrowBack from "@material-design-icons/svg/filled/arrow_back.svg?component-solid";
 
-import { Show } from "solid-js";
+import {
+  getPasskeysAdvert,
+  passkeysSupported,
+} from "@revolt/common/lib/passkey";
+
+import { ContinueWithGoogle, PendingInviteCard } from "./InviteLanding";
+
+import { Show, createResource } from "solid-js";
 import { FlowTitle } from "./Flow";
-import { setFlowCheckEmail } from "./FlowCheck";
+import { setFlowCheckEmail, setFlowCheckSignIn } from "./FlowCheck";
 import { Fields, Form } from "./Form";
+import { passkeySignupGate } from "./passkeySignup";
+
+/**
+ * Whether the page links to passkey sign-up: only when the server offers it
+ * and this device can create a passkey. Never rejects.
+ */
+async function fetchPasskeySignupOffered(): Promise<boolean> {
+  const [advert, supported] = await Promise.all([
+    getPasskeysAdvert(CONFIGURATION.DEFAULT_API_URL),
+    passkeysSupported(),
+  ]);
+
+  return passkeySignupGate(advert, supported) !== "off";
+}
 
 /**
  * Flow for creating a new account
@@ -23,6 +44,7 @@ export default function FlowCreate() {
   const { code } = useParams();
   const modals = useModals();
   const { login } = useClientLifecycle();
+  const [passkeySignup] = createResource(fetchPasskeySignupOffered);
 
   /**
    * Create an account
@@ -53,6 +75,7 @@ export default function FlowCreate() {
       navigate("/login/auth", { replace: true });
     } else {
       setFlowCheckEmail(email);
+      setFlowCheckSignIn(email, password);
       navigate("/login/check", { replace: true });
     }
   }
@@ -70,6 +93,10 @@ export default function FlowCreate() {
       <FlowTitle subtitle={<Trans>Create an account</Trans>} emoji="wave">
         <Trans>Hello!</Trans>
       </FlowTitle>
+      <PendingInviteCard />
+      {/* Above the form so the fastest way in is seen first; the terms
+          notice inside the form below is on the same screen */}
+      <ContinueWithGoogle orEmail />
       {/* `code` is already a percent-encoded segment (the router matches
           on URL.pathname), so it is appended as-is: encodeURIComponent
           would double-encode any "%" and the invite would not round-trip. */}
@@ -121,6 +148,15 @@ export default function FlowCreate() {
           </Button>
         </Row>
       </Form>
+      <Show when={passkeySignup()}>
+        <Row align justify>
+          <a href={`/login/passkey/create${code ? "/" + code : ""}`}>
+            <Button variant="tonal">
+              <Trans>Sign up with a passkey</Trans>
+            </Button>
+          </a>
+        </Row>
+      </Show>
       {import.meta.env.DEV && (
         <div
           style={{
