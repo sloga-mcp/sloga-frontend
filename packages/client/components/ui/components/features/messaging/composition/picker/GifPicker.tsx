@@ -32,6 +32,19 @@ type GifResult = {
 
 const FilterContext = createContext<(value: string) => void>();
 
+/**
+ * Preview media goes through our own media proxy. The provider's hosts are
+ * not in the app's content policy (media and images load from our origin
+ * only), so a direct URL is refused and the pane stays blank; the proxy also
+ * keeps the viewer's address away from the provider. The URL sent to chat is
+ * left as it is.
+ */
+function useMediaProxy() {
+  const client = useClient();
+  return (url: string | undefined) =>
+    url ? (client()?.proxyFile(url) ?? url) : "";
+}
+
 export function GifPicker() {
   const [filter, setFilter] = createSignal("");
 
@@ -180,12 +193,13 @@ const CategoryItem = (props: {
   item: CategoryItem;
 }) => {
   const setFilter = useContext(FilterContext);
+  const proxied = useMediaProxy();
 
   return (
     <Category
       style={{
         ...(props.style as object),
-        "background-image": `linear-gradient(to right, #0006, #0006), url("${props.item.t === 0 ? props.item.category.image : props.item.gif?.url}")`,
+        "background-image": `linear-gradient(to right, #0006, #0006), url("${proxied(props.item.t === 0 ? props.item.category.image : props.item.gif?.url)}")`,
       }}
       tabIndex={props.tabIndex}
       role="listitem"
@@ -277,6 +291,7 @@ const GifItem = (props: {
   item: GifResult;
 }) => {
   const { onMessage } = useContext(CompositionMediaPickerContext);
+  const proxied = useMediaProxy();
 
   return (
     <Gif
@@ -288,7 +303,7 @@ const GifItem = (props: {
       role="listitem"
       style={props.style as string}
       tabIndex={props.tabIndex}
-      src={props.item.media_formats.tinywebm.url}
+      src={proxied(props.item.media_formats.tinywebm.url)}
       onClick={() => onMessage(props.item.url)}
     />
   );
