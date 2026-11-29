@@ -169,7 +169,7 @@ export function UnreadBlock() {
                         </RowText>
                         <Unreads
                           size="18px"
-                          count={server().unreadCount}
+                          count={server().mentions.length}
                           tone={unreadTone(
                             server().mentions.length,
                             server().unreadHasAttachments,
