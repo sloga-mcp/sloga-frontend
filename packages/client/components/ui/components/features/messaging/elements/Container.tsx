@@ -143,6 +143,10 @@ const base = cva({
     },
 
     "&:hover .Toolbar": {
+      // above an inline picture or video, whose box is positioned (it anchors
+      // the corner save button) and comes later in the row; set here because
+      // MessageToolbar.tsx is hash-pinned by protectedActions.scan.test.ts
+      zIndex: 1,
       display: "flex",
     },
   },

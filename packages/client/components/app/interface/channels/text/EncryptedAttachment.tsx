@@ -8,6 +8,7 @@ import { styled } from "styled-system/jsx";
 import type { E2EEAttachmentMeta, E2EEBridge } from "@revolt/client";
 import { useModals } from "@revolt/modal";
 import { canCopyImageToClipboard, copyImageToClipboard } from "@revolt/ui";
+import { MediaSaveButton } from "@revolt/ui/components/features/messaging/elements/MediaSaveButton";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
 // Relative, NOT the `@revolt/app` barrel: that barrel re-exports Message.tsx,
@@ -162,56 +163,60 @@ export function EncryptedAttachment(props: {
         </Show>
       </Match>
       <Match when={props.meta.state === "ready" && kind() === "image"}>
-        <img
-          class={css({
-            // a column parent stretches the box to full width while maxHeight
-            // caps the height, squashing tall images; keep the natural ratio
-            display: "block",
-            width: "auto",
-            height: "auto",
-            alignSelf: "flex-start",
-            objectFit: "contain",
-            maxWidth: "min(420px, 100%)",
-            maxHeight: "420px",
-            borderRadius: "var(--borderRadius-md)",
-            cursor: "pointer",
-          })}
-          loading="lazy"
-          alt={props.meta.name}
-          src={url()}
-          onClick={() =>
-            openModal({
-              type: "image_viewer",
-              encrypted: {
-                url: url(),
-                filename: props.meta.name,
-                humanReadableSize: humanSize(),
-                onSave: save,
-                onCopyImage: canCopy() ? runCopy : undefined,
-              },
-            })
-          }
-          use:floating={{ contextMenu }}
-        />
+        <div class={mediaHost}>
+          <img
+            class={css({
+              // a column parent stretches the box to full width while maxHeight
+              // caps the height, squashing tall images; keep the natural ratio
+              display: "block",
+              width: "auto",
+              height: "auto",
+              objectFit: "contain",
+              maxWidth: "100%",
+              maxHeight: "420px",
+              borderRadius: "var(--borderRadius-md)",
+              cursor: "pointer",
+            })}
+            loading="lazy"
+            alt={props.meta.name}
+            src={url()}
+            onClick={() =>
+              openModal({
+                type: "image_viewer",
+                encrypted: {
+                  url: url(),
+                  filename: props.meta.name,
+                  humanReadableSize: humanSize(),
+                  onSave: save,
+                  onCopyImage: canCopy() ? runCopy : undefined,
+                },
+              })
+            }
+            use:floating={{ contextMenu }}
+          />
+          <MediaSaveButton label={t`Save file`} onSave={save} />
+        </div>
       </Match>
       <Match when={props.meta.state === "ready" && kind() === "video"}>
-        <video
-          class={css({
-            display: "block",
-            width: "auto",
-            height: "auto",
-            alignSelf: "flex-start",
-            objectFit: "contain",
-            maxWidth: "min(420px, 100%)",
-            maxHeight: "420px",
-            borderRadius: "var(--borderRadius-md)",
-          })}
-          controls
-          playsinline
-          preload="metadata"
-          src={url()}
-          use:floating={{ contextMenu }}
-        />
+        <div class={mediaHost}>
+          <video
+            class={css({
+              display: "block",
+              width: "auto",
+              height: "auto",
+              objectFit: "contain",
+              maxWidth: "100%",
+              maxHeight: "420px",
+              borderRadius: "var(--borderRadius-md)",
+            })}
+            controls
+            playsinline
+            preload="metadata"
+            src={url()}
+            use:floating={{ contextMenu }}
+          />
+          <MediaSaveButton video label={t`Save file`} onSave={save} />
+        </div>
       </Match>
       <Match when={props.meta.state === "ready" && kind() === "audio"}>
         <StateContainer>
@@ -224,6 +229,19 @@ export function EncryptedAttachment(props: {
     </Switch>
   );
 }
+
+/**
+ * Box around an inline picture or video: shrinks to the media, keeps the old
+ * size cap, and anchors the corner save button.
+ */
+const mediaHost = css({
+  position: "relative",
+  // keeps the button from stacking above the message toolbar
+  isolation: "isolate",
+  alignSelf: "flex-start",
+  width: "fit-content",
+  maxWidth: "min(420px, 100%)",
+});
 
 const StateContainer = styled("div", {
   base: {

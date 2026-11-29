@@ -90,6 +90,11 @@ export function SizedContent(props: Props) {
 const Container = styled("div", {
   base: {
     display: "grid",
+    // anchors the corner save button on pictures and videos
+    position: "relative",
+    // keeps the button and the spoiler cover from stacking against anything
+    // outside this box, such as the message toolbar
+    isolation: "isolate",
 
     height: "auto",
     maxWidth: "100%",
