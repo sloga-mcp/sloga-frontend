@@ -9,7 +9,9 @@ import { test } from "node:test";
 
 import {
   type TakedownForm,
+  contactEmailRequired,
   isPlausibleEmail,
+  isTakedownEmailRequired,
   reportReasons,
   takedownBody,
   takedownEnabledFrom,
@@ -221,6 +223,125 @@ test("person shown or authorized: signature, both boxes and a valid email", () =
       takedownFormState(NCII, { ...form, email: " ana@example.com " }).ready,
       true,
     );
+  }
+});
+
+test("account with no email: a request needs a contact email", () => {
+  for (const role of ["Depicted", "Authorized"]) {
+    const form = { ...SIGNED, role };
+
+    // Required and empty (or only spaces): cannot be sent
+    for (const email of ["", "   "]) {
+      assert.deepEqual(takedownFormState(NCII, { ...form, email }, true), {
+        ready: false,
+        filesTakedown: true,
+        emailValid: false,
+      });
+    }
+
+    // Required and filled: can be sent; a typo still cannot
+    assert.deepEqual(
+      takedownFormState(NCII, { ...form, email: " ana@example.com " }, true),
+      { ready: true, filesTakedown: true, emailValid: true },
+    );
+    assert.equal(
+      takedownFormState(NCII, { ...form, email: "ana@gmail" }, true).ready,
+      false,
+    );
+
+    // Not required and empty: can be sent, as before (also the default)
+    assert.equal(takedownFormState(NCII, form, false).ready, true);
+    assert.equal(takedownFormState(NCII, form).ready, true);
+  }
+});
+
+test("account with no email: plain reports need no contact email", () => {
+  const bystander = takedownFormState(
+    NCII,
+    { ...SIGNED, role: "Bystander" },
+    true,
+  );
+  assert.equal(bystander.ready, true);
+  assert.equal(bystander.filesTakedown, false);
+
+  const other = takedownFormState("Harassment", { ...SIGNED, role: "" }, true);
+  assert.equal(other.ready, true);
+  assert.equal(other.filesTakedown, false);
+});
+
+test("the server's missing contact email refusal is recognized", () => {
+  const body = {
+    type: "FailedValidation",
+    error: "takedown.email is required",
+  };
+  assert.equal(isTakedownEmailRequired(body), true);
+  // stoat-api throws the response body as a string
+  assert.equal(isTakedownEmailRequired(JSON.stringify(body)), true);
+
+  for (const other of [
+    { type: "FailedValidation", error: "takedown.email is invalid" },
+    { type: "FailedValidation" },
+    { type: "InvalidOperation", error: "takedown.email is required" },
+    "takedown.email is required",
+    "<html>502</html>",
+    null,
+    undefined,
+    new Error("takedown.email is required"),
+  ]) {
+    assert.equal(isTakedownEmailRequired(other), false, String(other));
+  }
+});
+
+/**
+ * Account info query as `contactEmailRequired` sees it. Reading `data` while
+ * the query is pending or has failed with nothing held fails the test, the
+ * way solid-query suspends.
+ */
+function infoQuery(
+  status: "pending" | "success" | "error",
+  data?: { email_absent?: boolean },
+) {
+  return {
+    isSuccess: status === "success",
+    isRefetchError: status === "error" && data !== undefined,
+    get data() {
+      if (status === "pending" || (status === "error" && data === undefined)) {
+        assert.fail("data read before the account info loaded");
+      }
+      return data;
+    },
+  };
+}
+
+test("contact email required: decided from account info already held", () => {
+  const absent = { email_absent: true };
+  const present = { email_absent: false };
+
+  // Loaded
+  assert.equal(contactEmailRequired(infoQuery("success", absent), false), true);
+  assert.equal(
+    contactEmailRequired(infoQuery("success", present), false),
+    false,
+  );
+  assert.equal(contactEmailRequired(infoQuery("success", {}), false), false);
+
+  // A failed background refetch keeps the last answer
+  assert.equal(contactEmailRequired(infoQuery("error", absent), false), true);
+  assert.equal(contactEmailRequired(infoQuery("error", present), false), false);
+
+  // Nothing held yet, or the first fetch failed: optional, data never read
+  assert.equal(contactEmailRequired(infoQuery("pending"), false), false);
+  assert.equal(contactEmailRequired(infoQuery("error"), false), false);
+});
+
+test("contact email required: the server's refusal always counts", () => {
+  for (const info of [
+    infoQuery("pending"),
+    infoQuery("error"),
+    infoQuery("success", { email_absent: false }),
+    infoQuery("error", { email_absent: false }),
+  ]) {
+    assert.equal(contactEmailRequired(info, true), true);
   }
 });
 

@@ -5737,6 +5737,22 @@ msgid "Enter a valid email address, or leave it empty."
 msgstr "Enter a valid email address, or leave it empty."
 
 #: components/modal/modals/ReportContent.tsx
+msgid "Contact email"
+msgstr "Contact email"
+
+#: components/modal/modals/ReportContent.tsx
+msgid "Required: there is no email on your account."
+msgstr "Required: there is no email on your account."
+
+#: components/modal/modals/ReportContent.tsx
+msgid "Enter a contact email so we can reach you about this request."
+msgstr "Enter a contact email so we can reach you about this request."
+
+#: components/modal/modals/ReportContent.tsx
+msgid "Enter a valid email address."
+msgstr "Enter a valid email address."
+
+#: components/modal/modals/ReportContent.tsx
 msgid "Anything else that helps us understand what happened (optional)"
 msgstr "Anything else that helps us understand what happened (optional)"
 
@@ -12972,6 +12988,18 @@ msgstr "This device was removed from your account's encryption."
 #: components/modal/modals/E2EEDisable.tsx
 msgid "This app shares its encryption identity with another of your apps. Turning encryption off here would turn it off there too. Make this app a separate device instead. Don't recognize the other app? Change your password, then remove it in Settings > Encryption on a device you trust."
 msgstr "This app shares its encryption identity with another of your apps. Turning encryption off here would turn it off there too. Make this app a separate device instead. Don't recognize the other app? Change your password, then remove it in Settings > Encryption on a device you trust."
+
+#: components/i18n/errors.ts
+msgid "Confirm an email address to join this server. You can add one in Settings > Account Info."
+msgstr "Confirm an email address to join this server. You can add one in Settings > Account Info."
+
+#: components/i18n/errors.ts
+msgid "Add and confirm an email to send a note to someone you don't share a server or group with. You can still send the request without a note."
+msgstr "Add and confirm an email to send a note to someone you don't share a server or group with. You can still send the request without a note."
+
+#: components/i18n/errors.ts
+msgid "Add and confirm an email address first."
+msgstr "Add and confirm an email address first."
 
 #: components/i18n/errors.ts
 msgid "This account is not activated! Please check your account's inbox and try again."

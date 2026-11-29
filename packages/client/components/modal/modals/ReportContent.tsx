@@ -10,10 +10,12 @@ import {
 } from "solid-js";
 
 import { Trans, useLingui } from "@lingui-solid/solid/macro";
+import { useQuery } from "@tanstack/solid-query";
 import { Client, Message as MessageI, Server, User } from "stoat.js";
 import { cva } from "styled-system/css";
 
 import { Message } from "@revolt/app";
+import { accountInfoKey } from "@revolt/app/interface/settings/user/account/accountRules";
 import {
   Avatar,
   Column,
@@ -34,6 +36,8 @@ import {
   type ReportReason,
   type TakedownForm,
   type UserReportReason,
+  contactEmailRequired,
+  isTakedownEmailRequired,
   reportReasons,
   takedownBody,
   takedownFormState,
@@ -199,12 +203,43 @@ export function ReportContentModal(
     extra: group.controls.extra.value,
   });
 
+  // The account's info, under the settings page's query key: a value the
+  // settings page already fetched shows at once, and is fetched again in the
+  // background (the query is stale at once)
+  // eslint-disable-next-line solid/reactivity
+  const userId = props.client.user?.id ?? "";
+  const accountInfo = useQuery(() => ({
+    queryKey: accountInfoKey(userId),
+    queryFn: () => props.client.account.fetchInfo(),
+    enabled: !!userId,
+  }));
+
+  /**
+   * Set when the server refused a request for having no contact email, so
+   * the email is required from then on whatever the account info says
+   */
+  const [serverWantsEmail, setServerWantsEmail] = createSignal(false);
+
+  /**
+   * Whether a request must carry a contact email: the account has none for
+   * the server to fall back on. A failed background refetch keeps the last
+   * answer; before the first answer the email stays optional, and the
+   * server's refusal (`isTakedownEmailRequired`) makes it required.
+   */
+  const emailRequired = () =>
+    contactEmailRequired(accountInfo, serverWantsEmail());
+
   /**
    * A role must be picked; the person shown or someone acting for them also
-   * signs, ticks both boxes and gives a valid email if any
+   * signs, ticks both boxes and gives a valid email if any (always, for an
+   * account with no email)
    */
   const takedownState = () =>
-    takedownFormState(group.controls.category.value, takedownForm());
+    takedownFormState(
+      group.controls.category.value,
+      takedownForm(),
+      emailRequired(),
+    );
 
   const filingRole = () =>
     group.controls.role.value === "Depicted" ||
@@ -280,7 +315,21 @@ export function ReportContentModal(
         props.onClose();
       }
     } catch (error) {
-      showError(error);
+      const wantsEmail = isTakedownEmailRequired(error);
+      if (wantsEmail) {
+        // The account has no email after all: require the field from now
+        // on and show why under it
+        setServerWantsEmail(true);
+        setEmailBlurred(true);
+      }
+
+      showError(
+        wantsEmail
+          ? new Error(
+              t`Enter a contact email so we can reach you about this request.`,
+            )
+          : error,
+      );
     } finally {
       setSending(false);
     }
@@ -472,17 +521,43 @@ export function ReportContentModal(
                   name="email"
                   type="email"
                   control={group.controls.email}
-                  label={t`Contact email (optional)`}
-                  helper={t`Leave empty to use your account email`}
+                  label={
+                    emailRequired()
+                      ? t`Contact email`
+                      : t`Contact email (optional)`
+                  }
+                  helper={
+                    emailRequired()
+                      ? t`Required: there is no email on your account.`
+                      : t`Leave empty to use your account email`
+                  }
                   autocomplete="email"
                   maxlength={254}
                   onBlur={() => setEmailBlurred(true)}
                 />
                 <Show when={emailBlurred() && !takedownState().emailValid}>
                   <span class={fieldError()}>
-                    <Trans>
-                      Enter a valid email address, or leave it empty.
-                    </Trans>
+                    <Switch
+                      fallback={
+                        <Trans>
+                          Enter a valid email address, or leave it empty.
+                        </Trans>
+                      }
+                    >
+                      <Match
+                        when={
+                          emailRequired() && !group.controls.email.value.trim()
+                        }
+                      >
+                        <Trans>
+                          Enter a contact email so we can reach you about this
+                          request.
+                        </Trans>
+                      </Match>
+                      <Match when={emailRequired()}>
+                        <Trans>Enter a valid email address.</Trans>
+                      </Match>
+                    </Switch>
                   </span>
                 </Show>
                 <Form2.TextField

@@ -315,6 +315,17 @@ export function useError() {
         return t`That way of confirming cannot be used here. Pick another one.`;
       if (errType === "E2EEDeviceHeldElsewhere")
         return t`This app shares its encryption identity with another of your apps. Turning encryption off here would turn it off there too. Make this app a separate device instead. Don't recognize the other app? Change your password, then remove it in Settings > Encryption on a device you trust.`;
+      // An account with no confirmed email was refused an action that needs
+      // one (same lag pattern). `action` says which; an action this build
+      // does not know gets the general copy.
+      if (errType === "EmailRequired") {
+        const action = (err as { action?: unknown }).action;
+        if (action === "join_server")
+          return t`Confirm an email address to join this server. You can add one in Settings > Account Info.`;
+        if (action === "friend_request_note")
+          return t`Add and confirm an email to send a note to someone you don't share a server or group with. You can still send the request without a note.`;
+        return t`Add and confirm an email address first.`;
+      }
 
       switch (err.type) {
         case "AlreadyFriends":

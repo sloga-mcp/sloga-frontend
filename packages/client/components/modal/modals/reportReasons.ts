@@ -201,13 +201,16 @@ export function isPlausibleEmail(value: string): boolean {
  *
  * @param reason Picked report reason
  * @param form Take It Down part of the form
+ * @param emailRequired Whether a request must carry a contact email: the
+ * account is known to have no email for the server to fall back on
  */
 export function takedownFormState(
   reason: string,
   form: TakedownForm,
+  emailRequired = false,
 ): { ready: boolean; filesTakedown: boolean; emailValid: boolean } {
   const email = form.email.trim();
-  const emailValid = !email || isPlausibleEmail(email);
+  const emailValid = email ? isPlausibleEmail(email) : !emailRequired;
 
   if (reason !== "NonConsensualIntimateImage") {
     return { ready: true, filesTakedown: false, emailValid };
@@ -254,4 +257,54 @@ export function takedownBody(form: TakedownForm) {
     email: email || undefined,
     extra: extra || undefined,
   };
+}
+
+/**
+ * Whether a failed report says its Take It Down request needs a contact
+ * email (the account has none and none was typed). stoat-api throws the
+ * response body as a string; an already-parsed body is read as is.
+ */
+export function isTakedownEmailRequired(error: unknown): boolean {
+  let body: unknown = error;
+  if (typeof error === "string") {
+    try {
+      body = JSON.parse(error);
+    } catch {
+      return false;
+    }
+  }
+
+  return (
+    typeof body === "object" &&
+    body !== null &&
+    (body as { type?: unknown }).type === "FailedValidation" &&
+    (body as { error?: unknown }).error === "takedown.email is required"
+  );
+}
+
+/**
+ * Whether a Take It Down request must carry a contact email because the
+ * account has none for the server to fall back on.
+ *
+ * Decided from account info already held: a failed background refetch keeps
+ * the answer the last fetch gave instead of turning the email optional
+ * again. While the first fetch is pending, or if it failed, the email stays
+ * optional, unless the server already refused a request for lacking one.
+ *
+ * @param info Account info query; `data` is read only once it has loaded,
+ * since reading it while pending suspends
+ * @param serverWantsEmail Whether the server refused a request with no
+ * contact email (see `isTakedownEmailRequired`)
+ */
+export function contactEmailRequired(
+  info: {
+    isSuccess: boolean;
+    isRefetchError: boolean;
+    data?: { email_absent?: boolean };
+  },
+  serverWantsEmail: boolean,
+): boolean {
+  if (serverWantsEmail) return true;
+  if (!info.isSuccess && !info.isRefetchError) return false;
+  return info.data?.email_absent === true;
 }
