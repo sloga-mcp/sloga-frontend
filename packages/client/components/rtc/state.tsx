@@ -11562,7 +11562,10 @@ class Voice {
                 room.localParticipant.unpublishTrack(audioTrack);
               }
               // The native PipeWire session (Linux) dies with the untick;
-              // no-op on every other surface.
+              // no-op on every other surface. The guard goes first: this
+              // stop removes the capture device, and a guard still armed
+              // would report that as the audio having died.
+              this.#disarmScreenAudioGuard();
               void stopScreenAudio(this.#screenAudioSessionId);
             }
             this.sound.playSound("streamStart");
@@ -11591,6 +11594,7 @@ class Voice {
                 // doom any in-flight capture and stop the native audio
                 // session here too. livekit's own teardown unpublishes
                 // and stops the tracks.
+                this.#disarmScreenAudioGuard();
                 this.#screenAudioGen++;
                 void stopScreenAudio(this.#screenAudioSessionId);
                 try {
@@ -12449,6 +12453,7 @@ class Voice {
    * can never) play: unpublish, stop the native session, tell the user. */
   #dropScreenAudio(room: Room, track: LocalAudioTrack, message: string) {
     console.error(`screen audio dropped: ${message}`);
+    this.#disarmScreenAudioGuard();
     room.localParticipant.unpublishTrack(track);
     void stopScreenAudio(this.#screenAudioSessionId);
     this.onErr(new Error(message));
