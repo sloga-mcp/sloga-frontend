@@ -15,7 +15,11 @@
 //   setHideNotificationText  always rejects FAILED: not available on iPhone,
 //                            and `hideNotificationText` is always false
 //   gateShown, reset         {}
-// Event `lockChanged` carries { locked, enabled }.
+// No event. The page is never told that the lock changed: it asks with
+// `getState` (while its lock screen is up, and when it becomes visible).
+// The native cover stays up until `gateShown`, so the page being late
+// shows nothing. This plugin never calls `notifyListeners` and keeps no
+// call alive.
 //
 // Errors reject with a fixed code (message and code are the same string):
 // NO_DEVICE_LOCK, CANCELLED, LOCKED or FAILED. Never an OS error's text.
@@ -36,8 +40,11 @@
 // for a message naming an unregistered plugin id (E2eePlugin.swift explains
 // the path), so without the flag a frame the guard would have stopped could
 // raise the passcode prompt or reset the lock in a process where the guard
-// failed to install. Unarmed, every method rejects FAILED and `load()` does
-// not take the `lockChanged` hook.
+// failed to install. Unarmed, every method rejects FAILED.
+//
+// scripts/check-ios-e2ee-commands.mjs pins this file (G8e-applock-plugin,
+// G8e-applock-page): the eight methods, every result shape, the one reject
+// form, and that nothing here reaches the page any other way.
 //
 // Nothing here is logged.
 import Capacitor
@@ -57,8 +64,6 @@ public final class AppLockPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "gateShown", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "reset", returnType: CAPPluginReturnPromise),
     ]
-
-    static let lockChangedEvent = "lockChanged"
 
     private static let armLock = NSLock()
     private static var armed = false
@@ -105,31 +110,6 @@ public final class AppLockPlugin: CAPPlugin, CAPBridgedPlugin {
             work()
         } else {
             DispatchQueue.main.async(execute: work)
-        }
-    }
-
-    override public func load() {
-        super.load()
-        // An instance Capacitor made by class name in a process that never
-        // armed the plugin wires nothing.
-        guard Self.isArmed() else { return }
-        // Weak: the hook lives in the shared state, which must not keep a
-        // plugin alive after Capacitor drops it. The last instance loaded
-        // wins, as in Capacitor's own plugin table (the one the page talks
-        // to).
-        let hook: (Bool, Bool) -> Void = { [weak self] locked, enabled in
-            // Emit on main, where Capacitor clears a page's listeners on
-            // navigation, so this never walks the listener table while that
-            // reset runs.
-            Self.onMain {
-                self?.notifyListeners(
-                    Self.lockChangedEvent,
-                    data: ["locked": locked, "enabled": enabled]
-                )
-            }
-        }
-        Self.onMain {
-            AppLockState.shared.onLockChanged = hook
         }
     }
 

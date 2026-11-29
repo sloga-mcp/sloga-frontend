@@ -51,6 +51,15 @@ export function appLockAvailable(): boolean {
 // Fixed for the page load, so the signals below can start from it.
 const PHONE = appLockAvailable();
 
+// The iPhone shell never sends `lockChanged`, so there the page asks instead.
+const IPHONE = PHONE && Capacitor.getPlatform() === "ios";
+
+/** iPhone: how often the shell is asked while the page holds a lock. */
+const LOCKED_POLL_MS = 1_000;
+
+/** iPhone: how often the shell is asked while unlocked and on screen. */
+const UNLOCKED_POLL_MS = 2_500;
+
 // One set of signals for the whole page, so workers and plain functions can
 // read the lock without a component. A phone starts locked and stays locked
 // until the shell itself reports `locked: false`.
@@ -91,6 +100,8 @@ export const appLockPluginOk: Accessor<boolean> = pluginOk;
 /**
  * Counts every time the lock screen has to be drawn again: each `lockChanged`
  * that reports locked, and each return to the foreground while still locked.
+ * On iPhone, which has no event, each read that finds the shell newly locked
+ * counts instead.
  * @returns The counter
  */
 export const appLockEpoch: Accessor<number> = epoch;
@@ -178,6 +189,55 @@ let autoDisabledLatch = false;
 // the latch again when its answer arrives late.
 let latchClearedAt = 0;
 
+// iPhone only, see `initAppLock`. Set there, so no timer exists before it.
+let started = false;
+
+// iPhone only. What the last well formed read said about `locked`, so a
+// read can tell a new lock from one it has seen. A failed read is not a
+// lock the shell reported, so it leaves this alone.
+let shellLocked: boolean | undefined;
+
+// iPhone only. Whether a new lock already asked for the lock screen since
+// the page was last hidden. The return to the foreground then asks once,
+// not twice.
+let redrawAsked = false;
+
+// iPhone only. The one timer for the next read.
+let pollTimer: ReturnType<typeof setTimeout> | undefined;
+
+/**
+ * How long until the shell should be asked again on iPhone. Quick while the
+ * page holds a lock, a failed read included, or has no answer yet: the
+ * shell's own cover can unlock without the page having asked. Slow while
+ * unlocked and on screen, to notice a lock the foreground reads missed.
+ * @returns The delay, or nothing while unlocked and hidden
+ */
+function pollDelay(): number | undefined {
+  if (!untrack(ready) || untrack(state).locked) return LOCKED_POLL_MS;
+  return document.visibilityState === "visible" ? UNLOCKED_POLL_MS : undefined;
+}
+
+/**
+ * Sets the timer for the next read, replacing the one waiting. Called by
+ * every read, so the timer only fires when nothing else has asked for that
+ * long. Does nothing except on iPhone.
+ */
+function armPoll() {
+  if (!IPHONE || !started) return;
+
+  if (pollTimer !== undefined) clearTimeout(pollTimer);
+  pollTimer = undefined;
+
+  const delay = pollDelay();
+  if (delay === undefined) return;
+
+  pollTimer = setTimeout(() => {
+    pollTimer = undefined;
+    // The page may have been hidden since the timer was set
+    if (pollDelay() !== undefined) void refreshAppLock();
+  }, delay);
+}
+
 /**
  * Reads the state from the shell and stores it. Never rejects; a failed read
  * stores the locked snapshot and clears `appLockPluginOk`. Off phones it
@@ -189,6 +249,9 @@ export function refreshAppLock(): Promise<AppLockSnapshot> {
   if (!PHONE || !plugin) return Promise.resolve(ABSENT);
 
   const mine = ++refreshSeq;
+  // Here as well as after the answer, in case the answer never comes
+  armPoll();
+
   const run = readNative(plugin).then((result) => {
     // Before the check below: an overtaken read has still used up the flag
     if (result.ok && result.snapshot.autoDisabled && mine > latchClearedAt) {
@@ -207,7 +270,21 @@ export function refreshAppLock(): Promise<AppLockSnapshot> {
       snapshot = { ...snapshot, autoDisabled: true };
     }
 
+    // iPhone: the shell locked since the last good read. This is what
+    // `lockChanged` does on Android. The count goes up before the state is
+    // stored, so the gate draws and prompts once. A read that finds nothing
+    // new never gets here.
+    if (IPHONE && result.ok) {
+      if (snapshot.locked && shellLocked === false) {
+        redrawAsked = true;
+        setEpoch((n) => n + 1);
+      }
+
+      shellLocked = snapshot.locked;
+    }
+
     apply(snapshot, result.ok);
+    armPoll();
     return snapshot;
   });
 
@@ -239,17 +316,28 @@ function onLockChanged(payload: unknown) {
 
 /**
  * Back in the foreground: read the state again, and if the app is still
- * locked ask for the lock screen to be drawn again.
+ * locked ask for the lock screen to be drawn again. On iPhone a read that
+ * found a new lock since the page was hidden has asked already.
  */
 function onVisibilityChange() {
-  if (document.visibilityState !== "visible") return;
+  if (document.visibilityState !== "visible") {
+    redrawAsked = false;
+    return;
+  }
 
   void refreshAppLock().then(() => {
-    if (untrack(state).locked) setEpoch((n) => n + 1);
+    if (untrack(state).locked && !redrawAsked) setEpoch((n) => n + 1);
   });
 }
 
-let started = false;
+/**
+ * iPhone only: the page was shown or focused. Reads the state again and no
+ * more. It never asks for a redraw by itself, because focus also comes back
+ * when the Face ID sheet closes, and that must not open the sheet again.
+ */
+function onForeground() {
+  void refreshAppLock();
+}
 
 /**
  * Starts app lock for this page. Safe to call more than once, and does
@@ -266,6 +354,11 @@ export function initAppLock(): void {
 
   document.documentElement.dataset.applock = "1";
   document.addEventListener("visibilitychange", onVisibilityChange);
+
+  if (IPHONE) {
+    window.addEventListener("pageshow", onForeground);
+    window.addEventListener("focus", onForeground);
+  }
 
   // Listen first, then read: the shell drops events sent before a listener
   // exists. If listening fails the read still runs, so the gate can settle.

@@ -12,10 +12,6 @@ import { Trans, useLingui } from "@lingui-solid/solid/macro";
 import type { API } from "stoat.js";
 
 import { useClient } from "@revolt/client";
-import { latchedForClient } from "@revolt/client/encryptedOnlyLatch";
-import { useModals } from "@revolt/modal";
-import { useOnlyAdvert } from "@revolt/modal/modals/EncryptedOnlyOnboarding";
-import { onlyCardState } from "@revolt/modal/modals/encryptedOnlySetup";
 import {
   appLockAvailable,
   appLockState,
@@ -26,6 +22,10 @@ import {
   setAppLockTimeout,
 } from "@revolt/client/appLock";
 import { type AppLockTimeout, readCode } from "@revolt/client/appLockPolicy";
+import { latchedForClient } from "@revolt/client/encryptedOnlyLatch";
+import { useModals } from "@revolt/modal";
+import { useOnlyAdvert } from "@revolt/modal/modals/EncryptedOnlyOnboarding";
+import { onlyCardState } from "@revolt/modal/modals/encryptedOnlySetup";
 import { useState } from "@revolt/state";
 import {
   CategoryButton,

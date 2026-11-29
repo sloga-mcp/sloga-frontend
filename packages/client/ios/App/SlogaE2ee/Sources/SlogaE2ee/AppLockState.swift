@@ -2,7 +2,8 @@
 // 6.3, 6.6): whether it is on, whether the app is locked right now, the
 // cover window drawn over everything, and the unlock prompt. One per
 // process. It works without AppLockPlugin, which is only the web layer's
-// window onto it.
+// window onto it. The web layer is never told of a change: it asks
+// (AppLockPlugin.getState).
 //
 // Whether the app is unlocked is kept in memory only and starts false, so a
 // new process is locked whenever the lock is on. Only a prompt the user
@@ -18,6 +19,15 @@
 // The calls that return nothing hop to main when called from elsewhere.
 // Every completion runs on the main thread, exactly once.
 //
+// No completion is kept here, in a property or anywhere else. A completion
+// is called as soon as its request runs on the main thread, or it goes into
+// the reply of the system prompt and nowhere else. A request that cannot
+// open its prompt is answered at once. What is stored about an open request
+// is plain data (its number, its kind, its prompt context), and a wish for
+// the unlock prompt is one Bool. The closures handed to something that
+// keeps them are the four lifecycle observers, the cover's Unlock action
+// and the cover timer. None of them holds a completion.
+//
 // Nothing here is logged.
 import Foundation
 import LocalAuthentication
@@ -28,10 +38,6 @@ import UIKit
 /// instance back to the main queue.
 final class AppLockState: @unchecked Sendable {
     static let shared = AppLockState()
-
-    /// Called on the main thread after the lock state changed, and whenever
-    /// the app comes back still locked with the cover up.
-    var onLockChanged: ((_ locked: Bool, _ enabled: Bool) -> Void)?
 
     static let codeNoDeviceLock = "NO_DEVICE_LOCK"
     static let codeCancelled = "CANCELLED"
@@ -61,24 +67,11 @@ final class AppLockState: @unchecked Sendable {
         case unknown
     }
 
-    /// One enable, disable or unlock request. Answered exactly once.
-    private final class Request: @unchecked Sendable {
-        enum Kind {
-            case unlock
-            case enable
-            case disable
-        }
-
-        let kind: Kind
-        var unlockDone: ((Bool) -> Void)?
-        var codeDone: ((String?) -> Void)?
-        var finished = false
-
-        init(kind: Kind, unlockDone: ((Bool) -> Void)?, codeDone: ((String?) -> Void)?) {
-            self.kind = kind
-            self.unlockDone = unlockDone
-            self.codeDone = codeDone
-        }
+    /// What a request asks the prompt for.
+    private enum PromptKind: Sendable {
+        case unlock
+        case enable
+        case disable
     }
 
     // Until the settings are read they count as on.
@@ -108,18 +101,19 @@ final class AppLockState: @unchecked Sendable {
     /// The web lock screen of the current page reported in since the app
     /// last came to the foreground.
     private var gateUp = false
-    /// willEnterForeground already told the web layer about this return.
-    private var notifiedThisReturn = false
-    /// The next didBecomeActive ends a prompt's own resign and return, and
-    /// must not make the web layer ask again.
-    private var skipActiveNotify = false
 
-    /// The request whose prompt is open or waiting to open, or nil. It only
-    /// stops a second prompt from opening and never feeds the lock decision.
-    private var prompt: Request?
+    /// The number of the request whose prompt is open, or nil. It only stops
+    /// a second prompt from opening and never feeds the lock decision.
+    private var promptTurn: Int?
+    private var promptKind: PromptKind?
+    /// The context of the open prompt, kept so reset() can end it.
     private var promptContext: LAContext?
-    /// The prompt waits for the app to become active before it opens.
-    private var promptParked = false
+    /// Counts requests. An answer whose number is not promptTurn belongs to
+    /// a request that is already over.
+    private var lastTurn = 0
+    /// The unlock was asked for before the app was active. The request was
+    /// answered false, and didBecomeActive opens the prompt.
+    private var promptWanted = false
 
     /// The cover and its button. Both nil while the cover is down.
     private var coverWindow: UIWindow?
@@ -193,23 +187,34 @@ final class AppLockState: @unchecked Sendable {
 
     /// Ask for the unlock. `auto` is the prompt the app opens by itself; on
     /// iPhone it is treated like any other.
-    func authenticate(auto: Bool, completion: @escaping (Bool) -> Void) {
+    func authenticate(auto: Bool, completion: @escaping @Sendable (Bool) -> Void) {
         onMain {
             self.startImpl()
             guard self.locked else {
                 completion(true)
                 return
             }
-            guard self.prompt == nil, self.inForeground else {
+            guard self.promptTurn == nil else {
                 completion(false)
                 return
             }
-            self.startPrompt(Request(kind: .unlock, unlockDone: completion, codeDone: nil))
+            guard self.active else {
+                // A prompt asked for now is cancelled by the system. The
+                // answer is false, and the page asks getState for the rest.
+                if self.inForeground {
+                    self.promptWanted = true
+                }
+                completion(false)
+                return
+            }
+            self.startPrompt(.unlock) { code in
+                completion(code == nil)
+            }
         }
     }
 
     /// Turn the lock on. The completion gets nil on success, otherwise an error code.
-    func enable(completion: @escaping (String?) -> Void) {
+    func enable(completion: @escaping @Sendable (String?) -> Void) {
         onMain {
             self.startImpl()
             self.reloadIfUnknown()
@@ -217,29 +222,30 @@ final class AppLockState: @unchecked Sendable {
                 completion(Self.codeNoDeviceLock)
                 return
             }
-            guard self.prompt == nil, self.inForeground else {
+            // Not active: a prompt asked for now is cancelled by the system.
+            guard self.promptTurn == nil, self.active else {
                 completion(Self.codeFailed)
                 return
             }
             // A phone that could not say whether it has a passcode gets the
             // prompt anyway, and the prompt decides.
-            self.startPrompt(Request(kind: .enable, unlockDone: nil, codeDone: completion))
+            self.startPrompt(.enable, completion)
         }
     }
 
     /// Turn the lock off. Refused while locked.
-    func disable(completion: @escaping (String?) -> Void) {
+    func disable(completion: @escaping @Sendable (String?) -> Void) {
         onMain {
             self.startImpl()
             if self.locked {
                 completion(Self.codeLocked)
                 return
             }
-            guard self.prompt == nil, self.inForeground else {
+            guard self.promptTurn == nil, self.active else {
                 completion(Self.codeFailed)
                 return
             }
-            self.startPrompt(Request(kind: .disable, unlockDone: nil, codeDone: completion))
+            self.startPrompt(.disable, completion)
         }
     }
 
@@ -285,18 +291,16 @@ final class AppLockState: @unchecked Sendable {
             }
             // An enable or disable still waiting on its prompt ends here, so
             // its answer cannot change anything afterwards.
-            if let pending = self.prompt, pending.kind != .unlock {
-                let context = self.promptContext
-                self.finish(pending, Self.codeFailed)
-                context?.invalidate()
+            if let kind = self.promptKind, kind != .unlock {
+                self.cancelPrompt()
             }
+            self.promptWanted = false
             // Not saved means the next start is still locked, which is the
             // careful side.
             _ = self.save(enabled: false, timeoutSec: 0)
             self.enabled = false
             self.timeout = 0
             self.stateKnown = true
-            self.notify()
         }
     }
 
@@ -320,7 +324,6 @@ final class AppLockState: @unchecked Sendable {
                 // didBecomeActive takes it down.
                 self.removeCover()
             }
-            self.notify()
         }
     }
 
@@ -424,24 +427,17 @@ final class AppLockState: @unchecked Sendable {
         inForeground = false
         leftAt = Self.continuousNow()
         gateUp = false
-        skipActiveNotify = false
         cancelCoverTimer()
         coverButton?.isHidden = true
         if enabled || locked {
             showCover()
         }
         // A prompt that never opened is not going to.
-        if promptParked, let pending = prompt {
-            promptParked = false
-            finish(pending, Self.codeCancelled)
-        }
+        promptWanted = false
     }
 
     @MainActor private func willEnterForeground() {
         inForeground = true
-        skipActiveNotify = false
-        let wasLocked = locked
-        let wasEnabled = enabled
 
         reloadIfUnknown()
         _ = autoOffIfNoPasscode()
@@ -458,12 +454,6 @@ final class AppLockState: @unchecked Sendable {
         if locked {
             showLockedCover()
         }
-        // Told on every return that is still locked, not only on a change,
-        // so the web layer redraws its lock screen and reports in again.
-        if locked || locked != wasLocked || enabled != wasEnabled {
-            notify()
-            notifiedThisReturn = locked
-        }
     }
 
     @MainActor private func didBecomeActive() {
@@ -479,47 +469,42 @@ final class AppLockState: @unchecked Sendable {
             // Also the second try when no scene was there to hold the cover.
             showLockedCover()
             startCoverTimer()
-            if !notifiedThisReturn && !skipActiveNotify {
-                notify()
+        }
+
+        // The unlock was asked for before this: open its prompt now, the
+        // way the cover's Unlock button does.
+        if promptWanted {
+            promptWanted = false
+            if locked && promptTurn == nil {
+                authenticate(auto: false) { _ in }
             }
         }
-        notifiedThisReturn = false
-        skipActiveNotify = false
-
-        if promptParked, let pending = prompt {
-            promptParked = false
-            if pending.kind == .unlock && !locked {
-                finish(pending, nil)
-            } else {
-                beginEvaluation(pending)
-            }
-        }
-    }
-
-    private func notify() {
-        onLockChanged?(locked, enabled)
     }
 
     // MARK: Prompts
 
-    /// Open the system prompt for one request, or hold it until the app is
-    /// active: a prompt asked for before that is cancelled by the system.
-    @MainActor private func startPrompt(_ request: Request) {
-        prompt = request
-        if active {
-            beginEvaluation(request)
-        } else {
-            promptParked = true
-        }
+    /// Open the system prompt for one request. The completion gets nil on
+    /// success, otherwise an error code. The caller has checked that no
+    /// other request is open and that the app is active.
+    @MainActor private func startPrompt(
+        _ kind: PromptKind, _ completion: @escaping @Sendable (String?) -> Void
+    ) {
+        lastTurn &+= 1
+        let turn = lastTurn
+        promptTurn = turn
+        promptKind = kind
+        beginEvaluation(kind, turn: turn, completion)
     }
 
-    @MainActor private func beginEvaluation(_ request: Request) {
+    @MainActor private func beginEvaluation(
+        _ kind: PromptKind, turn: Int, _ completion: @escaping @Sendable (String?) -> Void
+    ) {
         // A fresh context per prompt: a used one can answer from its cache.
         let context = LAContext()
         promptContext = context
-        // Face ID and the passcode sheet make the app resign and return.
-        skipActiveNotify = true
-        let reason = Self.reason(request.kind)
+        let reason = Self.reason(kind)
+        // The completion goes with the reply, the only place it is called
+        // from once the prompt is open.
         context.evaluatePolicy(
             .deviceOwnerAuthentication, localizedReason: reason
         ) { @Sendable ok, error in
@@ -533,13 +518,31 @@ final class AppLockState: @unchecked Sendable {
             // is touched until the hop to main.
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    self.promptReplied(request, ok: ok, laCode: laCode)
+                    self.promptReplied(
+                        kind, turn: turn, ok: ok, laCode: laCode, completion
+                    )
                 }
             }
         }
     }
 
-    private static func reason(_ kind: Request.Kind) -> String {
+    /// End an enable or disable request with FAILED. It is answered by its
+    /// prompt's own reply: invalidating the context makes the reply come,
+    /// and it finds its request over and changes nothing.
+    @MainActor private func cancelPrompt() {
+        let context = promptContext
+        closePrompt()
+        context?.invalidate()
+    }
+
+    /// The open request is over: another prompt may open.
+    private func closePrompt() {
+        promptTurn = nil
+        promptKind = nil
+        promptContext = nil
+    }
+
+    private static func reason(_ kind: PromptKind) -> String {
         switch kind {
         case .unlock:
             return "Unlock Sloga"
@@ -550,27 +553,32 @@ final class AppLockState: @unchecked Sendable {
         }
     }
 
-    @MainActor private func promptReplied(_ request: Request, ok: Bool, laCode: Int?) {
-        // A reply for a request that was already answered changes nothing.
-        guard !request.finished else {
+    /// The prompt answered. Calls the completion, once, on every path.
+    @MainActor private func promptReplied(
+        _ kind: PromptKind, turn: Int, ok: Bool, laCode: Int?,
+        _ completion: @Sendable (String?) -> Void
+    ) {
+        // The request was ended while its prompt was open (reset). Its
+        // answer, a pass included, changes nothing.
+        guard promptTurn == turn else {
+            completion(Self.codeFailed)
             return
         }
-        if ok {
-            promptSucceeded(request)
-        } else {
-            promptFailed(request, laCode: laCode)
-        }
+        let code: String? = ok ? promptSucceeded(kind) : promptFailed(laCode: laCode)
+        closePrompt()
+        completion(code)
     }
 
-    @MainActor private func promptSucceeded(_ request: Request) {
-        switch request.kind {
+    /// The user passed the prompt. Returns nil, or a code when the change
+    /// could not be saved, and then nothing has changed.
+    @MainActor private func promptSucceeded(_ kind: PromptKind) -> String? {
+        switch kind {
         case .unlock:
             unlocked = true
             stickyLocked = false
         case .enable:
             guard save(enabled: true, timeoutSec: timeout) else {
-                finish(request, Self.codeFailed)
-                return
+                return Self.codeFailed
             }
             enabled = true
             stateKnown = true
@@ -578,8 +586,7 @@ final class AppLockState: @unchecked Sendable {
             stickyLocked = false
         case .disable:
             guard save(enabled: false, timeoutSec: timeout) else {
-                finish(request, Self.codeFailed)
-                return
+                return Self.codeFailed
             }
             enabled = false
             stateKnown = true
@@ -590,11 +597,11 @@ final class AppLockState: @unchecked Sendable {
         if active && !locked {
             removeCover()
         }
-        notify()
-        finish(request, nil)
+        return nil
     }
 
-    @MainActor private func promptFailed(_ request: Request, laCode: Int?) {
+    /// The prompt was not passed. Returns the code for the completion.
+    @MainActor private func promptFailed(laCode: Int?) -> String {
         let code: String
         // Int.min is no LocalAuthentication code, so "no code" lands in default.
         switch laCode ?? Int.min {
@@ -614,29 +621,9 @@ final class AppLockState: @unchecked Sendable {
                 if active && !locked {
                     removeCover()
                 }
-                notify()
             }
         }
-        finish(request, code)
-    }
-
-    /// Answer a request, once. A nil code is success.
-    private func finish(_ request: Request, _ code: String?) {
-        guard !request.finished else {
-            return
-        }
-        request.finished = true
-        if prompt === request {
-            prompt = nil
-            promptContext = nil
-            promptParked = false
-        }
-        let unlockDone = request.unlockDone
-        let codeDone = request.codeDone
-        request.unlockDone = nil
-        request.codeDone = nil
-        unlockDone?(code == nil)
-        codeDone?(code)
+        return code
     }
 
     // MARK: Phone state
