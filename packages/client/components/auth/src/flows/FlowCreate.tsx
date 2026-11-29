@@ -14,7 +14,7 @@ import {
 } from "@revolt/common/lib/passkey";
 import { Show, createResource } from "solid-js";
 import { FlowTitle } from "./Flow";
-import { setFlowCheckEmail } from "./FlowCheck";
+import { setFlowCheckEmail, setFlowCheckSignIn } from "./FlowCheck";
 import { Fields, Form } from "./Form";
 import { passkeySignupGate } from "./passkeySignup";
 
@@ -72,6 +72,7 @@ export default function FlowCreate() {
       navigate("/login/auth", { replace: true });
     } else {
       setFlowCheckEmail(email);
+      setFlowCheckSignIn(email, password);
       navigate("/login/check", { replace: true });
     }
   }
