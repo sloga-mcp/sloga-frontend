@@ -142,6 +142,10 @@ export function useNotifications() {
   };
 
   const enablePushSubscription = async () => {
+    // Electron shell: no service worker and no push service, so there is
+    // nothing to enable and nothing has failed. Notifications arrive over
+    // the WebSocket while the app runs.
+    if ("slogaShell" in window) return;
     // "allowed" only after the subscription actually registered — flipping it
     // first left a session that looked subscribed but never was whenever the
     // registration hung or the app was killed mid-flow.
