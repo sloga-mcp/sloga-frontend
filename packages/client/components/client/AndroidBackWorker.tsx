@@ -289,6 +289,27 @@ export function AndroidBackWorker() {
         return;
       }
 
+      //    The other direction, only for an edge back-swipe: the finger was
+      //    moving toward the channel list when the system took it as Back.
+      //    That press used to fall to history below, so a swipe meant to
+      //    open the list went back a page instead, which from a channel just
+      //    tapped is the channel before it (reported on Android: tap a
+      //    channel, it opens, then jumps back to the previous one). It opens
+      //    the list instead. A hardware key or 3-button Back never matches
+      //    and still goes back through history. `setShown` refuses while the
+      //    drawer finishes putting itself back after the taken swipe, so it
+      //    is asked again once that animation is over.
+      //
+      //    No Slim view root check is needed: the drawer rests on the chat
+      //    list there, and a swipe is only remembered while the content pane
+      //    is showing (`swipeWasOpeningNav`).
+      if (drawer?.enabled && drawer.takeSystemSwipe()) {
+        if (!drawer.setShown(false)) {
+          setTimeout(() => state.appDrawer()?.setShown(false), 250);
+        }
+        return;
+      }
+
       // 7. Ordinary in-app navigation, while this session still has somewhere
       //    to go back to.
       if (historyDepth() > baseDepth) {
