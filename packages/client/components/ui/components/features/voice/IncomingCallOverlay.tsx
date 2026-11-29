@@ -7,6 +7,7 @@ import type { Channel } from "stoat.js";
 import { styled } from "styled-system/jsx";
 
 import { useClient, useSound } from "@revolt/client";
+import { appLocked, whenAppUnlocked } from "@revolt/client/appLock";
 import {
   pushProvider,
   unifiedPushRegistered,
@@ -158,8 +159,13 @@ export function IncomingCallOverlay() {
   // Whether the phone's lock screen is up, as last asked. It decides the
   // full-screen ring, so every doubt reads as locked: an open question on
   // Android, a failed question anywhere.
-  const [locked, setLocked] = createSignal(lockUnknown());
+  const [phoneLocked, setLocked] = createSignal(lockUnknown());
   let lockAsk = 0;
+
+  // Whether any lock is up: the phone's lock screen or the app lock. This
+  // is what decides the full-screen ring and hides Call back. What only
+  // concerns the phone's own unlock prompt reads `phoneLocked` instead.
+  const locked = () => phoneLocked() || appLocked();
 
   /**
    * Whether an answer of "not locked" cannot be trusted right now. While
@@ -224,7 +230,9 @@ export function IncomingCallOverlay() {
   });
 
   // Full screen or a banner: the device's own setting decides while the
-  // phone is unlocked, and a locked phone is always full screen.
+  // phone is unlocked, and a locked phone is always full screen. The app
+  // lock counts as locked here too (see `locked`), so no banner or chat is
+  // drawn over it.
   const fullScreen = () =>
     ringFullScreen({
       locked: locked(),
@@ -284,7 +292,9 @@ export function IncomingCallOverlay() {
     // On a phone that reads as locked the Accept may stop at the unlock
     // prompt, and then the ring has to carry on as it was, sound included.
     // So the ringtone is only stopped at once where no unlock is coming.
-    if (!locked()) stopRingtoneOf(call.channel.id);
+    // The app lock asks for no unlock to answer, so only the phone's lock
+    // screen counts here.
+    if (!phoneLocked()) stopRingtoneOf(call.channel.id);
     askLocked();
 
     let result: AnswerResult = "failed";
@@ -299,7 +309,7 @@ export function IncomingCallOverlay() {
 
     ringtoneAfterAnswer(call, result);
     if (result === "joined" && declinedRing !== call) {
-      navigate(call.channel.path);
+      whenAppUnlocked(() => navigate(call.channel.path));
     }
     askLocked();
   }
@@ -373,6 +383,7 @@ export function IncomingCallOverlay() {
    * answer is old.
    */
   async function callBack() {
+    if (appLocked()) return;
     const notice = voice.callEndedNotice();
     if (!notice) return;
 
@@ -418,9 +429,10 @@ export function IncomingCallOverlay() {
   const ringLabel = () =>
     incomingCall()?.video === true ? t`Video call` : t`Incoming Call`;
 
-  // Whether an Answer of this ring is waiting at the lock screen
+  // Whether an Answer of this ring is waiting at the phone's lock screen.
+  // An answer under the app lock alone waits for no unlock.
   const unlocking = () =>
-    locked() && answerInFlight(incomingCall()?.channel.id);
+    phoneLocked() && answerInFlight(incomingCall()?.channel.id);
 
   const popupSubtitle = () =>
     unlocking() ? t`Unlock to answer` : (groupSubtitle() ?? ringLabel());
@@ -476,7 +488,7 @@ export function IncomingCallOverlay() {
   // sent taps through to the message author behind it. A portal escapes every
   // ancestor stacking context so the ringing popup is always the top layer.
   return (
-    <Portal>
+    <Portal ref={(el) => el.setAttribute("data-applock-keep", "")}>
       <Show when={incomingCall()}>
         <Show
           when={fullScreen()}
@@ -557,6 +569,7 @@ export function IncomingCallOverlay() {
       </Show>
       <Show
         when={
+          !appLocked() &&
           !incomingCall() &&
           (voice.callEndedNotice() || voice.callerRingNotice())
         }

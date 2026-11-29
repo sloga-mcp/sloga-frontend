@@ -166,7 +166,9 @@
  *                      "epoch": epoch | NSNumber(value: epoch)])`; the name
  *                      is the constant, declared once as `static let event =
  *                      "callKeysChanged"`, and that literal appears nowhere
- *                      else. No other file calls notifyListeners;
+ *                      else. No other file calls notifyListeners (the app
+ *                      lock plugin has no event: its page asks, see
+ *                      G8e-applock-page);
  *                      triggerJSEvent and the other page-script channels
  *                      (evaluateJavaScript, callAsyncJavaScript, the bridge's
  *                      eval(js:) and evalWithPlugin) are not used anywhere
@@ -199,7 +201,8 @@
  *                      mutable…Value, setValuesForKeys, dictionaryWithValues);
  *                      setValue( only as URLRequest's (_:forHTTPHeaderField:).
  *                      `#selector` (compile-checked target/action) stays
- *   G8c-plugin-final   E2eePlugin, SlogaCallAudioPlugin and PasskeyPlugin are
+ *   G8c-plugin-final   E2eePlugin, SlogaCallAudioPlugin, PasskeyPlugin and
+ *                      AppLockPlugin are
  *                      each declared `final` (never open) once in their own
  *                      file; no type inherits from any of them; none is
  *                      extended outside its own file
@@ -254,7 +257,8 @@
  *                      arm (a helper, a stored closure, a second arm or a
  *                      second runCallPlane caller all fail)
  *   G8c-audio-plugin   the Capacitor plugin classes are exactly E2eePlugin,
- *                      SlogaCallAudioPlugin and PasskeyPlugin; the second
+ *                      SlogaCallAudioPlugin, PasskeyPlugin and
+ *                      AppLockPlugin; the second
  *                      (CallAudioSession.swift)
  *                      is `@objc(SlogaCallAudioPlugin) … final class …:
  *                      CAPPlugin, CAPBridgedPlugin` (final, never open: a
@@ -328,7 +332,94 @@
  *                      at all, no forKey/forKeyPath/forUndefinedKey label,
  *                      and no `perform(` (G8b-dynamic's two exemptions do
  *                      not apply to these files)
- *   G8c-ios-caps      one string literal names __slogaIosCaps (in
+ *   G8e-applock-plugin the app lock plugin (app lock plan 6, iPhone wave),
+ *                      pinned as the passkey plugin is: AppLockPlugin.swift
+ *                      declares `@objc(AppLockPlugin) … final class …:
+ *                      CAPPlugin, CAPBridgedPlugin`, jsName "AppLock",
+ *                      pluginMethods exactly the literal promise methods
+ *                      getState, enable, disable, authenticate, setTimeout,
+ *                      setHideNotificationText, gateShown and reset, no
+ *                      other @objc member, and no name of the E2EE core; it
+ *                      is armed then built once as
+ *                      `registerPluginInstance(AppLockPlugin())` in the
+ *                      block the E2ee plugin is registered in, that block
+ *                      is the `if` on the main-frame guard, and it is in
+ *                      capacitorDidLoad; `AppLockPlugin.self` appears
+ *                      nowhere
+ *   G8e-applock-page   what that plugin can send to the page. No event and
+ *                      no call kept open: notifyListeners, keepAlive,
+ *                      saveCall/savedCall/releaseCall, addListener/
+ *                      removeListener/removeAllListeners/hasListeners,
+ *                      successHandler/errorHandler, unimplemented/
+ *                      unavailable, bridge, webView and
+ *                      WKWebView are named in none of AppLockPlugin.swift,
+ *                      AppLockState.swift and AppLockPolicy.swift, and the
+ *                      plugin overrides nothing (the page asks with
+ *                      getState; the native cover stays up until gateShown,
+ *                      so a late page shows nothing). Every `resolve(` is
+ *                      `call.resolve(`, once in each of getState,
+ *                      settleEnabled, authenticate, setTimeout, gateShown
+ *                      and reset, with exactly the pinned inline dictionary:
+ *                      getState `["enabled": state.isEnabled, "locked":
+ *                      state.isLocked, "timeoutSec": state.timeoutSec,
+ *                      "hideNotificationText": false, "deviceSecure":
+ *                      state.isDeviceSecure, "autoDisabled":
+ *                      state.consumeAutoDisabled()]` (six fields, booleans
+ *                      and one integer, no default path), settleEnabled
+ *                      `["enabled": AppLockState.shared.isEnabled]`,
+ *                      authenticate `["unlocked": unlocked]` with `unlocked`
+ *                      the one parameter of the closure handed to
+ *                      `authenticate`, the other three no argument. The one
+ *                      `call.reject(` is in the helper `reject(_ call:
+ *                      CAPPluginCall, _ failure: Failure)`, as exactly
+ *                      `(failure.rawValue, failure.rawValue)` (never an
+ *                      error, whose text Capacitor would forward). Every
+ *                      string literal of the file is a pinned name, result
+ *                      key, argument key or reject code, none interpolated
+ *   G8e-applock-state  what may touch the lock. AppLockState is named only
+ *                      in AppLockState.swift; in the plugin as
+ *                      `AppLockState.shared` (or `let state =` of it)
+ *                      followed by isEnabled, isLocked, timeoutSec,
+ *                      isDeviceSecure, consumeAutoDisabled, enable, disable,
+ *                      authenticate, setTimeoutSec, gateShown or reset
+ *                      (never start or pageStarted: a page cannot report a
+ *                      page load); and in SlogaBridgeViewController.swift's
+ *                      capacitorDidLoad as `AppLockState.shared.start()`,
+ *                      written once, a statement of the function itself
+ *                      before the guarded block (the cover depends on
+ *                      neither the guard nor a plugin), and
+ *                      `.pageStarted()`, at least once. isEnabled, isLocked
+ *                      and isDeviceSecure are declared once in AppLockState
+ *                      as `: Bool`, timeoutSec as `: Int`,
+ *                      consumeAutoDisabled as `() -> Bool` and authenticate
+ *                      with a `(Bool) -> Void` completion. In
+ *                      AppLockState.swift `unlocked` is declared once as
+ *                      `var unlocked = false`, assigned only `true` or
+ *                      `false`, `true` only in promptSucceeded (a prompt
+ *                      the user passed), never passed inout or mutated
+ *                      through a member; the file names nothing of the E2EE
+ *                      core. No completion is kept in these files. None of
+ *                      their properties is in STORED_CLOSURES, so G8b-stash
+ *                      fails any function-typed stored property or enum
+ *                      payload there. G8b-stash cannot see a closure handed
+ *                      to a notification center, which keeps it, so in the
+ *                      three files a center is named only as `let center =
+ *                      NotificationCenter.default` in AppLockState's
+ *                      startImpl, `center` is used only as
+ *                      `center.addObserver(`, addObserver is only that call
+ *                      with exactly `(forName: UIApplication.<name>, object:
+ *                      nil, queue: nil)`, <name> one of
+ *                      willResignActiveNotification,
+ *                      didEnterBackgroundNotification,
+ *                      willEnterForegroundNotification and
+ *                      didBecomeActiveNotification, each at most once, and
+ *                      Notification / NSNotification (a name of the lock's
+ *                      own) is named nowhere. startImpl is declared `func
+ *                      startImpl() {`, so it is handed no completion to
+ *                      capture. Other closures handed to SDK code (the
+ *                      prompt's reply, the cover's button action, the cover
+ *                      timer) are not pinned here
+ *   G8c-ios-caps     one string literal names __slogaIosCaps (in
  *                      SlogaBridgeViewController.swift), decoded exactly
  *                      `Object.defineProperty(window,"__slogaIosCaps",{value:
  *                      Object.freeze({mediaE2EE:\(b)}),writable:false,
@@ -722,11 +813,150 @@ const R1_FIXTURE_FILES = [
 /** G8d-passkey-dynamic: what the two passkey files may not name. */
 const PASSKEY_DYNAMIC =
   /\b(?:NSClassFromString|NSSelectorFromString|NSProtocolFromString|NSInvocation|(?:objc|class|object|method|sel|protocol|property|ivar)_\w+|setValue|setValuesForKeys|for(?:Undefined)?Key(?:Path)?)\b|\bperform\s*\(/g;
+/** G8e-applock-plugin: the app lock plugin (app lock plan 6, iPhone wave). */
+const APP_LOCK = {
+  rule: "G8e-applock-plugin",
+  what: "the app lock plugin",
+  file: "AppLockPlugin.swift",
+  type: "AppLockPlugin",
+  jsName: "AppLock",
+  methods: [
+    "getState",
+    "enable",
+    "disable",
+    "authenticate",
+    "setTimeout",
+    "setHideNotificationText",
+    "gateShown",
+    "reset",
+  ],
+  guarded: true,
+  /** The bridge view controller function that arms and registers it. */
+  within: "capacitorDidLoad",
+  /** The lock itself (state, cover, prompt); it runs without the plugin. */
+  state: "AppLockState.swift",
+  stateType: "AppLockState",
+  /** The pure lock rule beside them. */
+  policy: "AppLockPolicy.swift",
+};
+/**
+ * G8e-applock-page: every `call.resolve(` of the plugin, by the function it
+ * is in, exactly once each: the entries of its one inline dictionary
+ * argument, whitespace-free, in any order ([] = no argument at all).
+ * getState's six fields are booleans and one integer; G8e-applock-state
+ * pins the types of the members they read.
+ */
+const APP_LOCK_RESOLVES = {
+  getState: [
+    '"enabled":state.isEnabled',
+    '"locked":state.isLocked',
+    '"timeoutSec":state.timeoutSec',
+    '"hideNotificationText":false',
+    '"deviceSecure":state.isDeviceSecure',
+    '"autoDisabled":state.consumeAutoDisabled()',
+  ],
+  settleEnabled: ['"enabled":AppLockState.shared.isEnabled'],
+  authenticate: ['"unlocked":unlocked'],
+  setTimeout: [],
+  gateShown: [],
+  reset: [],
+};
+/** The one `call.reject(`, in the plugin's own `reject` helper. */
+const APP_LOCK_REJECT = "(failure.rawValue,failure.rawValue)";
+/**
+ * Every string literal AppLockPlugin.swift may hold: its names, the result
+ * keys above, the two argument keys and the four reject codes. Nothing else
+ * can be sent to the page as text.
+ */
+const APP_LOCK_LITERALS = new Set([
+  APP_LOCK.type,
+  APP_LOCK.jsName,
+  ...APP_LOCK.methods,
+  ...Object.values(APP_LOCK_RESOLVES)
+    .flat()
+    .map((entry) => /^"([^"]*)"/.exec(entry)[1]),
+  "auto",
+  "sec",
+  "NO_DEVICE_LOCK",
+  "CANCELLED",
+  "LOCKED",
+  "FAILED",
+]);
+/** What the plugin may use of AppLockState.shared, and the bridge VC. */
+const APP_LOCK_PLUGIN_MAY_USE = [
+  "isEnabled",
+  "isLocked",
+  "timeoutSec",
+  "isDeviceSecure",
+  "consumeAutoDisabled",
+  "enable",
+  "disable",
+  "authenticate",
+  "setTimeoutSec",
+  "gateShown",
+  "reset",
+];
+const APP_LOCK_BRIDGE_MAY_USE = ["start", "pageStarted"];
+/**
+ * G8e-applock-state: the typed members behind getState's fields and
+ * authenticate's answer, each declared once, directly in AppLockState.
+ */
+const APP_LOCK_STATE_DECLS = {
+  isEnabled: {
+    text: "var isEnabled: Bool {",
+    shape: /^var\s+isEnabled\s*:\s*Bool\s*\{/,
+  },
+  isLocked: {
+    text: "var isLocked: Bool {",
+    shape: /^var\s+isLocked\s*:\s*Bool\s*\{/,
+  },
+  timeoutSec: {
+    text: "var timeoutSec: Int {",
+    shape: /^var\s+timeoutSec\s*:\s*Int\s*\{/,
+  },
+  isDeviceSecure: {
+    text: "var isDeviceSecure: Bool {",
+    shape: /^var\s+isDeviceSecure\s*:\s*Bool\s*\{/,
+  },
+  consumeAutoDisabled: {
+    text: "func consumeAutoDisabled() -> Bool {",
+    shape: /^func\s+consumeAutoDisabled\s*\(\s*\)\s*->\s*Bool\s*\{/,
+  },
+  authenticate: {
+    text: "func authenticate(auto: Bool, completion: @escaping [@Sendable] (Bool) -> Void) {",
+    shape:
+      /^func\s+authenticate\s*\(\s*auto\s*:\s*Bool\s*,\s*completion\s*:\s*@escaping\s+(?:@Sendable\s+)?\(\s*Bool\s*\)\s*->\s*Void\s*\)\s*\{/,
+  },
+};
+/** The one function of AppLockState that may set `unlocked = true`. */
+const APP_LOCK_UNLOCKER = "promptSucceeded";
+/**
+ * Names the app lock files may not mention: Capacitor's ways to push to the
+ * page or keep a call open (an event by another name), the other ways to
+ * answer a call than resolve and reject, and the bridge and web view
+ * themselves.
+ */
+const APP_LOCK_PAGE_NAMES =
+  /\b(?:notifyListeners|keepAlive|saveCall|savedCall|releaseCall|addListener|removeListener|removeAllListeners|hasListeners|successHandler|errorHandler|unimplemented|unavailable|bridge|webView|WKWebView)\b/g;
+/**
+ * G8e-applock-state: the notifications the lock observes, each at most once,
+ * all registered in APP_LOCK_OBSERVER_HOME of AppLockState.swift on the
+ * default center. An observer block is a closure the center keeps, and
+ * G8b-stash cannot see it.
+ */
+const APP_LOCK_OBSERVED = [
+  "willResignActiveNotification",
+  "didEnterBackgroundNotification",
+  "willEnterForegroundNotification",
+  "didBecomeActiveNotification",
+];
+const APP_LOCK_OBSERVER_HOME = "startImpl";
 /** Each Capacitor plugin class of these sources and its own file. */
 const PLUGIN_HOME = {
   E2eePlugin: "E2eePlugin.swift",
   [AUDIO.type]: AUDIO.file,
   [PASSKEY.type]: PASSKEY.file,
+  [APP_LOCK.type]: APP_LOCK.file,
 };
 /** The Capacitor plugin classes of these sources; any other is new webview surface. */
 const PLUGIN_CLASSES = Object.keys(PLUGIN_HOME);
@@ -4103,6 +4333,12 @@ function checkPluginsFinal(swift, add) {
  * create and get), and it also requires the block to be the `if` that tests
  * the main-frame guard itself, so a passkey sheet can only be raised by the
  * app's own main frame.
+ *
+ * G8e-applock-plugin (app lock plan 6, iPhone wave) is the same rule again
+ * for AppLockPlugin (AppLockPlugin.swift, jsName "AppLock", the eight
+ * methods of APP_LOCK.methods), guarded like the passkey plugin, and the
+ * arm-then-register pair must also sit in capacitorDidLoad. What the plugin
+ * may send to the page is checkAppLock's.
  */
 function checkPluginClassSet(swift, add) {
   for (const f of swift) {
@@ -4122,7 +4358,10 @@ function checkPluginClassSet(swift, add) {
   }
 }
 
-/** One leaf plugin (`spec` is AUDIO or PASSKEY); see checkPluginClassSet. */
+/**
+ * One leaf plugin (`spec` is AUDIO, PASSKEY or APP_LOCK); see
+ * checkPluginClassSet.
+ */
 function checkLeafPlugin(swift, add, spec) {
   const rule = spec.rule;
   const f = swift.find((x) => x.rel === spec.file);
@@ -4314,13 +4553,519 @@ function checkLeafPlugin(swift, add, spec) {
     /\bregisterPluginInstance\s*\(\s*$/.test(
       built[0].f.code.slice(Math.max(0, built[0].p - 40), built[0].p),
     ) &&
-    (!spec.guarded || (guardedBlock(built[0]) && asType.length === 0));
+    (!spec.guarded || (guardedBlock(built[0]) && asType.length === 0)) &&
+    // spec.within (the app lock plugin): and in that function of the file.
+    (!spec.within || funcAt(built[0].f, built[0].p)?.name === spec.within);
   if (!ok) {
     add(
       rule,
       built[0]?.f ?? null,
       built[0]?.p ?? null,
-      `${spec.type} must be armed, then built once as registerPluginInstance(${spec.type}()), in ${CAPS.file}'s guarded block with the E2ee plugin`,
+      `${spec.type} must be armed, then built once as registerPluginInstance(${spec.type}()), in ${CAPS.file}'s guarded block with the E2ee plugin${spec.within ? ` (in ${spec.within})` : ""}`,
+    );
+  }
+}
+
+/**
+ * G8e-applock-page and G8e-applock-state (app lock plan 6, iPhone wave).
+ * checkLeafPlugin(APP_LOCK) pins the plugin's shape and where it is
+ * registered; this pins what it can send to the page and what may touch the
+ * lock.
+ *
+ * G8e-applock-page, AppLockPlugin.swift:
+ *   - no page event and no call kept open: none of APP_LOCK_PAGE_NAMES is
+ *     named in the plugin, the state or the policy file, and the plugin
+ *     overrides nothing (no `load` that could wire a hook);
+ *   - every `resolve(` is `call.resolve(`, in a function listed in
+ *     APP_LOCK_RESOLVES, once per function, with exactly the listed
+ *     entries as one inline dictionary literal (or no argument); `state` is
+ *     only ever `let state = AppLockState.shared` or `state.<member>`, and
+ *     `unlocked` is the one parameter of the closure handed to
+ *     `authenticate`;
+ *   - `.reject(` on anything but `Self` appears once, in the helper `reject`,
+ *     as `call.reject(failure.rawValue, failure.rawValue)` with `failure` its
+ *     `Failure` parameter (never an `error:` argument, whose text Capacitor
+ *     would forward);
+ *   - every string literal is one of APP_LOCK_LITERALS, not interpolated.
+ *
+ * G8e-applock-state:
+ *   - AppLockState is named only in its own file, in the plugin as
+ *     `AppLockState.shared` followed by one of APP_LOCK_PLUGIN_MAY_USE (so a
+ *     page can never start the lock or report a page load), and in the
+ *     bridge view controller as `AppLockState.shared.start()` or
+ *     `.pageStarted()`;
+ *   - `AppLockState.shared.start()` is written once, as a statement of
+ *     capacitorDidLoad itself, before the guarded block (the cover must not
+ *     depend on the guard or on any plugin); `.pageStarted()` at least once,
+ *     in that function;
+ *   - the members of APP_LOCK_STATE_DECLS are each declared once, directly
+ *     in AppLockState, with the pinned type;
+ *   - in AppLockState.swift `unlocked` is declared once, is assigned only
+ *     the literals `true` and `false`, `true` only inside promptSucceeded
+ *     (a prompt the user passed), and is never passed inout or mutated
+ *     through a member;
+ *   - AppLockState.swift names nothing of the E2EE core;
+ *   - in the plugin, the state and the policy file: any name holding
+ *     `NotificationCenter` is exactly `let center =
+ *     NotificationCenter.default`, a statement of AppLockState.swift's
+ *     startImpl; `center` (not a member of something else) is that binding
+ *     or `center.addObserver(`; `addObserver` is only that call, with
+ *     exactly `(forName: UIApplication.<one of APP_LOCK_OBSERVED>, object:
+ *     nil, queue: nil)`, each name at most once; `Notification` and
+ *     `NSNotification` are named nowhere; startImpl is declared `func
+ *     startImpl() {` (no name of the lock's own, no center of its own, no
+ *     observer a request could wait in).
+ * Function-typed stored properties and enum payloads in these files are
+ * G8b-stash, like everywhere else: none is listed in STORED_CLOSURES.
+ * Limits: lexical. A value's type is pinned only where a declaration is; a
+ * tuple assignment to `unlocked` is not seen. The observer pin covers the
+ * notification center only: a closure handed to another SDK call that keeps
+ * it (a timer, a work item, a UIAction) is not seen.
+ */
+function checkAppLock(swift, add) {
+  const page = "G8e-applock-page";
+  const stateRule = "G8e-applock-state";
+  const f = swift.find((x) => x.rel === APP_LOCK.file);
+  const st = swift.find((x) => x.rel === APP_LOCK.state);
+  const bridge = swift.find((x) => x.rel === CAPS.file);
+  const stateName = APP_LOCK.stateType;
+  const shared = `${stateName}.shared`;
+  if (!st) add(stateRule, null, null, `${APP_LOCK.state} not found`);
+
+  // No page event, no call kept open, no bridge or web view.
+  for (const x of swift) {
+    if (![APP_LOCK.file, APP_LOCK.state, APP_LOCK.policy].includes(x.rel)) {
+      continue;
+    }
+    for (const m of x.code.matchAll(APP_LOCK_PAGE_NAMES)) {
+      add(
+        page,
+        x,
+        m.index,
+        `${m[0]} in ${x.rel}: the app lock sends the page no event and keeps no call open; the page asks with getState`,
+      );
+    }
+  }
+
+  // No center of its own, no observer but the lifecycle ones.
+  const observed = new Set();
+  for (const x of swift) {
+    if (![APP_LOCK.file, APP_LOCK.state, APP_LOCK.policy].includes(x.rel)) {
+      continue;
+    }
+    const inHome = (p) =>
+      x === st && funcAt(x, p)?.name === APP_LOCK_OBSERVER_HOME;
+    for (const m of x.code.matchAll(/\b\w*NotificationCenter\w*/g)) {
+      const ok =
+        m[0] === "NotificationCenter" &&
+        inHome(m.index) &&
+        /\blet\s+center\s*=\s*$/.test(
+          x.code.slice(Math.max(0, m.index - 24), m.index),
+        ) &&
+        /^\s*\.\s*default[ \t]*(?:\n|;)/.test(
+          x.code.slice(m.index + m[0].length),
+        );
+      if (!ok) {
+        add(
+          stateRule,
+          x,
+          m.index,
+          `${m[0]} here: the app lock names a notification center only as let center = NotificationCenter.default in ${APP_LOCK.state}'s ${APP_LOCK_OBSERVER_HOME}, never one of its own`,
+        );
+      }
+    }
+    for (const m of x.code.matchAll(/\b(?:NS)?Notification\b/g)) {
+      add(
+        stateRule,
+        x,
+        m.index,
+        `${m[0]} in ${x.rel}: the app lock has no notification of its own; it observes UIApplication.<${APP_LOCK_OBSERVED.join("|")}> only`,
+      );
+    }
+    for (const m of x.code.matchAll(/\bcenter\b/g)) {
+      const before = x.code.slice(Math.max(0, m.index - 12), m.index);
+      const after = x.code.slice(m.index + m[0].length);
+      // A member of something else (`.center`) is not the local.
+      if (/\.\s*$/.test(before)) continue;
+      const bound =
+        /\blet\s+$/.test(before) &&
+        /^\s*=\s*NotificationCenter\s*\.\s*default[ \t]*(?:\n|;)/.test(after);
+      if (bound || /^\s*\.\s*addObserver\s*\(/.test(after)) continue;
+      add(
+        stateRule,
+        x,
+        m.index,
+        "center here: it is only let center = NotificationCenter.default, used as center.addObserver(",
+      );
+    }
+    for (const m of x.code.matchAll(/\baddObserver\b/g)) {
+      const open = skipSpace(x.code, m.index + m[0].length);
+      const text =
+        x.code[open] === "("
+          ? normalized(x, open, x.match.get(open) + 1)
+          : null;
+      const name =
+        /^\(forName:UIApplication\.(\w+),object:nil,queue:nil\)$/.exec(
+          text ?? "",
+        )?.[1] ?? null;
+      const onCenter = /(?:^|[^.\w\s])\s*center\s*\.\s*$/.test(
+        x.code.slice(Math.max(0, m.index - 24), m.index),
+      );
+      if (!onCenter || !APP_LOCK_OBSERVED.includes(name)) {
+        add(
+          stateRule,
+          x,
+          m.index,
+          `addObserver here: only center.addObserver(forName: UIApplication.<${APP_LOCK_OBSERVED.join("|")}>, object: nil, queue: nil), the app's own lifecycle`,
+        );
+      } else if (!inHome(m.index)) {
+        add(
+          stateRule,
+          x,
+          m.index,
+          `addObserver outside ${APP_LOCK.state}'s ${APP_LOCK_OBSERVER_HOME}: the lifecycle observers are registered there, once, and nowhere a request could wait in one`,
+        );
+      } else if (observed.has(name)) {
+        add(
+          stateRule,
+          x,
+          m.index,
+          `a second observer for ${name}: each lifecycle notification is observed once`,
+        );
+      } else {
+        observed.add(name);
+      }
+    }
+    // The function that registers them is handed nothing to capture.
+    for (const m of x.code.matchAll(
+      new RegExp(`\\bfunc\\s+${APP_LOCK_OBSERVER_HOME}\\b`, "g"),
+    )) {
+      if (!/^func\s+\w+\s*\(\s*\)\s*\{/.test(x.code.slice(m.index))) {
+        add(
+          stateRule,
+          x,
+          m.index,
+          `${APP_LOCK_OBSERVER_HOME} must be declared as func ${APP_LOCK_OBSERVER_HOME}() {: the function that registers the observers takes no argument, so no request's completion can be captured in one`,
+        );
+      }
+    }
+  }
+
+  if (f) {
+    for (const m of f.code.matchAll(/\boverride\b/g)) {
+      add(
+        page,
+        f,
+        m.index,
+        `an override in ${f.rel}: the plugin is its eight methods and nothing Capacitor calls besides`,
+      );
+    }
+    for (const s of f.strings.values()) {
+      if (s.interpolated || !APP_LOCK_LITERALS.has(s.value)) {
+        add(
+          page,
+          f,
+          s.start,
+          `a string literal in ${f.rel} that is not one of its pinned names, keys and codes`,
+        );
+      }
+    }
+
+    // call.resolve(…): one per listed function, the listed entries only.
+    const resolved = new Map();
+    for (const m of f.code.matchAll(/\bresolve\s*\(/g)) {
+      const open = m.index + m[0].length - 1;
+      const fn = funcAt(f, m.index)?.name ?? "";
+      const onCall = /\bcall\s*\.\s*$/.test(
+        f.code.slice(Math.max(0, m.index - 20), m.index),
+      );
+      const args = callArgs(f, open);
+      let entries = null;
+      if (args.length === 0) entries = [];
+      else if (args.length === 1) {
+        const at = skipSpace(f.code, args[0][0]);
+        const end = f.code[at] === "[" ? f.match.get(at) : -1;
+        if (end >= 0 && skipSpace(f.code, end + 1) === args[0][1]) {
+          entries = callArgs(f, at).map(([a, b]) => normalized(f, a, b));
+        }
+      }
+      const want = has(APP_LOCK_RESOLVES, fn) ? APP_LOCK_RESOLVES[fn] : null;
+      let ok =
+        onCall &&
+        !!want &&
+        !!entries &&
+        !entries.includes(null) &&
+        [...entries].sort().join("\n") === [...want].sort().join("\n");
+      if (ok && fn === "authenticate") {
+        // `unlocked` is the Bool the state hands the completion.
+        ok = ancestors(frameAt(f, m.index)).some(
+          (c) =>
+            c.kind === "closure" &&
+            /^\s*unlocked\s+in\b/.test(f.code.slice(c.open + 1, c.close)) &&
+            calleeOf(f, c).name === "authenticate",
+        );
+      }
+      resolved.set(fn, (resolved.get(fn) ?? 0) + 1);
+      if (!ok) {
+        add(
+          page,
+          f,
+          m.index,
+          `resolve( in ${fn || "no function"}: only call.resolve(${want ? `[${want.join(", ")}]` : "…"}) in ${Object.keys(APP_LOCK_RESOLVES).join(", ")}, the result shapes of APP_LOCK_RESOLVES`,
+        );
+      }
+    }
+    for (const fn of Object.keys(APP_LOCK_RESOLVES)) {
+      if (resolved.get(fn) !== 1) {
+        add(
+          page,
+          f,
+          null,
+          `${fn} must resolve exactly once in the source (found ${resolved.get(fn) ?? 0}); one success path, no default`,
+        );
+      }
+    }
+    for (const m of f.code.matchAll(/\b(?:let|var)\s+unlocked\b/g)) {
+      add(
+        page,
+        f,
+        m.index,
+        "unlocked is only the parameter of the closure handed to authenticate",
+      );
+    }
+
+    // call.reject(…): the fixed code twice, never an OS error or its text.
+    let rejects = 0;
+    for (const m of f.code.matchAll(/\.\s*reject\s*\(/g)) {
+      const receiver =
+        /([A-Za-z_]\w*)\s*[?!]?\s*$/.exec(
+          f.code.slice(Math.max(0, m.index - 60), m.index),
+        )?.[1] ?? "";
+      if (receiver === "Self") continue;
+      rejects++;
+      const open = m.index + m[0].length - 1;
+      const helper = funcAt(f, m.index);
+      const ok =
+        receiver === "call" &&
+        helper?.name === "reject" &&
+        /\(\s*_\s+call\s*:\s*CAPPluginCall\s*,\s*_\s+failure\s*:\s*Failure\s*\)\s*$/.test(
+          f.code.slice(helper.declPos, helper.open),
+        ) &&
+        normalized(f, open, f.match.get(open) + 1) === APP_LOCK_REJECT;
+      if (!ok) {
+        add(
+          page,
+          f,
+          m.index,
+          "the plugin rejects only in its reject(_ call: CAPPluginCall, _ failure: Failure) helper, as call.reject(failure.rawValue, failure.rawValue)",
+        );
+      }
+    }
+    if (rejects !== 1) {
+      add(
+        page,
+        f,
+        null,
+        `${f.rel} must hold exactly one call.reject( (found ${rejects})`,
+      );
+    }
+
+    // `state` is the shared lock state and nothing else.
+    for (const m of f.code.matchAll(/\bstate\b/g)) {
+      const before = f.code.slice(Math.max(0, m.index - 12), m.index);
+      const after = f.code.slice(m.index + m[0].length);
+      const bound =
+        /\blet\s+$/.test(before) &&
+        new RegExp(
+          `^\\s*=\\s*${stateName}\\s*\\.\\s*shared[ \\t]*(?:\\n|;)`,
+        ).test(after);
+      const member = /^\s*\.\s*([A-Za-z_]\w*)/.exec(after)?.[1];
+      if (
+        bound ||
+        (!/\.\s*$/.test(before) && APP_LOCK_PLUGIN_MAY_USE.includes(member))
+      ) {
+        continue;
+      }
+      add(
+        stateRule,
+        f,
+        m.index,
+        `state here: in ${f.rel} it is only let state = ${shared}, used as state.<${APP_LOCK_PLUGIN_MAY_USE.join("|")}>`,
+      );
+    }
+  }
+
+  // Who may name AppLockState, and how.
+  const starts = [];
+  let pageLoads = 0;
+  for (const x of swift) {
+    if (x === st) continue;
+    const mayUse =
+      x === f
+        ? APP_LOCK_PLUGIN_MAY_USE
+        : x === bridge
+          ? APP_LOCK_BRIDGE_MAY_USE
+          : [];
+    for (const m of x.code.matchAll(new RegExp(`\\b${stateName}\\b`, "g"))) {
+      const after = x.code.slice(m.index + stateName.length);
+      const use = /^\s*\.\s*shared\b\s*(?:\.\s*([A-Za-z_]\w*))?/.exec(after);
+      const member = use?.[1] ?? null;
+      const bound =
+        x === f &&
+        !!use &&
+        member === null &&
+        /\blet\s+state\s*=\s*$/.test(
+          x.code.slice(Math.max(0, m.index - 24), m.index),
+        );
+      let ok = bound || (member !== null && mayUse.includes(member));
+      if (ok && x === bridge) {
+        // A bare call, in the function that sets the shell up.
+        const rest = after.slice(use[0].length);
+        ok =
+          /^\s*\(\s*\)/.test(rest) &&
+          funcAt(x, m.index)?.name === APP_LOCK.within;
+        if (ok && member === "start") starts.push(m.index);
+        if (ok && member === "pageStarted") pageLoads++;
+      }
+      if (!ok) {
+        add(
+          stateRule,
+          x,
+          m.index,
+          `${stateName} here: outside ${APP_LOCK.state} it is named only as ${shared}.<${APP_LOCK_PLUGIN_MAY_USE.join("|")}> in ${APP_LOCK.file} and as ${shared}.start() / .pageStarted() in ${CAPS.file}'s ${APP_LOCK.within}`,
+        );
+      }
+    }
+  }
+  const armed = bridge
+    ? [
+        ...bridge.code.matchAll(
+          new RegExp(`\\b${APP_LOCK.type}\\s*\\.\\s*arm\\s*\\(`, "g"),
+        ),
+      ]
+    : [];
+  const guardBlock =
+    armed.length === 1
+      ? frameAt(bridge, armed[0].index, (fr) => fr.kind !== "closure")
+      : null;
+  if (
+    starts.length !== 1 ||
+    !guardBlock ||
+    frameAt(bridge, starts[0]) !== funcAt(bridge, starts[0]) ||
+    starts[0] > guardBlock.declPos
+  ) {
+    add(
+      stateRule,
+      bridge ?? null,
+      starts[0] ?? null,
+      `${shared}.start() must be written exactly once (found ${starts.length}), as a statement of ${APP_LOCK.within} itself, before the guarded block: the cover does not depend on the guard or on a plugin`,
+    );
+  }
+  if (!pageLoads) {
+    add(
+      stateRule,
+      bridge ?? null,
+      null,
+      `${shared}.pageStarted() not found in ${CAPS.file}'s ${APP_LOCK.within}: a new page must put the cover back until it reports in`,
+    );
+  }
+
+  if (!st) return;
+  // The typed members the plugin's results are read from.
+  const cls = st.frames.filter(
+    (t) =>
+      t.kind === "type" &&
+      t.name === stateName &&
+      st.code.startsWith("class", t.declPos),
+  );
+  if (cls.length !== 1) {
+    add(
+      stateRule,
+      st,
+      null,
+      `${APP_LOCK.state} must declare class ${stateName} once`,
+    );
+  }
+  for (const [name, { text, shape }] of Object.entries(APP_LOCK_STATE_DECLS)) {
+    const decls = swift.flatMap((x) =>
+      [...x.code.matchAll(new RegExp(`\\b(?:var|let|func)\\s+${name}\\b`, "g"))]
+        .filter(
+          (m) =>
+            frameAt(x, m.index, (fr) => fr.kind !== "control")?.name ===
+            stateName,
+        )
+        .map((m) => ({ x, p: m.index })),
+    );
+    const ok =
+      decls.length === 1 &&
+      decls[0].x === st &&
+      frameAt(st, decls[0].p, (fr) => fr.kind !== "control") === cls[0] &&
+      shape.test(st.code.slice(decls[0].p));
+    if (!ok) {
+      add(
+        stateRule,
+        decls[0]?.x ?? st,
+        decls[0]?.p ?? null,
+        `${stateName}.${name} must be declared once, directly in ${stateName}, as ${text}`,
+      );
+    }
+  }
+
+  // `unlocked`: only a prompt the user passed sets it.
+  const unlockedDecls = [...st.code.matchAll(/\b(?:let|var)\s+unlocked\b/g)];
+  if (
+    unlockedDecls.length !== 1 ||
+    !/^var\s+unlocked\s*=\s*false\b/.test(st.code.slice(unlockedDecls[0].index))
+  ) {
+    add(
+      stateRule,
+      st,
+      unlockedDecls[0]?.index ?? null,
+      "unlocked must be declared once, as var unlocked = false (in memory only, a new process starts locked)",
+    );
+  }
+  for (const m of st.code.matchAll(/\bunlocked\b/g)) {
+    const before = st.code.slice(Math.max(0, m.index - 16), m.index);
+    const after = st.code.slice(m.index + m[0].length);
+    let why = null;
+    // `&unlocked` or `&self.unlocked`; `&&` is the operator.
+    if (/(?:^|[^&])&\s*(?:self\s*\.\s*)?$/.test(before)) why = "passed inout";
+    else if (/^\s*\.(?!\.)/.test(after)) why = "mutated through a member";
+    else {
+      const assigned = /^\s*([-+*/%&|^]?=)(?!=)\s*([A-Za-z_]\w*|\S)?/.exec(
+        after,
+      );
+      if (assigned) {
+        const value = assigned[2];
+        const rest = after.slice(assigned[0].length);
+        const plain =
+          assigned[1] === "=" &&
+          (value === "true" || value === "false") &&
+          /^[ \t]*(?:\n|;|\})/.test(rest);
+        if (!plain) why = "assigned something other than a literal";
+        else if (
+          value === "true" &&
+          funcAt(st, m.index)?.name !== APP_LOCK_UNLOCKER
+        ) {
+          why = `set true outside ${APP_LOCK_UNLOCKER}`;
+        }
+      }
+    }
+    if (why) {
+      add(
+        stateRule,
+        st,
+        m.index,
+        `unlocked ${why}: only ${APP_LOCK_UNLOCKER}, the answer of a prompt the user passed, sets it true`,
+      );
+    }
+  }
+  for (const m of st.code.matchAll(AUDIO_FORBIDDEN)) {
+    add(
+      stateRule,
+      st,
+      m.index,
+      `${st.rel} names ${m[0]}; the app lock never reaches the E2EE core`,
     );
   }
 }
@@ -5691,6 +6436,8 @@ function check(opts) {
   checkPluginClassSet(swift, add);
   checkLeafPlugin(swift, add, AUDIO);
   checkLeafPlugin(swift, add, PASSKEY);
+  checkLeafPlugin(swift, add, APP_LOCK);
+  checkAppLock(swift, add);
   checkPasskeyExtensions(swift, add, wide, app);
   checkPasskeyRp(swift, wide, opts, add);
   checkPasskeyDynamic(swift, add);

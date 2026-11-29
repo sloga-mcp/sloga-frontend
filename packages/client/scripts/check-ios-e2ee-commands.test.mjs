@@ -21,6 +21,12 @@
  * pinned the same two ways at the end of the file. They scan the whole iOS
  * app dir and read the two entitlements files, so a copy of the real tree
  * carries those as well (copyTree).
+ *
+ * The app lock rules (G8e-applock-plugin, G8e-applock-page,
+ * G8e-applock-state; app lock plan 6, iPhone wave) follow them, pinned the
+ * same two ways, with the G8b-stash mutants that put a closure back into
+ * the lock's storage and the observer mutants that hand one to a
+ * notification center.
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -1653,6 +1659,186 @@ enum PasskeyWire {
 }
 `;
 
+const W_APPLOCK = String.raw`import Capacitor
+import Foundation
+
+@objc(AppLockPlugin)
+public final class AppLockPlugin: CAPPlugin, CAPBridgedPlugin {
+    public let identifier = "AppLockPlugin"
+    public let jsName = "AppLock"
+    public let pluginMethods: [CAPPluginMethod] = [
+        CAPPluginMethod(name: "getState", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "enable", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "disable", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "authenticate", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setTimeout", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setHideNotificationText", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "gateShown", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "reset", returnType: CAPPluginReturnPromise),
+    ]
+
+    static func arm() {}
+
+    private enum Failure: String {
+        case locked = "LOCKED"
+        case failed = "FAILED"
+    }
+
+    private static func reject(_ call: CAPPluginCall, _ failure: Failure) {
+        call.reject(failure.rawValue, failure.rawValue)
+    }
+
+    @objc func getState(_ call: CAPPluginCall) {
+        let state = AppLockState.shared
+        call.resolve([
+            "enabled": state.isEnabled,
+            "locked": state.isLocked,
+            "timeoutSec": state.timeoutSec,
+            "hideNotificationText": false,
+            "deviceSecure": state.isDeviceSecure,
+            "autoDisabled": state.consumeAutoDisabled(),
+        ])
+    }
+
+    @objc func enable(_ call: CAPPluginCall) {
+        AppLockState.shared.enable { code in
+            Self.settleEnabled(call, code)
+        }
+    }
+
+    @objc func disable(_ call: CAPPluginCall) {
+        AppLockState.shared.disable { code in
+            Self.settleEnabled(call, code)
+        }
+    }
+
+    private static func settleEnabled(_ call: CAPPluginCall, _ code: String?) {
+        if code != nil {
+            reject(call, .failed)
+        } else {
+            call.resolve(["enabled": AppLockState.shared.isEnabled])
+        }
+    }
+
+    @objc func authenticate(_ call: CAPPluginCall) {
+        let auto = call.getBool("auto", false)
+        AppLockState.shared.authenticate(auto: auto) { unlocked in
+            call.resolve(["unlocked": unlocked])
+        }
+    }
+
+    @objc func setTimeout(_ call: CAPPluginCall) {
+        let state = AppLockState.shared
+        guard let sec = call.getInt("sec"), state.setTimeoutSec(sec) else {
+            Self.reject(call, state.isLocked ? .locked : .failed)
+            return
+        }
+        call.resolve()
+    }
+
+    @objc func setHideNotificationText(_ call: CAPPluginCall) {
+        Self.reject(call, .failed)
+    }
+
+    @objc func gateShown(_ call: CAPPluginCall) {
+        AppLockState.shared.gateShown()
+        call.resolve()
+    }
+
+    @objc func reset(_ call: CAPPluginCall) {
+        AppLockState.shared.reset()
+        call.resolve()
+    }
+}
+`;
+
+const W_APPLOCK_STATE = String.raw`import Foundation
+import LocalAuthentication
+import UIKit
+
+final class AppLockState: @unchecked Sendable {
+    static let shared = AppLockState()
+
+    private enum PromptKind: Sendable {
+        case unlock
+        case enable
+    }
+
+    private var enabled = true
+    private var timeout = 0
+    private var unlocked = false
+    private var promptTurn: Int?
+
+    var isEnabled: Bool {
+        enabled
+    }
+
+    var isLocked: Bool {
+        enabled && !unlocked
+    }
+
+    var timeoutSec: Int {
+        timeout
+    }
+
+    var isDeviceSecure: Bool {
+        true
+    }
+
+    func consumeAutoDisabled() -> Bool {
+        false
+    }
+
+    func start() {}
+
+    func pageStarted() {}
+
+    func authenticate(auto: Bool, completion: @escaping @Sendable (Bool) -> Void) {
+        guard promptTurn == nil else {
+            completion(false)
+            return
+        }
+        promptTurn = 1
+        LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Unlock Sloga") { @Sendable ok, _ in
+            DispatchQueue.main.async {
+                self.promptReplied(.unlock, ok: ok, completion)
+            }
+        }
+    }
+
+    func enable(completion: @escaping @Sendable (String?) -> Void) {
+        completion(nil)
+    }
+
+    func disable(completion: @escaping @Sendable (String?) -> Void) {
+        completion(nil)
+    }
+
+    func setTimeoutSec(_ sec: Int) -> Bool {
+        timeout = sec
+        return true
+    }
+
+    func gateShown() {}
+
+    func reset() {
+        enabled = false
+    }
+
+    private func promptReplied(_ kind: PromptKind, ok: Bool, _ completion: @Sendable (Bool) -> Void) {
+        promptTurn = nil
+        if ok {
+            promptSucceeded(kind)
+        }
+        completion(ok)
+    }
+
+    private func promptSucceeded(_ kind: PromptKind) {
+        unlocked = true
+    }
+}
+`;
+
 const W_CAPS_LINE = String.raw`        return "Object.defineProperty(window,\"__slogaIosCaps\",{value:Object.freeze({mediaE2EE:\(flag)}),writable:false,configurable:false,enumerable:false});"`;
 const W_BRIDGE = String.raw`import Capacitor
 import Foundation
@@ -1670,6 +1856,7 @@ ${W_CAPS_LINE}
 
     open override func capacitorDidLoad() {
         super.capacitorDidLoad()
+        AppLockState.shared.start()
         if let capBridge = bridge as? CapacitorBridge {
             let mediaE2EE = (Bundle.main.object(forInfoDictionaryKey: Self.mediaE2EEInfoKey) as? String) == "YES"
             let script = WKUserScript(
@@ -1681,6 +1868,7 @@ ${W_CAPS_LINE}
         }
         if let bridge = bridge {
             if MainFrameBridgeGuard.install(on: bridge) != nil {
+                AppLockPlugin.arm()
                 PasskeyPlugin.arm()
                 E2eePlugin.arm()
                 SlogaCallAudioPlugin.arm()
@@ -1689,8 +1877,12 @@ ${W_CAPS_LINE}
                 // The key push goes to this instance only.
                 KeysChangedRelay.attach(e2ee, bridge: bridge)
                 bridge.registerPluginInstance(PasskeyPlugin())
+                bridge.registerPluginInstance(AppLockPlugin())
                 bridge.registerPluginInstance(SlogaCallAudioPlugin())
             }
+        }
+        loadingObservation = webView?.observe(\.isLoading, options: [.new]) { _, change in
+            AppLockState.shared.pageStarted()
         }
     }
 }
@@ -1746,6 +1938,8 @@ const W_AUDIO_FILE = `${SOURCES}/CallAudioSession.swift`;
 const W_BRIDGE_FILE = `${SOURCES}/SlogaBridgeViewController.swift`;
 const W_PASSKEY_FILE = `${SOURCES}/PasskeyPlugin.swift`;
 const W_PASSKEY_WIRE_FILE = `${SOURCES}/PasskeyWire.swift`;
+const W_APPLOCK_FILE = `${SOURCES}/AppLockPlugin.swift`;
+const W_APPLOCK_STATE_FILE = `${SOURCES}/AppLockState.swift`;
 /** An entitlements file whose associated domains are `entries`. */
 const entitlements = (...entries) =>
   [
@@ -1777,6 +1971,8 @@ const W_FILES = {
   [W_AUDIO_FILE]: W_AUDIO,
   [W_PASSKEY_FILE]: W_PASSKEY,
   [W_PASSKEY_WIRE_FILE]: W_PASSKEY_WIRE,
+  [W_APPLOCK_FILE]: W_APPLOCK,
+  [W_APPLOCK_STATE_FILE]: W_APPLOCK_STATE,
   [W_BRIDGE_FILE]: W_BRIDGE,
   [BINDINGS]: W_BINDINGS,
   [FE]: W_FE,
@@ -4526,6 +4722,1332 @@ describe("passkey relying party, wide scan and lookup rules on the real tree's o
         REAL_WIRE,
         REAL_USER,
         `${REAL_USER}        _ = (options as NSDictionary).value(forKey: "rpId")\n`,
+      ],
+    );
+  });
+});
+
+// ------------------------------------------- app lock (plan 6, iPhone wave)
+
+const W_APPLOCK_REGISTER =
+  "                bridge.registerPluginInstance(AppLockPlugin())\n";
+const W_APPLOCK_ARM = "                AppLockPlugin.arm()\n";
+const W_APPLOCK_START = "        AppLockState.shared.start()\n";
+const W_APPLOCK_PAGE_STARTED =
+  "            AppLockState.shared.pageStarted()\n";
+const W_APPLOCK_LAST_METHOD =
+  '        CAPPluginMethod(name: "reset", returnType: CAPPluginReturnPromise),\n';
+const W_APPLOCK_GATE = "        AppLockState.shared.gateShown()\n";
+const W_APPLOCK_LAST_FIELD =
+  '            "autoDisabled": state.consumeAutoDisabled(),\n';
+const W_APPLOCK_GET_STATE =
+  "    @objc func getState(_ call: CAPPluginCall) {\n        let state = AppLockState.shared\n";
+const W_APPLOCK_UNLOCKED = '            call.resolve(["unlocked": unlocked])\n';
+const W_APPLOCK_REJECT =
+  "        call.reject(failure.rawValue, failure.rawValue)\n";
+const W_APPLOCK_HIDE = "        Self.reject(call, .failed)\n    }\n";
+const W_STATE_START = "    func start() {}\n";
+const W_STATE_UNLOCKED = "    private var unlocked = false\n";
+const W_STATE_TURN = "    private var promptTurn: Int?\n";
+
+describe("app lock: the AppLock plugin behind the main-frame guard (G8e-applock-plugin)", () => {
+  const pluginExpect = (needles, ...mutations) =>
+    worldExpect("G8e-applock-plugin", needles, ...mutations);
+  const BUILT = "AppLockPlugin must be armed, then built once";
+
+  test("registered outside the guarded block", () => {
+    pluginExpect(
+      [BUILT],
+      [W_BRIDGE_FILE, W_APPLOCK_REGISTER, ""],
+      [
+        W_BRIDGE_FILE,
+        "                bridge.registerPluginInstance(SlogaCallAudioPlugin())\n            }\n",
+        `                bridge.registerPluginInstance(SlogaCallAudioPlugin())\n            }\n${W_APPLOCK_REGISTER}`,
+      ],
+    );
+  });
+
+  test("registered in a block that does not test the guard", () => {
+    pluginExpect(
+      [BUILT],
+      [
+        W_BRIDGE_FILE,
+        "            if MainFrameBridgeGuard.install(on: bridge) != nil {\n",
+        "            if bridge.config.localURL.scheme != nil {\n",
+      ],
+    );
+  });
+
+  test("registered without arming it", () => {
+    pluginExpect([BUILT], [W_BRIDGE_FILE, W_APPLOCK_ARM, ""]);
+  });
+
+  test("armed after it is registered", () => {
+    pluginExpect(
+      [BUILT],
+      [W_BRIDGE_FILE, W_APPLOCK_ARM, ""],
+      [W_BRIDGE_FILE, W_APPLOCK_REGISTER, W_APPLOCK_REGISTER + W_APPLOCK_ARM],
+    );
+  });
+
+  test("registered through a variable, not built in place", () => {
+    pluginExpect(
+      [BUILT],
+      [
+        W_BRIDGE_FILE,
+        W_APPLOCK_REGISTER,
+        "                let lock = AppLockPlugin()\n                bridge.registerPluginInstance(lock)\n",
+      ],
+    );
+  });
+
+  test("a second instance built somewhere else", () => {
+    pluginExpect([BUILT], inReject("    _ = AppLockPlugin()\n"));
+  });
+
+  test("the class handed out as a type (registerPluginType)", () => {
+    pluginExpect([BUILT], inReject("    _ = AppLockPlugin.self\n"));
+  });
+
+  test("the plugins registered from another function of the bridge file", () => {
+    // The whole guarded block moves with the E2ee plugin, so only the
+    // function pin can tell.
+    pluginExpect(
+      [BUILT, "(in capacitorDidLoad)"],
+      [W_BRIDGE_FILE, W_APPLOCK_START, ""],
+      [
+        W_BRIDGE_FILE,
+        "        super.capacitorDidLoad()\n",
+        `        super.capacitorDidLoad()\n${W_APPLOCK_START}        setUp()\n    }\n\n    func setUp() {\n`,
+      ],
+    );
+  });
+
+  test("a ninth @objc plugin method", () => {
+    pluginExpect(
+      [
+        "an @objc member other than getState/enable/disable/authenticate/setTimeout/setHideNotificationText/gateShown/reset",
+      ],
+      [
+        W_APPLOCK_FILE,
+        "    @objc func reset(_ call: CAPPluginCall) {",
+        "    @objc func unlockNow(_ call: CAPPluginCall) {\n        call.resolve()\n    }\n\n    @objc func reset(_ call: CAPPluginCall) {",
+      ],
+    );
+  });
+
+  test("a ninth plugin method in pluginMethods", () => {
+    pluginExpect(
+      [
+        "pluginMethods must be exactly [getState, enable, disable, authenticate, setTimeout, setHideNotificationText, gateShown, reset]",
+      ],
+      [
+        W_APPLOCK_FILE,
+        W_APPLOCK_LAST_METHOD,
+        `${W_APPLOCK_LAST_METHOD}        CAPPluginMethod(name: "unlockNow", returnType: CAPPluginReturnPromise),\n`,
+      ],
+    );
+  });
+
+  test("a plugin method removed", () => {
+    pluginExpect(
+      ["pluginMethods must be exactly [getState, enable,"],
+      [W_APPLOCK_FILE, W_APPLOCK_LAST_METHOD, ""],
+    );
+  });
+
+  test("another jsName", () => {
+    pluginExpect(
+      ['jsName must be "AppLock"'],
+      [
+        W_APPLOCK_FILE,
+        'public let jsName = "AppLock"',
+        'public let jsName = "E2ee"',
+      ],
+    );
+  });
+
+  test("not final", () => {
+    const mutation = [
+      W_APPLOCK_FILE,
+      "public final class AppLockPlugin",
+      "public class AppLockPlugin",
+    ];
+    pluginExpect(["must be declared final"], mutation);
+    worldExpect(
+      "G8c-plugin-final",
+      ["class AppLockPlugin must be declared final"],
+      mutation,
+    );
+  });
+
+  test("a subclass of AppLockPlugin", () => {
+    worldExpect(
+      "G8c-plugin-final",
+      ["LooseLock inherits from AppLockPlugin"],
+      [
+        SUPPORT,
+        "final class NativeConfirmPresenter",
+        "final class LooseLock: AppLockPlugin {}\n\nfinal class NativeConfirmPresenter",
+      ],
+    );
+  });
+
+  test("AppLockPlugin extended outside its own file", () => {
+    worldExpect(
+      "G8c-plugin-final",
+      ["extension AppLockPlugin outside AppLockPlugin.swift"],
+      [
+        SUPPORT,
+        "final class NativeConfirmPresenter",
+        "extension AppLockPlugin {\n    @objc func unlockNow(_ call: CAPPluginCall) {}\n}\n\nfinal class NativeConfirmPresenter",
+      ],
+    );
+  });
+
+  test("a second plugin class in AppLockPlugin.swift", () => {
+    worldExpect(
+      "G8c-audio-plugin",
+      ["Capacitor plugin class ExtraLockPlugin in AppLockPlugin.swift"],
+      [
+        W_APPLOCK_FILE,
+        "@objc(AppLockPlugin)\n",
+        "final class ExtraLockPlugin: CAPPlugin {}\n\n@objc(AppLockPlugin)\n",
+      ],
+    );
+  });
+
+  test("the app lock plugin declared in another file", () => {
+    const root = world();
+    unlinkSync(join(root, W_APPLOCK_FILE));
+    writeFileSync(join(root, `${SOURCES}/LockBridge.swift`), W_APPLOCK);
+    const lines = violationsOf(run(root));
+    assert.ok(
+      lines.some(
+        (l) =>
+          l.startsWith("G8c-audio-plugin ") &&
+          l.includes(
+            "Capacitor plugin class AppLockPlugin in LockBridge.swift",
+          ),
+      ),
+      lines.join("\n"),
+    );
+  });
+
+  test("the app lock plugin reaching for the E2EE core", () => {
+    pluginExpect(
+      ["names E2eeRuntime"],
+      [
+        W_APPLOCK_FILE,
+        W_APPLOCK_GATE,
+        `${W_APPLOCK_GATE}        _ = E2eeRuntime.shared\n`,
+      ],
+    );
+  });
+
+  test("AppLockPlugin.swift missing", () => {
+    const root = world();
+    unlinkSync(join(root, W_APPLOCK_FILE));
+    const lines = violationsOf(run(root));
+    assert.ok(
+      lines.some(
+        (l) =>
+          l.startsWith("G8e-applock-plugin ") &&
+          l.includes("AppLockPlugin.swift not found"),
+      ),
+      lines.join("\n"),
+    );
+  });
+
+  test("an app lock method is a reachability root", () => {
+    worldExpect(
+      "G8b-reach",
+      [
+        /^G8b-reach AppLockPlugin\.swift:\d+ AppLockPlugin\.gateShown\(_:\) -> attachmentForExport \(root may reach: none\)$/,
+      ],
+      [
+        W_APPLOCK_FILE,
+        W_APPLOCK_GATE,
+        `${W_APPLOCK_GATE}        _ = attachmentForExport\n`,
+      ],
+    );
+  });
+});
+
+describe("app lock: nothing pushed to the page, pinned results (G8e-applock-page)", () => {
+  const pageExpect = (needles, ...mutations) =>
+    worldExpect("G8e-applock-page", needles, ...mutations);
+  const inGate = (line) => [
+    W_APPLOCK_FILE,
+    W_APPLOCK_GATE,
+    `${W_APPLOCK_GATE}${line}`,
+  ];
+  const inStateStart = (line) => [
+    W_APPLOCK_STATE_FILE,
+    W_STATE_START,
+    `    func start() {\n${line}    }\n`,
+  ];
+
+  test("the plugin emitting a page event", () => {
+    const mutation = inGate(
+      '        notifyListeners("lockChanged", data: ["locked": true])\n',
+    );
+    pageExpect(["notifyListeners in AppLockPlugin.swift"], mutation);
+    // G8b-event fails the same line: neither rule leans on the other.
+    worldExpect(
+      "G8b-event",
+      ["notifyListeners only in E2eePlugin.load"],
+      mutation,
+    );
+  });
+
+  test("the lock state emitting a page event through a plugin it was handed", () => {
+    pageExpect(
+      ["notifyListeners in AppLockState.swift"],
+      inStateStart("        plugin?.notifyListeners(name, data: nil)\n"),
+    );
+  });
+
+  for (const [what, line, needle] of [
+    ["a call kept open", "        call.keepAlive = true\n", "keepAlive"],
+    ["a call saved for later", "        saveCall(call)\n", "saveCall"],
+    ["the plugin holding its bridge", "        _ = bridge\n", "bridge"],
+    ["the plugin holding the web view", "        _ = webView\n", "webView"],
+    [
+      "the plugin asking whether the page listens",
+      '        _ = hasListeners("lockChanged")\n',
+      "hasListeners",
+    ],
+    [
+      "a call answered with an OS error's text",
+      "        call.unavailable(lastError.localizedDescription)\n",
+      "unavailable",
+    ],
+  ]) {
+    test(what, () => {
+      pageExpect([`${needle} in AppLockPlugin.swift`], inGate(line));
+    });
+  }
+
+  test("the lock state holding a web view", () => {
+    pageExpect(
+      ["webView in AppLockState.swift"],
+      inStateStart("        _ = webView\n"),
+    );
+  });
+
+  test("the plugin overriding load (where a hook would be wired)", () => {
+    pageExpect(
+      ["an override in AppLockPlugin.swift"],
+      [
+        W_APPLOCK_FILE,
+        "    static func arm() {}\n",
+        "    static func arm() {}\n\n    override public func load() {\n        super.load()\n    }\n",
+      ],
+    );
+  });
+
+  test("a seventh getState field", () => {
+    pageExpect(
+      ["resolve( in getState"],
+      [
+        W_APPLOCK_FILE,
+        W_APPLOCK_LAST_FIELD,
+        `${W_APPLOCK_LAST_FIELD}            "deviceName": UIDevice.current.name,\n`,
+      ],
+    );
+  });
+
+  test("a getState field removed", () => {
+    pageExpect(
+      ["resolve( in getState"],
+      [W_APPLOCK_FILE, W_APPLOCK_LAST_FIELD, ""],
+    );
+  });
+
+  test("getState answering locked from a default", () => {
+    pageExpect(
+      ["resolve( in getState"],
+      [
+        W_APPLOCK_FILE,
+        '            "locked": state.isLocked,\n',
+        '            "locked": false,\n',
+      ],
+    );
+  });
+
+  test("a second resolve in getState (a path that fills in a default)", () => {
+    pageExpect(
+      ["getState must resolve exactly once in the source (found 2)"],
+      [
+        W_APPLOCK_FILE,
+        W_APPLOCK_GET_STATE,
+        `${W_APPLOCK_GET_STATE}        if state.isDeviceSecure {\n            call.resolve()\n            return\n        }\n`,
+      ],
+    );
+  });
+
+  test("getState resolving a dictionary built elsewhere", () => {
+    pageExpect(
+      ["resolve( in getState"],
+      [
+        W_APPLOCK_FILE,
+        W_APPLOCK_GET_STATE,
+        `${W_APPLOCK_GET_STATE}        let payload: [String: Any] = [:]\n        call.resolve(payload)\n        return\n`,
+      ],
+    );
+  });
+
+  test("getState reading another object named state", () => {
+    worldExpect(
+      "G8e-applock-state",
+      ["state here"],
+      [
+        W_APPLOCK_FILE,
+        W_APPLOCK_GET_STATE,
+        "    @objc func getState(_ call: CAPPluginCall) {\n        let state = Fake()\n",
+      ],
+    );
+  });
+
+  test("authenticate answering unlocked from a literal", () => {
+    pageExpect(
+      ["resolve( in authenticate"],
+      [
+        W_APPLOCK_FILE,
+        W_APPLOCK_UNLOCKED,
+        '            call.resolve(["unlocked": true])\n',
+      ],
+    );
+  });
+
+  test("unlocked not the completion's own parameter", () => {
+    pageExpect(
+      ["resolve( in authenticate"],
+      [
+        W_APPLOCK_FILE,
+        `{ unlocked in\n${W_APPLOCK_UNLOCKED}`,
+        `{ _ in\n            let unlocked = true\n${W_APPLOCK_UNLOCKED}`,
+      ],
+    );
+  });
+
+  test("authenticate carrying a second field", () => {
+    pageExpect(
+      ["resolve( in authenticate"],
+      [
+        W_APPLOCK_FILE,
+        W_APPLOCK_UNLOCKED,
+        '            call.resolve(["unlocked": unlocked, "locked": 1])\n',
+      ],
+    );
+  });
+
+  test("a resolve in a method that has none", () => {
+    pageExpect(
+      ["resolve( in setHideNotificationText"],
+      [W_APPLOCK_FILE, W_APPLOCK_HIDE, "        call.resolve()\n    }\n"],
+    );
+  });
+
+  test("a resolve on something other than the call", () => {
+    pageExpect(
+      ["resolve( in gateShown"],
+      [
+        W_APPLOCK_FILE,
+        `${W_APPLOCK_GATE}        call.resolve()\n`,
+        `${W_APPLOCK_GATE}        other.resolve()\n`,
+      ],
+    );
+  });
+
+  test("a reject that forwards an error", () => {
+    pageExpect(
+      ["the plugin rejects only in its reject("],
+      [
+        W_APPLOCK_FILE,
+        W_APPLOCK_REJECT,
+        "        call.reject(failure.rawValue, failure.rawValue, lastError)\n",
+      ],
+    );
+  });
+
+  test("a second call.reject, outside the helper", () => {
+    pageExpect(
+      ["the plugin rejects only in its reject("],
+      [
+        W_APPLOCK_FILE,
+        W_APPLOCK_HIDE,
+        "        call.reject(String(describing: call))\n    }\n",
+      ],
+    );
+  });
+
+  test("a free-text string literal in the plugin", () => {
+    pageExpect(
+      ["a string literal in AppLockPlugin.swift"],
+      inGate('        _ = "Face ID is not set up"\n'),
+    );
+  });
+
+  test("an interpolated literal in the plugin", () => {
+    pageExpect(
+      ["a string literal in AppLockPlugin.swift"],
+      [
+        W_APPLOCK_FILE,
+        '        case failed = "FAILED"\n',
+        '        case failed = "FAILED"\n\n        var text: String { "\\(self)" }\n',
+      ],
+    );
+  });
+});
+
+describe("app lock: what may touch the lock (G8e-applock-state)", () => {
+  const stateExpect = (needles, ...mutations) =>
+    worldExpect("G8e-applock-state", needles, ...mutations);
+  const NAMED = "AppLockState here";
+  const START = "AppLockState.shared.start() must be written exactly once";
+
+  test("the plugin reporting a page load", () => {
+    stateExpect(
+      [NAMED],
+      [
+        W_APPLOCK_FILE,
+        W_APPLOCK_GATE,
+        "        AppLockState.shared.pageStarted()\n",
+      ],
+    );
+  });
+
+  test("the plugin starting the lock", () => {
+    stateExpect(
+      ["state here"],
+      [
+        W_APPLOCK_FILE,
+        W_APPLOCK_GET_STATE,
+        `${W_APPLOCK_GET_STATE}        state.start()\n`,
+      ],
+    );
+  });
+
+  test("the plugin handing the state on", () => {
+    stateExpect(
+      ["state here"],
+      [
+        W_APPLOCK_FILE,
+        W_APPLOCK_GET_STATE,
+        `${W_APPLOCK_GET_STATE}        let other = state\n        _ = other\n`,
+      ],
+    );
+  });
+
+  test("the state bound under another name", () => {
+    stateExpect(
+      [NAMED],
+      [
+        W_APPLOCK_FILE,
+        W_APPLOCK_GATE,
+        "        let lock = AppLockState.shared\n        lock.pageStarted()\n",
+      ],
+    );
+  });
+
+  test("another file resetting the lock", () => {
+    stateExpect(
+      [/^G8e-applock-state Support\.swift:\d+ AppLockState here/],
+      inReject("    AppLockState.shared.reset()\n"),
+    );
+  });
+
+  test("AppLockState extended in another file", () => {
+    stateExpect(
+      [/^G8e-applock-state Support\.swift:\d+ AppLockState here/],
+      [
+        SUPPORT,
+        "final class NativeConfirmPresenter",
+        "extension AppLockState {\n    func unlockNow() {}\n}\n\nfinal class NativeConfirmPresenter",
+      ],
+    );
+  });
+
+  test("the bridge view controller resetting the lock", () => {
+    stateExpect(
+      [
+        /^G8e-applock-state SlogaBridgeViewController\.swift:\d+ AppLockState here/,
+      ],
+      [
+        W_BRIDGE_FILE,
+        W_APPLOCK_START,
+        `${W_APPLOCK_START}        AppLockState.shared.reset()\n`,
+      ],
+    );
+  });
+
+  test("start taken as a value, not called", () => {
+    stateExpect(
+      [NAMED],
+      [
+        W_BRIDGE_FILE,
+        W_APPLOCK_START,
+        "        let begin = AppLockState.shared.start\n        begin()\n",
+      ],
+    );
+  });
+
+  test("start inside the guarded block", () => {
+    stateExpect(
+      [START],
+      [W_BRIDGE_FILE, W_APPLOCK_START, ""],
+      [
+        W_BRIDGE_FILE,
+        W_APPLOCK_ARM,
+        `        ${W_APPLOCK_START}${W_APPLOCK_ARM}`,
+      ],
+    );
+  });
+
+  test("start inside an earlier block", () => {
+    // Before the guard, but only when that block's condition holds.
+    stateExpect(
+      [START],
+      [W_BRIDGE_FILE, W_APPLOCK_START, ""],
+      [
+        W_BRIDGE_FILE,
+        "            let mediaE2EE = (Bundle",
+        `    ${W_APPLOCK_START}            let mediaE2EE = (Bundle`,
+      ],
+    );
+  });
+
+  test("start after the guarded block", () => {
+    stateExpect(
+      [START],
+      [W_BRIDGE_FILE, W_APPLOCK_START, ""],
+      [
+        W_BRIDGE_FILE,
+        "        loadingObservation = webView",
+        `${W_APPLOCK_START}        loadingObservation = webView`,
+      ],
+    );
+  });
+
+  test("start missing", () => {
+    stateExpect([START, "(found 0)"], [W_BRIDGE_FILE, W_APPLOCK_START, ""]);
+  });
+
+  test("start called twice", () => {
+    stateExpect(
+      [START, "(found 2)"],
+      [W_BRIDGE_FILE, W_APPLOCK_START, W_APPLOCK_START + W_APPLOCK_START],
+    );
+  });
+
+  test("start from another function of the bridge file", () => {
+    stateExpect(
+      [NAMED],
+      [W_BRIDGE_FILE, W_APPLOCK_START, ""],
+      [
+        W_BRIDGE_FILE,
+        "    open override func capacitorDidLoad() {",
+        `    func early() {\n${W_APPLOCK_START}    }\n\n    open override func capacitorDidLoad() {`,
+      ],
+    );
+  });
+
+  test("no page load reported to the lock", () => {
+    stateExpect(
+      ["AppLockState.shared.pageStarted() not found"],
+      [W_BRIDGE_FILE, W_APPLOCK_PAGE_STARTED, "            _ = change\n"],
+    );
+  });
+
+  for (const [what, search, replacement, name] of [
+    [
+      "isLocked not a Bool",
+      "    var isLocked: Bool {\n",
+      "    var isLocked: String {\n",
+      "isLocked",
+    ],
+    [
+      "timeoutSec not an Int",
+      "    var timeoutSec: Int {\n",
+      "    var timeoutSec: Any {\n",
+      "timeoutSec",
+    ],
+    [
+      "isEnabled optional",
+      "    var isEnabled: Bool {\n",
+      "    var isEnabled: Bool? {\n",
+      "isEnabled",
+    ],
+    [
+      "consumeAutoDisabled returning something else",
+      "    func consumeAutoDisabled() -> Bool {\n",
+      "    func consumeAutoDisabled() -> [String: Any] {\n",
+      "consumeAutoDisabled",
+    ],
+    [
+      "authenticate answering with something other than a Bool",
+      "completion: @escaping @Sendable (Bool) -> Void) {\n        guard",
+      "completion: @escaping @Sendable (Any) -> Void) {\n        guard",
+      "authenticate",
+    ],
+  ]) {
+    test(what, () => {
+      stateExpect(
+        [`AppLockState.${name} must be declared once`],
+        [W_APPLOCK_STATE_FILE, search, replacement],
+      );
+    });
+  }
+
+  test("a second isLocked in an extension in the state file", () => {
+    stateExpect(
+      ["AppLockState.isLocked must be declared once"],
+      [
+        W_APPLOCK_STATE_FILE,
+        "import Foundation\n",
+        'import Foundation\n\nextension AppLockState {\n    func isLocked() -> String { "" }\n}\n',
+      ],
+    );
+  });
+
+  for (const [what, mutation, why] of [
+    [
+      "unlocked set by start",
+      [
+        W_APPLOCK_STATE_FILE,
+        W_STATE_START,
+        "    func start() {\n        unlocked = true\n    }\n",
+      ],
+      "unlocked set true outside promptSucceeded",
+    ],
+    [
+      "unlocked set through self by reset",
+      [
+        W_APPLOCK_STATE_FILE,
+        "        enabled = false\n",
+        "        enabled = false\n        self.unlocked = true\n",
+      ],
+      "unlocked set true outside promptSucceeded",
+    ],
+    [
+      "unlocked assigned the prompt's raw answer",
+      [
+        W_APPLOCK_STATE_FILE,
+        "        promptTurn = nil\n",
+        "        promptTurn = nil\n        unlocked = ok\n",
+      ],
+      "unlocked assigned something other than a literal",
+    ],
+    [
+      "unlocked assigned an expression that starts with a literal",
+      [
+        W_APPLOCK_STATE_FILE,
+        "        promptTurn = nil\n",
+        "        promptTurn = nil\n        unlocked = false || ok\n",
+      ],
+      "unlocked assigned something other than a literal",
+    ],
+    [
+      "unlocked toggled",
+      [
+        W_APPLOCK_STATE_FILE,
+        W_STATE_START,
+        "    func start() {\n        unlocked.toggle()\n    }\n",
+      ],
+      "unlocked mutated through a member",
+    ],
+    [
+      "unlocked passed inout",
+      [
+        W_APPLOCK_STATE_FILE,
+        W_STATE_START,
+        "    func start() {\n        flip(&unlocked)\n    }\n",
+      ],
+      "unlocked passed inout",
+    ],
+  ]) {
+    test(what, () => {
+      stateExpect([why], mutation);
+    });
+  }
+
+  test("unlocked starting true", () => {
+    stateExpect(
+      ["unlocked must be declared once, as var unlocked = false"],
+      [
+        W_APPLOCK_STATE_FILE,
+        W_STATE_UNLOCKED,
+        "    private var unlocked = true\n",
+      ],
+    );
+  });
+
+  test("the lock state reaching for the E2EE core", () => {
+    stateExpect(
+      ["AppLockState.swift names E2eeRuntime"],
+      [
+        W_APPLOCK_STATE_FILE,
+        W_STATE_START,
+        "    func start() {\n        _ = E2eeRuntime.shared\n    }\n",
+      ],
+    );
+  });
+
+  test("AppLockState.swift missing", () => {
+    const root = world();
+    unlinkSync(join(root, W_APPLOCK_STATE_FILE));
+    const lines = violationsOf(run(root));
+    assert.ok(
+      lines.some(
+        (l) =>
+          l.startsWith("G8e-applock-state ") &&
+          l.includes("AppLockState.swift not found"),
+      ),
+      lines.join("\n"),
+    );
+  });
+});
+
+describe("app lock: no closure in the lock's storage (G8b-stash)", () => {
+  const stashExpect = (needles, ...mutations) =>
+    worldExpect("G8b-stash", needles, ...mutations);
+
+  test("a change hook kept in AppLockState", () => {
+    stashExpect(
+      [
+        /^G8b-stash AppLockState\.swift:\d+ AppLockState\.onLockChanged is a function-typed stored property not in STORED_CLOSURES/,
+      ],
+      [
+        W_APPLOCK_STATE_FILE,
+        W_STATE_TURN,
+        `${W_STATE_TURN}    var onLockChanged: ((_ locked: Bool, _ enabled: Bool) -> Void)?\n`,
+      ],
+    );
+  });
+
+  test("a completion parked in a request object", () => {
+    stashExpect(
+      [
+        /^G8b-stash AppLockState\.swift:\d+ Request\.codeDone is a function-typed stored property not in STORED_CLOSURES/,
+      ],
+      [
+        W_APPLOCK_STATE_FILE,
+        W_STATE_TURN,
+        `${W_STATE_TURN}\n    private final class Request {\n        var codeDone: ((String?) -> Void)?\n    }\n`,
+      ],
+    );
+  });
+
+  test("completions kept in a list", () => {
+    stashExpect(
+      ["AppLockState.waiters is a function-typed stored property"],
+      [
+        W_APPLOCK_STATE_FILE,
+        W_STATE_TURN,
+        `${W_STATE_TURN}    private var waiters: [(Bool) -> Void] = []\n`,
+      ],
+    );
+  });
+
+  test("a completion kept behind a typealias", () => {
+    stashExpect(
+      ["AppLockState.pending is a function-typed stored property"],
+      [
+        W_APPLOCK_STATE_FILE,
+        W_STATE_TURN,
+        `${W_STATE_TURN}    typealias Done = (Bool) -> Void\n    private var pending: Done?\n`,
+      ],
+    );
+  });
+
+  test("a completion carried in an enum payload", () => {
+    stashExpect(
+      ["PromptKind.unlock carries a function-typed payload"],
+      [
+        W_APPLOCK_STATE_FILE,
+        "        case unlock\n",
+        "        case unlock((Bool) -> Void)\n",
+      ],
+    );
+  });
+
+  test("a closure kept in the plugin", () => {
+    stashExpect(
+      ["AppLockPlugin.hook is a function-typed stored property"],
+      [
+        W_APPLOCK_FILE,
+        "    static func arm() {}\n",
+        "    static func arm() {}\n\n    private var hook: ((Bool, Bool) -> Void)?\n",
+      ],
+    );
+  });
+});
+
+describe("app lock: no notification center or observer of its own (G8e-applock-state)", () => {
+  const stateExpect = (needles, ...mutations) =>
+    worldExpect("G8e-applock-state", needles, ...mutations);
+  const CENTER = "        let center = NotificationCenter.default\n";
+  const observe = (name) =>
+    `        _ = center.addObserver(forName: UIApplication.${name}, object: nil, queue: nil) { _ in }\n`;
+  /** The world's lock state with a startImpl of this body. */
+  const withStartImpl = (body, params = "") => [
+    W_APPLOCK_STATE_FILE,
+    W_STATE_START,
+    `${W_STATE_START}\n    private func startImpl(${params}) {\n${body}    }\n`,
+  ];
+  const property = (line) => [
+    W_APPLOCK_STATE_FILE,
+    W_STATE_TURN,
+    `${W_STATE_TURN}${line}`,
+  ];
+  /** A function beside start() that a request could call. */
+  const park = (body) => [
+    W_APPLOCK_STATE_FILE,
+    W_STATE_START,
+    `${W_STATE_START}\n    private func park(_ completion: @escaping @Sendable (Bool) -> Void) {\n${body}    }\n`,
+  ];
+
+  test("observers: the four lifecycle observers in startImpl pass", () => {
+    worldClean(
+      "G8e-applock-state",
+      withStartImpl(
+        CENTER +
+          observe("willResignActiveNotification") +
+          observe("didEnterBackgroundNotification") +
+          observe("willEnterForegroundNotification") +
+          observe("didBecomeActiveNotification"),
+      ),
+    );
+  });
+
+  test("observers: a notification center of the lock's own", () => {
+    stateExpect(
+      [/^G8e-applock-state AppLockState\.swift:\d+ NotificationCenter here/],
+      property("    private let parkCenter = NotificationCenter()\n"),
+    );
+  });
+
+  test("observers: the default center kept in a property", () => {
+    stateExpect(
+      ["NotificationCenter here"],
+      property("    private let center = NotificationCenter.default\n"),
+    );
+  });
+
+  test("observers: the default center under another name", () => {
+    stateExpect(
+      ["NotificationCenter here"],
+      withStartImpl("        let hub = NotificationCenter.default\n"),
+    );
+  });
+
+  test("observers: a center taken as a parameter", () => {
+    stateExpect(
+      ["NotificationCenter here"],
+      park(
+        "        wait(on: NotificationCenter.default)\n    }\n\n    private func wait(on hub: NotificationCenter) {\n",
+      ),
+    );
+  });
+
+  test("observers: another kind of notification center", () => {
+    stateExpect(
+      ["UNUserNotificationCenter here"],
+      withStartImpl("        _ = UNUserNotificationCenter.current()\n"),
+    );
+  });
+
+  test("observers: a notification center in the plugin", () => {
+    stateExpect(
+      [/^G8e-applock-state AppLockPlugin\.swift:\d+ NotificationCenter here/],
+      [
+        W_APPLOCK_FILE,
+        W_APPLOCK_GATE,
+        `${W_APPLOCK_GATE}        let center = NotificationCenter.default\n`,
+      ],
+    );
+  });
+
+  test("observers: a notification name of the lock's own", () => {
+    stateExpect(
+      ["Notification in AppLockState.swift"],
+      property(
+        '    private static let parkReleased = Notification.Name("gg.sloga.applock.park-released")\n',
+      ),
+    );
+  });
+
+  test("observers: a name built from NSNotification", () => {
+    stateExpect(
+      ["NSNotification in AppLockState.swift"],
+      property(
+        '    private static let parkReleased = NSNotification.Name("gg.sloga.applock.park-released")\n',
+      ),
+    );
+  });
+
+  test("observers: an observer for a custom name", () => {
+    stateExpect(
+      ["addObserver here"],
+      withStartImpl(
+        `${CENTER}        _ = center.addObserver(forName: Self.parkReleased, object: nil, queue: nil) { _ in }\n`,
+      ),
+    );
+  });
+
+  test("observers: an observer for another UIApplication notification", () => {
+    stateExpect(
+      ["addObserver here"],
+      withStartImpl(CENTER + observe("userDidTakeScreenshotNotification")),
+    );
+  });
+
+  test("observers: a lifecycle observer narrowed to an object or a queue", () => {
+    stateExpect(
+      ["addObserver here"],
+      withStartImpl(
+        `${CENTER}        _ = center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in }\n`,
+      ),
+    );
+  });
+
+  test("observers: the selector form of addObserver", () => {
+    stateExpect(
+      ["addObserver here"],
+      withStartImpl(
+        `${CENTER}        center.addObserver(self, selector: #selector(wake), name: UIApplication.didBecomeActiveNotification, object: nil)\n`,
+      ),
+    );
+  });
+
+  test("observers: addObserver on something that is not the center", () => {
+    stateExpect(
+      ["addObserver here"],
+      withStartImpl(
+        "        _ = hub.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { _ in }\n",
+      ),
+    );
+  });
+
+  test("observers: a request waiting in a lifecycle observer", () => {
+    stateExpect(
+      ["addObserver outside AppLockState.swift's startImpl"],
+      park(
+        `${CENTER}        _ = center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { _ in\n            completion(false)\n        }\n`,
+      ),
+    );
+  });
+
+  test("observers: a second observer for one notification", () => {
+    stateExpect(
+      ["a second observer for didBecomeActiveNotification"],
+      withStartImpl(
+        CENTER +
+          observe("didBecomeActiveNotification") +
+          observe("didBecomeActiveNotification"),
+      ),
+    );
+  });
+
+  test("observers: the center posting", () => {
+    stateExpect(
+      ["center here"],
+      withStartImpl(
+        `${CENTER}        center.post(name: UIApplication.didBecomeActiveNotification, object: nil)\n`,
+      ),
+    );
+  });
+
+  test("observers: the center handed on", () => {
+    stateExpect(
+      ["center here"],
+      withStartImpl(`${CENTER}        let hub = center\n`),
+    );
+  });
+
+  test("observers: startImpl handed a completion", () => {
+    stateExpect(
+      ["startImpl must be declared as func startImpl() {"],
+      withStartImpl(
+        CENTER + observe("didBecomeActiveNotification"),
+        "_ completion: @escaping @Sendable (Bool) -> Void",
+      ),
+    );
+  });
+});
+
+describe("app lock rules on the real tree's own shapes", () => {
+  const REAL_BRIDGE = `${SOURCES}/SlogaBridgeViewController.swift`;
+  const REAL_APPLOCK = `${SOURCES}/AppLockPlugin.swift`;
+  const REAL_STATE = `${SOURCES}/AppLockState.swift`;
+  const REAL_REGISTER =
+    "                bridge.registerPluginInstance(AppLockPlugin())\n";
+  const REAL_ARM = "                AppLockPlugin.arm()\n";
+  const REAL_START = "        AppLockState.shared.start()\n";
+  const REAL_LAST_METHOD =
+    '        CAPPluginMethod(name: "reset", returnType: CAPPluginReturnPromise),\n';
+  const REAL_GATE = "            AppLockState.shared.gateShown()\n";
+  const REAL_SHARED = "    static let shared = AppLockState()\n";
+  const REAL_GET_STATE = "    @objc func getState(_ call: CAPPluginCall) {\n";
+
+  test("AppLock registered outside the guarded block", () => {
+    expectViolationWith(
+      "G8e-applock-plugin",
+      ["AppLockPlugin must be armed, then built once"],
+      [REAL_BRIDGE, REAL_REGISTER, ""],
+      [
+        REAL_BRIDGE,
+        "            }\n        }\n\n        // A main-frame load",
+        "            }\n            bridge.registerPluginInstance(AppLockPlugin())\n        }\n\n        // A main-frame load",
+      ],
+    );
+  });
+
+  test("AppLock registered without arming it", () => {
+    expectViolationWith(
+      "G8e-applock-plugin",
+      ["AppLockPlugin must be armed, then built once"],
+      [REAL_BRIDGE, REAL_ARM, ""],
+    );
+  });
+
+  test("a ninth AppLock plugin method", () => {
+    expectViolationWith(
+      "G8e-applock-plugin",
+      ["pluginMethods must be exactly [getState, enable,"],
+      [
+        REAL_APPLOCK,
+        REAL_LAST_METHOD,
+        `${REAL_LAST_METHOD}        CAPPluginMethod(name: "unlockNow", returnType: CAPPluginReturnPromise),\n`,
+      ],
+    );
+  });
+
+  test("the lockChanged event wired back through load", () => {
+    const hook = [
+      "    override public func load() {",
+      "        super.load()",
+      "        let hook: (Bool, Bool) -> Void = { [weak self] locked, enabled in",
+      "            Self.onMain {",
+      "                self?.notifyListeners(",
+      '                    "lockChanged",',
+      '                    data: ["locked": locked, "enabled": enabled]',
+      "                )",
+      "            }",
+      "        }",
+      "        Self.onMain {",
+      "            hook(false, false)",
+      "        }",
+      "    }",
+      "",
+      "",
+    ].join("\n");
+    const mutation = [REAL_APPLOCK, REAL_GET_STATE, hook + REAL_GET_STATE];
+    expectViolationWith(
+      "G8e-applock-page",
+      ["notifyListeners in AppLockPlugin.swift"],
+      mutation,
+    );
+    expectViolationWith(
+      "G8e-applock-page",
+      ["an override in AppLockPlugin.swift"],
+      mutation,
+    );
+    expectViolationWith(
+      "G8b-event",
+      ["notifyListeners only in E2eePlugin.load"],
+      mutation,
+    );
+  });
+
+  test("a seventh field in the real getState", () => {
+    expectViolationWith(
+      "G8e-applock-page",
+      ["resolve( in getState"],
+      [
+        REAL_APPLOCK,
+        '                "deviceSecure": state.isDeviceSecure,\n',
+        '                "deviceSecure": state.isDeviceSecure,\n                "passcode": state.description,\n',
+      ],
+    );
+  });
+
+  test("the real getState answering locked from a default", () => {
+    expectViolationWith(
+      "G8e-applock-page",
+      ["resolve( in getState"],
+      [
+        REAL_APPLOCK,
+        '                "locked": state.isLocked,\n',
+        '                "locked": false,\n',
+      ],
+    );
+  });
+
+  test("the real reject helper forwarding an error", () => {
+    expectViolationWith(
+      "G8e-applock-page",
+      ["the plugin rejects only in its reject("],
+      [
+        REAL_APPLOCK,
+        "        call.reject(failure.rawValue, failure.rawValue)\n",
+        "        call.reject(failure.rawValue, failure.rawValue, NSError(domain: failure.rawValue, code: 1))\n",
+      ],
+    );
+  });
+
+  test("the real plugin reporting a page load", () => {
+    expectViolationWith(
+      "G8e-applock-state",
+      ["AppLockState here"],
+      [
+        REAL_APPLOCK,
+        REAL_GATE,
+        "            AppLockState.shared.pageStarted()\n",
+      ],
+    );
+  });
+
+  test("the real start moved inside the guarded block", () => {
+    expectViolationWith(
+      "G8e-applock-state",
+      ["AppLockState.shared.start() must be written exactly once"],
+      [REAL_BRIDGE, REAL_START, ""],
+      [REAL_BRIDGE, REAL_ARM, `        ${REAL_START}${REAL_ARM}`],
+    );
+  });
+
+  test("the real reset unlocking", () => {
+    expectViolationWith(
+      "G8e-applock-state",
+      ["unlocked set true outside promptSucceeded"],
+      [
+        REAL_STATE,
+        "            self.enabled = false\n            self.timeout = 0\n",
+        "            self.enabled = false\n            self.unlocked = true\n            self.timeout = 0\n",
+      ],
+    );
+  });
+
+  test("the change hook back in the real AppLockState", () => {
+    expectViolationWith(
+      "G8b-stash",
+      ["AppLockState.onLockChanged is a function-typed stored property"],
+      [
+        REAL_STATE,
+        REAL_SHARED,
+        `${REAL_SHARED}\n    var onLockChanged: ((_ locked: Bool, _ enabled: Bool) -> Void)?\n`,
+      ],
+    );
+  });
+
+  test("the parked completions back in the real AppLockState", () => {
+    expectViolationWith(
+      "G8b-stash",
+      ["Request.unlockDone is a function-typed stored property"],
+      [
+        REAL_STATE,
+        REAL_SHARED,
+        `${REAL_SHARED}\n    private final class Request: @unchecked Sendable {\n        var unlockDone: ((Bool) -> Void)?\n        var codeDone: ((String?) -> Void)?\n    }\n`,
+      ],
+    );
+  });
+
+  test("a waiting completion in the real AppLockState's own storage", () => {
+    expectViolationWith(
+      "G8b-stash",
+      ["AppLockState.parkedDone is a function-typed stored property"],
+      [
+        REAL_STATE,
+        "    private var promptContext: LAContext?\n",
+        "    private var promptContext: LAContext?\n    private var parkedDone: (@Sendable (String?) -> Void)?\n",
+      ],
+    );
+  });
+
+  // The park that held a waiting request's completion in an observer block
+  // on a center of its own. G8b-stash sees none of it.
+  const REAL_PARK = [
+    '    private static let parkReleased = Notification.Name("gg.sloga.applock.park-released")',
+    "    private var parkObserver: NSObjectProtocol?",
+    "    private let parkCenter = NotificationCenter()",
+    "",
+    "    @MainActor private func park(",
+    "        _ kind: PromptKind, turn: Int, _ completion: @escaping @Sendable (String?) -> Void",
+    "    ) {",
+    "        parkObserver = parkCenter.addObserver(",
+    "            forName: Self.parkReleased, object: nil, queue: nil",
+    "        ) { [self] _ in",
+    "            onMain {",
+    "                completion(Self.codeFailed)",
+    "            }",
+    "        }",
+    "    }",
+    "",
+  ].join("\n");
+  const REAL_CENTER = "        let center = NotificationCenter.default\n";
+
+  test("observers: the park back in the real AppLockState", () => {
+    const mutation = [REAL_STATE, REAL_SHARED, `${REAL_SHARED}\n${REAL_PARK}`];
+    expectViolationWith(
+      "G8e-applock-state",
+      ["NotificationCenter here"],
+      mutation,
+    );
+    expectViolationWith(
+      "G8e-applock-state",
+      ["Notification in AppLockState.swift"],
+      mutation,
+    );
+    expectViolationWith("G8e-applock-state", ["addObserver here"], mutation);
+  });
+
+  test("observers: a real request waiting in a lifecycle observer", () => {
+    expectViolationWith(
+      "G8e-applock-state",
+      ["addObserver outside AppLockState.swift's startImpl"],
+      [
+        REAL_STATE,
+        REAL_SHARED,
+        `${REAL_SHARED}\n    @MainActor private func park(_ completion: @escaping @Sendable (String?) -> Void) {\n        let center = NotificationCenter.default\n        observers.append(center.addObserver(\n            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil\n        ) { _ in\n            completion(Self.codeFailed)\n        })\n    }\n`,
+      ],
+    );
+  });
+
+  test("observers: a fifth observer in the real startImpl", () => {
+    expectViolationWith(
+      "G8e-applock-state",
+      ["a second observer for didBecomeActiveNotification"],
+      [
+        REAL_STATE,
+        REAL_CENTER,
+        `${REAL_CENTER}        observers.append(center.addObserver(\n            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil\n        ) { _ in })\n`,
+      ],
+    );
+  });
+
+  test("observers: the real startImpl observing a custom name", () => {
+    expectViolationWith(
+      "G8e-applock-state",
+      ["addObserver here"],
+      [
+        REAL_STATE,
+        REAL_CENTER,
+        `${REAL_CENTER}        observers.append(center.addObserver(\n            forName: Self.parkReleased, object: nil, queue: nil\n        ) { _ in })\n`,
+      ],
+    );
+  });
+
+  test("observers: the real startImpl handed a completion", () => {
+    expectViolationWith(
+      "G8e-applock-state",
+      ["startImpl must be declared as func startImpl() {"],
+      [
+        REAL_STATE,
+        "    @MainActor private func startImpl() {\n",
+        "    @MainActor private func startImpl(_ completion: (@Sendable (Bool) -> Void)? = nil) {\n",
       ],
     );
   });
