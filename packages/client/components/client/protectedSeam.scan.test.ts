@@ -119,9 +119,14 @@ const SRC = readFileSync(FILE, "utf8");
  * region is byte-identical to `git merge-file` of (S2 merge 2876a0db, base
  * fb158977, main 6b7ad149), i.e. the S2 value above (c38661cf...) plus the
  * backup refresh lines, nothing else.
+ *
+ * Re-pinned on the v0.73 batch merge of feat/e2ee-only-tauri-refresh (Tauri
+ * back in the backup refresh, sloga-desktop feat/tauri-backup-async): the
+ * region is the value above plus only that branch's
+ * `NativeTransport.refreshesBackup` doc comment change.
  */
 const TRANSPORT_REGION_SHA256 =
-  "7d8490df43e7fcec5481be1fe0ac1dfe3b7fc47f9715ed71ed735e8c17913835";
+  "26d574eaacc769d6f7f54caa40570ee6565950266b91d37a48b96a2271580aac";
 
 /**
  * S7 D9 / PA-7: the text commands Android signs only after a tap on a native
