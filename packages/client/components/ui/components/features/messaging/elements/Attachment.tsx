@@ -1,5 +1,6 @@
 import { Match, Show, Switch } from "solid-js";
 
+import { useLingui } from "@lingui-solid/solid/macro";
 import { File, ImageEmbed, Message, VideoEmbed } from "stoat.js";
 import { css } from "styled-system/css";
 import { styled } from "styled-system/jsx";
@@ -10,6 +11,7 @@ import { Column } from "@revolt/ui/components/layout";
 import { SizedContent, Spoiler } from "@revolt/ui/components/utils";
 
 import { FileInfo } from "./FileInfo";
+import { MediaSaveButton } from "./MediaSaveButton";
 import { TextFile } from "./TextFile";
 
 /**
@@ -37,6 +39,7 @@ export const AttachmentContainer = styled(Column, {
 export function Attachment(props: { file: File; message?: Message }) {
   const { openModal } = useModals();
   const { reactPicker } = useMessage();
+  const { t } = useLingui();
 
   return (
     <Switch fallback={`Could not render ${props.file.metadata.type}!`}>
@@ -68,6 +71,11 @@ export function Attachment(props: { file: File; message?: Message }) {
               ),
             }}
           />
+          <MediaSaveButton
+            label={t`Save file`}
+            href={props.file.originalUrl}
+            filename={props.file.filename}
+          />
         </SizedContent>
       </Match>
       <Match when={props.file.metadata.type === "Video"}>
@@ -92,6 +100,12 @@ export function Attachment(props: { file: File; message?: Message }) {
                 />
               ),
             }}
+          />
+          <MediaSaveButton
+            video
+            label={t`Save file`}
+            href={props.file.originalUrl}
+            filename={props.file.filename}
           />
         </SizedContent>
       </Match>
