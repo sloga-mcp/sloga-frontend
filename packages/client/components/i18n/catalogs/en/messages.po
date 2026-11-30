@@ -13608,16 +13608,16 @@ msgid "Create a server"
 msgstr "Create a server"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Decline a call, and see when nobody answered"
-msgstr "Decline a call, and see when nobody answered"
+msgid "Find any setting with search"
+msgstr "Find any setting with search"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Choose which of your devices ring for calls"
-msgstr "Choose which of your devices ring for calls"
+msgid "Lock the app on Android and iPhone"
+msgstr "Lock the app on Android and iPhone"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Full-screen incoming calls on Android"
-msgstr "Full-screen incoming calls on Android"
+msgid "Save pictures and videos from chat"
+msgstr "Save pictures and videos from chat"
 
 #: src/interface/home/WhatsNewCard.tsx
 msgid "New in v{HIGHLIGHTS_RELEASE}"

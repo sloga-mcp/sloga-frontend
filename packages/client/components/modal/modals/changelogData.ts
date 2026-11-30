@@ -9,6 +9,57 @@ import type { ChangelogResponse } from "./Changelog";
  */
 export const CHANGELOGS: ChangelogResponse[] = [
   // ==========================================================================
+  // v0.73.0 (written 2026-11-29 by the merge steward from the v0.73 inbox,
+  // ~/.claude/plans/v073-release-inbox.md, shown to the owner the same day;
+  // bullets checked against the landed code and the en msgids). Same copy
+  // constraints as below: no Cipher, purchase or pricing lines; no "Steam";
+  // features that ship switched off are not announced.
+  {
+    id: "sloga-2026-11-29",
+    title: "Patch Notes",
+    published_at: "2026-11-29T12:00:00.000Z",
+    web_version: "0.73.0",
+    markdown_content: `## v0.73.0: Settings Search, App Lock, and Smoother Sign-Up
+
+### ⚙️ Settings
+- **Search your settings:** a search box at the top of Settings finds any option by name, so you no longer have to hunt through every page.
+
+### 🔒 App lock (Android and iPhone apps)
+- **Lock the app with your phone's PIN, face or fingerprint:** Settings → Privacy → **App lock**, off by default. When it's on, Sloga asks you to unlock before it shows your chats, and it hides Sloga in the recent apps switcher. You can also hide message text in notifications.
+
+### 📞 Calls
+- **Choose how incoming calls look (apps):** Settings → Notifications → **Full-screen incoming calls**. Turn it off to get a banner instead of the full-screen ring.
+- **Fixed:** a call that arrived while the app was in the background could briefly show over your phone's lock screen.
+- **Call transcription works on the web again.** If it failed for you before, it now downloads the speech model properly.
+
+### 👋 Invites and sign-up
+- **Invite links show the server first:** if you open an invite while signed out, the welcome and sign-up pages show which server you were invited to.
+- **Continue with Google** is now on the sign-up page on the web.
+- **Confirm your email and you're in (apps):** after you sign up in the app and click the link in the confirmation email, the app signs you in by itself.
+
+### 🐧 Linux app
+- **Tray icon:** Sloga now has a tray icon. With **Keep running when closed** ticked in its menu, closing the window keeps Sloga running in the tray, so you still get messages and calls. On desktops with no tray (GNOME without the AppIndicator extension), closing the window quits as before.
+
+### 💬 Chat
+- **Unread badges:** numbers now count only mentions; other unread messages show a dot. DMs and groups still show how many messages you missed.
+- **Save pictures and videos:** a save button now appears on pictures and videos in chat, including encrypted ones.
+
+### 🛠️ Fixes
+- **Sign-in forms:** mistakes like a malformed email now show under the field and stay there, instead of in a pop-up that fades away.
+- **Slim view (Android):** dragging your own small video picture in a call no longer stops after one step, the hide button is bigger, and a long press on it no longer opens the user menu or triggers Back.
+- **Android:** tapping a channel in the left panel no longer jumps you back to the channel you were in.
+- **Android:** a message you just sent no longer reappears in the message box.
+- **Windows:** with "Allow multiple instances" on, opening Sloga again brings back a window hidden in the tray instead of starting an empty one.
+- **iPhone:** fixed a crash at launch on the newest iOS.
+- **Background blur:** your camera no longer sends an unblurred picture for a moment while blur starts, and you now see a message if blur can't start.
+- **GIF picker:** previews and category tiles show again. They were blank on the web and in the desktop apps.
+- **Linux app:** YouTube videos in Watch Together play again instead of failing with "YouTube reported an error (153)".
+- **Linux app:** no more "Failed to enable push notifications" message on first launch. Desktop notifications never needed it.
+- **Linux app:** turning off your screen share's sound no longer shows a "Screen audio stopped" error.
+- **Linux app:** starting a screen share should no longer turn your microphone volume up to 100%. If it still happens to you, tell us.
+`,
+  },
+  // ==========================================================================
   // v0.72.0 (written 2026-11-16 by the merge steward from the v0.72 inbox,
   // ~/.claude/plans/v072-release-inbox.md "DRAFT v0.72.0", every bullet
   // checked against the landed code and the new en msgids). User go 2026-11-16
