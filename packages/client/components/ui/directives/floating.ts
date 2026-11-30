@@ -150,6 +150,23 @@ export function floating(element: HTMLElement, accessor: Accessor<Props>) {
     event.stopPropagation();
     event.stopImmediatePropagation();
 
+    // Android's press-and-hold selects the word under the finger as well as
+    // raising this event, and cancelling the event does not undo that: the
+    // menu opened over a text selection with its handles showing. Drop the
+    // selection now and once more after the gesture settles. Touch only; a
+    // right-click must keep a selection the user made on purpose.
+    // Only for a real `contextmenu`: menus opened by a tap (`click` handler)
+    // start no selection and must not clear one.
+    if (
+      event.type === "contextmenu" &&
+      (event as PointerEvent).pointerType === "touch"
+    ) {
+      const doc = element.ownerDocument;
+      const clear = () => doc.getSelection()?.removeAllRanges();
+      clear();
+      setTimeout(clear, 50);
+    }
+
     trigger("contextMenu");
   }
 
