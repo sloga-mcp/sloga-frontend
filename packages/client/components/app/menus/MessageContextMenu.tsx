@@ -462,11 +462,6 @@ export function MessageContextMenu(props: {
         <ContextMenuDivider />
       </Show>
       <Show when={props.message}>
-        <Show when={selectedText}>
-          <ContextMenuButton icon={MdContentCopy} onClick={copySelectedText}>
-            <Trans>Copy selected text</Trans>
-          </ContextMenuButton>
-        </Show>
         {/* Ephemeral messages have no server-side existence: every action
             that references their id on the server (reply anchors, threads,
             acks, reactions, pins, deletion, reports) is a guaranteed dead
@@ -531,6 +526,11 @@ export function MessageContextMenu(props: {
         <Show when={copyableText() !== null}>
           <ContextMenuButton icon={MdContentCopy} onClick={copyText}>
             <Trans>Copy text</Trans>
+          </ContextMenuButton>
+        </Show>
+        <Show when={selectedText}>
+          <ContextMenuButton icon={MdContentCopy} onClick={copySelectedText}>
+            <Trans>Copy selected text</Trans>
           </ContextMenuButton>
         </Show>
 
