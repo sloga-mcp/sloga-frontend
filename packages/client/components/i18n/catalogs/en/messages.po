@@ -9685,6 +9685,22 @@ msgstr "Use the forum's default ({name})"
 msgid "Save file"
 msgstr "Save file"
 
+#: components/ui/components/features/messaging/elements/AttachmentExpiry.tsx
+msgid "Deletes in {days} d {hours} h"
+msgstr "Deletes in {days} d {hours} h"
+
+#: components/ui/components/features/messaging/elements/AttachmentExpiry.tsx
+msgid "Deletes in {hours} h {minutes} min"
+msgstr "Deletes in {hours} h {minutes} min"
+
+#: components/ui/components/features/messaging/elements/AttachmentExpiry.tsx
+msgid "Deletes in {minutes} min"
+msgstr "Deletes in {minutes} min"
+
+#: components/ui/components/features/messaging/elements/AttachmentExpiry.tsx
+msgid "Deleting soon"
+msgstr "Deleting soon"
+
 #: components/app/interface/settings/server/roles/ServerRoleEditor.tsx
 msgid "Save or discard your changes before duplicating this role."
 msgstr "Save or discard your changes before duplicating this role."
