@@ -10,9 +10,32 @@ import { useModals } from "@revolt/modal";
 import { Column } from "@revolt/ui/components/layout";
 import { SizedContent, Spoiler } from "@revolt/ui/components/utils";
 
+import { AttachmentExpiry } from "./AttachmentExpiry";
 import { FileInfo } from "./FileInfo";
 import { MediaSaveButton } from "./MediaSaveButton";
 import { TextFile } from "./TextFile";
+
+/**
+ * One attachment plus the caption under it
+ *
+ * The attachment keeps the sizing it had as a direct child of the message
+ * body: `flex-start` leaves every child at its own width (a picture's pixel
+ * width, the card's `fit-content`), and their `max-width: 100%` now resolves
+ * against this box, which is as wide as the message body.
+ *
+ * No `position`, `z-index`, `overflow` or `isolation` here: the picture's
+ * own box owns the stacking for the save button and the spoiler cover.
+ */
+const Host = styled("div", {
+  base: {
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "flex-start",
+
+    maxWidth: "100%",
+    minWidth: 0,
+  },
+});
 
 /**
  * List of attachments
@@ -42,79 +65,55 @@ export function Attachment(props: { file: File; message?: Message }) {
   const { t } = useLingui();
 
   return (
-    <Switch fallback={`Could not render ${props.file.metadata.type}!`}>
-      <Match when={props.file.metadata.type === "Image"}>
-        <SizedContent
-          width={(props.file.metadata as ImageEmbed).width}
-          height={(props.file.metadata as ImageEmbed).height}
-        >
-          <Show when={props.file.isSpoiler}>
-            <Spoiler contentType="Image" />
-          </Show>
-          <img
-            class={css({ cursor: "pointer" })}
-            onClick={() =>
-              openModal({
-                type: "image_viewer",
-                file: props.file,
-              })
-            }
-            loading="lazy"
-            src={props.file.createFileURL()}
-            use:floating={{
-              contextMenu: () => (
-                <MessageContextMenu
-                  message={props.message}
-                  reactPicker={reactPicker}
-                  file={props.file}
-                />
-              ),
-            }}
-          />
-          <MediaSaveButton
-            label={t`Save file`}
-            href={props.file.originalUrl}
-            filename={props.file.filename}
-          />
-        </SizedContent>
-      </Match>
-      <Match when={props.file.metadata.type === "Video"}>
-        <SizedContent
-          width={(props.file.metadata as VideoEmbed).width}
-          height={(props.file.metadata as VideoEmbed).height}
-        >
-          <Show when={props.file.isSpoiler}>
-            <Spoiler contentType="Video" />
-          </Show>
-          <video
-            controls
-            playsinline
-            preload="metadata"
-            src={props.file.originalUrl}
-            use:floating={{
-              contextMenu: () => (
-                <MessageContextMenu
-                  message={props.message}
-                  reactPicker={reactPicker}
-                  file={props.file}
-                />
-              ),
-            }}
-          />
-          <MediaSaveButton
-            video
-            label={t`Save file`}
-            href={props.file.originalUrl}
-            filename={props.file.filename}
-          />
-        </SizedContent>
-      </Match>
-      <Match when={props.file.metadata.type === "Audio"}>
-        <AttachmentContainer>
-          <FileInfo file={props.file} />
-          <SizedContent width={360} height={48}>
-            <audio
+    <Host>
+      <Switch fallback={`Could not render ${props.file.metadata.type}!`}>
+        <Match when={props.file.metadata.type === "Image"}>
+          <SizedContent
+            width={(props.file.metadata as ImageEmbed).width}
+            height={(props.file.metadata as ImageEmbed).height}
+          >
+            <Show when={props.file.isSpoiler}>
+              <Spoiler contentType="Image" />
+            </Show>
+            <img
+              class={css({ cursor: "pointer" })}
+              onClick={() =>
+                openModal({
+                  type: "image_viewer",
+                  file: props.file,
+                })
+              }
+              loading="lazy"
+              src={props.file.createFileURL()}
+              use:floating={{
+                contextMenu: () => (
+                  <MessageContextMenu
+                    message={props.message}
+                    reactPicker={reactPicker}
+                    file={props.file}
+                  />
+                ),
+              }}
+            />
+            <MediaSaveButton
+              label={t`Save file`}
+              href={props.file.originalUrl}
+              filename={props.file.filename}
+            />
+          </SizedContent>
+        </Match>
+        <Match when={props.file.metadata.type === "Video"}>
+          <SizedContent
+            width={(props.file.metadata as VideoEmbed).width}
+            height={(props.file.metadata as VideoEmbed).height}
+          >
+            <Show when={props.file.isSpoiler}>
+              <Spoiler contentType="Video" />
+            </Show>
+            <video
               controls
+              playsinline
+              preload="metadata"
               src={props.file.originalUrl}
               use:floating={{
                 contextMenu: () => (
@@ -126,22 +125,51 @@ export function Attachment(props: { file: File; message?: Message }) {
                 ),
               }}
             />
+            <MediaSaveButton
+              video
+              label={t`Save file`}
+              href={props.file.originalUrl}
+              filename={props.file.filename}
+            />
           </SizedContent>
-        </AttachmentContainer>
-      </Match>
-      <Match when={props.file.metadata.type === "File"}>
-        <AttachmentContainer>
-          <FileInfo file={props.file} />
-        </AttachmentContainer>
-      </Match>
-      <Match when={props.file.metadata.type === "Text"}>
-        <AttachmentContainer>
-          <FileInfo file={props.file} />
-          <SizedContent width={480} height={120}>
-            <TextFile file={props.file} />
-          </SizedContent>
-        </AttachmentContainer>
-      </Match>
-    </Switch>
+        </Match>
+        <Match when={props.file.metadata.type === "Audio"}>
+          <AttachmentContainer>
+            <FileInfo file={props.file} />
+            <SizedContent width={360} height={48}>
+              <audio
+                controls
+                src={props.file.originalUrl}
+                use:floating={{
+                  contextMenu: () => (
+                    <MessageContextMenu
+                      message={props.message}
+                      reactPicker={reactPicker}
+                      file={props.file}
+                    />
+                  ),
+                }}
+              />
+            </SizedContent>
+          </AttachmentContainer>
+        </Match>
+        <Match when={props.file.metadata.type === "File"}>
+          <AttachmentContainer>
+            <FileInfo file={props.file} />
+          </AttachmentContainer>
+        </Match>
+        <Match when={props.file.metadata.type === "Text"}>
+          <AttachmentContainer>
+            <FileInfo file={props.file} />
+            <SizedContent width={480} height={120}>
+              <TextFile file={props.file} />
+            </SizedContent>
+          </AttachmentContainer>
+        </Match>
+      </Switch>
+      <Show when={props.file.expiresAt}>
+        {(expiresAt) => <AttachmentExpiry expiresAt={expiresAt()} />}
+      </Show>
+    </Host>
   );
 }
