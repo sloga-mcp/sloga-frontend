@@ -17,7 +17,8 @@
 //  A5  toolbar: edit gated by `protectedActionsBlocked(protectedRow(),
 //      "edit")`; reply, react and delete unchanged; no GIF/sticker button;
 //  A6  with the protected additions removed, both files are byte-identical
-//      to origin/main 7fde1662 (non-protected behaviour unchanged);
+//      to origin/main 7fde1662 (non-protected behaviour unchanged); the
+//      menu's later "Copy selected text" item is undone the same way;
 //  A7  A2's action lists keep/hide what these menus rely on;
 //  A8  no `styled(ImportedComponent, ...)` (blank page at boot).
 //
@@ -360,6 +361,22 @@ test("A6: non-protected source is byte-identical to main 7fde1662", () => {
       [
         "        <Show when={copyableText() !== null}>\n          <ContextMenuButton icon={MdContentCopy} onClick={copyText}>\n            <Trans>Copy text</Trans>\n          </ContextMenuButton>\n        </Show>\n",
         "        <ContextMenuButton icon={MdContentCopy} onClick={copyText}>\n          <Trans>Copy text</Trans>\n        </ContextMenuButton>\n",
+      ],
+      // Not a protected addition: "Copy selected text" landed on main after
+      // 7fde1662. It is undone here so the pin stays on that commit's bytes;
+      // it reads the on-screen selection only, never `content` (A3 counts).
+      [
+        'import { Accessor, For, Match, Show, Switch, untrack } from "solid-js";\n',
+        'import { Accessor, For, Match, Show, Switch } from "solid-js";\n',
+      ],
+      ['import { selectedTextInMessage } from "./messageSelection";\n', ""],
+      [
+        '  /**\n   * The highlighted text, when the highlight touches this message. Read\n   * once: this component is created as the menu opens, and the menu offers\n   * what was selected at that moment.\n   */\n  const selectedText = untrack(() =>\n    props.message ? selectedTextInMessage(props.message.id) : "",\n  );\n\n  /**\n   * Copy the highlighted text to clipboard\n   */\n  function copySelectedText() {\n    navigator.clipboard.writeText(selectedText);\n  }\n\n',
+        "",
+      ],
+      [
+        "        <Show when={selectedText}>\n          <ContextMenuButton icon={MdContentCopy} onClick={copySelectedText}>\n            <Trans>Copy selected text</Trans>\n          </ContextMenuButton>\n        </Show>\n",
+        "",
       ],
     ],
     [

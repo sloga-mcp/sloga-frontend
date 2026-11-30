@@ -3266,6 +3266,10 @@ msgstr "Copy post ID"
 msgid "Copy role ID"
 msgstr "Copy role ID"
 
+#: components/app/menus/MessageContextMenu.tsx
+msgid "Copy selected text"
+msgstr "Copy selected text"
+
 #: components/app/menus/ServerContextMenu.tsx
 msgid "Copy server ID"
 msgstr "Copy server ID"
