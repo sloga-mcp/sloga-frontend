@@ -95,8 +95,20 @@ test("the settings redirect reads a Prot link only without a Cipher one", () => 
   const index = readFileSync(new URL("../index.tsx", import.meta.url), "utf8");
   assert.match(
     index,
-    /const prot = cipher\s*\?\s*undefined\s*:\s*protSettingsContext\(window\.location\.search\);/,
+    /const prot = cipher\s*\?\s*undefined\s*:\s*protSettingsContext\(search\);/,
   );
+  // The query comes from the router, never the address bar: after the
+  // sign-in redirect the address bar still holds the previous page's query
+  // when this route mounts, and a deep link read from it is lost.
+  const redirect = index.slice(
+    index.indexOf("function SettingsRedirect()"),
+    index.indexOf("function InviteRedirect()"),
+  );
+  assert.match(
+    redirect,
+    /const search = untrack\(\(\) => routeLocation\.search\);/,
+  );
+  assert.doesNotMatch(redirect, /window\.location\.search\)/);
   assert.match(
     index,
     /if \(action !== "wait"\) \{(?:\s*\/\/[^\n]*)*\s*openSettings\(action === "open" \? cipher : prot\);/,

@@ -48,6 +48,9 @@ export function ConnectionsSettings() {
       // back over WebSocket
       if (window.native || navigator.userAgent.includes("Capacitor")) {
         window.open(url, "_blank");
+        // The rest happens outside the app; without this the app looks as
+        // if the button did nothing.
+        snackbar.show({ message: t`Finish connecting in your browser.` });
       } else {
         window.location.assign(url);
       }

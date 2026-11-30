@@ -17,7 +17,13 @@ import { render } from "solid-js/web";
 
 import { useLingui } from "@lingui-solid/solid/macro";
 
-import { Navigate, Route, Router, useParams } from "@solidjs/router";
+import {
+  Navigate,
+  Route,
+  Router,
+  useLocation,
+  useParams,
+} from "@solidjs/router";
 import { QueryClient, QueryClientProvider } from "@tanstack/solid-query";
 import "material-symbols";
 import "mdui/mdui.css";
@@ -169,12 +175,21 @@ function DevelopmentRoute() {
  */
 function SettingsRedirect() {
   const client = useClient();
+  const routeLocation = useLocation();
   const { openModal } = useModals();
   const { t } = useLingui();
   const snackbar = useSnackbar();
+  // The query string of THIS route, from the router. Not
+  // `window.location.search`: after an in-app redirect (sign-in sending the
+  // user back to `/settings?stream_complete=...`) the router writes the
+  // address bar only once the whole transition has ended, and the redirect
+  // below is part of it, so the address bar still held the previous page's
+  // query and the link code was silently dropped. Read once, here, before
+  // the redirect below is created.
+  const search = untrack(() => routeLocation.search);
 
   onMount(() => {
-    const params = new URLSearchParams(window.location.search);
+    const params = new URLSearchParams(search);
     const complete = params.get("stream_complete");
     const platform = params.get("stream_platform");
     const error = params.get("stream_error");
@@ -207,14 +222,12 @@ function SettingsRedirect() {
     // tier) and `?cipher=success|cancel` (the Stripe return URL). Either
     // opens the Cipher page. Store builds ignore both and open settings as
     // usual, since the Cipher page is not listed there.
-    const cipher = cipherSettingsContext(window.location.search);
+    const cipher = cipherSettingsContext(search);
     // Prot deep link: `?prot=success|cancel` (the Stripe return URL of a
     // Prot purchase) opens the Prot page. That page is listed in every
     // build, so it opens at once with no channel wait. A Cipher link in the
     // same URL wins and keeps its own behavior, store builds included.
-    const prot = cipher
-      ? undefined
-      : protSettingsContext(window.location.search);
+    const prot = cipher ? undefined : protSettingsContext(search);
     const openSettings = (
       context?: CipherSettingsContext | ProtSettingsContext,
     ) =>

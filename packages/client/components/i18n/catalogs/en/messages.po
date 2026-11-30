@@ -3334,6 +3334,10 @@ msgstr "Could not render the export."
 msgid "Could not start linking, try again later."
 msgstr "Could not start linking, try again later."
 
+#: components/app/interface/settings/user/Connections.tsx
+msgid "Finish connecting in your browser."
+msgstr "Finish connecting in your browser."
+
 #: components/modal/modals/ImportDiscord.tsx
 msgid "Could not start the import. Try again shortly."
 msgstr "Could not start the import. Try again shortly."
