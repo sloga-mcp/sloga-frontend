@@ -5316,3 +5316,137 @@ test("source pin (camera ctl): a background failure is reported and removes noth
     "a background failure is returned before a refusal",
   );
 });
+
+// ---- Live captions on a call that is not provably plaintext ----------------
+//
+// The relay can put text on a tile, and from there into translation, so a
+// caption is taken only while `classifyCall` (`translationSensitivity.ts`,
+// which has its own spec) reads the call as "plain". These pins hold
+// `state.tsx` to asking it in the three places that matter: before a relayed
+// caption is ingested, when a call stops being plain mid-call, and at
+// teardown, where the capability reset makes the call read as plain again.
+
+/** The one way `state.tsx` asks whether the connected call is plaintext. */
+const CAPTION_PLAIN_VERDICT = `classifyCall({
+  capable: this.callE2EECapable(),
+  modeKind: this.callMode()?.kind,
+  connected: true,
+}) === "plain";`;
+
+/** The `callCaption` listener's body. */
+function captionHandler(): string {
+  return bodyOf(`const handler = (detail: {
+    channelId: string;
+    identity: string;
+    userId: string;
+    text: string;
+    lang: string;
+  }) => {`);
+}
+
+/** The body of the effect that clears captions when a call stops being plain. */
+function captionUpgradeEffect(): string {
+  return bodyOf(`createEffect<boolean>((wasPlain) => {`);
+}
+
+test("source pin (captions): a relayed caption is ingested only after classifyCall reads the call as plain", () => {
+  const handler = captionHandler();
+  const verdict = `const plaintext = ${CAPTION_PLAIN_VERDICT}`;
+  const guard = `if (!plaintext) return;`;
+  const ingest = `this.captions.handleRemoteCaption(detail);`;
+  const at = (s: string) => firstAt("the callCaption handler", handler, s);
+  assert.equal(countWired(handler, verdict), 1, "the verdict");
+  assert.equal(countWired(handler, guard), 1, "the guard");
+  assert.equal(countWired(handler, ingest), 1, "the ingest");
+  assert.ok(at(verdict) < at(guard), "the verdict is worked out first");
+  assert.ok(at(guard) < at(ingest), "the guard returns before the ingest");
+  // The handler ENDS verdict, guard, ingest: nothing sits between them, the
+  // ingest is not inside a branch of its own, and nothing follows it.
+  const tail = codeOf(`${verdict} ${guard} ${ingest}`).replace(/;$/, "");
+  assert.ok(handler.endsWith(tail), "verdict, guard, ingest, back to back");
+  assert.equal(braceDepthAt(handler, at(guard)), 0, "the guard's depth");
+  assert.equal(braceDepthAt(handler, at(ingest)), 0, "the ingest's depth");
+  // The verdict is written once and never reassigned.
+  assert.equal(handler.split("plaintext").length - 1, 2);
+  // No second way in: this is the handler's one use of the captions store,
+  // the file's one ingest of a relayed `detail`, and the event's one listener.
+  assert.equal(countWired(handler, `this.captions.`), 1);
+  assert.equal(countWired(STATE_CODE, ingest), 1);
+  assert.equal(countWired(STATE_CODE, `"callCaption"`), 2);
+  assertWired("the listener", `client.addListener("callCaption", handler);`);
+  assertWired(
+    "its removal",
+    `onCleanup(() => client.removeListener("callCaption", handler));`,
+  );
+});
+
+test("source pin (captions): a call that stops being plain mid-call drops every caption, and only on that edge", () => {
+  const effect = captionUpgradeEffect();
+  const verdict = `const plain = ${CAPTION_PLAIN_VERDICT}`;
+  const edge = `if (wasPlain && !plain && this.state() === "CONNECTED") {`;
+  const at = (s: string) => firstAt("the upgrade effect", effect, s);
+  // Plain-ness is classifyCall's, read first and handed to the next run.
+  assert.ok(effect.startsWith(codeOf(verdict)), "the verdict comes first");
+  assert.equal(countWired(effect, `classifyCall(`), 1);
+  assert.ok(effect.endsWith(codeOf(`return plain`)), "the run ends on it");
+  assert.equal(countWired(effect, `return`), 1, "its only return");
+  assert.equal(braceDepthAt(effect, at(`return plain;`)), 0);
+  // The first run has no call behind it: seeded not-plain, so it cannot fire.
+  assert.deepEqual(
+    argumentsOf(bodyAfter(STATE_CODE, `createEffect<boolean>(`)).slice(1),
+    ["false"],
+    "the seed",
+  );
+  // The plain -> not-plain edge, on a connected call, and nothing else.
+  const fired = bodyAfter(effect, edge);
+  assert.equal(braceDepthAt(effect, at(edge)), 0, "the edge's depth");
+  assert.equal(countWired(effect, `if (`), 1, "the effect's one branch");
+  assert.equal(effect.split("wasPlain").length - 1, 1, "wasPlain is only read");
+  assert.ok(at(verdict) < at(edge) && at(edge) < at(`return plain;`));
+  // What firing does: this device's own line, every remote entry with its
+  // timer (an empty relayed line), then the store itself.
+  const clear = bodyAfter(fired, `untrack(() => {`);
+  assert.equal(
+    fired,
+    `${codeOf(`untrack(() => {`)}${clear}})`,
+    "the edge does nothing but the untracked clear",
+  );
+  const stopLocal = `this.captions.stopLocal();`;
+  const dropRemote = `for (const identity of [...this.captions.entries.keys()]) {
+    this.captions.handleRemoteCaption({ identity, text: "", lang: "" });
+  }`;
+  const clearStore = `this.captions.entries.clear();`;
+  const inClear = (s: string) => firstAt("the clear", clear, s);
+  assert.equal(countWired(clear, stopLocal), 1, "stops local captions");
+  assert.equal(countWired(clear, dropRemote), 1, "drops every remote entry");
+  assert.equal(countWired(clear, clearStore), 1, "clears the store");
+  for (const s of [stopLocal, dropRemote, clearStore])
+    assert.equal(braceDepthAt(clear, inClear(s)), 0, codeOf(s));
+  assert.ok(inClear(dropRemote) < inClear(clearStore), "the store goes last");
+  // The file's only two ingests: the guarded relay and this empty line.
+  assert.equal(countWired(STATE_CODE, `.handleRemoteCaption(`), 2);
+});
+
+test("source pin (captions): teardown detaches captions before it resets the call's capability", () => {
+  // `#setCallE2EECapable(false)` makes classifyCall read the call as plain,
+  // so the guard above would pass again: captions must be detached by then.
+  const teardown = disconnectBody();
+  const at = (s: string) => firstAt("disconnect()", teardown, s);
+  const detach = `this.captions.detach();`;
+  const resets = [
+    `this.#setCallMode(undefined);`,
+    `this.#setCallE2EECapable(false);`,
+  ];
+  assert.equal(countWired(teardown, detach), 1, "one detach");
+  assert.equal(countWired(STATE_CODE, detach), 1, "and none elsewhere");
+  for (const reset of resets) {
+    assert.equal(countWired(teardown, reset), 1, codeOf(reset));
+    assert.ok(at(detach) < at(reset), `detach before ${codeOf(reset)}`);
+    // On the same path: neither is tucked into a branch the other skips.
+    assert.equal(
+      braceDepthAt(teardown, at(detach)),
+      braceDepthAt(teardown, at(reset)),
+      `the same depth as ${codeOf(reset)}`,
+    );
+  }
+});

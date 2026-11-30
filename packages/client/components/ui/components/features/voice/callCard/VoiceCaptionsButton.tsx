@@ -1,5 +1,6 @@
 import { useLingui } from "@lingui-solid/solid/macro";
 
+import { classifyCall } from "@revolt/common/lib/translationSensitivity";
 import { useVoice } from "@revolt/rtc";
 import { useState } from "@revolt/state";
 import { IconButton } from "@revolt/ui/components/design";
@@ -24,7 +25,11 @@ export function VoiceCaptionsButton(props: { size: "xs" | "sm" }) {
   // Mirror of CaptionPublisher's fail-closed gate: on an E2EE-capable call,
   // captions exist only when the mode is POSITIVELY plaintext ("off").
   const blocked = () =>
-    voice.callE2EECapable() ? voice.callMode()?.kind !== "off" : false;
+    classifyCall({
+      capable: voice.callE2EECapable(),
+      modeKind: voice.callMode()?.kind,
+      connected: true,
+    }) === "e2ee";
 
   const tooltip = () => {
     if (blocked()) return t`Captions aren't available on end-to-end encrypted calls`;

@@ -236,7 +236,9 @@ EXPECTED=(
   # guard's ask in front of every sender operation an apply can reach, the
   # active check, the one "background wanted" rule and the background failure
   # that removes nothing.
-  "components/rtc/stateWiring.test.ts 108 0"
+  # 111 with the caption pins: the caption ingest gate, the clear when a plain
+  # call upgrades to encrypted, and the detach before the capability reset.
+  "components/rtc/stateWiring.test.ts 111 0"
   # The AFK channel and its merge with member moves (FE-2). Before it this
   # gate ran NO AFK spec, and none of the ladder that decides whether a
   # client follows a move. memberGate's opt-in skip is not in its row: see
@@ -281,6 +283,15 @@ EXPECTED=(
   "components/rtc/afkPolicy.test.ts 20 0"
   "src/interface/channels/memberGate.test.ts 13 0"
   "src/lib/afkChannelSettings.test.ts 51 0"
+  # Translation routing, which fails closed: where a text may be translated
+  # (on the device or by the server) and when it may not be at all, the
+  # translation helpers, the sensitivity rules, and a scan holding every
+  # caller to the router. None ran in any gate before; each row is its first
+  # measurement here.
+  "components/common/lib/translationRouter.test.ts 159 0"
+  "components/common/lib/translation.test.ts 16 0"
+  "components/common/lib/translationSensitivity.test.ts 16 0"
+  "components/common/lib/translationCallers.scan.test.ts 12 0"
   # The Android screen-share leg: when a leg may start, and the share tiers.
   # Neither spec ran anywhere before these rows. The start-policy row was
   # re-measured (68 -> 83) by slice 4 wave 3a: the screen-audio truth tables
@@ -586,6 +597,13 @@ SPECS=(components/rtc/mls*.test.ts components/rtc/rosterReconcile.test.ts
   # is NOT here, by ruling.
   src/interface/channels/memberGate.test.ts
   src/lib/afkChannelSettings.test.ts
+  # Outside components/rtc, so no glob reaches them: the translation router,
+  # its helpers, the sensitivity rules and the caller scan. Without these
+  # literals each EXPECTED row trips "never ran".
+  components/common/lib/translationRouter.test.ts
+  components/common/lib/translation.test.ts
+  components/common/lib/translationSensitivity.test.ts
+  components/common/lib/translationCallers.scan.test.ts
   # 🔴 NOT matched by the mls*.test.ts glob above: the Android screen-share
   # leg's start policy and share tiers. Without these literals both run nowhere.
   components/rtc/androidLegStartPolicy.test.ts
@@ -840,6 +858,15 @@ FILES=(components/rtc/mlsCallSession.ts components/rtc/mlsCallModePolicy.ts
   components/rtc/shareAudioBadge.ts components/rtc/shareAudioBadge.test.ts
   # Mid-call microphone-mode switch: the pure plan and its spec.
   components/rtc/micModePolicy.ts components/rtc/micModePolicy.test.ts
+  # Translation routing: the router module, the sensitivity rules and their
+  # specs. Enrolled because each is clean: `prettier --check` and `eslint
+  # --max-warnings 0` both exit 0 on it, one file at a time.
+  components/common/lib/translation.ts
+  components/common/lib/translation.test.ts
+  components/common/lib/translationRouter.test.ts
+  components/common/lib/translationSensitivity.ts
+  components/common/lib/translationSensitivity.test.ts
+  components/common/lib/translationCallers.scan.test.ts
   # iOS call E2EE phase 2 (wave 3 + wave J): every new or changed call-plane
   # .ts file not already enrolled above. Enrolled because each is clean:
   # `prettier --check` and `eslint --max-warnings 0` both exit 0 on it, one

@@ -29,7 +29,8 @@ import {
   protectedActionsBlocked,
 } from "@revolt/client/protectedShield";
 import { useProtectedMessage } from "@revolt/client/useProtectedChannel";
-import { translationAvailable } from "@revolt/common/lib/translation";
+import { googleTranslateAllowed } from "@revolt/common/lib/translation";
+import { classifyMessage } from "@revolt/common/lib/translationSensitivity";
 import { useTime } from "@revolt/i18n";
 import { Markdown, renderSimpleMarkdown } from "@revolt/markdown";
 import { useState } from "@revolt/state";
@@ -312,6 +313,14 @@ export function Message(props: Props) {
 
   /** Whether this row is a Protected channel row (a foreign one included). */
   const protectedRow = () => rowScope() !== "open";
+
+  /**
+   * How translation must treat this row's text: only a positively plain row
+   * (not E2EE, protected scope exactly "open") may be offered to any engine
+   * other than the on-device one
+   */
+  const sensitivity = () =>
+    classifyMessage({ encrypted: isEncrypted(), rowScope: rowScope() });
 
   /** The channel this row is shown in: the list's, else the row's own. */
   const shownChannelId = () => props.listChannelId ?? props.message.channelId;
@@ -724,20 +733,25 @@ export function Message(props: Props) {
             <BreakText>
               <Markdown content={props.message.content!} />
             </BreakText>
-            {/* Never translate E2EE messages: decrypted text must not
-                leave the device (translation calls Google). Builds with
-                Google Translate off (foss) never show it, even when
-                "translation:enabled" arrives via settings sync */}
+            {/* The translation router sends only plain rows to Google, so
+                only those are offered here. Encrypted and Protected rows
+                are not translated until the on-device engine lands: their
+                text must not leave the device. Builds with Google
+                Translate off (foss) never show it */}
             <Show
               when={
-                translationAvailable() &&
+                googleTranslateAllowed() &&
                 state.settings.getValue("translation:enabled") &&
                 !props.message.systemMessage &&
                 props.message.authorId !== client().user?.id &&
-                !isEncrypted()
+                sensitivity() === "plain"
               }
             >
-              <MessageTranslation content={props.message.content!} />
+              <MessageTranslation
+                content={props.message.content!}
+                sensitivity={sensitivity()}
+                messageId={props.message.id}
+              />
             </Show>
           </Match>
         </Switch>

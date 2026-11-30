@@ -74,9 +74,12 @@ const SRC = readFileSync(FILE, "utf8");
 /**
  * sha256 of the non-protected body branches (from the dice-roll Match up to
  * the body `</Switch>`) at the W4b checkpoint 7a1e03ca.
+ * Re-pinned once since: the translation gate in the ordinary branch now goes
+ * through the fail-closed router (`classifyMessage`, `sensitivity() ===
+ * "plain"`), an intended change there and not a Protected-branch leak.
  */
 const LEGACY_BODY_SHA256 =
-  "009972f1233a12e9eab4ba53214e58620eb71e9cc2d395531fc928ec97672452";
+  "97b54b90a540399703e023e907a6ec4a8a05e3e78871de9ec30b279c13bc9781";
 
 // ---- Source helpers ---------------------------------------------------------
 
