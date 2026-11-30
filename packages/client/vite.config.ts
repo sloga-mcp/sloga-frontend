@@ -58,11 +58,14 @@ export default defineConfig({
         // The transcription worker chunk carries transformers.js (~900KB) for
         // an opt-in feature; keep it out of every PWA install. No runtime SW
         // route exists, so the page fetches it straight from the network.
+        // The on-device translation worker chunk is opt-in the same way, and
+        // its 5.2MB runtime is already covered by the `.wasm` rule.
         globIgnores: [
           "**/mediapipe/**",
           "**/ort-wasm*",
           "**/*.wasm",
           "**/transcriptionWorker*",
+          "**/bergamotWorker*",
         ],
       },
       devOptions: {

@@ -1,0 +1,90 @@
+Vendored: Bergamot translator WebAssembly runtime
+Vendored on: 2026-11-30
+
+Package:      @browsermt/bergamot-translator
+Version:      0.4.9
+Licence:      MPL-2.0 (full text in ./LICENSE)
+Registry:     https://www.npmjs.com/package/@browsermt/bergamot-translator/v/0.4.9
+Tarball:      https://registry.npmjs.org/@browsermt/bergamot-translator/-/bergamot-translator-0.4.9.tgz
+              1,852,075 bytes as fetched
+              sha256 9011be93222d839d7448ffdf00549d53ce8f541fd782ffc79779d1756397c41f
+              sha1   224cd32c6e89c92a0d4945dc0fceb4400dcb2ae4
+
+Source code (MPL-2.0 source availability)
+  Repository: https://github.com/browsermt/bergamot-translator
+  The glue reports BERGAMOT_VERSION_FULL "v0.4.5+4917c11", i.e. upstream
+  commit 4917c11. The package manifest records Emscripten 3.1.8 and the build
+  command (emcmake cmake -DCOMPILE_WASM=on -DWORMHOLE=off). The binary
+  statically links the third-party libraries under that repository's
+  3rd_party/ directory; their licences are in the same repository.
+
+Files
+
+  bergamot-translator-worker.wasm
+    from   package/worker/bergamot-translator-worker.wasm
+    size   5,174,294 bytes
+    sha256 95a2b58dd6773bf1b3f345d71f9149928b9f75f4ec9c9064c0b3e42c298671b2
+    Unmodified, byte for byte.
+
+  bergamot-translator.js
+    from   package/worker/bergamot-translator-worker.js
+    size   80,474 bytes (original)
+    sha256 748b2418418a2ffc6e70721aeb10098d8e6fb589ea156b91f4ae8bc3490d8f7a (original)
+    Modified: wrapped as an ES module. The original file sits unmodified,
+    byte for byte, between the BEGIN and END marker lines. Only the wrapper
+    lines below differ from upstream.
+
+Wrapper
+
+  Upstream is a classic worker script that expects a global `Module` and
+  sloppy-mode semantics. Module code is always strict, which breaks exactly one
+  upstream function: exportAsmFunctions() takes the global object from `this`
+  (undefined in strict code) and publishes every wasm export on it; the glue
+  then calls three of them (_malloc, _free, ___getTypeName) as bare globals.
+  The suffix therefore redeclares exportAsmFunctions with `globalThis` in
+  place of `this`. A later function declaration of the same name replaces the
+  earlier one, so the upstream text is left untouched. Nothing else differs.
+
+  Prefix (comment lines elided; they carry no code):
+
+    /* eslint-disable */
+    // @ts-nocheck
+    export default function createBergamotModule(Module) {
+    /* ---- BEGIN upstream worker/bergamot-translator-worker.js ---- */
+
+  Suffix (comment lines elided):
+
+    /* ---- END upstream worker/bergamot-translator-worker.js ---- */
+    function exportAsmFunctions(asm) {
+     for (var __exportedFunc in asm) {
+      var jsname = asmjsMangle(__exportedFunc);
+      globalThis[jsname] = Module[jsname] = asm[__exportedFunc];
+     }
+    }
+    return Module;
+    }
+
+  The upstream function being replaced, for comparison:
+
+    function exportAsmFunctions(asm) {
+     var global_object = this;
+     for (var __exportedFunc in asm) {
+      var jsname = asmjsMangle(__exportedFunc);
+      global_object[jsname] = Module[jsname] = asm[__exportedFunc];
+     }
+    }
+
+Verifying
+
+  vendor.test.ts pins both hashes, the wrapper's code lines, and the number of
+  times the file names each network primitive, and starts the runtime with
+  those primitives removed. To reproduce by hand: take the text strictly
+  between the two marker lines and compare its SHA-256 with the original
+  above.
+
+Updating
+
+  Replace both files from the same package version, re-apply the wrapper
+  around the new glue, then update this file and the pins in vendor.test.ts.
+  Re-check that the new glue still needs (only) the exportAsmFunctions
+  replacement before trusting it.

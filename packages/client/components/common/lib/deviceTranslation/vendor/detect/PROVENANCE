@@ -1,0 +1,46 @@
+Language detection trigram profiles
+===================================
+
+File:     trigrams.ts
+Package:  franc (npm)
+Version:  6.2.0
+Licence:  MIT (see LICENSE in this directory)
+Upstream: https://github.com/wooorm/franc/tree/6.2.0/packages/franc
+
+Tarball
+  URL:        https://registry.npmjs.org/franc/-/franc-6.2.0.tgz
+  sha256:     cf70358f932830fb9ce8f0e9ad08af8ab89bf1f20654095a62337d688f9f2e58
+  sha1:       2ced94b49b1df10bdebb8ab2cdfb57aa5551daa5   (matches registry dist.shasum)
+  integrity:  sha512-rcAewP7PSHvjq7Kgd7dhj82zE071kX5B4W1M4ewYMf/P+i6YsDQmj62Xz3VQm9zyUzUXwhIde/wHLGCMrM+yGg==
+              (matches registry dist.integrity)
+
+Source file inside the tarball
+  package/data.js   238113 bytes
+  sha256: b3373f92dc13eb3562f7edbb64395a7f6b6e97c2b8fd4575f61ddae4c1c9f3e6
+
+What was taken
+  Only data. The trigram strings for the rows listed below were copied out of
+  data.js as text, byte for byte (300 trigrams per language, most frequent
+  first, joined with "|"). No code from the package is used, bundled or was
+  executed; the scoring that reads these profiles is our own
+  (../../detectLanguage.ts).
+
+  Latin block (23):    eng spa por fra ita deu cat glg nld ron pol tur swe dan
+                       nob fin ind ces hun vie tgl hrv swh
+  Cyrillic block (5):  rus ukr bul bel srp
+
+  The only changes are packaging: the two blocks are exported as
+  LATIN_TRIGRAMS and CYRILLIC_TRIGRAMS, and string quotes are double instead
+  of single.
+
+LICENSE
+  The npm tarball does not carry a licence file (the package.json declares
+  "license": "MIT"). LICENSE here is the repository's licence file at the
+  6.2.0 tag:
+  https://raw.githubusercontent.com/wooorm/franc/6.2.0/license
+  sha256: f5e0c5c44706ddda7ac2f9096f848222f1e0e90f88643955041c2735be84592b
+
+Regenerating
+  Download the tarball above, verify the sha256, extract it into an empty
+  scratch directory and copy the listed rows out of package/data.js as text.
+  Do not import or run anything from the extracted package.
