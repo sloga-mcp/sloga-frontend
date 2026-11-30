@@ -1626,6 +1626,14 @@ msgid "The passkey could not be created. It may already be on this device."
 msgstr "The passkey could not be created. It may already be on this device."
 
 #: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "Passkeys you add are listed here."
+msgstr "Passkeys you add are listed here."
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "No passkeys yet"
+msgstr "No passkeys yet"
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
 msgid "Select to try again."
 msgstr "Select to try again."
 
@@ -1656,6 +1664,15 @@ msgstr "Passkeys cannot be added here. Add one in Sloga on your phone or on the 
 #: components/app/interface/settings/user/account/Passkeys.tsx
 msgid "Passkeys"
 msgstr "Passkeys"
+
+#. placeholder {0}: name()
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "You can now sign in with \"{0}\"."
+msgstr "You can now sign in with \"{0}\"."
+
+#: components/app/interface/settings/user/account/Passkeys.tsx
+msgid "Passkey saved"
+msgstr "Passkey saved"
 
 #: components/app/interface/settings/user/account/Passkeys.tsx
 msgid "That did not work"
