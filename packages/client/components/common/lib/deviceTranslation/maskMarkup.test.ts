@@ -29,12 +29,19 @@ import {
 // Under --conditions=browser, the parser's entity decoder resolves to its DOM
 // build, which asks a `document` for an element when it is imported. Node has
 // none, so the parsers are imported only after a stand-in is installed that
-// knows the names that matter here: the three that spell a pipe.
+// knows the names that matter here: the three that spell a pipe, and those
+// that spell a character of `www.` or `://`. Every named reference a test
+// uses must be listed, or the comparison with the renderer reads it as plain
+// text and proves nothing; numeric references never get here, the parser
+// resolves those itself.
 const NAMED_REFERENCES = new Map([
   ["&vert;", "|"],
   ["&verbar;", "|"],
   ["&VerticalLine;", "|"],
   ["&amp;", "&"],
+  ["&period;", "."],
+  ["&colon;", ":"],
+  ["&sol;", "/"],
 ]);
 const installedDocumentStub = typeof document === "undefined";
 if (installedDocumentStub) {
@@ -726,6 +733,12 @@ const DISAGREEMENTS: string[] = [
   "> quote ||zqa\nzqb|| zqc",
   "a &vert;&vert; zqa",
   "a &#x7c;&#124; zqa",
+  "x www\\.a.b/|| zqa || zqb",
+  "||www\\.a.b||zqa",
+  "||WWW\\.||zqc",
+  "www&period;a.b|| zqa || zqb || zqc",
+  "http:\\/\\/a.b|| zqa || zqb || zqc",
+  "&#119;ww.a.b|| zqa || zqb || zqc",
 ];
 
 /** Pieces a generated message is put together from. */
@@ -826,6 +839,15 @@ const PIECES = [
   "```",
   "a|b",
   "|||",
+  "www",
+  "\\.",
+  "&#46;",
+  "&period;",
+  "\\/",
+  "www\\.a.b||",
+  "www&#46;a.b||",
+  "www&period;a.b||",
+  "http:\\/\\/a.b||",
 ];
 
 /**
@@ -868,12 +890,80 @@ function generateMessage(next: () => number): string {
   return parts.join("");
 }
 
+test("a link that exists only once the text is resolved hides the same", () => {
+  // The renderer looks for bare links after it has resolved escapes and
+  // character references, so each of these holds a link that swallows the
+  // delimiter touching it, and the pairing shifts by one
+  const cases: [string, string][] = [
+    ["x www\\.a.b/|| zqa || zqb", "zqb"],
+    ["||www\\.a.b||zqa", "zqa"],
+    ["||WWW\\.||zqc", "zqc"],
+    ["www&period;a.b|| zqa || zqb || zqc", "zqb"],
+    ["http:\\/\\/a.b|| zqa || zqb || zqc", "zqb"],
+    ["&#119;ww.a.b|| zqa || zqb || zqc", "zqb"],
+    // Every other spelling of the dot, the colon and the slash
+    ["||www&#46;a.b||zqa", "zqa"],
+    ["||www&#x2e;a.b||zqa", "zqa"],
+    ["||www&period;a.b||zqa", "zqa"],
+    ["||http&colon;//a.b||zqa", "zqa"],
+    ["||http\\://a.b||zqa", "zqa"],
+    ["http:&sol;/a.b|| zqa || zqb || zqc", "zqb"],
+    ["http&#58;&#x2f;/a.b|| zqa || zqb || zqc", "zqb"],
+  ];
+
+  for (const [text, word] of cases) {
+    // The comparison is only worth something if the parser it runs resolves
+    // the spelling: it must see the word as hidden
+    assert.ok(
+      rendererHides(text).includes(word),
+      `renderer shows ${word}: ${JSON.stringify(text)}`,
+    );
+    assertHidden(text, word);
+  }
+
+  // What stands before the first pipe is still offered, as it was written
+  assert.deepEqual(maskAndRestore("x www\\.a.b/|| zqa || zqb"), {
+    masked: "x www\\.a.b/{0}",
+    restored: `x www\\.a.b/${MARKER}`,
+  });
+
+  // An escape or a reference anywhere costs the text after the first pipe,
+  // whether or not it spells a link
+  for (const [text, expected] of [
+    ["a \\* b ||x|| tail", "a \\* b {0}"],
+    ["Q&amp;A ||x|| tail", "Q&amp;A {0}"],
+    ["||x|| tail AT&T; here", "{0}"],
+    ['```\nputs("a \\"b\\"")\n```\nlead ||x|| tail', "{0}\nlead {1}"],
+  ]) {
+    assert.equal(maskAndRestore(text).masked, expected, text);
+  }
+
+  // A backslash before a letter and an ampersand that starts no reference
+  // resolve to nothing else, and cost nothing
+  for (const [text, expected] of [
+    ["C:\\Users\\me ||x|| tail", "C:\\Users\\me {0} tail"],
+    ["R&D and a & b ||x|| tail", "R&D and a & b {0} tail"],
+    ["a &; b &#; c &#x; d ||x|| tail", "a &; b &#; c &#x; d {0} tail"],
+  ]) {
+    assert.equal(maskAndRestore(text).masked, expected, text);
+  }
+
+  // Without a pipe there is no spoiler to protect: nothing changes
+  for (const text of [
+    "see www\\.a.b and http:\\/\\/a.b, ok",
+    "Q&amp;A at www&period;a.b &#46; done &#x2e;",
+    "a \\* b \\_ c \\\\ d",
+  ]) {
+    assert.equal(roundTrip(text), text, text);
+  }
+});
+
 test("whatever the renderer hides is in neither text", () => {
   const next = sequence(20261130);
   const messages = [...DISAGREEMENTS];
-  for (let count = 0; count < 700; count++)
+  for (let count = 0; count < 2000; count++)
     messages.push(generateMessage(next));
-  assert.ok(new Set(messages).size > 650, "the generated messages repeat");
+  assert.ok(new Set(messages).size > 1850, "the generated messages repeat");
 
   // How often the renderer hid a word, and how often one was still offered:
   // the comparison means nothing if either never happens
@@ -901,8 +991,8 @@ test("whatever the renderer hides is in neither text", () => {
     }
   }
 
-  assert.ok(hiddenWords > 150, `renderer hid ${hiddenWords} words`);
-  assert.ok(offeredWords > 500, `${offeredWords} words were offered`);
+  assert.ok(hiddenWords > 450, `renderer hid ${hiddenWords} words`);
+  assert.ok(offeredWords > 1500, `${offeredWords} words were offered`);
 });
 
 test("a broken spoiler placeholder is refused, never patched up", () => {
@@ -1151,6 +1241,12 @@ test("pathological input is handled quickly", () => {
     fill("||`a`"),
     fill("$$||"),
     fill("\\|&vert;"),
+    fill("||\\."),
+    fill("||&a"),
+    fill("||&#1"),
+    fill("||&#x"),
+    fill(`||&${"a".repeat(40)}`),
+    fill("&period;||"),
     fill(`${USER} `),
     fill("{0} "),
     fill("a", MASK_MAX_CHARS),

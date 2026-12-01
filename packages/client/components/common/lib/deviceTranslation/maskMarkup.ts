@@ -161,6 +161,18 @@ const RE_ANY_PIPE = new RegExp(`\\\\?\\||${PIPE_ENTITY}`);
 const RE_LIVE_PIPE = new RegExp(`\\|\\||\\\\\\||${PIPE_ENTITY}`);
 
 /**
+ * A spelling the renderer resolves before its later passes read the text: a
+ * backslash before ASCII punctuation, or anything shaped like a character
+ * reference (`&#46;`, `&#x2e;`, `&period;`). Those passes work on the
+ * resolved text and so can see a construct that a scan of the written text
+ * cannot: `www\.a.b`, `www&period;a.b` and `http:\/\/a.b` all become bare
+ * links there. The lengths are the parser's own limits. A name is not looked
+ * up: whatever has the shape of a reference counts as one.
+ */
+const RE_RESOLVED_SPELLING =
+  /\\[!-/:-@[-`{-~]|&(?:#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6}|[0-9A-Za-z]{1,31});/;
+
+/**
  * Characters that can open or close a construct wrapping other text. `$` is
  * among them for display math, whose body is not text to the renderer.
  */
@@ -420,7 +432,9 @@ function hasOddLineBreak(text: string): boolean {
 /**
  * Whether a delimiter could be part of a bare link. The renderer links
  * `www.` and `http://` text up to the next space, pipes included, and a
- * delimiter inside a link is not one: `||www.a.b||` never closes.
+ * delimiter inside a link is not one: `||www.a.b||` never closes. Only a
+ * link written out is found here; one that exists once escapes and
+ * references are resolved is what `RE_RESOLVED_SPELLING` is for.
  */
 function linkMayHoldDelimiter(text: string): boolean {
   let inLink = false;
@@ -483,9 +497,14 @@ function wrapMayHoldDelimiter(
  *   (`\|`, `&#124;`), sits between characters that could wrap it, follows a
  *   bare link, or stands in inline code; when a line is broken by a lone
  *   carriage return or a Unicode separator; when a line starts in a way the
- *   renderer rewrites; and when the message holds a zero-width space, which
- *   the renderer can drop together with the line break on either side of
- *   it, joining two pipes or two paragraphs.
+ *   renderer rewrites; when the message holds a zero-width space, which the
+ *   renderer can drop together with the line break on either side of it,
+ *   joining two pipes or two paragraphs; and when it holds an escape or a
+ *   character reference anywhere, code included. The renderer resolves
+ *   those first, and the passes that read the resolved text can see what the
+ *   scan of the written text here cannot, so in that case more is hidden. A
+ *   message with a spoiler and an escape or a reference loses its tail to
+ *   that. A message without a pipe is never touched.
  * - Otherwise the message is split at blank lines and code fences, which end
  *   a paragraph in every reading. Lines with an even number of delimiters
  *   pair up the same way however the lines between two blank ones are
@@ -561,7 +580,8 @@ function findSpoilers(text: string, atoms: readonly Atom[]): Span[] {
     RE_HIDDEN_DELIMITER.test(open) ||
     atomHoldsDelimiter ||
     (delimiters.length > 0 &&
-      (hasOddLineBreak(text) ||
+      (RE_RESOLVED_SPELLING.test(text) ||
+        hasOddLineBreak(text) ||
         RE_REWRITTEN_LINE_START.test(text) ||
         linkMayHoldDelimiter(open) ||
         wrapMayHoldDelimiter(open, delimiters)))

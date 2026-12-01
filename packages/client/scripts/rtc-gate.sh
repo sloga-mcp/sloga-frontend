@@ -316,7 +316,7 @@ EXPECTED=(
   "components/common/lib/deviceTranslation/capability.test.ts 13 0"
   "components/common/lib/deviceTranslation/detectLanguage.test.ts 13 0"
   "components/common/lib/deviceTranslation/deviceEngine.test.ts 61 0"
-  "components/common/lib/deviceTranslation/maskMarkup.test.ts 40 0"
+  "components/common/lib/deviceTranslation/maskMarkup.test.ts 41 0"
   "components/common/lib/deviceTranslation/packManifest.test.ts 9 0"
   "components/common/lib/deviceTranslation/packStore.test.ts 78 0"
   "components/common/lib/deviceTranslation/protocol.test.ts 97 0"
