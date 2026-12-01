@@ -6537,6 +6537,84 @@ MUTATIONS += [
         specs=[STATE_WIRING_SPEC],
         must_red=[STATE_WIRING_SPEC],
     ),
+    # ---- live captions on a call that is not provably plaintext -------------
+    #
+    # A relayed caption puts text on a tile and, from there, into translation,
+    # so `state.tsx` takes one only while `classifyCall` reads the call as
+    # "plain": at ingest, on the plain -> not-plain edge mid-call, and at
+    # teardown, where the capability reset makes the call read as plain again.
+    Mutation(
+        id="state-caption-plain-guard-dropped",
+        what="the `callCaption` handler loses `if (!plaintext) return;`, so the relay can put caption text on a tile of an encrypted (or not yet classified) call",
+        file=STATE,
+        search="""        if (!plaintext) return;
+""",
+        replace="",
+        specs=[STATE_WIRING_SPEC],
+        must_red=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="state-caption-upgrade-clear-emptied",
+        what="the plain -> not-plain edge fires an empty `untrack`, so captions taken while the call was plaintext stay on their tiles (and reach translation) after it upgrades",
+        file=STATE,
+        search="""        untrack(() => {
+          this.captions.stopLocal();
+          for (const identity of [...this.captions.entries.keys()]) {
+            this.captions.handleRemoteCaption({ identity, text: "", lang: "" });
+          }
+          this.captions.entries.clear();
+        });
+""",
+        replace="""        untrack(() => {});
+""",
+        specs=[STATE_WIRING_SPEC],
+        must_red=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="state-caption-upgrade-edge-inverted",
+        what="the clear fires on not-plain -> plain instead of plain -> not-plain, so an upgrade mid-call keeps every plaintext caption and a downgrade wipes them",
+        file=STATE,
+        search="""      if (wasPlain && !plain && this.state() === "CONNECTED") {
+""",
+        replace="""      if (!wasPlain && plain && this.state() === "CONNECTED") {
+""",
+        specs=[STATE_WIRING_SPEC],
+        must_red=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="state-caption-upgrade-edge-never",
+        what="the clear's condition is a constant `false`, so no upgrade ever drops the captions taken while the call was plaintext",
+        file=STATE,
+        search="""      if (wasPlain && !plain && this.state() === "CONNECTED") {
+""",
+        replace="""      if (false) {
+""",
+        specs=[STATE_WIRING_SPEC],
+        must_red=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="state-caption-detach-after-capability-reset",
+        what="`disconnect()` detaches captions only after `#setCallE2EECapable(false)`, so between the two the torn-down call reads as plain and a relayed caption passes the guard",
+        file=STATE,
+        search="""      this.captions.detach();
+      this.annotations.detach();
+""",
+        replace="""      this.annotations.detach();
+""",
+        also=[
+            (
+                """      this.#setCallE2EECapable(false);
+      this.#setCallEncryptionReadiness("unsupported");
+""",
+                """      this.#setCallE2EECapable(false);
+      this.captions.detach();
+      this.#setCallEncryptionReadiness("unsupported");
+""",
+            ),
+        ],
+        specs=[STATE_WIRING_SPEC],
+        must_red=[STATE_WIRING_SPEC],
+    ),
     # ---- the decisions in voiceMovePolicy.ts --------------------------------
     #
     # RETIRED by FE-2: `move-policy-disconnected-token-dropped` and

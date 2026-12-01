@@ -19,6 +19,9 @@
 import localforage from "localforage";
 
 import { resetChatWindows } from "../chatWindows/chatWindowsStore";
+// by path and with the extension: the router imports nothing, so the spec
+// loads the real one
+import { purgeAll } from "../common/lib/translation.ts";
 
 import type { State } from ".";
 
@@ -65,6 +68,9 @@ function persistNow(state: State, keys: PersistedKey[]) {
  * own remote copy, and closes and forgets the chat windows. The theme is not
  * seeded from the reset default (`Sync.initialSync`), so an account with no
  * theme of its own keeps the default.
+ *
+ * Translations are remembered in memory for the whole page, keyed by text or
+ * message id and not by account, so they are forgotten here too.
  * @param state State
  */
 export function resetAccountLocalState(state: State) {
@@ -75,6 +81,7 @@ export function resetAccountLocalState(state: State) {
   persistNow(state, ["sync"]);
   persistNow(state, [...ACCOUNT_KEYS]);
   resetChatWindows();
+  purgeAll();
 }
 
 /**

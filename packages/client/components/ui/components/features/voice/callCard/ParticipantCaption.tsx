@@ -2,19 +2,31 @@ import { Show, createEffect, createResource, createSignal, onCleanup } from "sol
 
 import { styled } from "styled-system/jsx";
 
-import { translateLanguageName, translateText } from "@revolt/common";
+import { translate, translateLanguageName } from "@revolt/common";
+import { classifyCall } from "@revolt/common/lib/translationSensitivity";
 import { useVoice } from "@revolt/rtc";
 import { useState } from "@revolt/state";
 
 /**
  * Translated live caption overlaid on a participant tile. Reads the speaker's
  * latest transcript from the caption store and renders it translated into the
- * viewer's chosen caption language (via the existing free translation path).
+ * viewer's chosen caption language. The caption is translated through the
+ * translation router, which never sends caption text from a call that is not
+ * provably plaintext to Google.
  * Interim transcripts are debounced so we don't translate every keystroke.
  */
 export function ParticipantCaption(props: { identity: string }) {
   const voice = useVoice();
   const state = useState();
+
+  // Fails closed: "plain" only while connected to a call that cannot be
+  // encrypted or whose mode is exactly "off".
+  const sensitivity = () =>
+    classifyCall({
+      capable: voice.callE2EECapable(),
+      modeKind: voice.callMode()?.kind,
+      connected: voice.state() === "CONNECTED",
+    });
 
   const enabled = () => !!state.settings.getValue("captions:enabled");
   const target = () =>
@@ -42,17 +54,22 @@ export function ParticipantCaption(props: { identity: string }) {
     () => {
       const text = pending();
       if (!text) return null;
-      return { text, target: target() };
+      // Reading the sensitivity here re-runs the translation on a mode change.
+      return { text, target: target(), sensitivity: sensitivity() };
     },
     async (input) => {
-      const result = await translateText(input.text, input.target);
-      // translateText returns null when already in the target language or on
-      // error — fall back to the original transcript so something still shows.
-      if (!result) return { text: input.text, original: null, source: null };
+      // No messageId: captions are never cached as sensitive.
+      const result = await translate(input.text, input.target, {
+        sensitivity: input.sensitivity,
+      });
+      // Anything but "ok" (same language, no engine allowed for this call,
+      // failure) falls back to the original transcript so something still shows.
+      if (result.status !== "ok")
+        return { text: input.text, original: null, source: null };
       return {
         text: result.text,
         original: input.text,
-        source: translateLanguageName(result.detectedSource),
+        source: translateLanguageName(result.source),
       };
     },
   );

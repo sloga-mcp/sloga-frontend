@@ -7,3 +7,6 @@
 
 # test results
 **/test-results/**
+
+# vendored third-party files, kept byte for byte
+**/deviceTranslation/vendor/bergamot-translator.js

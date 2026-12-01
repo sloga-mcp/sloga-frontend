@@ -40,7 +40,13 @@ export type { TimelockPayload } from "./lib/timelock";
 export {
   TRANSLATE_LANGUAGES,
   TRANSLATE_LANGUAGE_CODES,
+  translate,
   translateLanguageName,
-  translateText,
+} from "./lib/translation";
+export type {
+  EngineId,
+  Sensitivity,
+  SkipReason,
+  TranslateResult,
 } from "./lib/translation";
 export { insecureUniqueId } from "./lib/unique";

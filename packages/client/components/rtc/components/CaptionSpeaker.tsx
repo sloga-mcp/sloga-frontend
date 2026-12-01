@@ -1,6 +1,7 @@
 import { createEffect, onCleanup } from "solid-js";
 
-import { translateText } from "@revolt/common";
+import { translate } from "@revolt/common";
+import { classifyCall } from "@revolt/common/lib/translationSensitivity";
 import { useState } from "@revolt/state";
 
 import { WebSpeechCaptionVoice } from "../captions/captionSpeech";
@@ -14,8 +15,9 @@ import { useVoice } from "..";
  *
  * - Only FINAL utterances are spoken (interim text changes as you talk).
  * - Your OWN captions are never read back to you (skips the local identity).
- * - Runs entirely on the receiving side; adds no data egress beyond the
- *   translation call the caption already makes.
+ * - Runs entirely on the receiving side. Translation goes through the router,
+ *   which never sends caption text from a call that is not provably plaintext
+ *   to Google.
  */
 export function CaptionSpeaker() {
   const voice = useVoice();
@@ -36,13 +38,22 @@ export function CaptionSpeaker() {
 
     const target = (state.settings.getValue("captions:target") as string) || "en";
     const localId = voice.captions.localIdentity;
+    // Read here so a change of call mode or connection re-runs the effect.
+    const sensitivity = classifyCall({
+      capable: voice.callE2EECapable(),
+      modeKind: voice.callMode()?.kind,
+      connected: voice.state() === "CONNECTED",
+    });
 
     for (const [identity, entry] of voice.captions.entries) {
       if (!entry.isFinal || identity === localId) continue;
       if (spoken.get(identity) === entry.text) continue;
       spoken.set(identity, entry.text);
-      translateText(entry.text, target).then((result) =>
-        speaker.speak(result?.text ?? entry.text, target),
+      translate(entry.text, target, { sensitivity }).then((result) =>
+        speaker.speak(
+          result.status === "ok" ? result.text : entry.text,
+          target,
+        ),
       );
     }
   });

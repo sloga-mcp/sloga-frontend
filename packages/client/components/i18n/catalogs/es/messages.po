@@ -2739,6 +2739,34 @@ msgstr "Orden de clasificación predeterminado"
 msgid "Delete"
 msgstr "Eliminar"
 
+#: components/app/interface/settings/user/Language.tsx
+msgid "Download again"
+msgstr "Volver a descargar"
+
+#: components/app/interface/settings/user/Language.tsx
+msgid "Download failed. Try again."
+msgstr "La descarga falló. Inténtalo de nuevo."
+
+#: components/app/interface/settings/user/Language.tsx
+msgid "Show live captions during voice and video calls. Captions are shown untranslated on this device."
+msgstr "Muestra subtítulos en vivo durante las llamadas de voz y video. Los subtítulos se muestran sin traducir en este dispositivo."
+
+#: components/app/interface/settings/user/Language.tsx
+msgid "Show live captions during voice and video calls, translated into your chosen language. Captions are translated on this device if a language pack is installed. This device does not send caption text to Google Translate."
+msgstr "Muestra subtítulos en vivo durante las llamadas de voz y video, traducidos al idioma que elijas. Los subtítulos se traducen en este dispositivo si hay un paquete de idioma instalado. Este dispositivo no envía el texto de los subtítulos al Traductor de Google."
+
+#: components/app/interface/settings/user/Language.tsx
+msgid "Your speech is transcribed on your device. Your own captions go through Sloga's server to the other people in the call. Their apps translate them with their own setting, which may be Google Translate."
+msgstr "Tu voz se transcribe en tu dispositivo. Tus propios subtítulos pasan por el servidor de Sloga hasta las demás personas de la llamada. Sus aplicaciones los traducen con su propia configuración, que puede ser el Traductor de Google."
+
+#: components/app/interface/settings/user/Language.tsx
+msgid "Your microphone audio is sent to your browser's speech service (Google) to transcribe it. Your own captions go through Sloga's server to the other people in the call. Their apps translate them with their own setting, which may be Google Translate."
+msgstr "El audio de tu micrófono se envía al servicio de voz de tu navegador (Google) para transcribirlo. Tus propios subtítulos pasan por el servidor de Sloga hasta las demás personas de la llamada. Sus aplicaciones los traducen con su propia configuración, que puede ser el Traductor de Google."
+
+#: components/app/interface/settings/user/Language.tsx
+msgid "Captions are disabled on end-to-end encrypted calls."
+msgstr "Los subtítulos están desactivados en las llamadas cifradas de extremo a extremo."
+
 #. placeholder {0}: props.server.name
 #. placeholder {0}: props.role.name
 #. placeholder {0}: props.channel.name
@@ -6483,6 +6511,15 @@ msgstr "Reanudar sin cifrar"
 msgid "Retry"
 msgstr "Reintentar"
 
+#: components/app/interface/channels/text/TranslationPackHint.tsx
+msgid "Messages here can be translated on this device after you download a language pack."
+msgstr "Los mensajes de aquí se pueden traducir en este dispositivo después de descargar un paquete de idioma."
+
+#: components/app/interface/channels/text/TranslationPackHint.tsx
+#: components/app/interface/settings/user/Language.tsx
+msgid "Language packs"
+msgstr "Paquetes de idioma"
+
 #: components/app/menus/DraftMessageContextMenu.tsx
 msgid "Retry sending"
 msgstr "Reintentar envío"
@@ -6797,6 +6834,10 @@ msgstr "Seleccionar entrada de vídeo"
 #: components/app/interface/settings/user/Language.tsx
 msgid "Select your language"
 msgstr "Seleccionar idioma"
+
+#: components/app/interface/settings/user/Language.tsx
+msgid "Translate messages written in another language. Your own messages are never translated."
+msgstr "Traduce los mensajes escritos en otro idioma. Tus propios mensajes nunca se traducen."
 
 #: components/app/interface/settings/channel/permissions/ChannelPermissionsEditor.tsx
 msgid "Send attachments to chat"
@@ -8666,13 +8707,68 @@ msgid "Translate messages"
 msgstr "Traducir mensajes"
 
 #: components/app/interface/settings/user/Language.tsx
+#: components/app/interface/settings/user/Language.tsx
+msgid "On this device"
+msgstr "En este dispositivo"
+
+#: components/app/interface/settings/user/Language.tsx
+#: components/app/interface/settings/user/Language.tsx
+msgid "Google Translate"
+msgstr "Traductor de Google"
+
+#: components/app/interface/settings/user/Language.tsx
+msgid "Translate with"
+msgstr "Traducir con"
+
+#: components/app/interface/settings/user/Language.tsx
+msgid "On this device: messages are translated on your computer and never leave it. This also works for encrypted messages. Google Translate: unencrypted messages are sent to Google. Encrypted messages are never sent to Google. The same choice applies to call captions shown on this device."
+msgstr "En este dispositivo: los mensajes se traducen en tu ordenador y nunca salen de él. También funciona con los mensajes cifrados. Traductor de Google: los mensajes sin cifrar se envían a Google. Los mensajes cifrados nunca se envían a Google. La misma opción se aplica a los subtítulos de llamada que se muestran en este dispositivo."
+
+#: components/app/interface/settings/user/Language.tsx
+msgid "{language} (No language pack)"
+msgstr "{language} (Sin paquete de idioma)"
+
+#: components/app/interface/settings/user/Language.tsx
 msgid "Translate messages to"
 msgstr "Traducir mensajes a"
+
+#: components/app/interface/settings/user/Language.tsx
+msgid "English is built in. Other languages translate through English."
+msgstr "El inglés viene incluido. Los demás idiomas se traducen a través del inglés."
+
+#: components/app/interface/settings/user/Language.tsx
+msgid "Downloading a language pack tells Sloga's server which language you chose. Packs stay on this device."
+msgstr "Al descargar un paquete de idioma, el servidor de Sloga sabe qué idioma elegiste. Los paquetes se quedan en este dispositivo."
+
+#: components/app/interface/settings/user/Language.tsx
+msgid "Not downloaded"
+msgstr "No descargado"
+
+#: components/app/interface/settings/user/Language.tsx
+msgid "Downloading… {percent}%"
+msgstr "Descargando… {percent}%"
+
+#: components/app/interface/settings/user/Language.tsx
+msgid "Downloaded"
+msgstr "Descargado"
+
+#: components/app/interface/settings/user/Language.tsx
+msgid "Needs to be downloaded again"
+msgstr "Hay que volver a descargarlo"
+
+#: components/app/interface/settings/user/Language.tsx
+msgid "Download"
+msgstr "Descargar"
 
 #. placeholder {0}: translateLanguageName(result().detectedSource)
 #: components/app/interface/channels/text/MessageTranslation.tsx
 msgid "Translated from {0}"
 msgstr "Traducido de {0}"
+
+#. placeholder {0}: translateLanguageName(result().source)
+#: components/app/interface/channels/text/MessageTranslation.tsx
+msgid "Translated on this device from {0}"
+msgstr "Traducido en este dispositivo desde: {0}"
 
 #: components/ui/components/features/messaging/composition/picker/GifPicker.tsx
 msgid "Trending GIFs"

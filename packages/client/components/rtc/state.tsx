@@ -176,6 +176,7 @@ import {
   useSound,
 } from "@revolt/client";
 import { CONFIGURATION, tauriInvoke } from "@revolt/common";
+import { classifyCall } from "@revolt/common/lib/translationSensitivity";
 // The dependency-free leaf, by deep specifier on purpose: the `@revolt/keybinds`
 // barrel pulls `keybindActions` -> `suppress`, which calls `createSignal` at
 // module scope. `globalKeybinds` documents that import direction as the thing to
@@ -3288,11 +3289,45 @@ class Voice {
       }) => {
         if (this.state() !== "CONNECTED") return;
         if (this.channel()?.id !== detail.channelId) return;
+        // A caption may only be shown on a call that is provably plaintext.
+        // On any other call the relay must not be able to put text on a tile.
+        const plaintext =
+          classifyCall({
+            capable: this.callE2EECapable(),
+            modeKind: this.callMode()?.kind,
+            connected: true,
+          }) === "plain";
+        if (!plaintext) return;
         this.captions.handleRemoteCaption(detail);
       };
       client.addListener("callCaption", handler);
       onCleanup(() => client.removeListener("callCaption", handler));
     });
+
+    // Captions shown while the call was plaintext must not outlive an upgrade:
+    // when the call stops being provably plaintext mid-call, drop every entry
+    // so none lingers on a tile or reaches translation. An empty relayed line
+    // is the public way to drop one identity's entry together with its timer;
+    // `stopLocal` does the same for this device's own line.
+    createEffect<boolean>((wasPlain) => {
+      const plain =
+        classifyCall({
+          capable: this.callE2EECapable(),
+          modeKind: this.callMode()?.kind,
+          connected: true,
+        }) === "plain";
+      if (wasPlain && !plain && this.state() === "CONNECTED") {
+        // Untracked: reading the map here would re-run this on every caption.
+        untrack(() => {
+          this.captions.stopLocal();
+          for (const identity of [...this.captions.entries.keys()]) {
+            this.captions.handleRemoteCaption({ identity, text: "", lang: "" });
+          }
+          this.captions.entries.clear();
+        });
+      }
+      return plain;
+    }, false);
 
     // "Ask for a turn" requests (pass-the-controller slice 2). Same
     // app-lifetime, private-topic shape as captions above — a

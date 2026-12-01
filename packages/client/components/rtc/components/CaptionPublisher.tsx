@@ -1,5 +1,6 @@
 import { createEffect, onCleanup } from "solid-js";
 
+import { classifyCall } from "@revolt/common/lib/translationSensitivity";
 import { useState } from "@revolt/state";
 
 import { useVoice } from "..";
@@ -33,9 +34,14 @@ export function CaptionPublisher() {
     // a stronger reason than it used to be: captions once rode a peer-to-SFU
     // data channel, and now the relay sees the text. A non-capable call
     // (e.g. web shell, or "Encrypt my calls" off) is always plaintext.
-    const plaintextSafe = voice.callE2EECapable()
-      ? mode?.kind === "off"
-      : true;
+    // The rule itself lives in classifyCall; `connected` is always true here
+    // because this component is mounted only in-room.
+    const plaintextSafe =
+      classifyCall({
+        capable: voice.callE2EECapable(),
+        modeKind: mode?.kind,
+        connected: true,
+      }) === "plain";
     voice.captions.setLocalPublishing(enabled && micOn && plaintextSafe, spoken);
   });
 

@@ -280,7 +280,7 @@ export default {
    * This key is the flag's registry entry and the artifact-literal anchor
    * for the foss release gate, which counts this key's inlined, minified
    * value in the built dist. It is NOT the runtime gate. That is
-   * `translationAvailable()` in `translation.ts`, which reads the SAME
+   * `googleTranslateAllowed()` in `translation.ts`, which reads the SAME
    * variable with the SAME parse, because that module must stay
    * import-free: `translation.test.ts` loads it under `node --test`, where
    * this file dies at module load on `import.meta.env.DEV`. Change the

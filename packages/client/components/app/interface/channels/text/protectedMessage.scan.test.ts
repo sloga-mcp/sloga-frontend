@@ -11,8 +11,15 @@
 //      absent or not `true`) waiting is `not_available`, a marker wins;
 //  P2  body order: the editor is gated off Protected rows, then the marker,
 //      then the decrypted view, all BEFORE any branch that reads server
-//      `content`; the decrypted branch renders `view().text` only and is
-//      never translated, and carries the S2 files note (`ProtectedFilesNote`);
+//      `content`; the decrypted branch renders `view().text` only and
+//      carries the S2 files note (`ProtectedFilesNote`). It offers that same
+//      text to translation exactly once, tagged with the row's computed
+//      sensitivity and behind the row's eligibility gate, and decides
+//      nothing about engines itself; no other Protected branch translates.
+//      Keeping the text away from Google is the router's job (it refuses
+//      anything not tagged plain unless the on-device engine takes it), so
+//      what must hold here is that the tag is never a literal and the text
+//      is never the server's;
 //  P3  attachments, encrypted attachments, embeds and components render
 //      only inside `<Show when={!protectedRow()}>`;
 //  P4  replies: server `replyIds` are dropped on Protected rows; the
@@ -22,7 +29,8 @@
 //      `protectedActionsBlocked`;
 //  P6  other server-set text (system, interaction, masquerade, crosspost,
 //      published, thread, interactions) is gated off Protected rows;
-//  P7  the non-protected body branches are byte-identical to 7a1e03ca;
+//  P7  the non-protected body branches are byte-identical to 7a1e03ca,
+//      except for the translation gate in the ordinary branch;
 //  P8  no `styled(ImportedComponent, ...)` (blank page at boot);
 //  P9  (PB-5) a row is Protected when it carries `encrypted` OR its
 //      channel is protected/pinned (the predicate is evaluated);
@@ -74,9 +82,17 @@ const SRC = readFileSync(FILE, "utf8");
 /**
  * sha256 of the non-protected body branches (from the dice-roll Match up to
  * the body `</Switch>`) at the W4b checkpoint 7a1e03ca.
+ * Re-pinned once since: the translation gate in the ordinary branch now goes
+ * through the fail-closed router (`classifyMessage`, `sensitivity() ===
+ * "plain"`), an intended change there and not a Protected-branch leak.
+ * Re-pinned a second time (was 97b54b90...bc9781): that inline condition
+ * became `<Show when={translatable()}>` and its comment was reworded, because
+ * eligibility now also covers the on-device engine and is shared with the
+ * decrypted branch (P2). The region differs from the previous pin in that
+ * one gate and nothing else.
  */
 const LEGACY_BODY_SHA256 =
-  "009972f1233a12e9eab4ba53214e58620eb71e9cc2d395531fc928ec97672452";
+  "825606dd2cbf5105aa0304a808d39f1b4fd330ed052c764d508c4448629fe60d";
 
 // ---- Source helpers ---------------------------------------------------------
 
@@ -106,6 +122,25 @@ const BODY_SWITCH = (() => {
   assert.ok(close >= 0, "missing body </Switch>");
   return MESSAGE_FN.slice(open, close);
 })();
+
+/** Where the non-protected body branches start (the dice-roll Match). */
+const LEGACY_START = "<Match\n            when={isDiceRollMessage(";
+
+/** The `{...}` expression opening at `open` in `src`, without its braces. */
+function braced(src: string, open: number): string {
+  assert.equal(src[open], "{", "expected an opening brace");
+  let depth = 0;
+  for (let i = open; i < src.length; i++) {
+    if (src[i] === "{") depth++;
+    else if (src[i] === "}" && --depth === 0) return src.slice(open + 1, i);
+  }
+  assert.fail("unbalanced braces");
+}
+
+/** How many times `needle` occurs in `src`. */
+function count(src: string, needle: string): number {
+  return src.split(needle).length - 1;
+}
 
 /** Load the pure helpers from a type-stripped copy. */
 function loadHelpers(): {
@@ -212,7 +247,7 @@ test("P1b: without the protected text plane, waiting is not_available", () => {
 
 // ---- P2 ---------------------------------------------------------------------
 
-test("P2: body order puts the protected branches before any server text", () => {
+test("P2: body order puts the protected branches before any server text, and only the decrypted one translates", () => {
   const matches = [
     ...BODY_SWITCH.matchAll(/<Match\s+when=\{([\s\S]*?)\}>/g),
   ].map((m) => m[1].replace(/\s+/g, " ").trim());
@@ -226,7 +261,6 @@ test("P2: body order puts the protected branches before any server text", () => 
   const ok = between(BODY_SWITCH, "<Match when={protectedOk()}>", "</Match>");
   assert.match(ok, /<Markdown content=\{view\(\)\.text\} \/>/);
   assert.doesNotMatch(ok, /props\.message\.(content|embeds|attachments)/);
-  assert.doesNotMatch(ok, /MessageTranslation/);
   assert.match(ok, /kind="ts_skew"/);
   // S4 (U2): the sender note is one of the bridge's row notes now (U2c), no
   // longer a `sender_not_verified` marker decided here.
@@ -273,7 +307,104 @@ test("P2: body order puts the protected branches before any server text", () => 
     MESSAGE_FN,
     /useProtectedMessage\(\(\) =>\s+rowScope\(\) === "protected" \? props\.message\.id : undefined,?\s*\)/,
   );
+
+  assertProtectedTranslation();
 });
+
+/**
+ * The translation half of P2: the decrypted branch translates its own text
+ * once, tagged by the row and behind the row's gate, and no other Protected
+ * branch translates.
+ */
+function assertProtectedTranslation(): void {
+  // Raw source on purpose: a mention in a comment counts too, which fails
+  // closed and keeps the count honest.
+  const ok = between(BODY_SWITCH, "<Match when={protectedOk()}>", "</Match>");
+
+  // `view` is the decrypted view `protectedOk()` hands the branch, bound
+  // once; the body renders its text and nothing else names a text.
+  assert.match(ok, /^<Match when=\{protectedOk\(\)\}>\s*\{\(view\) => \(/);
+  assert.equal(count(ok, "(view) =>"), 1, "view is bound once");
+  assert.doesNotMatch(ok, /\b(const|let|var|function)\b/);
+  assert.equal(count(ok, "<Markdown"), 1);
+  assert.match(ok, /<Markdown content=\{view\(\)\.text\} \/>/);
+
+  // Exactly one mount, with exactly these props: the text the body renders,
+  // the row's computed tag (never a literal, never another expression) and
+  // the row id the cache purge is keyed on.
+  assert.equal(count(ok, "MessageTranslation"), 1, "one mount, no mention");
+  const at = ok.indexOf("<MessageTranslation");
+  assert.ok(at >= 0, "missing the mount");
+  const mount = /^<MessageTranslation\b([^<>]*)\/>/.exec(ok.slice(at));
+  assert.ok(mount, "the mount is one self-closing element");
+  assert.equal(
+    mount[1].replace(/\s+/g, " ").trim(),
+    "content={view().text} sensitivity={sensitivity()} messageId={props.message.id}",
+  );
+  assert.equal(count(ok, "sensitivity"), 2, "the prop and its one value");
+  assert.doesNotMatch(ok, /["'`](plain|e2ee|protected)["'`]/);
+
+  // It sits inside a Show that is still open at the mount, and that Show
+  // requires the row's eligibility gate outright: a conjunct, not one side
+  // of an alternative.
+  const show = ok.lastIndexOf("<Show when={", at);
+  assert.ok(show >= 0, "the mount is not inside a Show");
+  assert.equal(
+    count(ok.slice(show, at), "</Show>"),
+    0,
+    "the mount is outside its Show",
+  );
+  assert.ok(ok.indexOf("</Show>", at) > at, "unterminated Show");
+  const when = braced(ok, show + "<Show when=".length);
+  assert.doesNotMatch(when, /\|\||\?|:/, "the gate must not be optional");
+  const conjuncts = when.split("&&").map((c) => c.replace(/\s+/g, " ").trim());
+  assert.ok(
+    conjuncts.includes("translatable()"),
+    `translatable() is not required by: ${when}`,
+  );
+  // Whatever else narrows it reads the decrypted view only.
+  for (const c of conjuncts) {
+    assert.match(c, /^(translatable\(\)|view\(\)\.text)$/, `gate term ${c}`);
+  }
+
+  // The branch picks no engine and asks nothing about Google itself: both
+  // belong to the gate and the router.
+  assert.doesNotMatch(ok, /\btranslate\s*\(/);
+  assert.doesNotMatch(ok, /googleTranslateAllowed|translationEligible/);
+  assert.doesNotMatch(ok, /deviceTranslationAvailable|translation:engine/);
+
+  // No other Protected branch (editor, marker, checking line) translates:
+  // everything ahead of the non-protected branches, less the decrypted one.
+  const legacyAt = BODY_SWITCH.indexOf(LEGACY_START);
+  assert.ok(legacyAt >= 0, "missing the dice-roll Match");
+  const head = BODY_SWITCH.slice(0, legacyAt);
+  assert.ok(head.includes(ok), "the decrypted branch is a Protected branch");
+  assert.doesNotMatch(
+    head.replace(ok, ""),
+    /MessageTranslation|translate\s*\(/,
+  );
+  for (const branch of [
+    "<Match when={protectedMarker()}>",
+    "<Match when={guardedRow()}>",
+  ]) {
+    assert.doesNotMatch(
+      between(BODY_SWITCH, branch, "</Match>"),
+      /MessageTranslation/,
+    );
+  }
+  // Nor do the pieces those branches render from this file.
+  for (const name of [
+    "ProtectedCheckingLine",
+    "ProtectedRowNote",
+    "ProtectedReplyPreview",
+  ]) {
+    assert.doesNotMatch(functionSource(name), /MessageTranslation|translat/);
+  }
+  // So the row has two mounts in all: this one and the ordinary branch's,
+  // which P7 pins byte for byte.
+  assert.equal(count(code(SRC), "<MessageTranslation"), 2);
+  assert.equal(count(BODY_SWITCH.slice(legacyAt), "<MessageTranslation"), 1);
+}
 
 // ---- P3 ---------------------------------------------------------------------
 
@@ -405,10 +536,8 @@ test("P6: other server-set text is gated off Protected rows", () => {
 
 // ---- P7 ---------------------------------------------------------------------
 
-test("P7: the non-protected body branches are unchanged from 7a1e03ca", () => {
-  const start = BODY_SWITCH.indexOf(
-    "<Match\n            when={isDiceRollMessage(",
-  );
+test("P7: the non-protected body branches are unchanged from 7a1e03ca except for the translation gate", () => {
+  const start = BODY_SWITCH.indexOf(LEGACY_START);
   assert.ok(start >= 0, "missing the dice-roll Match");
   const legacy = BODY_SWITCH.slice(start);
   const sha = createHash("sha256").update(legacy).digest("hex");

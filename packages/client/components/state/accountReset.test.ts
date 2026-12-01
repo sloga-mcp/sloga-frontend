@@ -13,6 +13,8 @@
  * app imports are stood in for: `localforage` records the disk writes and
  * `../chatWindows/chatWindowsStore` counts the resets. `State` is a real
  * solid store whose `set` touches syncable keys, as `State.write()` does.
+ * The translation router is the real `../common/lib/translation.ts`, with a
+ * counting device engine registered on it.
  *
  * Known-bad control: point `ACCOUNT_RESET_UNDER_TEST` (or `SYNC_UNDER_TEST`)
  * at an absolute path to another copy. A copy whose `ensureAccountOwner`
@@ -22,8 +24,9 @@
  * fails the same-account spec. A copy that writes the reset data before
  * `sync` (the order this file had before the crash-order fix) fails the
  * write-order spec, and one without `shouldPersistKey`, or whose helper lets
- * the popout write `sync` or a synced store, fails the popout specs. A
- * `Sync.ts` whose `reset()` drops the sync block fails "queues nothing",
+ * the popout write `sync` or a synced store, fails the popout specs. A copy
+ * whose reset no longer forgets the translations fails the translation
+ * specs. A `Sync.ts` whose `reset()` drops the sync block fails "queues nothing",
  * and one whose `initialSync` lost its stale-response check fails the
  * late-response spec.
  */
@@ -42,6 +45,8 @@ const RESET_URL = underTest(
   "./accountReset.ts",
 );
 const SYNC_URL = underTest(process.env.SYNC_UNDER_TEST, "./stores/Sync.ts");
+const ROUTER_URL = new URL("../common/lib/translation.ts", import.meta.url)
+  .href;
 
 const reexport = (names: string, specifier: string) =>
   `export { ${names} } from ${JSON.stringify(import.meta.resolve(specifier))};`;
@@ -72,6 +77,9 @@ const STUBS: Record<string, Record<string, string>> = {
       if (o.chatResetThrows) throw new Error("chat windows unavailable");
       o.chatResets++;
     }`,
+    // the real router, resolved from this file so a copy under test that
+    // lives elsewhere still reaches it
+    "../common/lib/translation.ts": reexport("purgeAll", ROUTER_URL),
   },
   [SYNC_URL]: {
     "lodash.isequal": reexport("default", "lodash.isequal"),
@@ -129,6 +137,39 @@ registerHooks({
 const resetModule = await import(RESET_URL);
 const { ensureAccountOwner, resetAccountLocalState } = resetModule;
 const { Sync } = await import(SYNC_URL);
+// the same module instance `accountReset.ts` purges
+const router = await import(ROUTER_URL);
+
+/**
+ * A device engine that counts what the shared router asks of it. A plain
+ * translation it has answered is served from the router's cache afterwards,
+ * so a second request reaching it means the cache was emptied.
+ */
+const engine = {
+  asked: 0,
+  drained: 0,
+  translate: async (text: string) => {
+    engine.asked++;
+    return { text: `translated:${text}`, source: "es" };
+  },
+  drain: () => {
+    engine.drained++;
+  },
+  terminate: () => {},
+};
+
+/** Translate one plain string through the shared router */
+const translateOnce = () =>
+  router.translate("hola", "en", { sensitivity: "plain" });
+
+/** Put one translation in the shared router's cache, as a session would */
+async function cacheTranslation() {
+  assert.equal((await translateOnce()).status, "ok");
+  assert.equal(engine.asked, 1);
+  assert.equal((await translateOnce()).status, "ok");
+  assert.equal(engine.asked, 1, "precondition: the second request is cached");
+  engine.drained = 0;
+}
 
 /** A stand-in theme; Sync only needs its own format marker and the sizes */
 const THEME = {
@@ -248,6 +289,60 @@ beforeEach(() => {
   observed.writes.length = 0;
   observed.chatResets = 0;
   observed.chatResetThrows = false;
+
+  router.purgeAll();
+  router.setLocked(false);
+  router.setPreferredEngine("device");
+  router.registerDeviceEngine(engine);
+  engine.asked = 0;
+  engine.drained = 0;
+});
+
+describe("translations cached for the previous account", () => {
+  it("are forgotten when a different account signs in", async () => {
+    const d = device("user-a");
+    await cacheTranslation();
+
+    assert.equal(ensureAccountOwner(d.state, "user-b"), true);
+
+    assert.equal(engine.drained, 1, "queued translations were not dropped");
+    const again = await translateOnce();
+    assert.equal(engine.asked, 2, "A's cached translation was served to B");
+    assert.equal(again.status, "ok");
+  });
+
+  it("are kept when the same account signs in again", async () => {
+    const d = device("user-a");
+    await cacheTranslation();
+
+    assert.equal(ensureAccountOwner(d.state, "user-a"), true);
+
+    assert.equal(engine.drained, 0);
+    await translateOnce();
+    assert.equal(engine.asked, 1, "the cache was emptied for the same account");
+  });
+
+  it("are kept when an unknown owner is recorded", async () => {
+    const d = device(undefined);
+    await cacheTranslation();
+
+    assert.equal(ensureAccountOwner(d.state, "user-a"), true);
+
+    assert.equal(engine.drained, 0);
+    await translateOnce();
+    assert.equal(engine.asked, 1);
+  });
+
+  it("are forgotten by a direct reset", async () => {
+    const d = device("user-a");
+    await cacheTranslation();
+
+    resetAccountLocalState(d.state);
+
+    assert.equal(engine.drained, 1);
+    await translateOnce();
+    assert.equal(engine.asked, 2);
+  });
 });
 
 describe("ensureAccountOwner()", () => {

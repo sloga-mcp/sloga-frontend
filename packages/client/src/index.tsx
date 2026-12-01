@@ -60,6 +60,7 @@ import { KeybindContext } from "@revolt/keybinds";
 import { ModalContext, ModalRenderer, useModals } from "@revolt/modal";
 import { VoiceContext } from "@revolt/rtc";
 import { StateContext, SyncWorker, useState } from "@revolt/state";
+import { TranslationWorker } from "@revolt/state/TranslationWorker";
 import {
   ContextMenuGuard,
   FileDropGuard,
@@ -467,6 +468,7 @@ function MountContext(props: { children?: JSX.Element }) {
               </VoiceContext>
             </SoundContext>
             <SyncWorker />
+            <TranslationWorker />
           </ClientContext>
         </I18nProvider>
       </ModalContext>
