@@ -45,6 +45,7 @@ import {
   UserFlags,
 } from "stoat.js";
 
+import { purgeSensitive } from "../common/lib/translation";
 import type { ResumeCommitRef, ResumePrefetch } from "../rtc/mlsRejoinPolicy";
 import { workerProbeResult } from "../rtc/workerProbe";
 import { ENCRYPTED_ONLY_BLOCKED_ERROR_NAME } from "./apiErrorType.ts";
@@ -7666,7 +7667,13 @@ export class E2EEBridge implements E2EEAdapter {
     const userId = this.#client.user?.id;
     const deviceId = this.status.get("state")?.device_id;
 
-    await this.#invoke("e2ee_wipe");
+    try {
+      await this.#invoke("e2ee_wipe");
+    } finally {
+      // Translated plaintext goes even when the wipe throws: a wipe that
+      // failed part-way may have destroyed the store it was decrypted from.
+      purgeSensitive();
+    }
 
     // Bridge session state must not survive the wipe (post-wipe design
     // §2): a stale #bundleNeeded entry could be wrongly MAJOR-4-disarmed
@@ -10574,6 +10581,9 @@ export class E2EEBridge implements E2EEAdapter {
     this.protectedViews.clear();
     this.protectedTimelineMarkers.clear();
     this.protectedToast.clear();
+    // Translations of decrypted text are views too. Last, so the teardown
+    // above is already done whatever this does.
+    purgeSensitive();
   }
 
   /**
@@ -11356,7 +11366,13 @@ export class E2EEBridge implements E2EEAdapter {
 
   async wipeHistory(channelId: string): Promise<void> {
     const manager = await this.#protectedManagerFor(channelId);
-    return this.#protectedHistoryManager(manager).wipeHistory(channelId);
+    try {
+      await this.#protectedHistoryManager(manager).wipeHistory(channelId);
+    } finally {
+      // After the wipe, also when it throws: no translation of wiped history
+      // stays cached, and one still in flight is dropped on arrival.
+      purgeSensitive();
+    }
   }
 
   walkHistory(channelId: string): void {

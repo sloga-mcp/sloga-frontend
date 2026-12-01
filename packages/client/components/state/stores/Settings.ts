@@ -3,6 +3,7 @@ import {
   type ForumLayout,
   cleanLayoutOverrides,
 } from "@revolt/common/lib/forumLayout";
+import { googleTranslateAllowed } from "@revolt/common/lib/translation";
 import {
   UNICODE_EMOJI_PACKS,
   UnicodeEmojiPacks,
@@ -103,6 +104,49 @@ export type DmWindowsMode = "main" | "chat_windows";
  * Possible conversation window modes
  */
 const DmWindowsModes: DmWindowsMode[] = ["main", "chat_windows"];
+
+/**
+ * Which engine translates unencrypted text. "device" keeps the text on this
+ * device; "google" sends it to Google. Encrypted text only ever reaches the
+ * on-device engine, whatever this says.
+ */
+export type TranslationEngine = "device" | "google";
+
+/**
+ * Possible translation engines
+ */
+const TranslationEngines: TranslationEngine[] = ["device", "google"];
+
+/**
+ * The engine a device starts with. Google where the build may use it, so
+ * translation keeps working for everyone who had it before the choice
+ * existed; the on-device engine in a build that has Google switched off. A
+ * check that throws counts as "not allowed": the safe answer sends nothing.
+ */
+function defaultTranslationEngine(): TranslationEngine {
+  try {
+    return googleTranslateAllowed() === true ? "google" : "device";
+  } catch {
+    return "device";
+  }
+}
+
+/**
+ * Validate a stored engine. Stored values travel: a blob written by a build
+ * with Google on can be read by one with it off, and there "google" must not
+ * survive as the choice. "device" is always kept, even on a device with no
+ * engine: the settings screen explains that case, and quietly switching the
+ * user to Google would send text they asked to keep local.
+ */
+function cleanTranslationEngine(value: unknown): TranslationEngine {
+  if (!TranslationEngines.includes(value as never)) {
+    return defaultTranslationEngine();
+  }
+  if (value === "google" && defaultTranslationEngine() !== "google") {
+    return "device";
+  }
+  return value as TranslationEngine;
+}
 
 /**
  * Shape of a conversation id. Override keys are written by the client, so
@@ -296,6 +340,13 @@ interface SettingsDefinition {
   "translation:target": string;
 
   /**
+   * Which engine translates unencrypted messages and captions. Per-device on
+   * purpose (this store does not sync): whether an on-device engine exists,
+   * and which language packs it has, differs from one device to the next.
+   */
+  "translation:engine": TranslationEngine;
+
+  /**
    * Whether to show translated live captions during voice/video calls
    */
   "captions:enabled": boolean;
@@ -432,6 +483,7 @@ const EXPECTED_TYPES: { [K in keyof SettingsDefinition]: ValueType<K> } = {
   "activity:share": "boolean",
   "translation:enabled": "boolean",
   "translation:target": "string",
+  "translation:engine": "string",
   "captions:enabled": "boolean",
   "captions:target": "string",
   "captions:spoken": "string",
@@ -501,6 +553,9 @@ const DEFAULT_VALUES: TypeSettings = {
   "activity:share": true,
   "translation:enabled": false,
   "translation:target": "en",
+  // Google where this build may use it, so shipping the choice changes
+  // nobody's translations; the on-device engine otherwise.
+  "translation:engine": defaultTranslationEngine(),
   "captions:enabled": false,
   "captions:target": "en",
   "captions:spoken": "",
@@ -584,6 +639,8 @@ export class Settings extends AbstractStore<"settings", TypeSettings> {
       "sounds:disconnect_variant": 3,
       "translation:enabled": false,
       "translation:target": "en",
+      // Mirrored in DEFAULT_VALUES — see the note there.
+      "translation:engine": defaultTranslationEngine(),
       "captions:enabled": false,
       "captions:target": "en",
       "captions:spoken": "",
@@ -667,6 +724,10 @@ export class Settings extends AbstractStore<"settings", TypeSettings> {
         if (DmWindowsModes.includes(input[key] as never)) {
           settings[key] = input[key];
         }
+      } else if (key === "translation:engine") {
+        // "string" alone would let an unknown engine through, and would keep
+        // "google" in a build that must never send text there.
+        settings[key] = cleanTranslationEngine(input[key]);
       } else if (key === "translation:target" || key === "captions:target") {
         if (TRANSLATE_LANGUAGE_CODES.includes(input[key] as string)) {
           settings[key] = input[key];

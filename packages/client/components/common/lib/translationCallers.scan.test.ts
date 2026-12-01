@@ -1,20 +1,32 @@
-// Source-scan spec for the translation router's callers (wave 0). The router
-// in `translation.ts` only keeps sensitive text on the device if every caller
+// Source-scan spec for the translation router's callers. The router in
+// `translation.ts` only keeps sensitive text on the device if every caller
 // tags its text honestly, and the callers are Solid components that cannot
 // load under Node, so this reads them as text and pins the call shapes:
 //
 //  K1  `translation.ts`: one endpoint address, one network call site (both in
 //      `attempt`), one env read (in `googleTranslateAllowed`), no imports, no
-//      logging, and the wave-0 default engine line;
+//      logging, and a shared router that starts with no engine chosen;
 //  K2  no other source file names the endpoint;
 //  K3  nothing outside `translation.ts` calls the transport (`translateText`);
-//  K4  `Message.tsx` classifies the row and offers only plain rows;
-//  K5  `MessageTranslation.tsx` tags its call and renders only an "ok" result;
+//  K4  `Message.tsx` classifies the row once, decides eligibility once from
+//      that answer, and mounts its two translations behind that decision;
+//  K5  `MessageTranslation.tsx` tags its call, renders only an "ok" result,
+//      hands a locked app no text, and asks again when the lock really
+//      changes (it is read through a memo), not each time it is re-read;
 //  K6  the caption readers classify the call, with the real connection state;
 //  K7  the caption publisher and its button use the same classifier;
 //  K8  `state.tsx` drops a relayed caption unless the call is plain, and
 //      detaches captions before it forgets the call was encrypted;
-//  K9  every caller of the router's `translate` passes its options.
+//  K9  the callers of the router's `translate` are a fixed set, and each
+//      passes a computed sensitivity;
+//  K10 one module builds the on-device translator and its worker;
+//  K11 one component drives the router's engine choice and lock, the purges
+//      are called from a fixed set of files, and the settings page purges
+//      only when a language pack is deleted, right after removing it;
+//  K13 the router's factories never leave `translation.ts`, and the router
+//      is only ever imported by name.
+//
+// (There is no K12: the endpoint rule it would state is K2.)
 //
 // Matching ignores comments, whitespace and trailing commas, so a reformat
 // does not move it.
@@ -101,13 +113,25 @@ function scanSource(raw: string): Source {
   return { raw, code: code.join(""), mask: mask.join("") };
 }
 
+const raws = new Map<string, string>();
+
+/** A file as written, by its path under `packages/client`. */
+function rawOf(path: string): string {
+  let found = raws.get(path);
+  if (found === undefined) {
+    found = readFileSync(join(ROOT, path), "utf8");
+    raws.set(path, found);
+  }
+  return found;
+}
+
 const sources = new Map<string, Source>();
 
 /** A scanned file, by its path under `packages/client`. */
 function source(path: string): Source {
   let found = sources.get(path);
   if (!found) {
-    found = scanSource(readFileSync(join(ROOT, path), "utf8"));
+    found = scanSource(rawOf(path));
     sources.set(path, found);
   }
   return found;
@@ -269,11 +293,80 @@ const FILES = sourceFiles();
 
 /** The files whose text mentions `needle`, scanned. */
 function filesNaming(needle: string): [string, Source][] {
-  return FILES.flatMap((path): [string, Source][] => {
-    const raw = readFileSync(join(ROOT, path), "utf8");
-    return raw.includes(needle) ? [[path, source(path)]] : [];
-  });
+  return FILES.flatMap((path): [string, Source][] =>
+    rawOf(path).includes(needle) ? [[path, source(path)]] : [],
+  );
 }
+
+/**
+ * The files that have `name` as a whole word anywhere, comments included.
+ * Deliberately blunt: for a name that belongs to a few files, a mention in
+ * any other file is worth a look, whatever form it takes.
+ */
+function filesMentioning(name: string): string[] {
+  const word = new RegExp(`(?<![\\w$])${name}(?![\\w$])`);
+  return FILES.filter((path) => word.test(rawOf(path)));
+}
+
+/** Index of the `;` that ends the statement running through `from`. */
+function statementEnd(src: Source, from: number): number {
+  let depth = 0;
+  for (let i = from; i < src.mask.length; i++) {
+    const char = src.mask[i];
+    if (char === "(" || char === "{" || char === "[") depth++;
+    else if (char === ")" || char === "}" || char === "]") depth--;
+    else if (char === ";" && depth === 0) return i;
+  }
+  assert.fail(`unterminated statement at ${from}`);
+}
+
+/** Whether an import specifier leads to the router or the barrel over it. */
+const isRouter = (specifier: string) =>
+  specifier === "@revolt/common" || /(^|\/)translation(\.ts)?$/.test(specifier);
+
+const IMPORTS =
+  /\bimport\s+(type\s+)?(?:[\w$]+\s*,\s*)?(?:\{([^}]*)\}|\*\s*as\s+([\w$]+))\s*from\s*["']([^"']+)["']/g;
+
+const REEXPORTS =
+  /\bexport\s+(type\s+)?(?:\{([^}]*)\}|\*(?:\s*as\s+[\w$]+)?)\s*from\s*["']([^"']+)["']/g;
+
+/** The names inside an import or export clause, without `type` or aliases. */
+function clauseNames(clause: string): string[] {
+  return clause
+    .split(",")
+    .map((name) =>
+      name
+        .trim()
+        .replace(/^type\s+/, "")
+        .split(/\s+as\s+/)[0]
+        .trim(),
+    )
+    .filter(Boolean);
+}
+
+/** The files that import `name` as a value from the router or its barrel. */
+function routerImportersOf(name: string): string[] {
+  return filesNaming(name)
+    .filter(([, src]) =>
+      [...src.code.matchAll(IMPORTS)].some(
+        ([, typeOnly, names, , specifier]) =>
+          !typeOnly &&
+          isRouter(specifier) &&
+          names !== undefined &&
+          clauseNames(names).includes(name),
+      ),
+    )
+    .map(([path]) => path);
+}
+
+const BOOTSTRAP = "components/common/lib/deviceTranslation/bootstrap.ts";
+const DEVICE_ENGINE = "components/common/lib/deviceTranslation/deviceEngine.ts";
+const PACK_STORE = "components/common/lib/deviceTranslation/packStore.ts";
+const TRANSLATION_WORKER = "components/state/TranslationWorker.tsx";
+const E2EE = "components/client/e2ee.ts";
+const ACCOUNT_RESET = "components/state/accountReset.ts";
+const COMMON_BARREL = "components/common/index.tsx";
+const LANGUAGE_PAGE = "components/app/interface/settings/user/Language.tsx";
 
 /** The pinned classification of a call, as the caption readers write it. */
 const CALL_SHAPE = (owner: string, connected: string) =>
@@ -317,16 +410,62 @@ test("K1: translation.ts keeps the endpoint, the network call and the env read i
   assert.doesNotMatch(src.mask, /\brequire\s*\(/);
   assert.doesNotMatch(src.mask, /\bconsole\b/);
 
-  // Wave 0 only: the shared router defaults to Google. Wave 2 removes the
-  // line and this assertion flips to "absent".
+  // The shared router starts with no engine chosen. The app chooses one from
+  // the user's setting; a default written here would send ordinary messages
+  // to Google before the user had a say.
   const flat = norm(src.code);
-  assert.equal(count(flat, 'setPreferredEngine("google")'), 1);
+  assert.ok(
+    flat.includes("letpreferred:EngineId|null=null;"),
+    "a new router has an engine chosen",
+  );
+  assert.equal(
+    indexesOf(src.mask, /(?<![\w$.])preferred\s*=(?!=)/g).length,
+    1,
+    "the choice is written outside its setter",
+  );
+  assert.ok(
+    flat.includes('preferred=id==="device"||id==="google"?id:null;'),
+    "the setter stores something other than what it is given",
+  );
+  assert.doesNotMatch(flat, /setPreferredEngine\(["'`]/, "a hard-coded engine");
+
+  // Only the exported setter reaches the shared router's own.
+  const setter = functionBody(src, "setPreferredEngine");
+  const sets = indexesOf(src.mask, /\.\s*setPreferredEngine(?![\w$])/g);
+  assert.equal(sets.length, 1, "shared.setPreferredEngine outside the setter");
+  assert.ok(
+    inside(sets[0], setter),
+    "shared.setPreferredEngine at module scope",
+  );
+  assert.equal(norm(text(src, setter)), "{shared.setPreferredEngine(id);}");
+
+  // One shared router, and after it nothing runs at module scope: the rest
+  // of the file is exported function declarations.
+  const made = callsOf(src, "createTranslationRouter");
+  assert.equal(made.length, 1, "one router is built in this file");
   assert.ok(
     flat.includes(
-      'constshared=createTranslationRouter();shared.setPreferredEngine("google");',
+      "constshared=createTranslationRouter();exportfunctiontranslate(",
     ),
-    "the default is set right after the shared router is created",
+    "something follows the shared router's creation",
   );
+  let outer = "";
+  let depth = 0;
+  for (let i = statementEnd(src, made[0].at) + 1; i < src.mask.length; i++) {
+    const char = src.mask[i];
+    if (char === "(" || char === "{" || char === "[") depth++;
+    else if (char === ")" || char === "}" || char === "]") depth--;
+    else if (depth === 0) outer += char;
+  }
+  assert.match(
+    norm(outer),
+    /^(?:exportfunction[\w$]+:[\w$<>]+)+$/,
+    "a module-scope statement after the shared router",
+  );
+
+  // The old name for the build gate is gone, comments included, so nothing
+  // can pick it up again as a general "translation works here" check.
+  assert.deepEqual(filesMentioning("translationAvailable"), []);
 });
 
 // ---- K2 ---------------------------------------------------------------------
@@ -370,9 +509,11 @@ test("K3: nothing outside translation.ts calls the transport", () => {
 
 // ---- K4 ---------------------------------------------------------------------
 
-// Wave 0 is classification only: encrypted and Protected rows still do not
-// translate. Wave 2 widens eligibility and this test is updated then.
-test("K4: Message.tsx classifies the row and offers only plain rows", () => {
+// Encrypted and Protected rows translate too, on the device only. What keeps
+// their text away from Google is the tag each mount passes on, so the tag has
+// one source (`classifyMessage`), the decision to offer a translation reads
+// that same tag, and no mount can be given a tag of its own.
+test("K4: Message.tsx classifies the row once and gates both translations on it", () => {
   const src = source(MESSAGE);
   const flat = norm(src.code);
 
@@ -383,44 +524,129 @@ test("K4: Message.tsx classifies the row and offers only plain rows", () => {
     "sensitivity comes from classifyMessage",
   );
   assert.equal(count(flat, "classifyMessage("), 1);
-
-  const tags = indexesOf(src.mask, /<MessageTranslation\b/g);
-  assert.equal(tags.length, 1, "one <MessageTranslation>");
-  const tag = tags[0];
-
-  // The <Show> that wraps it, and its condition.
-  const show = src.mask.lastIndexOf("<Show", tag);
-  assert.ok(show >= 0, "<MessageTranslation> is not inside a <Show>");
-  assert.ok(!src.mask.slice(show, tag).includes("</Show>"), "not wrapped");
-  const when = /^<Show\s+when\s*=\s*\{/.exec(src.mask.slice(show, tag));
-  assert.ok(when, "the <Show> has no when");
-  const open = show + when[0].length - 1;
-  const condition: Range = [open + 1, closeOf(src, open)];
-
-  // Every term must hold: the condition is a plain `&&` chain.
-  const whole = src.mask.slice(...condition);
-  assert.equal(splitTop(src, condition, "||").length, 1, "an || in the gate");
-  assert.equal(splitTop(src, condition, "??").length, 1, "a ?? in the gate");
-  assert.doesNotMatch(whole, /\?(?!\.)/, "a ternary in the gate");
-  const terms = splitTop(src, condition, "&&").map((term) =>
-    norm(text(src, term)),
+  assert.doesNotMatch(
+    src.code,
+    /["'`](?:plain|e2ee)["'`]/,
+    "a sensitivity written out by hand",
   );
-  assert.ok(terms.includes('sensitivity()==="plain"'), "plain rows only");
-  assert.ok(terms.includes("googleTranslateAllowed()"), "the build gate");
-  assert.ok(!norm(text(src, condition)).includes("isEncrypted"), "old gate");
-  assert.ok(!norm(text(src, condition)).includes("translationAvailable"));
 
-  // The props it is given.
-  let end = tag;
-  for (let depth = 0; end < src.mask.length; end++) {
-    const char = src.mask[end];
-    if (char === "{") depth++;
-    else if (char === "}") depth--;
-    else if (char === ">" && depth === 0) break;
+  // One eligibility decision, fed the row's own classification.
+  const eligible = callsOf(src, "translationEligible");
+  assert.equal(eligible.length, 1, "one translationEligible() call");
+  assert.equal(count(flat, "translationEligible("), 1);
+  const [decision] = eligible;
+  assert.equal(decision.args.length, 1);
+  const input = objectLiteral(src, decision.args[0]);
+  assert.ok(input, "translationEligible() input is not an object literal");
+  assert.ok(
+    !norm(text(src, decision.args[0])).includes("..."),
+    "a spread in the translationEligible() input",
+  );
+  assert.deepEqual(
+    Object.fromEntries([...input].map(([key, value]) => [key, norm(value)])),
+    {
+      sensitivity: "sensitivity()",
+      engine: 'state.settings.getValue("translation:engine")',
+      googleAllowed: "googleTranslateAllowed()",
+      deviceAvailable: "deviceTranslationAvailable()",
+    },
+  );
+
+  // The two availability checks are only ever inputs of that decision: read
+  // on their own they would offer a translation the row is not eligible for.
+  const importSpans = [...src.mask.matchAll(/\bimport\s[^;]*;/g)].map(
+    (match): Range => [match.index, match.index + match[0].length],
+  );
+  for (const name of ["googleTranslateAllowed", "deviceTranslationAvailable"]) {
+    const uses = indexesOf(
+      src.mask,
+      new RegExp(`(?<![\\w$])${name}(?![\\w$])`, "g"),
+    ).filter((at) => !importSpans.some((span) => inside(at, span)));
+    assert.equal(uses.length, 1, `${name} is read more than once`);
+    assert.ok(inside(uses[0], decision.span), `${name} outside the decision`);
   }
-  const props = norm(src.code.slice(tag, end));
-  assert.ok(props.includes("sensitivity={sensitivity()}"), "sensitivity prop");
-  assert.ok(props.includes("messageId={props.message.id}"), "messageId prop");
+
+  // `translatable` is that decision and narrower conditions: a plain `&&`
+  // chain, so every term must hold.
+  const definitions = [
+    ...src.mask.matchAll(/\bconst\s+translatable\s*=\s*\(\s*\)\s*=>/g),
+  ];
+  assert.equal(definitions.length, 1, "one translatable accessor");
+  const from = definitions[0].index + definitions[0][0].length;
+  const gate = trimRange(src, [from, statementEnd(src, from)]);
+  const gateText = src.mask.slice(...gate);
+  assert.ok(!gateText.includes("||"), "an || in the gate");
+  assert.doesNotMatch(gateText, /\?(?!\.)/, "a ?? or a ternary in the gate");
+  assert.ok(
+    splitTop(src, gate, "&&").some(
+      ([start, end]) => start === decision.at && end === decision.span[1],
+    ),
+    "translationEligible() is not a term of the gate",
+  );
+
+  // Two mounts: the ordinary row and the decrypted Protected row.
+  const tags = indexesOf(src.mask, /<MessageTranslation\b/g);
+  assert.equal(tags.length, 2, "two <MessageTranslation> mounts");
+
+  for (const tag of tags) {
+    // Directly inside a <Show> whose only prop is the condition, so there is
+    // no fallback and no wrapper between the gate and the mount.
+    const show = src.mask.lastIndexOf("<Show", tag);
+    assert.ok(show >= 0, "<MessageTranslation> is not inside a <Show>");
+    const when = /^<Show\s+when\s*=\s*\{/.exec(src.mask.slice(show, tag));
+    assert.ok(when, "the <Show> has no when");
+    const open = show + when[0].length - 1;
+    const close = closeOf(src, open);
+    assert.ok(close < tag, "<MessageTranslation> sits in the condition");
+    assert.equal(
+      norm(src.code.slice(close + 1, tag)),
+      ">",
+      "something stands between the gate and <MessageTranslation>",
+    );
+
+    // Every term must hold, and `translatable()` is one of them.
+    const condition: Range = [open + 1, close];
+    const whole = src.mask.slice(...condition);
+    assert.ok(!whole.includes("||"), "an || in a mount's gate");
+    assert.doesNotMatch(whole, /\?(?!\.)/, "a ?? or a ternary in a mount");
+    const terms = splitTop(src, condition, "&&").map((term) =>
+      norm(text(src, term)),
+    );
+    assert.ok(terms.includes("translatable()"), "a mount without the gate");
+
+    // The props it is given: the row's own tag, once, and nothing spread in
+    // that could replace it.
+    let end = tag;
+    for (let depth = 0; end < src.mask.length; end++) {
+      const char = src.mask[end];
+      if (char === "{") depth++;
+      else if (char === "}") depth--;
+      else if (char === ">" && depth === 0) break;
+    }
+    const props = norm(src.code.slice(tag, end));
+    assert.equal(count(props, "sensitivity="), 1, "one sensitivity prop");
+    assert.ok(
+      props.includes("sensitivity={sensitivity()}"),
+      "sensitivity prop",
+    );
+    assert.ok(props.includes("messageId={props.message.id}"), "messageId prop");
+    assert.ok(!props.includes("..."), "a spread on <MessageTranslation>");
+  }
+
+  // Neither name is used anywhere else in the file, so neither can be
+  // shadowed or reassigned between its definition and a mount: the accessor
+  // and its two reads; the tag's definition, its key and value in the
+  // decision, and its key and value on each mount.
+  const uses = (name: string) =>
+    indexesOf(src.mask, new RegExp(`(?<![\\w$])${name}(?![\\w$])`, "g")).length;
+  assert.equal(uses("translatable"), 1 + tags.length);
+  assert.equal(uses("sensitivity"), 3 + 2 * tags.length);
+
+  // And no other file mounts the component with a tag of its own.
+  assert.deepEqual(filesMentioning("MessageTranslation"), [
+    MESSAGE,
+    MESSAGE_TRANSLATION,
+  ]);
 });
 
 // ---- K5 ---------------------------------------------------------------------
@@ -444,6 +670,107 @@ test("K5: MessageTranslation.tsx tags its call and renders only an ok result", (
   const reads = count(flat, ".status");
   assert.ok(reads >= 1, "the result status is never read");
   assert.equal(count(flat, '.status==="ok"'), reads, "a non-ok status test");
+
+  // The lock is part of the request, so a row that was refused while the app
+  // was locked asks again when it unlocks.
+  const resources = callsOf(src, "createResource");
+  assert.equal(resources.length, 1, "one createResource() call");
+  const [request, fetcher] = resources[0].args;
+  assert.ok(request && fetcher, "createResource() without a fetcher");
+  const tuple = norm(text(src, request));
+
+  // The lock state is stored again, as a new object, every time the shell is
+  // asked for it. Read in the request itself, each of those reads would start
+  // every row's request again, so it gets there through a memo, which passes
+  // on a real change only.
+  assert.ok(
+    !tuple.includes("appLocked("),
+    "the request starts again on every read of the lock state",
+  );
+  assert.equal(
+    tuple,
+    "()=>[...inputs(),retry(),locked()]asconst",
+    "the lock is not part of the request",
+  );
+  const memo = "constlocked=createMemo(()=>appLocked());";
+  assert.equal(
+    count(flat, memo),
+    1,
+    "the lock does not reach the request through a memo",
+  );
+  assert.ok(
+    flat.indexOf(memo) < flat.indexOf("createResource("),
+    "the lock memo is declared after the request that reads it",
+  );
+
+  // `appLocked` is the app's own lock state: imported once, from the lock
+  // module, and given no other meaning in this file.
+  const named = /(?<![\w$])appLocked(?![\w$])/;
+  const lockImports = [...src.code.matchAll(IMPORTS)].flatMap(
+    ([, typeOnly, names, namespace, specifier]) =>
+      (names ?? `* as ${namespace}`)
+        .split(",")
+        .filter((name) => named.test(name))
+        .map((name) => `${typeOnly ?? ""}${name.trim()} from ${specifier}`),
+  );
+  assert.deepEqual(
+    lockImports,
+    ["appLocked from @revolt/client/appLock"],
+    "appLocked is not imported from the app lock, once",
+  );
+  assert.doesNotMatch(
+    src.mask,
+    /\b(?:const|let|var|function|class)\s+appLocked(?![\w$])/,
+    "appLocked is declared again in this file",
+  );
+
+  // The fetcher reads the lock from that request, and is the only place the
+  // text is handed on.
+  const body = norm(text(src, fetcher));
+  assert.ok(
+    body.startsWith(
+      "async([content,targetLanguage,sensitivity,messageId,,locked])=>{",
+    ),
+    "the fetcher does not take the lock from its request",
+  );
+  for (const call of calls) {
+    assert.ok(inside(call.at, fetcher), "translate() outside the fetcher");
+  }
+  assert.equal(count(body, "translate("), 1, "one translate() per request");
+  const asked = body.indexOf("awaittranslate(");
+  assert.ok(asked >= 0, "the fetcher does not await translate()");
+
+  // A locked request ends before the text reaches the router.
+  const refused = "return{result:undefined,purged:false};";
+  const lockedReturn = body.indexOf(`if(locked)${refused}`);
+  assert.ok(
+    lockedReturn >= 0 && lockedReturn < asked,
+    "a locked request reaches translate()",
+  );
+
+  // The request made on unlock starts before the effect that unlocks the
+  // router has run. Asked at once it would be refused as locked again, so the
+  // fetcher waits one microtask, then reads the lock afresh before it asks.
+  const waited = body.indexOf("awaitPromise.resolve();");
+  assert.ok(
+    waited > lockedReturn && waited < asked,
+    "translate() is asked without waiting for the unlock",
+  );
+  const rechecked = body.indexOf(
+    `if(controller.signal.aborted||appLocked()){${refused}}`,
+  );
+  assert.ok(
+    rechecked > waited && rechecked < asked,
+    "the lock is not read again between the wait and translate()",
+  );
+
+  // Those are all of its mentions: the import, the memo and that fresh read.
+  // A fourth would be another reader, or the name under a new meaning.
+  assert.equal(
+    indexesOf(src.mask, new RegExp(named, "g")).length,
+    3,
+    "appLocked is named somewhere else in this file",
+  );
 });
 
 // ---- K6 ---------------------------------------------------------------------
@@ -534,13 +861,7 @@ test("K8: state.tsx detaches captions before it clears the E2EE capability", () 
 
 // ---- K9 ---------------------------------------------------------------------
 
-test("K9: every caller of the router's translate passes its options", () => {
-  const isRouter = (specifier: string) =>
-    specifier === "@revolt/common" ||
-    /(^|\/)translation(\.ts)?$/.test(specifier);
-  const imports =
-    /\bimport\s+(type\s+)?(?:[\w$]+\s*,\s*)?(?:\{([^}]*)\}|\*\s*as\s+([\w$]+))\s*from\s*["']([^"']+)["']/g;
-
+test("K9: translate has three callers, each passing a computed sensitivity", () => {
   const callers: string[] = [];
   for (const [path, src] of filesNaming("translat")) {
     if (path === TRANSLATION) continue;
@@ -551,7 +872,7 @@ test("K9: every caller of the router's translate passes its options", () => {
       `${path}: the router is imported lazily`,
     );
 
-    for (const found of src.code.matchAll(imports)) {
+    for (const found of src.code.matchAll(IMPORTS)) {
       const [statement, typeOnly, names, namespace, specifier] = found;
       if (typeOnly || !isRouter(specifier)) continue;
 
@@ -584,10 +905,16 @@ test("K9: every caller of the router's translate passes its options", () => {
           !["undefined", "null", "{}"].includes(third),
           `${where}: translate() options are empty`,
         );
+        // Written out in place, so the tag can be read here: an object
+        // built elsewhere, or a spread, could carry any tag at all.
         const options = objectLiteral(src, call.args[2]);
-        if (options) {
-          assert.ok(options.has("sensitivity"), `${where}: no sensitivity`);
-        }
+        assert.ok(options, `${where}: options are not an object literal`);
+        assert.ok(!third.includes("..."), `${where}: a spread in the options`);
+        const tag = options.get("sensitivity");
+        assert.ok(tag !== undefined, `${where}: no sensitivity`);
+        // Computed by a classifier, never written out: no string of any
+        // kind, which also rules out a ternary that ends in one.
+        assert.doesNotMatch(tag, /["'`]/, `${where}: a hard-coded tag`);
       }
 
       // The function is only ever called here, never handed on (an alias or
@@ -607,12 +934,211 @@ test("K9: every caller of the router's translate passes its options", () => {
     }
   }
 
-  // The scan is live: the three known callers are among those it found.
-  for (const path of [
-    MESSAGE_TRANSLATION,
-    PARTICIPANT_CAPTION,
-    CAPTION_SPEAKER,
-  ]) {
-    assert.ok(callers.includes(path), `${path} does not import translate`);
+  // Exactly the known callers. A new one is a decision about where message
+  // or caption text may go, and is added here on purpose.
+  assert.deepEqual(
+    [...new Set(callers)].sort(),
+    [MESSAGE_TRANSLATION, PARTICIPANT_CAPTION, CAPTION_SPEAKER].sort(),
+  );
+});
+
+// ---- K10 --------------------------------------------------------------------
+
+test("K10: only bootstrap.ts builds the on-device translator and its worker", () => {
+  // The worker and the runtime binary are named in one file. A second worker
+  // would run without the checks that file makes before handing it text.
+  assert.deepEqual(filesMentioning("bergamotWorker"), [BOOTSTRAP]);
+  assert.deepEqual(
+    FILES.filter((path) => rawOf(path).includes("bergamot-translator-worker")),
+    [BOOTSTRAP],
+  );
+
+  const src = source(BOOTSTRAP);
+  const workers = indexesOf(src.mask, /\bnew\s+(?:Shared)?Worker\b/g);
+  assert.equal(workers.length, 1, "one worker construction");
+  const open = src.mask.indexOf("(", workers[0]);
+  assert.equal(
+    norm(src.code.slice(workers[0], closeOf(src, open) + 1)),
+    'newWorker(newURL("./bergamotWorker.ts",import.meta.url),{type:"module",name:"translate"})',
+  );
+
+  // The engine, the pack store and the registration with the router: each
+  // named only by the module that defines it and by bootstrap.ts.
+  assert.deepEqual(filesMentioning("registerDeviceEngine"), [
+    BOOTSTRAP,
+    TRANSLATION,
+  ]);
+  assert.deepEqual(filesMentioning("createDeviceEngine"), [
+    BOOTSTRAP,
+    DEVICE_ENGINE,
+  ]);
+  assert.deepEqual(filesMentioning("createPackStore"), [BOOTSTRAP, PACK_STORE]);
+  assert.equal(callsOf(src, "createDeviceEngine").length, 1);
+  assert.equal(callsOf(src, "createPackStore").length, 1);
+});
+
+// ---- K11 --------------------------------------------------------------------
+
+test("K11: only TranslationWorker.tsx drives the router, and the purges have known callers", () => {
+  // The engine choice: one file, and the value is never written out there.
+  assert.deepEqual(filesMentioning("setPreferredEngine"), [
+    TRANSLATION,
+    TRANSLATION_WORKER,
+  ]);
+  const src = source(TRANSLATION_WORKER);
+  const chosen = callsOf(src, "setPreferredEngine");
+  assert.ok(chosen.length >= 1, "no setPreferredEngine() call");
+  for (const call of chosen) {
+    assert.equal(call.args.length, 1);
+    assert.doesNotMatch(
+      text(src, call.args[0]),
+      /["'`]/,
+      "a hard-coded engine",
+    );
   }
+
+  // The lock. Other files have a `setLocked` of their own, so this one goes
+  // by who imports the router's.
+  assert.deepEqual(routerImportersOf("setLocked"), [TRANSLATION_WORKER]);
+  assert.ok(callsOf(src, "setLocked").length >= 1, "no setLocked() call");
+
+  // The purges. A new caller is a conscious change to this list; a caller
+  // that disappears means translated private text outlives what it belonged
+  // to.
+  assert.deepEqual(filesMentioning("purgeSensitive"), [
+    LANGUAGE_PAGE,
+    E2EE,
+    TRANSLATION,
+    TRANSLATION_WORKER,
+  ]);
+  assert.deepEqual(routerImportersOf("purgeSensitive"), [
+    LANGUAGE_PAGE,
+    E2EE,
+    TRANSLATION_WORKER,
+  ]);
+
+  // The settings page is on that list for one thing: deleting a language
+  // pack forgets the translations of private messages made with it. That is
+  // everything at once (no id), as the very next statement after the pack is
+  // removed, so the page can neither forget a single message nor forget on
+  // some other click. It holds the name twice, the import and that call, so
+  // the function is not handed on under another name either.
+  const page = source(LANGUAGE_PAGE);
+  const forgets = callsOf(page, "purgeSensitive");
+  assert.equal(
+    forgets.length,
+    1,
+    `${LANGUAGE_PAGE}: expected one purgeSensitive() call`,
+  );
+  const [forget] = forgets;
+  assert.equal(
+    forget.args.length,
+    0,
+    `${LANGUAGE_PAGE}: purgeSensitive() is passed an argument`,
+  );
+  assert.equal(
+    indexesOf(page.mask, /(?<![\w$])purgeSensitive(?![\w$])/g).length,
+    2,
+    `${LANGUAGE_PAGE}: purgeSensitive is used beyond its import and one call`,
+  );
+  const deleting = functionBody(page, "deletePack");
+  assert.ok(
+    inside(forget.at, deleting),
+    `${LANGUAGE_PAGE}: purgeSensitive() is called outside deletePack`,
+  );
+  const removals = callsOf(page, "store\\.remove").filter((call) =>
+    inside(call.at, deleting),
+  );
+  assert.equal(
+    removals.length,
+    1,
+    `${LANGUAGE_PAGE}: expected one store.remove() call in deletePack`,
+  );
+  // Measured from the end of the removal's statement: a call inside that
+  // statement (in its `catch`, say) would only run some of the time.
+  const removed = statementEnd(page, removals[0].at);
+  assert.ok(
+    removed < forget.at,
+    `${LANGUAGE_PAGE}: purgeSensitive() is not after the store.remove() statement`,
+  );
+  assert.equal(
+    norm(page.code.slice(removed + 1, forget.at)),
+    "",
+    `${LANGUAGE_PAGE}: purgeSensitive() does not directly follow store.remove()`,
+  );
+
+  // The page has none of the router's other controls, in any form.
+  for (const name of [
+    "setPreferredEngine",
+    "registerDeviceEngine",
+    "setLocked",
+    "purgeAll",
+  ]) {
+    assert.ok(
+      !filesMentioning(name).includes(LANGUAGE_PAGE),
+      `${LANGUAGE_PAGE}: mentions ${name}`,
+    );
+  }
+
+  assert.deepEqual(filesMentioning("purgeAll"), [
+    TRANSLATION,
+    TRANSLATION_WORKER,
+    ACCOUNT_RESET,
+  ]);
+  assert.deepEqual(routerImportersOf("purgeAll"), [
+    TRANSLATION_WORKER,
+    ACCOUNT_RESET,
+  ]);
+});
+
+// ---- K13 --------------------------------------------------------------------
+
+test("K13: the router's factories stay in translation.ts, and it is imported by name", () => {
+  // A second router would have its own engine choice and its own caches, and
+  // a transport built by hand has no sensitivity check in front of it.
+  assert.deepEqual(filesMentioning("createTranslator"), [TRANSLATION]);
+  assert.deepEqual(filesMentioning("createTranslationRouter"), [TRANSLATION]);
+  assert.deepEqual(filesMentioning("createGoogleTransport"), [TRANSLATION]);
+
+  // Every check above goes by imported names. A namespace import or a lazy
+  // one would reach all of the router's exports past them.
+  for (const [path, src] of filesNaming("* as")) {
+    for (const [, , , namespace, specifier] of src.code.matchAll(IMPORTS)) {
+      assert.ok(
+        !namespace || !isRouter(specifier),
+        `${path}: the router is imported as a namespace`,
+      );
+    }
+  }
+  for (const [path, src] of filesNaming("import(")) {
+    for (const found of src.code.matchAll(
+      /\bimport\s*\(\s*["'`]([^"'`]*)["'`]/g,
+    )) {
+      assert.ok(!isRouter(found[1]), `${path}: the router is imported lazily`);
+    }
+  }
+
+  // It is passed on by one barrel, which hands out `translate` and the
+  // language list and none of the controls. Nothing passes `translate` on
+  // from that barrel in turn; its other names are not the router's.
+  const passedOn: Record<string, string[]> = {};
+  for (const [path, src] of filesNaming("export")) {
+    for (const [, typeOnly, names, specifier] of src.code.matchAll(REEXPORTS)) {
+      if (typeOnly || !isRouter(specifier)) continue;
+      assert.ok(names !== undefined, `${path}: export * from the router`);
+      const passed = clauseNames(names);
+      if (specifier === "@revolt/common" && !passed.includes("translate")) {
+        continue;
+      }
+      (passedOn[path] ??= []).push(...passed);
+    }
+  }
+  assert.deepEqual(passedOn, {
+    [COMMON_BARREL]: [
+      "TRANSLATE_LANGUAGES",
+      "TRANSLATE_LANGUAGE_CODES",
+      "translate",
+      "translateLanguageName",
+    ],
+  });
 });

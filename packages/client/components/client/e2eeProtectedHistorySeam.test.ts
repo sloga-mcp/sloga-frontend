@@ -1314,6 +1314,8 @@ type DisposeRig = {
   prefix(userId: string): string;
   reveals: number;
   cleared: number;
+  /** Calls the dispose made to the translation router's `purgeSensitive`. */
+  purges: number;
 };
 
 /**
@@ -1321,6 +1323,10 @@ type DisposeRig = {
  * `#protectedForgetStoredHistory` and `#protectedHistoryLinePrefix`, lifted
  * from the scanned source with their types stripped, over a fake
  * `localStorage`. The rest of the bridge is plain fields.
+ *
+ * Re-pinned when the dispose began emptying the translation cache: the
+ * lifted body now calls the module's imported `purgeSensitive`, so the rig
+ * hands it a counting stand-in (the real router is not loaded here).
  */
 function disposeRig(
   storage: FakeStorage,
@@ -1346,6 +1352,7 @@ function disposeRig(
   #storeOwnerRetryTimer = null;
   reveals = 0;
   cleared = 0;
+  purges = 0;
   #client = {
     user: USER,
     clearAllPreProtectReveals: () => { this.reveals++; },
@@ -1367,6 +1374,7 @@ function disposeRig(
     "errorName",
     "console",
     "clearTimeout",
+    "purgeSensitive",
     `${stripTypeScriptTypes(src)}\nreturn DisposeRig;`,
   )(
     user,
@@ -1375,8 +1383,14 @@ function disposeRig(
     errorName,
     { error: (...a: unknown[]) => errors.push(a), warn: () => {} },
     () => {},
+    (...args: unknown[]) => {
+      // Only the purge of everything is expected from the bridge.
+      assert.equal(args.length, 0, "purgeSensitive takes no id here");
+      rig.purges++;
+    },
   );
-  return new Cls() as DisposeRig;
+  const rig = new Cls() as DisposeRig;
+  return rig;
 }
 
 /** A manager stand-in recording what the dispose asked of it. */
@@ -1799,15 +1813,102 @@ test("e2ee.ts: the four UI calls pass through to the S4 manager or refuse", () =
       "constmanager=awaitthis.#protectedManagerFor(channelId);" +
       "returnthis.#protectedHistoryManager(manager).setHistoryVisible(channelId,visible);}",
   );
+  // Re-pinned when the wipe began emptying the translation cache (was
+  // `return this.#protectedHistoryManager(manager).wipeHistory(channelId);`):
+  // the same pass-through, awaited inside a try so the purge runs after it,
+  // whether it resolved or threw. The manager's rejection still propagates.
   assert.equal(
     code(bridgeMember("wipeHistory")),
     "asyncwipeHistory(channelId:string):Promise<void>{" +
       "constmanager=awaitthis.#protectedManagerFor(channelId);" +
-      "returnthis.#protectedHistoryManager(manager).wipeHistory(channelId);}",
+      "try{awaitthis.#protectedHistoryManager(manager).wipeHistory(channelId);}" +
+      "finally{purgeSensitive();}}",
   );
   assert.equal(
     code(bridgeMember("walkHistory")),
     "walkHistory(channelId:string):void{" +
       "historyManagerOf(this.#ptManager)?.walkHistory(channelId);}",
   );
+});
+
+/** The `finally` block a node sits in, with the `try` it belongs to. */
+function finallyOf(node: ts.Node): ts.TryStatement | undefined {
+  for (let n: ts.Node | undefined = node; n?.parent; n = n.parent) {
+    const up: ts.Node = n.parent;
+    if (ts.isTryStatement(up) && up.finallyBlock === n) return up;
+  }
+  return undefined;
+}
+
+test("e2ee.ts: translations of decrypted text are purged on a local wipe, a history wipe and every dispose", () => {
+  // Three call sites in the bridge, each the purge of everything (no id:
+  // single messages are purged elsewhere, from the client's events).
+  const calls = callsOf("purgeSensitive");
+  assert.deepEqual(calls.map(memberOf).sort(), [
+    "#protectedDispose",
+    "#wipeLocalStore",
+    "wipeHistory",
+  ]);
+  for (const call of calls) assert.equal(code(call), "purgeSensitive()");
+  const inMember = (name: string) => {
+    const call = calls.find((c) => memberOf(c) === name);
+    assert.ok(call, name);
+    return call;
+  };
+
+  // The router, by the one relative path (it imports nothing itself).
+  const imports = SF.statements.filter(
+    (s): s is ts.ImportDeclaration =>
+      ts.isImportDeclaration(s) && /\bpurgeSensitive\b/.test(code(s)),
+  );
+  assert.equal(imports.length, 1);
+  assert.equal(
+    code(imports[0]),
+    'import{purgeSensitive}from"../common/lib/translation";',
+  );
+
+  // The local wipe: in the `finally` of the native wipe itself, so a wipe
+  // that throws purges too.
+  const wipe = finallyOf(inMember("#wipeLocalStore"));
+  assert.ok(wipe, "the local wipe purges in a finally");
+  assert.equal(
+    code(wipe),
+    'try{awaitthis.#invoke("e2ee_wipe");}finally{purgeSensitive();}',
+  );
+  assert.equal(
+    callsOf("#invoke").filter((c) => code(c).includes('"e2ee_wipe"')).length,
+    1,
+  );
+
+  // The history wipe: same shape, around the manager's wipe.
+  const history = finallyOf(inMember("wipeHistory"));
+  assert.ok(history, "the history wipe purges in a finally");
+  assert.equal(
+    code(history.tryBlock),
+    "{awaitthis.#protectedHistoryManager(manager).wipeHistory(channelId);}",
+  );
+
+  // The dispose: unconditional, the last statement, after the views go.
+  const dispose = bridgeMember("#protectedDispose");
+  assert.ok(ts.isMethodDeclaration(dispose) && dispose.body);
+  const statements = dispose.body.statements.map((s) => code(s));
+  assert.deepEqual(statements.slice(-2), [
+    "this.protectedToast.clear();",
+    "purgeSensitive();",
+  ]);
+
+  // And the real body does it: once per dispose, sign-out or not, with or
+  // without a manager, and after a manager whose dispose throws.
+  const rig = disposeRig(new FakeStorage([]), { id: "U1" });
+  rig.drop();
+  assert.equal(rig.purges, 1);
+  rig.setManager({
+    dispose: () => {
+      throw new Error("x");
+    },
+  });
+  rig.drop();
+  assert.equal(rig.purges, 2);
+  rig.signOut();
+  assert.equal(rig.purges, 3);
 });

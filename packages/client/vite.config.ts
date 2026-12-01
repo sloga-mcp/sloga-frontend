@@ -2,7 +2,8 @@ import { lingui as linguiSolidPlugin } from "@lingui-solid/vite-plugin";
 import devtools from "@solid-devtools/transform";
 import { readdirSync } from "node:fs";
 import { resolve } from "node:path";
-import { defineConfig } from "vite";
+import { pathToFileURL } from "node:url";
+import { type Plugin, defineConfig } from "vite";
 import babelMacrosPlugin from "vite-plugin-babel-macros";
 import Inspect from "vite-plugin-inspect";
 import { VitePWA } from "vite-plugin-pwa";
@@ -13,6 +14,83 @@ import codegenPlugin from "./codegen.plugin";
 import modelsPlugin from "./models.plugin";
 
 const base = process.env.BASE_PATH ?? "/";
+
+/**
+ * Fails the build unless the emitted translation worker passes
+ * scripts/check-translation-worker-chunk.mjs.
+ *
+ * That worker is handed decrypted message text, and what keeps it off the
+ * network is a lockdown that must run before any vendored code. The specs pin
+ * that order in the source; only the built chunk shows what the bundler made
+ * of it. The check lives here, not in a package script, because nothing that
+ * ships a client goes through a package script alone: the web, desktop and
+ * phone builds all call `vite build` directly, each with its own --outDir.
+ * A plugin runs for every one of them and reads the directory actually
+ * written.
+ *
+ * There is deliberately no switch to turn this off. The worker is built into
+ * every client build, so a build without the chunk is a failure too.
+ */
+function translationWorkerGate(): Plugin {
+  type CheckDist = (
+    distDir: string,
+    options: { clientRoot: string; noSw?: boolean },
+  ) => { ok: string[]; failures: string[] };
+
+  let outDir = "";
+  let ssr = false;
+  let written = false;
+
+  return {
+    name: "translation-worker-gate",
+    apply: "build",
+    configResolved(config) {
+      outDir = resolve(config.root, config.build.outDir);
+      ssr = Boolean(config.build.ssr);
+    },
+    buildStart() {
+      written = false;
+    },
+    writeBundle() {
+      written = true;
+    },
+    closeBundle: {
+      // The check reads the service worker's precache list, which the PWA
+      // plugin writes from its own sequential closeBundle hook. Sequential
+      // and "post" puts this one after it, whatever the plugin order.
+      sequential: true,
+      order: "post",
+      async handler() {
+        // closeBundle also runs for a build that has already failed. Nothing
+        // was written then, and checking whatever an earlier build left in
+        // the directory would bury the real error under a second one.
+        // A server-side bundle holds no worker and is never shipped.
+        if (ssr || !written) return;
+
+        // Loaded by path at build time: the script is plain JavaScript with
+        // no type declarations, and the dev server has no use for it.
+        const script = resolve(
+          __dirname,
+          "scripts/check-translation-worker-chunk.mjs",
+        );
+        const { checkDist } = (await import(pathToFileURL(script).href)) as {
+          checkDist: CheckDist;
+        };
+
+        const { ok, failures } = checkDist(outDir, { clientRoot: __dirname });
+        for (const line of ok) console.info(line);
+        if (failures.length > 0) {
+          throw new Error(
+            `translation worker check FAILED: ${failures.length} check(s) on ${outDir}\n${failures.join("\n")}`,
+          );
+        }
+        console.info(
+          `translation worker check PASSED: ${ok.length} check(s) on ${outDir}`,
+        );
+      },
+    },
+  };
+}
 
 export default defineConfig({
   base,
@@ -109,6 +187,7 @@ export default defineConfig({
         // TODO: take advantage of shortcuts
       },
     }),
+    translationWorkerGate(),
   ],
   build: {
     target: "esnext",

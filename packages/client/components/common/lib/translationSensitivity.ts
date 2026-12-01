@@ -58,3 +58,44 @@ export function classifyCall(input: {
     return "e2ee";
   }
 }
+
+/**
+ * Whether a row may offer translation at all, given its sensitivity, the
+ * engine the user picked and what this install can run.
+ *
+ * A row that is exactly "plain" follows the picked engine: "google" needs
+ * Google to be allowed, "device" needs the on-device engine, and no engine
+ * (or an unknown one) is never eligible.
+ *
+ * Every other row is eligible ONLY through the on-device engine, whatever
+ * engine is picked and whatever `googleAllowed` says, because its text must
+ * not leave the device. That arm is taken for anything that is not exactly
+ * "plain", so a wrong type or a value added to the union later stays local.
+ *
+ * Pure and total: the two flags count only when they are exactly `true`,
+ * and a missing input or a field that throws when read is not eligible.
+ */
+export function translationEligible(input: {
+  sensitivity: Sensitivity;
+  // A settings read answers undefined before the value is known; that is
+  // the same as no engine picked.
+  engine: "device" | "google" | null | undefined;
+  googleAllowed: boolean;
+  deviceAvailable: boolean;
+}): boolean {
+  try {
+    if (input === null || typeof input !== "object") return false;
+    // Each field is read once so a getter cannot answer differently between
+    // the check and the use.
+    const sensitivity: unknown = input.sensitivity;
+    const engine: unknown = input.engine;
+    const googleAllowed = input.googleAllowed === true;
+    const deviceAvailable = input.deviceAvailable === true;
+    if (sensitivity !== "plain") return deviceAvailable;
+    if (engine === "google") return googleAllowed;
+    if (engine === "device") return deviceAvailable;
+    return false;
+  } catch {
+    return false;
+  }
+}

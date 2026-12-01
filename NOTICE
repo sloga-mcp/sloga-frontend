@@ -29,3 +29,44 @@ Sloga's end-to-end-encryption layer (for example, libacutest_e2ee.*). The source
 for those components (the `e2ee-core` / `e2ee-android` crates) is independently
 authored by Sloga Technologies LLC, separately licensed, and maintained outside
 this repository.
+
+ON-DEVICE TRANSLATION
+---------------------
+This repository includes third-party components used to translate messages on
+the user's device. They keep their own licenses.
+
+Bergamot translator runtime (browsermt/bergamot-translator), a compiled
+WebAssembly binary and its JavaScript loader, under the Mozilla Public License
+2.0. The license text is in
+packages/client/components/common/lib/deviceTranslation/vendor/LICENSE.
+Source: https://github.com/browsermt/bergamot-translator
+The source of the unmodified runtime is available at that URL. The only local
+change is the module wrapper around the loader, recorded in
+packages/client/components/common/lib/deviceTranslation/vendor/PROVENANCE.
+
+Upstream's WebAssembly build statically links these libraries into the runtime:
+  - marian-dev, browsermt fork (https://github.com/browsermt/marian-dev): MIT
+  - ssplit-cpp (https://github.com/browsermt/ssplit-cpp): Apache-2.0
+  - PCRE2, built by ssplit-cpp (https://github.com/PCRE2Project/pcre2): BSD,
+    as set out in the PCRE2 LICENCE file
+  - sentencepiece, browsermt fork (https://github.com/browsermt/sentencepiece):
+    Apache-2.0; the libraries under its third_party directory: see upstream
+  - intgemm (https://github.com/kpu/intgemm): MIT
+  - onnxjs, matrix multiply only (https://github.com/abhi-agg/onnxjs): MIT
+  - yaml-cpp, bundled in marian-dev: MIT
+  - pathie-cpp, bundled in marian-dev: BSD 2-Clause
+  - other code bundled under marian-dev's src/3rd_party directory: see upstream
+
+Translation models: Mozilla's Firefox Translations models, under the Mozilla
+Public License 2.0. Source: https://github.com/mozilla/translations
+The models are not distributed in the app. A language pack is downloaded at
+runtime when the user asks for it.
+
+Language detection uses trigram data from franc
+(https://github.com/wooorm/franc), under the MIT License:
+  Copyright (c) 2014 Titus Wormer <tituswormer@gmail.com>
+  Copyright (c) 2008 Kent S Johnson
+  Copyright (c) 2006 Jacob R Rideout <kde@jacobrideout.net>
+  Copyright (c) 2004 Maciej Ceglowski
+The license text is in
+packages/client/components/common/lib/deviceTranslation/vendor/detect/LICENSE.

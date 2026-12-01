@@ -14,6 +14,7 @@ import { styled } from "styled-system/jsx";
 import { decodeTime, ulid } from "ulid";
 
 import { DraftMessages, Messages, ScheduledMessagesBar } from "@revolt/app";
+import { TranslationPackHint } from "@revolt/app/interface/channels/text/TranslationPackHint";
 import { useClient } from "@revolt/client";
 import { appLocked } from "@revolt/client/appLock";
 import { useProtectedChannelOpen } from "@revolt/client/useProtectedChannel";
@@ -370,6 +371,7 @@ export function TextChannel(props: ChannelPageProps) {
           <Show when={client().isProtectedChannel(props.channel.id)}>
             <ProtBanner channel={props.channel} />
           </Show>
+          <TranslationPackHint />
           <Show
             when={canConnect()}
             fallback={

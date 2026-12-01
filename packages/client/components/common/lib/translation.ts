@@ -22,8 +22,12 @@
  * never served as an on-device one. The sensitive cache lives in memory only,
  * is small, is indexed by message id, and compares the stored source string
  * for equality, so an edited message or another target never gets old text.
- * A purge empties it, bumps an epoch and drains the device engine's queue; a
- * sensitive answer that arrives under an older epoch is dropped.
+ * A purge of everything empties it, bumps an epoch and drains the device
+ * engine's queue; a sensitive answer that arrives under an older epoch is
+ * dropped. A purge of one message (it was deleted or edited) touches only that
+ * message: its entries go, and the calls still with the engine for it are
+ * aborted through the signal the engine was given, so translations of other
+ * rows carry on. An answer for an aborted call is dropped too.
  *
  * A skip carries a reason from a fixed list and never any text. Nothing in
  * this file logs.
@@ -189,7 +193,10 @@ export interface TranslationRouter {
   setPreferredEngine(id: EngineId | null): void;
   registerDeviceEngine(engine: DeviceEngine | null): void;
   setLocked(locked: boolean): void;
-  /** Forget one message's sensitive translations, or all of them */
+  /**
+   * Forget one message's sensitive translations and abort the calls in flight
+   * for it, or, without an id, forget all of them and drain the engine
+   */
   purgeSensitive(messageId?: string): void;
   /** Forget everything: both caches and the Google transport's cache */
   purgeAll(): void;
@@ -503,9 +510,6 @@ export function googleTranslateAllowed(): boolean {
   );
 }
 
-/** Old name of `googleTranslateAllowed`, kept until the callers move over. */
-export const translationAvailable = googleTranslateAllowed;
-
 function skip(reason: SkipReason): TranslateResult {
   return { status: "skip", reason };
 }
@@ -559,8 +563,17 @@ export function createTranslationRouter(
 
   /** Sensitive results keyed by message id + target. Never persisted. */
   const sensitiveCache = new Map<string, SensitiveEntry>();
-  /** Bumped by every purge; a sensitive result from before it is dropped. */
+  /**
+   * Bumped by a purge of everything; a sensitive result from before it is
+   * dropped.
+   */
   let sensitiveEpoch = 0;
+  /**
+   * The sensitive calls still with the engine, by message id, so a purge of
+   * one message can abort exactly its own. A call leaves when its engine
+   * request settles; a call without a message id is never in here.
+   */
+  const sensitiveInFlight = new Map<string, Set<AbortController>>();
 
   /** Ask the device engine. Its failures and odd answers become skips. */
   async function askDevice(
@@ -636,12 +649,43 @@ export function createTranslationRouter(
     if (!engine) return skip("unsupported");
 
     const epoch = sensitiveEpoch;
-    const result = await askDevice(engine, trimmed, target, signal);
+
+    // The engine gets this call's own signal, never the caller's: a purge of
+    // this one message has to be able to stop it without the caller's help.
+    // The caller's signal is chained in, so its abort stops the engine too.
+    const own = new AbortController();
+    const onCallerAbort = () => own.abort();
+    signal?.addEventListener("abort", onCallerAbort, { once: true });
+    if (messageId !== null) {
+      let calls = sensitiveInFlight.get(messageId);
+      if (!calls) {
+        calls = new Set();
+        sensitiveInFlight.set(messageId, calls);
+      }
+      calls.add(own);
+    }
+
+    let result: TranslateResult;
+    try {
+      result = await askDevice(engine, trimmed, target, own.signal);
+    } finally {
+      // Settled: nothing keeps the controller or the listener alive.
+      signal?.removeEventListener("abort", onCallerAbort);
+      if (messageId !== null) {
+        const calls = sensitiveInFlight.get(messageId);
+        if (calls) {
+          calls.delete(own);
+          if (calls.size === 0) sensitiveInFlight.delete(messageId);
+        }
+      }
+    }
 
     // Purged while in flight: the message may be gone, so the result is
     // neither delivered nor remembered.
     if (epoch !== sensitiveEpoch) return skip("aborted");
-    const stop = interrupted(signal);
+    // The call's own signal covers both a purge of this message and the
+    // caller's abort.
+    const stop = interrupted(own.signal);
     if (stop) return skip(stop);
 
     if (result.status === "ok" && key !== null && messageId !== null) {
@@ -760,13 +804,21 @@ export function createTranslationRouter(
   }
 
   function purgeSensitive(messageId?: string): void {
-    if (typeof messageId === "string") {
+    // One message: only its entries and its own calls. Other rows' work is
+    // left alone, so a busy channel's deletes and edits don't keep cancelling
+    // every translation on screen.
+    if (typeof messageId === "string" && messageId) {
       for (const [key, entry] of sensitiveCache) {
         if (entry.messageId === messageId) sensitiveCache.delete(key);
       }
-    } else {
-      sensitiveCache.clear();
+      const calls = sensitiveInFlight.get(messageId);
+      // Each call removes itself when its engine request settles.
+      if (calls) for (const call of [...calls]) call.abort();
+      return;
     }
+
+    // Everything, and anything that is not a usable id counts as everything.
+    sensitiveCache.clear();
     sensitiveEpoch++;
     drainDevice();
   }
@@ -795,9 +847,9 @@ export function createTranslationRouter(
   };
 }
 
+// Starts with no preferred engine: plain calls skip until the app sets one
+// from the user's setting.
 const shared = createTranslationRouter();
-// Wave 0: Google stays the default until the settings bootstrap lands (wave 2 removes this line).
-shared.setPreferredEngine("google");
 
 /**
  * Translate text into the target language through the shared router. Always
@@ -828,7 +880,10 @@ export function setLocked(locked: boolean): void {
   shared.setLocked(locked);
 }
 
-/** Forget one message's sensitive translations, or all when no id is given. */
+/**
+ * Forget one message's sensitive translations and abort the calls in flight
+ * for it; with no id, forget all of them and drain the engine.
+ */
 export function purgeSensitive(messageId?: string): void {
   shared.purgeSensitive(messageId);
 }

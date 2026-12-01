@@ -61,6 +61,8 @@ type DeviceAnswer = { text: string; source: string } | { reason: SkipReason };
 
 interface FakeEngine extends DeviceEngine {
   calls: { text: string; target: string }[];
+  /** The signal each call was given, in call order. */
+  signals: (AbortSignal | undefined)[];
   drains: number;
   /** Resolvers of calls still in flight (manual mode only). */
   pending: ((answer: DeviceAnswer) => void)[];
@@ -80,10 +82,12 @@ function fakeEngine(
 ): FakeEngine {
   const engine: FakeEngine = {
     calls: [],
+    signals: [],
     drains: 0,
     pending: [],
-    translate(text, target) {
+    translate(text, target, signal) {
       engine.calls.push({ text, target });
+      engine.signals.push(signal);
       const result = answer(text, target);
       if (result !== "manual") return Promise.resolve(result);
       return new Promise<DeviceAnswer>((resolve) =>
@@ -115,6 +119,44 @@ const PLAIN: TranslateOptions = { sensitivity: "plain" };
 
 /** Let promise reactions queued by the code under test run. */
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/**
+ * A caller's abort signal that counts the "abort" listeners still attached
+ * to it, so a listener left behind after a call settles is a number.
+ */
+function countedSignal() {
+  const controller = new AbortController();
+  const signal = controller.signal;
+  let attached = 0;
+  const add = signal.addEventListener.bind(signal);
+  const remove = signal.removeEventListener.bind(signal);
+  signal.addEventListener = ((
+    type: string,
+    listener: EventListener,
+    options?: AddEventListenerOptions,
+  ) => {
+    if (type === "abort") attached++;
+    add(type, listener, options);
+  }) as typeof signal.addEventListener;
+  signal.removeEventListener = ((type: string, listener: EventListener) => {
+    if (type === "abort") attached--;
+    remove(type, listener);
+  }) as typeof signal.removeEventListener;
+  return { controller, signal, attached: () => attached };
+}
+
+/** A fetch whose single response the spec releases by hand. */
+function heldFetch() {
+  const bodies: string[] = [];
+  let release: (response: Response) => void = () => {};
+  const fn: typeof fetch = (_input, init) => {
+    bodies.push(String(init?.body));
+    return new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+  };
+  return { fn, bodies, release: (response: Response) => release(response) };
+}
 
 // ---------------------------------------------------------------------------
 // Rule 2: "e2ee" never reaches Google, in any state
@@ -568,6 +610,80 @@ test("aborted before the result is delivered: aborted, and not cached", async ()
   }
 });
 
+test("sensitive: the caller's abort reaches the engine's signal and resolves aborted", async () => {
+  const router = createTranslationRouter({ googleAllowed: () => false });
+  const engine = fakeEngine(() => "manual");
+  router.registerDeviceEngine(engine);
+
+  for (const messageId of [undefined, "m1"]) {
+    const index = engine.calls.length;
+    const controller = new AbortController();
+    const pending = router.translate("secret", "es", {
+      sensitivity: "e2ee",
+      messageId,
+      signal: controller.signal,
+    });
+    await settle();
+    const given = engine.signals[index];
+    assert.ok(given, "the engine got no signal");
+    assert.equal(given.aborted, false);
+
+    controller.abort();
+    assert.equal(given.aborted, true, "the caller's abort was not chained");
+    engine.pending[index]({ text: "secreto", source: "en" });
+    assert.deepEqual(await pending, skipped("aborted"));
+  }
+
+  // Neither result was remembered.
+  void router.translate("secret", "es", {
+    sensitivity: "e2ee",
+    messageId: "m1",
+  });
+  await settle();
+  assert.equal(engine.calls.length, 3, "an aborted result was cached");
+});
+
+test("plain + google: aborted while the request is out resolves aborted", async () => {
+  const { fn, bodies, release } = heldFetch();
+  const router = createTranslationRouter({
+    fetchFn: fn,
+    googleAllowed: () => true,
+  });
+  router.setPreferredEngine("google");
+  const controller = new AbortController();
+
+  const pending = router.translate("hello", "es", {
+    sensitivity: "plain",
+    signal: controller.signal,
+  });
+  await settle();
+  assert.equal(bodies.length, 1);
+
+  controller.abort();
+  release(gtxResponse("hola", "en"));
+  // The answer arrived, and the caller still gets no text.
+  assert.deepEqual(await pending, skipped("aborted"));
+});
+
+test("plain + google: an already-aborted signal sends nothing", async () => {
+  const { fn, bodies } = countingFetch();
+  const router = createTranslationRouter({
+    fetchFn: fn,
+    googleAllowed: () => true,
+  });
+  router.setPreferredEngine("google");
+
+  assert.deepEqual(
+    await router.translate("hello", "es", {
+      sensitivity: "plain",
+      signal: AbortSignal.abort(),
+    }),
+    skipped("aborted"),
+  );
+  await settle();
+  assert.equal(bodies.length, 0);
+});
+
 // ---------------------------------------------------------------------------
 // Rule 7: the two caches
 // ---------------------------------------------------------------------------
@@ -788,7 +904,152 @@ test("epoch: a translation in flight across purgeSensitive() resolves aborted, u
   assert.equal(engine.calls.length, 2);
 });
 
-test("epoch: a purge of ONE message also drops whatever is in flight", async () => {
+test("purgeSensitive(id) aborts only that message's calls in flight; the others finish and are cached", async () => {
+  const router = createTranslationRouter({ googleAllowed: () => false });
+  const engine = fakeEngine(() => "manual");
+  router.registerDeviceEngine(engine);
+  const ask = (messageId?: string, target = "es") =>
+    router.translate("secret", target, { sensitivity: "e2ee", messageId });
+
+  const first = ask("m1");
+  const firstOtherTarget = ask("m1", "pt");
+  const second = ask("m2");
+  const caption = ask();
+  await settle();
+  assert.equal(engine.calls.length, 4);
+
+  router.purgeSensitive("m1");
+  // One message is not a reason to throw away the engine's whole queue.
+  assert.equal(engine.drains, 0);
+
+  // The engine answers all four anyway.
+  for (const resolve of engine.pending) {
+    resolve({ text: "secreto", source: "en" });
+  }
+  const done: TranslateResult = {
+    status: "ok",
+    text: "secreto",
+    source: "en",
+    engine: "device",
+  };
+  assert.deepEqual(await first, skipped("aborted"));
+  assert.deepEqual(await firstOtherTarget, skipped("aborted"));
+  assert.deepEqual(await second, done);
+  assert.deepEqual(await caption, done);
+
+  // The other message's result was remembered: no new engine call.
+  assert.deepEqual(await ask("m2"), done);
+  assert.equal(engine.calls.length, 4, "the unrelated result was not cached");
+});
+
+test("purgeSensitive(id): a late result is not cached, and a new call asks the engine again", async () => {
+  const router = createTranslationRouter({ googleAllowed: () => false });
+  const engine = fakeEngine(() => "manual");
+  router.registerDeviceEngine(engine);
+  const m1 = { sensitivity: "e2ee", messageId: "m1" } as const;
+
+  const stale = router.translate("secret", "es", m1);
+  await settle();
+  router.purgeSensitive("m1");
+
+  // A call made after the purge is a new one: it is not aborted by it.
+  const fresh = router.translate("secret", "es", m1);
+  await settle();
+  assert.equal(engine.calls.length, 2);
+
+  // The purged call's answer arrives late, before the new one's.
+  engine.pending[0]({ text: "viejo", source: "en" });
+  assert.deepEqual(await stale, skipped("aborted"));
+
+  // Had it been cached, this would be answered with it, without the engine.
+  const probe = router.translate("secret", "es", m1);
+  await settle();
+  assert.equal(engine.calls.length, 3, "the late result was cached");
+
+  const done: TranslateResult = {
+    status: "ok",
+    text: "nuevo",
+    source: "en",
+    engine: "device",
+  };
+  engine.pending[1]({ text: "nuevo", source: "en" });
+  engine.pending[2]({ text: "nuevo", source: "en" });
+  assert.deepEqual(await fresh, done);
+  assert.deepEqual(await probe, done);
+
+  // And the new one is remembered.
+  assert.deepEqual(await router.translate("secret", "es", m1), done);
+  assert.equal(engine.calls.length, 3);
+});
+
+test("the engine is given a signal that fires on a purge of its message, and only then", async () => {
+  const router = createTranslationRouter({ googleAllowed: () => false });
+  const engine = fakeEngine(() => "manual");
+  router.registerDeviceEngine(engine);
+  const caller = new AbortController();
+
+  void router.translate("secret", "es", {
+    sensitivity: "e2ee",
+    messageId: "m1",
+  });
+  void router.translate("secret", "es", {
+    sensitivity: "e2ee",
+    messageId: "m2",
+    signal: caller.signal,
+  });
+  void router.translate("secret", "es", E2EE);
+  await settle();
+
+  const [first, second, caption] = engine.signals;
+  assert.ok(first && second && caption, "a call reached the engine unsignaled");
+  // The router's own signal, not the caller's: a purge must not abort the
+  // caller's controller, which may be shared with other work.
+  assert.notEqual(second, caller.signal);
+
+  let fired = 0;
+  first.addEventListener("abort", () => fired++);
+  router.purgeSensitive("m1");
+  assert.equal(fired, 1);
+  assert.equal(first.aborted, true);
+  assert.equal(second.aborted, false);
+  assert.equal(caption.aborted, false);
+  assert.equal(caller.signal.aborted, false);
+
+  // An id nothing is in flight for is a no-op.
+  router.purgeSensitive("m3");
+  assert.equal(second.aborted, false);
+  assert.equal(caption.aborted, false);
+});
+
+test("purgeSensitive() with no id still drops everything in flight and drains", async () => {
+  const router = createTranslationRouter({ googleAllowed: () => false });
+  const engine = fakeEngine(() => "manual");
+  router.registerDeviceEngine(engine);
+
+  const withId = router.translate("secret", "es", {
+    sensitivity: "e2ee",
+    messageId: "m1",
+  });
+  const caption = router.translate("secret", "es", E2EE);
+  await settle();
+
+  router.purgeSensitive();
+  assert.equal(engine.drains, 1);
+  for (const resolve of engine.pending) {
+    resolve({ text: "secreto", source: "en" });
+  }
+  assert.deepEqual(await withId, skipped("aborted"));
+  assert.deepEqual(await caption, skipped("aborted"));
+
+  void router.translate("secret", "es", {
+    sensitivity: "e2ee",
+    messageId: "m1",
+  });
+  await settle();
+  assert.equal(engine.calls.length, 3, "a purged result was cached");
+});
+
+test("an id that is not a usable id purges everything", async () => {
   const router = createTranslationRouter({ googleAllowed: () => false });
   const engine = fakeEngine(() => "manual");
   router.registerDeviceEngine(engine);
@@ -798,12 +1059,65 @@ test("epoch: a purge of ONE message also drops whatever is in flight", async () 
     messageId: "m1",
   });
   await settle();
-  router.purgeSensitive("m1");
+  router.purgeSensitive("");
+  assert.equal(engine.drains, 1);
   engine.pending[0]({ text: "secreto", source: "en" });
   assert.deepEqual(await pending, skipped("aborted"));
 });
 
-test("purgeSensitive(id) removes only that message and drains the engine", async () => {
+test("a settled call keeps nothing: no listener on the caller's signal, no controller for a purge to fire", async () => {
+  const router = createTranslationRouter({ googleAllowed: () => false });
+  const engine = fakeEngine(() => "manual");
+  router.registerDeviceEngine(engine);
+
+  // Three ways to settle: a result, a purge of the message, the caller's
+  // abort. Each one with and without a message id.
+  const endings = ["result", "purge", "abort"] as const;
+  for (const ending of endings) {
+    for (const messageId of [undefined, "m1"]) {
+      const index = engine.calls.length;
+      const caller = countedSignal();
+      const pending = router.translate(`secret ${index}`, "es", {
+        sensitivity: "e2ee",
+        messageId,
+        signal: caller.signal,
+      });
+      await settle();
+      assert.equal(caller.attached(), 1, "the caller's signal is not chained");
+
+      if (ending === "purge") router.purgeSensitive("m1");
+      if (ending === "abort") caller.controller.abort();
+      engine.pending[index]({ text: "secreto", source: "en" });
+      const result = await pending;
+      const dropped =
+        ending === "abort" || (ending === "purge" && messageId === "m1");
+      assert.equal(result.status, dropped ? "skip" : "ok");
+
+      assert.equal(caller.attached(), 0, `a listener outlived ${ending}`);
+    }
+  }
+
+  // After a result, the signal the engine holds is dead weight: neither a
+  // purge of that message nor the caller's abort reaches it any more.
+  const caller = countedSignal();
+  const index = engine.calls.length;
+  const pending = router.translate("last", "es", {
+    sensitivity: "e2ee",
+    messageId: "m9",
+    signal: caller.signal,
+  });
+  await settle();
+  engine.pending[index]({ text: "ultimo", source: "en" });
+  assert.equal((await pending).status, "ok");
+
+  const given = engine.signals[index];
+  assert.ok(given);
+  router.purgeSensitive("m9");
+  caller.controller.abort();
+  assert.equal(given.aborted, false, "a settled call's controller was kept");
+});
+
+test("purgeSensitive(id) removes only that message and leaves the engine's queue alone", async () => {
   const router = createTranslationRouter({ googleAllowed: () => false });
   const engine = fakeEngine();
   router.registerDeviceEngine(engine);
@@ -816,7 +1130,7 @@ test("purgeSensitive(id) removes only that message and drains the engine", async
   assert.equal(engine.calls.length, 3);
 
   router.purgeSensitive("m1");
-  assert.equal(engine.drains, 1);
+  assert.equal(engine.drains, 0);
 
   await ask("m2");
   assert.equal(engine.calls.length, 3, "another message's entry was purged");
@@ -825,7 +1139,7 @@ test("purgeSensitive(id) removes only that message and drains the engine", async
   assert.equal(engine.calls.length, 5, "the purged message was still cached");
 
   router.purgeSensitive();
-  assert.equal(engine.drains, 2);
+  assert.equal(engine.drains, 1);
   await ask("m1");
   await ask("m2");
   assert.equal(engine.calls.length, 7);
@@ -898,17 +1212,16 @@ test("a plain result in flight across purgeAll resolves aborted, uncached", asyn
 });
 
 // ---------------------------------------------------------------------------
-// Rule 11: the shared router's wave-0 default
+// Rule 11: the shared router starts with no engine chosen
 // ---------------------------------------------------------------------------
 
-test("the shared router starts on google; a fresh router starts unset", async () => {
-  // Under node the build flag has no env object to read, so the shared
-  // router's Google path refuses: "not-allowed" is what a router preferring
-  // GOOGLE answers here. Unset would answer "engine-unset", and "device"
-  // would answer "unsupported".
+test("the shared router starts unset, like a fresh one", async () => {
+  // Nothing has chosen an engine yet, so a plain call goes nowhere. A router
+  // preferring Google would answer "not-allowed" here (under node the build
+  // flag has no env object to read), and "device" would answer "unsupported".
   assert.deepEqual(
     await translate("hello", "es", PLAIN),
-    skipped("not-allowed"),
+    skipped("engine-unset"),
   );
 
   const fresh = createTranslationRouter({ googleAllowed: () => true });
@@ -919,10 +1232,10 @@ test("the shared router starts on google; a fresh router starts unset", async ()
 
   // The probe above tells the three states apart on the shared router too.
   try {
-    setPreferredEngine(null);
+    setPreferredEngine("google");
     assert.deepEqual(
       await translate("hello", "es", PLAIN),
-      skipped("engine-unset"),
+      skipped("not-allowed"),
     );
     setPreferredEngine("device");
     assert.deepEqual(
@@ -930,7 +1243,7 @@ test("the shared router starts on google; a fresh router starts unset", async ()
       skipped("unsupported"),
     );
   } finally {
-    setPreferredEngine("google");
+    setPreferredEngine(null);
   }
 
   // And sensitive text on the shared router has no engine to go to.

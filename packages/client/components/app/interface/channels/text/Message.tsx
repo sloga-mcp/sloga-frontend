@@ -29,8 +29,12 @@ import {
   protectedActionsBlocked,
 } from "@revolt/client/protectedShield";
 import { useProtectedMessage } from "@revolt/client/useProtectedChannel";
+import { deviceTranslationAvailable } from "@revolt/common/lib/deviceTranslation/bootstrap";
 import { googleTranslateAllowed } from "@revolt/common/lib/translation";
-import { classifyMessage } from "@revolt/common/lib/translationSensitivity";
+import {
+  classifyMessage,
+  translationEligible,
+} from "@revolt/common/lib/translationSensitivity";
 import { useTime } from "@revolt/i18n";
 import { Markdown, renderSimpleMarkdown } from "@revolt/markdown";
 import { useState } from "@revolt/state";
@@ -321,6 +325,23 @@ export function Message(props: Props) {
    */
   const sensitivity = () =>
     classifyMessage({ encrypted: isEncrypted(), rowScope: rowScope() });
+
+  /**
+   * Whether this row offers a translation: the setting is on, the row is
+   * someone else's message, and an engine that may see its text is there.
+   * Encrypted and Protected rows count only when the on-device engine is
+   * available, whichever engine is picked
+   */
+  const translatable = () =>
+    state.settings.getValue("translation:enabled") &&
+    !props.message.systemMessage &&
+    props.message.authorId !== client().user?.id &&
+    translationEligible({
+      sensitivity: sensitivity(),
+      engine: state.settings.getValue("translation:engine"),
+      googleAllowed: googleTranslateAllowed(),
+      deviceAvailable: deviceTranslationAvailable(),
+    });
 
   /** The channel this row is shown in: the list's, else the row's own. */
   const shownChannelId = () => props.listChannelId ?? props.message.channelId;
@@ -665,9 +686,10 @@ export function Message(props: Props) {
           {/* Protected channel rows (plan D22, design 9.3): a marker IN
               PLACE of the body for anything but a decrypted view, and no
               view yet is `pending`. Never the server content, even when
-              present, and never translated (decrypted text must not leave
-              the device). Only a plain row (design 9.5) passes these three
-              and renders through the ordinary branches below */}
+              present. The decrypted text is translated only on the device:
+              the router refuses to send it to Google. Only a plain row
+              (design 9.5) passes these three and renders through the
+              ordinary branches below */}
           <Match when={protectedMarker()}>
             {(kind) => <ProtectedMessageMarker kind={kind()} />}
           </Match>
@@ -677,6 +699,14 @@ export function Message(props: Props) {
                 <BreakText>
                   <Markdown content={view().text} />
                 </BreakText>
+                {/* Nothing to translate on a row that carries only files */}
+                <Show when={translatable() && view().text}>
+                  <MessageTranslation
+                    content={view().text}
+                    sensitivity={sensitivity()}
+                    messageId={props.message.id}
+                  />
+                </Show>
                 <Show when={view().tsSkew}>
                   <ProtectedMessageMarker kind="ts_skew" />
                 </Show>
@@ -733,20 +763,11 @@ export function Message(props: Props) {
             <BreakText>
               <Markdown content={props.message.content!} />
             </BreakText>
-            {/* The translation router sends only plain rows to Google, so
-                only those are offered here. Encrypted and Protected rows
-                are not translated until the on-device engine lands: their
-                text must not leave the device. Builds with Google
-                Translate off (foss) never show it */}
-            <Show
-              when={
-                googleTranslateAllowed() &&
-                state.settings.getValue("translation:enabled") &&
-                !props.message.systemMessage &&
-                props.message.authorId !== client().user?.id &&
-                sensitivity() === "plain"
-              }
-            >
+            {/* An ordinary row goes to the engine the user picked. An
+                encrypted row is translated only on the device: the router
+                refuses to send it to Google, so without the on-device
+                engine it is not offered at all */}
+            <Show when={translatable()}>
               <MessageTranslation
                 content={props.message.content!}
                 sensitivity={sensitivity()}

@@ -8,7 +8,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { classifyCall, classifyMessage } from "./translationSensitivity.ts";
+import {
+  classifyCall,
+  classifyMessage,
+  translationEligible,
+} from "./translationSensitivity.ts";
 
 /** Calls a classifier with input its signature does not allow. */
 const loose = <T>(fn: (input: T) => string, input: unknown): string =>
@@ -328,4 +332,337 @@ test("the classifiers answer only the two sensitivities", () => {
     }
   }
   assert.deepEqual([...seen].sort(), ["e2ee", "plain"]);
+});
+
+// translationEligible decides whether a row offers translation at all. The
+// rule that matters most: a row that is not exactly "plain" is eligible only
+// through the on-device engine, never because Google is allowed.
+
+/** Calls translationEligible with input its signature does not allow. */
+const eligible = (input: unknown): unknown =>
+  (translationEligible as (input: unknown) => unknown)(input);
+
+/** Values that are never the sensitivity "plain". */
+const JUNK_SENSITIVITY: unknown[] = [
+  MISSING,
+  undefined,
+  null,
+  0,
+  1,
+  true,
+  false,
+  "",
+  "PLAIN",
+  "Plain",
+  "plain ",
+  " plain",
+  "open",
+  "off",
+  {},
+  ["plain"],
+  new String("plain"),
+];
+
+/** Values that are never the engine "device" or "google". */
+const JUNK_ENGINE: unknown[] = [
+  MISSING,
+  undefined,
+  0,
+  1,
+  true,
+  false,
+  "",
+  "Google",
+  "GOOGLE",
+  "google ",
+  "Device",
+  "device ",
+  "both",
+  "plain",
+  {},
+  ["google"],
+  ["device"],
+  new String("google"),
+  new String("device"),
+];
+
+/** Values that are never the flag `true`. */
+const JUNK_FLAG: unknown[] = [
+  MISSING,
+  undefined,
+  null,
+  0,
+  1,
+  "",
+  "true",
+  "false",
+  NaN,
+  {},
+  [],
+  [true],
+  new Boolean(true),
+  new Boolean(false),
+];
+
+/** The four flag pairs, in the column order of the truth table below. */
+const FLAG_PAIRS: [boolean, boolean][] = [
+  [false, false],
+  [false, true],
+  [true, false],
+  [true, true],
+];
+
+test("translationEligible: the full truth table", () => {
+  const garbageSensitivity: unknown = "secret";
+  const garbageEngine: unknown = "bing";
+  // One row per sensitivity and engine. The four characters are the answers
+  // for (googleAllowed, deviceAvailable) = (F,F) (F,T) (T,F) (T,T).
+  const table: [string, unknown, unknown, string][] = [
+    ["plain / device", "plain", "device", "0101"],
+    ["plain / google", "plain", "google", "0011"],
+    ["plain / null", "plain", null, "0000"],
+    ["plain / garbage", "plain", garbageEngine, "0000"],
+    ["e2ee / device", "e2ee", "device", "0101"],
+    ["e2ee / google", "e2ee", "google", "0101"],
+    ["e2ee / null", "e2ee", null, "0101"],
+    ["e2ee / garbage", "e2ee", garbageEngine, "0101"],
+    ["undefined / device", undefined, "device", "0101"],
+    ["undefined / google", undefined, "google", "0101"],
+    ["undefined / null", undefined, null, "0101"],
+    ["undefined / garbage", undefined, garbageEngine, "0101"],
+    ["garbage / device", garbageSensitivity, "device", "0101"],
+    ["garbage / google", garbageSensitivity, "google", "0101"],
+    ["garbage / null", garbageSensitivity, null, "0101"],
+    ["garbage / garbage", garbageSensitivity, garbageEngine, "0101"],
+  ];
+  let total = 0;
+  let yes = 0;
+  for (const [name, sensitivity, engine, answers] of table) {
+    assert.equal(answers.length, FLAG_PAIRS.length, name);
+    FLAG_PAIRS.forEach(([googleAllowed, deviceAvailable], column) => {
+      const expected = answers[column] === "1";
+      assert.equal(
+        eligible({ sensitivity, engine, googleAllowed, deviceAvailable }),
+        expected,
+        `${name} googleAllowed=${googleAllowed} deviceAvailable=${deviceAvailable}`,
+      );
+      total++;
+      if (expected) yes++;
+    });
+  }
+  assert.equal(total, 64);
+  // plain/device 2, plain/google 2, twelve non-plain rows with 2 each.
+  assert.equal(yes, 28);
+});
+
+test("translationEligible: the plain rows, spelled out", () => {
+  const row = (
+    engine: "device" | "google" | null | undefined,
+    googleAllowed: boolean,
+    deviceAvailable: boolean,
+  ) =>
+    translationEligible({
+      sensitivity: "plain",
+      engine,
+      googleAllowed,
+      deviceAvailable,
+    });
+  // Google follows googleAllowed and ignores the device engine.
+  assert.equal(row("google", true, false), true);
+  assert.equal(row("google", true, true), true);
+  assert.equal(row("google", false, true), false);
+  assert.equal(row("google", false, false), false);
+  // Device follows deviceAvailable and ignores googleAllowed.
+  assert.equal(row("device", false, true), true);
+  assert.equal(row("device", true, true), true);
+  assert.equal(row("device", true, false), false);
+  assert.equal(row("device", false, false), false);
+  // No engine picked: nothing to translate with, whatever is available.
+  assert.equal(row(null, true, true), false);
+  assert.equal(row(null, true, false), false);
+  assert.equal(row(null, false, true), false);
+  assert.equal(row(null, false, false), false);
+  // An engine setting that is not known yet behaves like no engine picked.
+  assert.equal(row(undefined, true, true), false);
+  assert.equal(row(undefined, true, false), false);
+  assert.equal(row(undefined, false, true), false);
+  assert.equal(row(undefined, false, false), false);
+});
+
+test("translationEligible: a non-plain row is never eligible through Google alone", () => {
+  // The exact case that must not open: Google picked and allowed, no device
+  // engine.
+  assert.equal(
+    translationEligible({
+      sensitivity: "e2ee",
+      engine: "google",
+      googleAllowed: true,
+      deviceAvailable: false,
+    }),
+    false,
+  );
+  // The same holds for every engine value and every non-plain sensitivity.
+  const engines: unknown[] = ["google", "device", null, ...JUNK_ENGINE];
+  let checked = 0;
+  for (const sensitivity of ["e2ee", ...JUNK_SENSITIVITY]) {
+    for (const engine of engines) {
+      assert.equal(
+        eligible(
+          build({
+            sensitivity,
+            engine,
+            googleAllowed: true,
+            deviceAvailable: false,
+          }),
+        ),
+        false,
+        `sensitivity=${String(sensitivity)} engine=${String(engine)}`,
+      );
+      checked++;
+    }
+  }
+  assert.equal(checked, (1 + JUNK_SENSITIVITY.length) * engines.length);
+});
+
+test("translationEligible: a non-plain row follows the device engine only", () => {
+  const engines: unknown[] = ["google", "device", null, ...JUNK_ENGINE];
+  for (const sensitivity of ["e2ee", ...JUNK_SENSITIVITY]) {
+    for (const engine of engines) {
+      for (const googleAllowed of [false, true, ...JUNK_FLAG]) {
+        for (const deviceAvailable of [false, true]) {
+          assert.equal(
+            eligible(
+              build({ sensitivity, engine, googleAllowed, deviceAvailable }),
+            ),
+            deviceAvailable,
+            `sensitivity=${String(sensitivity)} engine=${String(engine)} googleAllowed=${String(googleAllowed)} deviceAvailable=${deviceAvailable}`,
+          );
+        }
+      }
+    }
+  }
+  // An encrypted row with Google picked still translates on the device.
+  assert.equal(
+    translationEligible({
+      sensitivity: "e2ee",
+      engine: "google",
+      googleAllowed: false,
+      deviceAvailable: true,
+    }),
+    true,
+  );
+});
+
+test("translationEligible: junk in `engine` on a plain row is not eligible", () => {
+  for (const engine of JUNK_ENGINE) {
+    for (const [googleAllowed, deviceAvailable] of FLAG_PAIRS) {
+      assert.equal(
+        eligible(
+          build({
+            sensitivity: "plain",
+            engine,
+            googleAllowed,
+            deviceAvailable,
+          }),
+        ),
+        false,
+        `engine=${String(engine)}`,
+      );
+    }
+  }
+});
+
+test("translationEligible: junk in `googleAllowed` never opens Google", () => {
+  for (const googleAllowed of JUNK_FLAG) {
+    for (const deviceAvailable of [false, true]) {
+      assert.equal(
+        eligible(
+          build({
+            sensitivity: "plain",
+            engine: "google",
+            googleAllowed,
+            deviceAvailable,
+          }),
+        ),
+        false,
+        `googleAllowed=${String(googleAllowed)}`,
+      );
+    }
+  }
+});
+
+test("translationEligible: junk in `deviceAvailable` never opens the device engine", () => {
+  for (const deviceAvailable of JUNK_FLAG) {
+    for (const googleAllowed of [false, true]) {
+      assert.equal(
+        eligible(
+          build({
+            sensitivity: "plain",
+            engine: "device",
+            googleAllowed,
+            deviceAvailable,
+          }),
+        ),
+        false,
+        `plain deviceAvailable=${String(deviceAvailable)}`,
+      );
+      for (const engine of ["device", "google", null]) {
+        assert.equal(
+          eligible(
+            build({
+              sensitivity: "e2ee",
+              engine,
+              googleAllowed,
+              deviceAvailable,
+            }),
+          ),
+          false,
+          `e2ee deviceAvailable=${String(deviceAvailable)}`,
+        );
+      }
+    }
+  }
+});
+
+test("translationEligible: a missing or non-object input is not eligible", () => {
+  for (const input of JUNK_INPUT) {
+    assert.equal(eligible(input), false, String(input));
+  }
+  assert.equal((translationEligible as () => unknown)(), false);
+});
+
+test("translationEligible: a field that throws when read is not eligible", () => {
+  const fields = ["sensitivity", "engine", "googleAllowed", "deviceAvailable"];
+  for (const field of fields) {
+    const input = {
+      sensitivity: "plain",
+      engine: "google",
+      googleAllowed: true,
+      deviceAvailable: true,
+    };
+    Object.defineProperty(input, field, {
+      get() {
+        throw new Error("x");
+      },
+    });
+    assert.equal(eligible(input), false, field);
+  }
+});
+
+test("translationEligible: answers only true or false", () => {
+  const seen = new Set<unknown>();
+  for (const sensitivity of ["plain", "e2ee", ...JUNK_SENSITIVITY]) {
+    for (const engine of ["device", "google", null, ...JUNK_ENGINE]) {
+      for (const googleAllowed of [false, true, ...JUNK_FLAG]) {
+        for (const deviceAvailable of [false, true, ...JUNK_FLAG]) {
+          seen.add(
+            eligible(
+              build({ sensitivity, engine, googleAllowed, deviceAvailable }),
+            ),
+          );
+        }
+      }
+    }
+  }
+  assert.deepEqual([...seen].sort(), [false, true]);
 });

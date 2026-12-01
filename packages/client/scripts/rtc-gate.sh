@@ -288,10 +288,43 @@ EXPECTED=(
   # translation helpers, the sensitivity rules, and a scan holding every
   # caller to the router. None ran in any gate before; each row is its first
   # measurement here.
-  "components/common/lib/translationRouter.test.ts 159 0"
+  # Router 159 -> 167: the caller's abort, a purge of one message (only its
+  # calls in flight stop, a late result is not cached) and the shared router
+  # starting unset. Sensitivity 16 -> 26: the eligibility truth table and its
+  # junk inputs. Caller scan 12 -> 15: who may build the on-device translator
+  # and its worker, who may drive the router, and where its factories live.
+  "components/common/lib/translationRouter.test.ts 167 0"
   "components/common/lib/translation.test.ts 16 0"
-  "components/common/lib/translationSensitivity.test.ts 16 0"
-  "components/common/lib/translationCallers.scan.test.ts 12 0"
+  "components/common/lib/translationSensitivity.test.ts 26 0"
+  "components/common/lib/translationCallers.scan.test.ts 15 0"
+  # On-device translation: the worker and its network lockdown, the wire
+  # protocol, the engine, the language packs (manifest and store), language
+  # detection, markup masking, which windows get a translator, the bootstrap
+  # that verifies the vendored runtime before starting a worker, and the
+  # vendored files' pins. Then the component that forgets a deleted or edited
+  # message's translation, the build check over the worker's chunk, and the
+  # release check that the download host serves every language pack file with
+  # its pinned bytes. None ran in any gate before; each row is its first
+  # measurement here.
+  # bergamotWorker executes 40 and passes 39: its one run against the real
+  # runtime needs model files that are not in the repository, so it skips
+  # unless SLOGA_TRANSLATE_PROBE_DIR names them (see OPT_IN_SKIPS).
+  # The language pack check's spec never reaches the real download host: it
+  # serves its own files from this machine, so it runs offline like the rest.
+  "components/common/lib/deviceTranslation/bergamotWorker.test.ts 40 0"
+  "components/common/lib/deviceTranslation/bootstrap.test.ts 28 0"
+  "components/common/lib/deviceTranslation/capability.test.ts 13 0"
+  "components/common/lib/deviceTranslation/detectLanguage.test.ts 13 0"
+  "components/common/lib/deviceTranslation/deviceEngine.test.ts 61 0"
+  "components/common/lib/deviceTranslation/maskMarkup.test.ts 40 0"
+  "components/common/lib/deviceTranslation/packManifest.test.ts 9 0"
+  "components/common/lib/deviceTranslation/packStore.test.ts 78 0"
+  "components/common/lib/deviceTranslation/protocol.test.ts 97 0"
+  "components/common/lib/deviceTranslation/workerLockdown.test.ts 20 0"
+  "components/common/lib/deviceTranslation/vendor/vendor.test.ts 5 0"
+  "components/state/TranslationWorker.test.ts 14 0"
+  "scripts/check-translation-worker-chunk.test.mjs 47 0"
+  "scripts/check-translation-model-pins.test.mjs 68 0"
   # The Android screen-share leg: when a leg may start, and the share tiers.
   # Neither spec ran anywhere before these rows. The start-policy row was
   # re-measured (68 -> 83) by slice 4 wave 3a: the screen-audio truth tables
@@ -380,6 +413,7 @@ EXPECTED=(
 # this gate, by ruling; the AFK lanes run it with the variable set.
 OPT_IN_SKIPS=(
   "src/interface/channels/memberGate.test.ts 1 SLOGA_BACKEND_DIR"
+  "components/common/lib/deviceTranslation/bergamotWorker.test.ts 1 SLOGA_TRANSLATE_PROBE_DIR"
 )
 
 counter() { # counter <log> <name> — the runner's own summary counter, or ""
@@ -604,6 +638,24 @@ SPECS=(components/rtc/mls*.test.ts components/rtc/rosterReconcile.test.ts
   components/common/lib/translation.test.ts
   components/common/lib/translationSensitivity.test.ts
   components/common/lib/translationCallers.scan.test.ts
+  # No glob reaches these either: the on-device translator's specs, listed
+  # one by one so a deleted or renamed spec is loud, the message-purge
+  # component's, and the worker-chunk and language-pack checks' (.mjs specs;
+  # the runner executes them the same way).
+  components/common/lib/deviceTranslation/bergamotWorker.test.ts
+  components/common/lib/deviceTranslation/bootstrap.test.ts
+  components/common/lib/deviceTranslation/capability.test.ts
+  components/common/lib/deviceTranslation/detectLanguage.test.ts
+  components/common/lib/deviceTranslation/deviceEngine.test.ts
+  components/common/lib/deviceTranslation/maskMarkup.test.ts
+  components/common/lib/deviceTranslation/packManifest.test.ts
+  components/common/lib/deviceTranslation/packStore.test.ts
+  components/common/lib/deviceTranslation/protocol.test.ts
+  components/common/lib/deviceTranslation/workerLockdown.test.ts
+  components/common/lib/deviceTranslation/vendor/vendor.test.ts
+  components/state/TranslationWorker.test.ts
+  scripts/check-translation-worker-chunk.test.mjs
+  scripts/check-translation-model-pins.test.mjs
   # 🔴 NOT matched by the mls*.test.ts glob above: the Android screen-share
   # leg's start policy and share tiers. Without these literals both run nowhere.
   components/rtc/androidLegStartPolicy.test.ts
@@ -867,6 +919,31 @@ FILES=(components/rtc/mlsCallSession.ts components/rtc/mlsCallModePolicy.ts
   components/common/lib/translationSensitivity.ts
   components/common/lib/translationSensitivity.test.ts
   components/common/lib/translationCallers.scan.test.ts
+  # On-device translation: the translator's modules, the message-purge
+  # component, the language-pack hint, the worker-chunk check and the
+  # language-pack release check, with the specs of the bootstrap, the
+  # component and both checks. Enrolled because each is clean: `prettier
+  # --check` and `eslint --max-warnings 0` both exit 0 on it, one file at a
+  # time. The vendored vendor/bergamot-translator.js is upstream's file, kept
+  # byte for byte, and stays out.
+  components/common/lib/deviceTranslation/bergamotWorker.ts
+  components/common/lib/deviceTranslation/bootstrap.ts
+  components/common/lib/deviceTranslation/bootstrap.test.ts
+  components/common/lib/deviceTranslation/capability.ts
+  components/common/lib/deviceTranslation/detectLanguage.ts
+  components/common/lib/deviceTranslation/deviceEngine.ts
+  components/common/lib/deviceTranslation/maskMarkup.ts
+  components/common/lib/deviceTranslation/packManifest.ts
+  components/common/lib/deviceTranslation/packStore.ts
+  components/common/lib/deviceTranslation/protocol.ts
+  components/common/lib/deviceTranslation/workerLockdown.ts
+  components/state/TranslationWorker.tsx
+  components/state/TranslationWorker.test.ts
+  components/app/interface/channels/text/TranslationPackHint.tsx
+  scripts/check-translation-worker-chunk.mjs
+  scripts/check-translation-worker-chunk.test.mjs
+  scripts/check-translation-model-pins.mjs
+  scripts/check-translation-model-pins.test.mjs
   # iOS call E2EE phase 2 (wave 3 + wave J): every new or changed call-plane
   # .ts file not already enrolled above. Enrolled because each is clean:
   # `prettier --check` and `eslint --max-warnings 0` both exit 0 on it, one

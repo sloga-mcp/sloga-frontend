@@ -1,3 +1,7 @@
 
 # Keep the pre-commit hook LF so it runs on Windows/Git Bash
 .githooks/** text eol=lf
+
+# The vendored translation runtime is pinned by hash, so never convert its line endings
+packages/client/components/common/lib/deviceTranslation/vendor/bergamot-translator.js -text
+packages/client/components/common/lib/deviceTranslation/vendor/*.wasm binary
