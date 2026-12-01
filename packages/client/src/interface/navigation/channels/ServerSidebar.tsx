@@ -1253,7 +1253,7 @@ export const ServerSidebar = (props: Props) => {
         />
         <div
           ref={memberScrollTarget}
-          use:invisibleScrollable
+          use:invisibleScrollable={{ class: memberScroller() }}
           style={{
             // Zero flex-basis: the member list fills whatever the channel
             // list leaves over. With basis auto its content height entered
@@ -1261,7 +1261,6 @@ export const ServerSidebar = (props: Props) => {
             // specified height, so a drag re-reading the rendered height
             // made the divider leap on the first pixel of movement.
             flex: "1 1 0",
-            "min-height": "48px",
             overflow: "auto",
           }}
         >
@@ -1590,6 +1589,21 @@ const DividerHandle = styled("div", {
     "&:hover::after, &:active::after": {
       height: "3px",
       background: "var(--md-sys-color-outline)",
+    },
+  },
+});
+
+/**
+ * Floor of the member list. Searching it needs room for the box and some
+ * results even where the channel list would leave none: a short column (a
+ * phone with its keyboard up) or a divider dragged all the way down.
+ */
+const memberScroller = cva({
+  base: {
+    minHeight: "48px",
+
+    "&:has(input:focus, input:not(:placeholder-shown))": {
+      minHeight: "200px",
     },
   },
 });
