@@ -9685,6 +9685,22 @@ msgstr "Use the forum's default ({name})"
 msgid "Save file"
 msgstr "Save file"
 
+#: components/ui/components/features/messaging/elements/AttachmentExpiry.tsx
+msgid "Deletes in {days} d {hours} h"
+msgstr "Deletes in {days} d {hours} h"
+
+#: components/ui/components/features/messaging/elements/AttachmentExpiry.tsx
+msgid "Deletes in {hours} h {minutes} min"
+msgstr "Deletes in {hours} h {minutes} min"
+
+#: components/ui/components/features/messaging/elements/AttachmentExpiry.tsx
+msgid "Deletes in {minutes} min"
+msgstr "Deletes in {minutes} min"
+
+#: components/ui/components/features/messaging/elements/AttachmentExpiry.tsx
+msgid "Deleting soon"
+msgstr "Deleting soon"
+
 #: components/app/interface/settings/server/roles/ServerRoleEditor.tsx
 msgid "Save or discard your changes before duplicating this role."
 msgstr "Save or discard your changes before duplicating this role."
@@ -10370,6 +10386,14 @@ msgstr "Pick an empty text channel to launch on. It becomes a Protected channel 
 #: components/modal/modals/ProtServerGoals.tsx
 msgid "There's no empty text channel to launch on. Create a new text channel first."
 msgstr "There's no empty text channel to launch on. Create a new text channel first."
+
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "Pick a text channel to launch on. It becomes a Protected channel once you protect it from its settings. If it already has messages, you choose there whether to keep or delete them."
+msgstr "Pick a text channel to launch on. It becomes a Protected channel once you protect it from its settings. If it already has messages, you choose there whether to keep or delete them."
+
+#: components/modal/modals/ProtServerGoals.tsx
+msgid "There's no text channel to launch on. Create a new text channel first."
+msgstr "There's no text channel to launch on. Create a new text channel first."
 
 #: components/modal/modals/ProtectedTank.tsx
 msgid "Withdraw your pledge?"
