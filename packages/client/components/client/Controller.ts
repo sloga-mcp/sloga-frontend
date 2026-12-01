@@ -989,16 +989,23 @@ export default class ClientController {
    * console.
    * @param ceremony Runs the passkey prompt for the server's options and
    * resolves with the credential to send back
+   * @param abandoned Whether the caller has given up on this attempt. Once it
+   * has, nothing more is sent, no session is stored and nothing is thrown for
+   * the last request.
+   * @returns `"abandoned"` for an attempt that ended that way
    */
   async passkeyLogin(
     ceremony: (options: Record<string, unknown>) => Promise<unknown>,
     modals: ModalControllerExtended,
-  ) {
+    abandoned?: () => boolean,
+  ): Promise<"abandoned" | undefined> {
     const friendly_name = sessionFriendlyName();
 
     const client = this.lifecycle.client;
     const challenge = await client.passkeyLoginStart();
     const credential = await ceremony(challenge.options);
+
+    if (abandoned?.()) return "abandoned";
 
     // Another login finished while the prompt was open: its session stands,
     // and no second one is asked for
@@ -1019,6 +1026,17 @@ export default class ClientController {
         error,
         this.lifecycle.state() === State.Ready,
       );
+
+      // The session a client holds is only dropped while it is this
+      // attempt's client: by now another attempt may have its own
+      if (abandoned?.()) {
+        if (refusal === "drop" && this.lifecycle.client === client) {
+          this.dropKeptSession();
+        }
+
+        return "abandoned";
+      }
+
       switch (refusal) {
         case "rethrow":
           throw error;
@@ -1037,6 +1055,28 @@ export default class ClientController {
           throw exhaustive;
         }
       }
+    }
+
+    // Given up while the request was on its way. The client kept the session
+    // when the reply came, so that client goes if it is still the one in use,
+    // and the session is ended on the server as well. Best effort: without a
+    // reply it is left unused, like any session of a device that never came
+    // back. Nothing was done with it yet, so no encrypted device is bound to
+    // it (see `logout`).
+    if (abandoned?.()) {
+      if (session.result === "Success") {
+        if (this.lifecycle.client === client) this.dropKeptSession();
+
+        // Plain fetch: a client's API only carries a token once
+        // `useExistingSession` ran, and this one must be the reply's own, so
+        // that no other sign-in can be ended
+        fetch(`${CONFIGURATION.DEFAULT_API_URL}/auth/session/logout`, {
+          method: "POST",
+          headers: { "X-Session-Token": session.token },
+        }).catch(() => {});
+      }
+
+      return "abandoned";
     }
 
     // The same, for a login that got in between the reply and here. A

@@ -1,6 +1,6 @@
 // Run from packages/client:
 //   node --test --conditions=browser components/auth/src/flows/passkeySignup.test.ts
-// Declared test count: 34 (the runner exits 0 when it finds no tests at all,
+// Declared test count: 38 (the runner exits 0 when it finds no tests at all,
 // so compare this against its pass count).
 //
 // Known-bad control: set PASSKEY_SIGNUP_UNDER_TEST to the path of a changed
@@ -37,7 +37,12 @@ const {
   signupStartsAgain,
 } = underTest;
 
-const ALL_ON = { available: true, signup: true, signup_without_email: true };
+const ALL_ON = {
+  available: true,
+  signup: true,
+  signup_without_email: true,
+  recovery: true,
+};
 
 describe("passkeySignupGate", () => {
   // Fails if: sign-up shows while either advert flag is off, while the
@@ -51,6 +56,21 @@ describe("passkeySignupGate", () => {
     );
     assert.equal(passkeySignupGate({ ...ALL_ON, signup: false }, true), "off");
     assert.equal(passkeySignupGate(ALL_ON, false), "off");
+  });
+
+  // Fails if: sign-up starts to depend on recovery, or follows it
+  it("does not look at recovery", () => {
+    assert.equal(
+      passkeySignupGate({ ...ALL_ON, recovery: false }, true),
+      "email_optional",
+    );
+    assert.equal(
+      passkeySignupGate(
+        { available: true, signup: false, recovery: true },
+        true,
+      ),
+      "off",
+    );
   });
 
   // Fails if: a truthy value that is not `true` turns the feature on
@@ -77,18 +97,65 @@ describe("passkeySignupGate", () => {
 describe("passkeyRecoveryOffered", () => {
   // Fails if: "Lost your passkey?" shows with either flag off or no advert,
   // or starts to depend on signup_without_email
-  it("needs both flags and nothing else", () => {
+  it("needs available and recovery and nothing else", () => {
     assert.equal(passkeyRecoveryOffered(undefined), false);
     assert.equal(passkeyRecoveryOffered({}), false);
     assert.equal(passkeyRecoveryOffered({ available: true }), false);
-    assert.equal(passkeyRecoveryOffered({ signup: true }), false);
+    assert.equal(passkeyRecoveryOffered({ recovery: true }), false);
     assert.equal(
-      passkeyRecoveryOffered({ available: true, signup: "yes" } as never),
+      passkeyRecoveryOffered({ ...ALL_ON, available: false }),
+      false,
+    );
+    assert.equal(
+      passkeyRecoveryOffered({ available: true, recovery: true }),
+      true,
+    );
+  });
+
+  // Fails if: recovery stays hidden because sign-up is off
+  it("is offered with recovery on and signup off", () => {
+    assert.equal(
+      passkeyRecoveryOffered({
+        available: true,
+        signup: false,
+        recovery: true,
+      }),
+      true,
+    );
+  });
+
+  // Fails if: sign-up being on is enough to offer recovery
+  it("is not offered with signup on and recovery off", () => {
+    assert.equal(
+      passkeyRecoveryOffered({
+        available: true,
+        signup: true,
+        recovery: false,
+      }),
       false,
     );
     assert.equal(
       passkeyRecoveryOffered({ available: true, signup: true }),
-      true,
+      false,
+    );
+  });
+
+  // Fails if: a truthy value that is not `true` turns recovery on
+  it("takes only a real true for a flag", () => {
+    for (const recovery of ["true", "yes", 1, {}, [], null]) {
+      assert.equal(
+        passkeyRecoveryOffered({
+          available: true,
+          signup: true,
+          recovery,
+        } as never),
+        false,
+        JSON.stringify(recovery),
+      );
+    }
+    assert.equal(
+      passkeyRecoveryOffered({ available: 1, recovery: true } as never),
+      false,
     );
   });
 });
@@ -350,12 +417,13 @@ describe("passkeyRecoverProblem", () => {
 });
 
 describe("passkeyRecoverLookupFailure", () => {
-  const OFFERED = { available: true, signup: true };
+  // Sign-up is the opposite of recovery, so the outcome cannot come from it
+  const OFFERED = { available: true, signup: false, recovery: true };
   const NOT_OFFERED = [
     {},
-    { available: false, signup: false },
-    { available: true, signup: false },
-    { available: false, signup: true },
+    { available: false, signup: true, recovery: false },
+    { available: true, signup: true, recovery: false },
+    { available: false, signup: false, recovery: true },
   ];
 
   // Fails if: the recovery page paints "Could not check your link" on a

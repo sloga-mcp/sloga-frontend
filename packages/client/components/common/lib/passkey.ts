@@ -58,6 +58,11 @@ export interface PasskeysAdvert {
   signup: boolean;
   signup_without_email: boolean;
   backup_unlock: boolean;
+  /**
+   * Lost-passkey recovery. A server that does not send it gets its `signup`
+   * value here.
+   */
+  recovery: boolean;
 }
 
 /** The native `Passkey` plugin (Android `PasskeyPlugin.kt`, iOS `PasskeyPlugin.swift`). */
@@ -719,6 +724,7 @@ const ADVERT_OFF: PasskeysAdvert = {
   signup: false,
   signup_without_email: false,
   backup_unlock: false,
+  recovery: false,
 };
 
 /**
@@ -742,11 +748,15 @@ async function fetchPasskeysAdvert(
     const advert = isObject(features) ? features.passkeys : undefined;
     if (!isObject(advert)) return { ...ADVERT_OFF };
 
+    const signup = advert.signup === true;
+
     return {
       available: advert.available === true,
-      signup: advert.signup === true,
+      signup,
       signup_without_email: advert.signup_without_email === true,
       backup_unlock: advert.backup_unlock === true,
+      // Older servers have no such field: recovery goes with sign-up there
+      recovery: "recovery" in advert ? advert.recovery === true : signup,
     };
   } catch {
     return null;

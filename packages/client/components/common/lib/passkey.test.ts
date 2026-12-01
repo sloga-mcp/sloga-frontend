@@ -1050,6 +1050,7 @@ describe("server advert", () => {
     signup: false,
     signup_without_email: false,
     backup_unlock: false,
+    recovery: false,
   };
 
   /** A fetch that answers every request with `body`, counting the calls. */
@@ -1091,6 +1092,60 @@ describe("server advert", () => {
       features: { passkeys: { available: "true", signup: 1 } },
     });
     assert.deepEqual(await getPasskeysAdvert("https://api.test", impl), OFF);
+  });
+
+  /** What `recovery` reads as for a `features.passkeys` object. */
+  async function recoveryFor(passkeys: unknown) {
+    __resetPasskeysAdvertCache();
+    const { impl } = fakeFetch({ features: { passkeys } });
+    return (await getPasskeysAdvert("https://api.test", impl)).recovery;
+  }
+
+  // Fails if: recovery is dropped, or is read from sign-up while the server
+  // sends a value of its own
+  it("takes recovery from its own field when the server sends one", async () => {
+    const { impl } = fakeFetch({
+      features: {
+        passkeys: { available: true, signup: false, recovery: true },
+      },
+    });
+    assert.deepEqual(await getPasskeysAdvert("https://api.test", impl), {
+      ...OFF,
+      available: true,
+      recovery: true,
+    });
+
+    assert.equal(
+      await recoveryFor({ available: true, signup: true, recovery: false }),
+      false,
+    );
+    assert.equal(
+      await recoveryFor({ available: true, signup: true, recovery: true }),
+      true,
+    );
+  });
+
+  // Fails if: a server without the field loses recovery it offers along with
+  // sign-up, gains it with sign-up off, or a sign-up value that is not
+  // `true` turns it on
+  it("reads a missing recovery as the signup value", async () => {
+    assert.equal(await recoveryFor({ available: true, signup: true }), true);
+    assert.equal(await recoveryFor({ available: true, signup: false }), false);
+    assert.equal(await recoveryFor({ available: true }), false);
+    assert.equal(await recoveryFor({ available: true, signup: "true" }), false);
+    assert.equal(await recoveryFor({ available: true, signup: 1 }), false);
+  });
+
+  // Fails if: a recovery that is not a boolean reads as on, or as missing
+  // (sign-up is on here, so "missing" would turn it on)
+  it("reads a recovery that is not a boolean as off", async () => {
+    for (const recovery of [null, "true", "", 1, 0, {}, [], [true]]) {
+      assert.equal(
+        await recoveryFor({ available: true, signup: true, recovery }),
+        false,
+        JSON.stringify(recovery),
+      );
+    }
   });
 
   it("remembers an answer and shares one request", async () => {

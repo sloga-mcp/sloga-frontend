@@ -18,10 +18,10 @@ import {
 
 import { Trans, useLingui } from "@lingui-solid/solid/macro";
 import type { API, MFATicketMethod } from "stoat.js";
+import { styled } from "styled-system/jsx";
 
 import {
   type PasskeyProblem,
-  passkeyFirst,
   passkeyProblem,
 } from "@revolt/app/interface/settings/user/account/passkeyRules";
 import { useClient } from "@revolt/client";
@@ -46,6 +46,8 @@ import {
 
 import { useModals } from "..";
 import { Modals } from "../types";
+
+import { initialMethod, usableMethods } from "./mfaSelection";
 
 /**
  * Modal to create an MFA ticket
@@ -153,23 +155,33 @@ export function MFAFlowModal(
         .then(([supported, advert]) => supported && advert.available)
         .catch(() => false)
         .then((usable) => {
-          if (usable) {
-            setMethods(passkeyFirst(list));
-          } else {
-            setPasskeyHidden(true);
-            setMethods(list.filter((entry) => entry !== "Passkey"));
-          }
+          if (!usable) setPasskeyHidden(true);
+          setMethods(usableMethods(list, usable));
         });
     }
   });
 
-  // Always select first available method if only one available.
+  // Open on the only usable method; with several, show the list
   createEffect(() => {
     const list = methods();
     if (list) {
-      setSelected(list.find((entry) => entry !== "Recovery"));
+      setSelected(initialMethod(props.state, list));
     }
   });
+
+  /**
+   * Go on with the method picked from the list
+   */
+  function choose(method: MFATicketMethod) {
+    setSelected(method);
+    // Clear form values when switching methods
+    group.controls.password.setValue("");
+    group.controls.totp_code.setValue("");
+    group.controls.recovery_code.setValue("");
+
+    // Picking it is the tap the passkey prompt needs
+    if (method === "Passkey") void usePasskey();
+  }
 
   /**
    * Confirm with a passkey: ask the server for a challenge, run the prompt,
@@ -495,50 +507,44 @@ export function MFAFlowModal(
             <Match when={methods()}>
               <For each={methods()}>
                 {(method) => (
-                  <CategoryButton
-                    action="chevron"
-                    icon={
+                  <MethodButton type="button" onClick={() => choose(method)}>
+                    <CategoryButton
+                      action="chevron"
+                      icon={
+                        <Switch>
+                          <Match when={method === "Passkey"}>
+                            <BiRegularFingerprint size={24} />
+                          </Match>
+                          <Match when={method === "Password"}>
+                            <BiSolidKeyboard size={24} />
+                          </Match>
+                          <Match when={method === "Totp"}>
+                            <BiSolidKey size={24} />
+                          </Match>
+                          <Match when={method === "Recovery"}>
+                            <BiRegularArchive size={24} />
+                          </Match>
+                        </Switch>
+                      }
+                      // The button around it takes the click
+                      onClick={() => {}}
+                    >
                       <Switch>
                         <Match when={method === "Passkey"}>
-                          <BiRegularFingerprint size={24} />
+                          <Trans>Passkey</Trans>
                         </Match>
                         <Match when={method === "Password"}>
-                          <BiSolidKeyboard size={24} />
+                          <Trans>Password</Trans>
                         </Match>
                         <Match when={method === "Totp"}>
-                          <BiSolidKey size={24} />
+                          <Trans>Authenticator App</Trans>
                         </Match>
                         <Match when={method === "Recovery"}>
-                          <BiRegularArchive size={24} />
+                          <Trans>Recovery Code</Trans>
                         </Match>
                       </Switch>
-                    }
-                    onClick={() => {
-                      setSelected(method);
-                      // Clear form values when switching methods
-                      group.controls.password.setValue("");
-                      group.controls.totp_code.setValue("");
-                      group.controls.recovery_code.setValue("");
-
-                      // Picking it is the tap the passkey prompt needs
-                      if (method === "Passkey") void usePasskey();
-                    }}
-                  >
-                    <Switch>
-                      <Match when={method === "Passkey"}>
-                        <Trans>Passkey</Trans>
-                      </Match>
-                      <Match when={method === "Password"}>
-                        <Trans>Password</Trans>
-                      </Match>
-                      <Match when={method === "Totp"}>
-                        <Trans>Authenticator App</Trans>
-                      </Match>
-                      <Match when={method === "Recovery"}>
-                        <Trans>Recovery Code</Trans>
-                      </Match>
-                    </Switch>
-                  </CategoryButton>
+                    </CategoryButton>
+                  </MethodButton>
                 )}
               </For>
             </Match>
@@ -548,3 +554,23 @@ export function MFAFlowModal(
     </Dialog>
   );
 }
+
+/**
+ * Entry in the list of methods. `CategoryButton` is a link without an
+ * address, which the keyboard cannot reach, so a button goes around it.
+ */
+const MethodButton = styled("button", {
+  base: {
+    display: "block",
+    width: "100%",
+    font: "inherit",
+    letterSpacing: "inherit",
+    textAlign: "inherit",
+    borderRadius: "var(--borderRadius-md)",
+
+    _focusVisible: {
+      outline: "2px solid var(--md-sys-color-primary)",
+      outlineOffset: "2px",
+    },
+  },
+});

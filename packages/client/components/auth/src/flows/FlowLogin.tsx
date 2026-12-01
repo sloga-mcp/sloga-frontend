@@ -40,6 +40,11 @@ import { styled } from "styled-system/jsx";
 import { FlowTitle } from "./Flow";
 import { Fields, Form, FormError } from "./Form";
 import hopOnSloga from "./hop-on-sloga.mp4";
+import {
+  type PasskeyAttemptView,
+  createPasskeyAttempts,
+  passkeyPressable,
+} from "./passkeyAttempt";
 import { usePasskeySession } from "./passkeySession";
 import { passkeyRecoveryOffered, sessionFailureLine } from "./passkeySignup";
 
@@ -332,16 +337,12 @@ function ChooseUsername() {
 /**
  * Whether the server offers Google OAuth login.
  *
- * Hidden inside the Tauri/Capacitor webviews: Google rejects OAuth from
- * embedded webviews (disallowed_useragent), so the button is web-only
- * until a deep-link flow exists.
+ * Hidden in every app (desktop and phone): Google rejects OAuth from
+ * embedded webviews (disallowed_useragent) and its redirect lands on the
+ * website, so the button is web-only until a deep-link flow exists.
  */
 async function fetchOauthGoogleEnabled() {
-  const win = window as {
-    __TAURI__?: unknown;
-    Capacitor?: { isNativePlatform?: () => boolean };
-  };
-  if (win.__TAURI__ || win.Capacitor?.isNativePlatform?.()) return false;
+  if (isNativeShell()) return false;
 
   try {
     const response = await fetch(`${CONFIGURATION.DEFAULT_API_URL}/`);
@@ -409,20 +410,58 @@ export default function FlowLogin() {
   const [passkeySignIn] = createResource(fetchPasskeySignIn);
   const [passkeyRecovery] = createResource(fetchPasskeyRecovery);
 
-  const [passkeyBusy, setPasskeyBusy] = createSignal(false);
+  const [passkeyAttempt, setPasskeyAttempt] =
+    createSignal<PasskeyAttemptView>();
   const [passkeyError, setPasskeyError] = createSignal<unknown>();
 
-  // The last passkey attempt ended as cancelled, which is also how a prompt
-  // that never appeared ends
+  // The last passkey attempt ended as cancelled or ran out of time, which is
+  // also how a prompt that never appeared ends
   const [passkeyQuiet, setPasskeyQuiet] = createSignal(false);
 
-  // The password form is signing in. One login at a time: each kind keeps
-  // the other's button disabled while it runs.
+  // The password form is signing in; the passkey button is disabled meanwhile
   const [passwordBusy, setPasswordBusy] = createSignal(false);
 
-  // Set when a password login takes over from a passkey attempt, so that
-  // attempt opens no prompt and shows nothing when it ends
-  let passkeyAbandoned = false;
+  // Which step the attempt is in and when it is given up is decided in
+  // passkeyAttempt.ts, where it is tested
+  const promptCloses = !Capacitor.isNativePlatform();
+  const passkeyAttempts = createPasskeyAttempts({
+    promptCloses,
+    now: () => Date.now(),
+    setTimer: (run, ms) => setTimeout(run, ms),
+    clearTimer: (timer) =>
+      clearTimeout(timer as ReturnType<typeof setTimeout> | undefined),
+    cancelPrompt: cancelPasskeyCeremony,
+    releaseSession() {
+      // The client keeps the session of a late reply. A fresh client has none
+      // of it; only `Ready` has no login under way on the old one.
+      if (lifecycle.state() === State.Ready) {
+        lifecycle.transition({ type: TransitionType.DisposeOnly });
+      }
+    },
+    changed: (view) => setPasskeyAttempt(view),
+  });
+
+  onMount(() => {
+    function onReturn() {
+      if (document.visibilityState === "visible") passkeyAttempts.returned();
+    }
+
+    document.addEventListener("visibilitychange", onReturn);
+    window.addEventListener("pageshow", onReturn);
+
+    onCleanup(() => {
+      document.removeEventListener("visibilitychange", onReturn);
+      window.removeEventListener("pageshow", onReturn);
+    });
+  });
+
+  // An attempt must not sign anyone in once this page is gone. The button
+  // acts a moment after the press, which can be after that.
+  let closed = false;
+  onCleanup(() => {
+    closed = true;
+    passkeyAttempts.takeOver();
+  });
 
   /**
    * What to show for a failed passkey sign-in; `undefined` shows nothing
@@ -477,40 +516,51 @@ export default function FlowLogin() {
   }
 
   /**
-   * Sign in with a passkey. The exchange with the server is `passkeyLogin`
-   * in client/Controller.ts; this runs the prompt for it and shows what
-   * went wrong.
+   * Sign in with a passkey; pressed again while one is under way, start
+   * over. The exchange with the server is `passkeyLogin` in
+   * client/Controller.ts; this runs the prompt for it and shows what went
+   * wrong.
    */
   async function performPasskeyLogin() {
-    if (passkeyBusy() || passwordBusy()) return;
+    if (closed || passwordBusy()) return;
 
-    setPasskeyBusy(true);
+    if (passkeyAttempts.press() === "ignore") return;
+
     setPasskeyError(undefined);
     setPasskeyQuiet(false);
-    passkeyAbandoned = false;
+    state.auth.setRemember(keepLoggedIn());
 
-    try {
-      state.auth.setRemember(keepLoggedIn());
+    const outcome = await passkeyAttempts.run(
+      (ceremony, abandoned) => passkeyLogin(ceremony, modals, abandoned),
+      getPasskey,
+    );
 
-      await passkeyLogin(
-        (options) =>
-          passkeyAbandoned
-            ? Promise.reject(new PasskeyError("cancelled"))
-            : getPasskey(options),
-        modals,
-      );
-    } catch (error) {
-      // The password login that took over reports its own outcome
-      if (passkeyAbandoned) return;
-
-      // Not logged: the thrown value is shown, never the options or the
-      // credential
-      setPasskeyError(passkeyLoginError(error));
-      setPasskeyQuiet(
-        error instanceof PasskeyError && error.code === "cancelled",
-      );
-    } finally {
-      setPasskeyBusy(false);
+    switch (outcome.kind) {
+      // Whatever took over reports its own outcome
+      case "done":
+      case "abandoned":
+        return;
+      case "expired":
+        if (outcome.phase === "starting") {
+          setPasskeyError(new Error(t`Something went wrong. Try again.`));
+        } else {
+          setPasskeyQuiet(true);
+        }
+        return;
+      case "failed": {
+        // Not logged: the thrown value is shown, never the options or the
+        // credential
+        const { error } = outcome;
+        setPasskeyError(passkeyLoginError(error));
+        setPasskeyQuiet(
+          error instanceof PasskeyError && error.code === "cancelled",
+        );
+        return;
+      }
+      default: {
+        const exhaustive: never = outcome;
+        throw exhaustive;
+      }
     }
   }
 
@@ -527,12 +577,9 @@ export default function FlowLogin() {
     // One password login at a time
     if (passwordBusy()) return;
 
-    // A passkey prompt that never answers must not block a password login:
+    // A passkey attempt that never answers must not block a password login:
     // give up on it and go on
-    if (passkeyBusy()) {
-      passkeyAbandoned = true;
-      cancelPasskeyCeremony();
-    }
+    passkeyAttempts.takeOver();
 
     setPasswordBusy(true);
     try {
@@ -622,12 +669,50 @@ export default function FlowLogin() {
                     <Button
                       size="md"
                       variant="tonal"
-                      isDisabled={passkeyBusy() || passwordBusy()}
+                      isDisabled={
+                        passwordBusy() ||
+                        !passkeyPressable(passkeyAttempt(), promptCloses)
+                      }
                       onPress={() => void performPasskeyLogin()}
                     >
                       <Trans>Sign in with a passkey</Trans>
                     </Button>
                   </Row>
+                  <Show when={passkeyAttempt()}>
+                    {(attempt) => (
+                      <Row align justify>
+                        <span role="status">
+                          <Text class="label" size="small">
+                            <Switch
+                              fallback={
+                                <Trans>
+                                  Waiting for your passkey. Press the button
+                                  again to start over.
+                                </Trans>
+                              }
+                            >
+                              <Match when={attempt().slow}>
+                                <Trans>
+                                  This is taking too long. Press the button
+                                  again to start over.
+                                </Trans>
+                              </Match>
+                              <Match when={attempt().phase === "finishing"}>
+                                <Trans>Signing in…</Trans>
+                              </Match>
+                              <Match
+                                when={
+                                  attempt().phase === "prompt" && !promptCloses
+                                }
+                              >
+                                <Trans>Waiting for your passkey.</Trans>
+                              </Match>
+                            </Switch>
+                          </Text>
+                        </span>
+                      </Row>
+                    )}
+                  </Show>
                   <Show when={passkeyQuiet()}>
                     <Row align justify>
                       <Text class="label" size="small">

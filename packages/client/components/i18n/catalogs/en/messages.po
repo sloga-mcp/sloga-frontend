@@ -2767,6 +2767,22 @@ msgid "Nothing happened? Try again."
 msgstr "Nothing happened? Try again."
 
 #: components/auth/src/flows/FlowLogin.tsx
+msgid "Waiting for your passkey."
+msgstr "Waiting for your passkey."
+
+#: components/auth/src/flows/FlowLogin.tsx
+msgid "Waiting for your passkey. Press the button again to start over."
+msgstr "Waiting for your passkey. Press the button again to start over."
+
+#: components/auth/src/flows/FlowLogin.tsx
+msgid "This is taking too long. Press the button again to start over."
+msgstr "This is taking too long. Press the button again to start over."
+
+#: components/auth/src/flows/FlowLogin.tsx
+msgid "Signing in…"
+msgstr "Signing in…"
+
+#: components/auth/src/flows/FlowLogin.tsx
 msgid "Passkeys do not work in the desktop app yet. If your account signs in with a passkey, add a password in Settings on your phone or at app.sloga.gg in a browser to use the desktop app."
 msgstr "Passkeys do not work in the desktop app yet. If your account signs in with a passkey, add a password in Settings on your phone or at app.sloga.gg in a browser to use the desktop app."
 

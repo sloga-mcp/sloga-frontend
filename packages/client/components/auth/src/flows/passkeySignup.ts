@@ -11,6 +11,7 @@ export interface SignupAdvert {
   available?: boolean;
   signup?: boolean;
   signup_without_email?: boolean;
+  recovery?: boolean;
 }
 
 /**
@@ -39,14 +40,16 @@ export function passkeySignupGate(
 }
 
 /**
- * Whether lost-passkey recovery is offered. Needs both advert flags, and no
- * passkey support: the link is mailed and opens on the website.
+ * Whether lost-passkey recovery is offered. Needs `available` and `recovery`,
+ * whatever `signup` says, and no passkey support: the link is mailed and
+ * opens on the website. The advert lookup fills in `recovery` for an older
+ * server.
  * @param advert Passkey advert; undefined while it is loading or after a failed lookup
  */
 export function passkeyRecoveryOffered(
   advert: SignupAdvert | undefined,
 ): boolean {
-  return advert?.available === true && advert.signup === true;
+  return advert?.available === true && advert.recovery === true;
 }
 
 /** Which sign-up request the server refused */
