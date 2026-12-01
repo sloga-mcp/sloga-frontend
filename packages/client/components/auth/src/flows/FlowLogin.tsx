@@ -644,7 +644,8 @@ export default function FlowLogin() {
                     <Trans>
                       Passkeys do not work in the desktop app yet. If your
                       account signs in with a passkey, add a password in
-                      Settings on your phone to use the desktop app.
+                      Settings on your phone or at app.sloga.gg in a browser to
+                      use the desktop app.
                     </Trans>
                   </Text>
                 </Show>
