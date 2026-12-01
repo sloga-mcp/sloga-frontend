@@ -27,6 +27,7 @@ import { useTime } from "@revolt/i18n";
 import { useModals } from "@revolt/modal";
 import { CategoryButton, iconSize } from "@revolt/ui";
 
+import MdCheckCircle from "@material-design-icons/svg/outlined/check_circle.svg?component-solid";
 import MdError from "@material-design-icons/svg/outlined/error.svg?component-solid";
 import MdFingerprint from "@material-design-icons/svg/outlined/fingerprint.svg?component-solid";
 import MdKey from "@material-design-icons/svg/outlined/key.svg?component-solid";
@@ -107,6 +108,9 @@ function PasskeyList() {
   const [busy, setBusy] = createSignal(false);
   const [notice, setNotice] = createSignal<Notice>();
 
+  // Name of the passkey that was just added, until the next action
+  const [saved, setSaved] = createSignal<string>();
+
   // Set between "Add a passkey" and the tap that opens the prompt
   const [pending, setPending] = createSignal<PendingPasskey>();
 
@@ -126,6 +130,14 @@ function PasskeyList() {
         PENDING_PASSKEY_MS,
       );
     }
+  }
+
+  /**
+   * Drop what the last action said
+   */
+  function clearMessages() {
+    setNotice(undefined);
+    setSaved(undefined);
   }
 
   /**
@@ -188,7 +200,7 @@ function PasskeyList() {
     if (busy()) return;
 
     setBusy(true);
-    setNotice(undefined);
+    clearMessages();
 
     let action: PasskeyAction = "start";
 
@@ -235,7 +247,7 @@ function PasskeyList() {
     if (busy() || !passkey) return;
 
     setBusy(true);
-    setNotice(undefined);
+    clearMessages();
 
     let action: PasskeyAction = "start";
 
@@ -264,6 +276,9 @@ function PasskeyList() {
         passkey.ticket?.token,
       );
 
+      // Stored by now, whether or not the list can be fetched again
+      setSaved(passkey.name);
+
       await refresh();
     } catch (error) {
       explain(error, action);
@@ -285,7 +300,7 @@ function PasskeyList() {
     if (busy()) return;
 
     setBusy(true);
-    setNotice(undefined);
+    clearMessages();
 
     try {
       const name = await askName(passkey.name, true);
@@ -310,7 +325,7 @@ function PasskeyList() {
     if (busy()) return;
 
     setBusy(true);
-    setNotice(undefined);
+    clearMessages();
 
     try {
       const confirmed = await new Promise(
@@ -438,6 +453,14 @@ function PasskeyList() {
           </CategoryButton.Collapse>
         )}
       </For>
+      <Show when={list.isSuccess && list.data.length === 0 && !saved()}>
+        <CategoryButton
+          icon={<MdKey {...iconSize(22)} />}
+          description={<Trans>Passkeys you add are listed here.</Trans>}
+        >
+          <Trans>No passkeys yet</Trans>
+        </CategoryButton>
+      </Show>
       <Show when={list.isError}>
         <CategoryButton
           action="chevron"
@@ -496,6 +519,16 @@ function PasskeyList() {
           </CategoryButton>
         </Match>
       </Switch>
+      <Show when={saved()}>
+        {(name) => (
+          <CategoryButton
+            icon={<MdCheckCircle {...iconSize(22)} />}
+            description={t`You can now sign in with "${name()}".`}
+          >
+            <Trans>Passkey saved</Trans>
+          </CategoryButton>
+        )}
+      </Show>
       <Show when={notice()}>
         <CategoryButton
           icon={<MdError {...iconSize(22)} />}
