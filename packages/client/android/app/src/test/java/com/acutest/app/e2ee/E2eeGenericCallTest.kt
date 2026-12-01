@@ -4,12 +4,15 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URL
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -792,6 +795,22 @@ class E2eeGenericCallTest {
             }
         assertNull(readWithin(endless, 1000))
         assertEquals("one byte past the limit is enough to refuse", 1001, served)
+        // One byte per read, so it is asked between them.
+        val slow =
+            object : InputStream() {
+                override fun read(): Int = 1
+
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int = 1
+            }
+        var asked = 0
+        try {
+            readWithin(slow, 1000) { ++asked > 7 }
+            fail("a read that is told to stop goes on")
+        } catch (error: java.io.IOException) {
+            assertEquals(8, asked)
+        }
+        assertEquals("every body read can be stopped", 2, count(code, "{ watch.isCut } }"))
+        assertEquals(2, count(code, "readWithin(it, "))
     }
 
     @Test
@@ -943,7 +962,10 @@ class E2eeGenericCallTest {
         }
     }
 
-    /** One byte every 20 ms, for ever. */
+    /**
+     * One byte every 20 ms, for ever. The heads say `Connection: close`: the JDK's keep-alive body
+     * drains itself under a lock when it is closed, so the client would wait for the server.
+     */
     private fun trickle(peer: Socket, head: String) {
         val out = peer.getOutputStream()
         out.write(head.toByteArray())
@@ -969,7 +991,7 @@ class E2eeGenericCallTest {
     fun aTricklingFetchIsCutAtItsTotal() {
         val heads =
             listOf(
-                "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1000000\r\n\r\n",
                 // With no length a cut could look like the end of the body.
                 "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n",
             )
@@ -1001,18 +1023,69 @@ class E2eeGenericCallTest {
         }
         Peer {
             take(it, 3)
-            trickle(it, "HTTP/1.1 201 Created\r\nContent-Length: 60000\r\n\r\n")
+            trickle(it, "HTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 60000\r\n\r\n")
         }.use { server ->
             assertEquals(0, within(5_000) { postProtectedBlob(server.connection(), ByteArray(3), limits) }.status)
         }
         Peer {
             take(it, 3)
-            trickle(it, "HTTP/1.1 429 Slow\r\nContent-Length: 60000\r\n\r\n")
+            trickle(it, "HTTP/1.1 429 Slow\r\nConnection: close\r\nContent-Length: 60000\r\n\r\n")
         }.use { server ->
             val answer = within(5_000) { postProtectedBlob(server.connection(), ByteArray(3), limits) }
             assertEquals("the webview's gate must still hear of it", 429, answer.status)
             assertNull(answer.body)
         }
+    }
+
+    /** A connection that stands still until it is cut. Its body then just ends; its write fails. */
+    private class Still : HttpURLConnection(URL("http://127.0.0.1/protected/c/blobs")) {
+        private val cut = CountDownLatch(1)
+        var answersAsked = 0
+
+        private fun standStill() {
+            if (!cut.await(20, TimeUnit.SECONDS)) throw java.io.IOException("never cut")
+        }
+
+        override fun connect() = Unit
+
+        override fun usingProxy() = false
+
+        override fun disconnect() = cut.countDown()
+
+        override fun getResponseCode(): Int {
+            answersAsked++
+            return if (requestMethod == "POST") 429 else 200
+        }
+
+        override fun getContentLengthLong(): Long = -1
+
+        override fun getErrorStream(): InputStream? = null
+
+        override fun getInputStream(): InputStream =
+            object : InputStream() {
+                override fun read(): Int {
+                    standStill()
+                    return -1
+                }
+            }
+
+        override fun getOutputStream(): OutputStream =
+            object : OutputStream() {
+                override fun write(b: Int) {
+                    standStill()
+                    throw java.io.IOException("closed")
+                }
+            }
+    }
+
+    @Test
+    fun whatLooksLikeAnAnswerAfterACutIsNone() {
+        val body = within(5_000) { getProtectedBlob(Still(), 10, TransferLimits(200, never, 50)) }
+        assertEquals("a body that ended because it was cut", 0, body.status)
+        assertNull(body.bytes)
+        val upload = Still()
+        assertEquals(0, within(5_000) { postProtectedBlob(upload, ByteArray(3), TransferLimits(never, 200, 50)) }.status)
+        assertEquals("a cut upload is not asked for an answer (it could connect again)", 0, upload.answersAsked)
     }
 
     @Test

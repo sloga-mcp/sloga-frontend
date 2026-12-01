@@ -239,12 +239,14 @@ internal class ProtectedAnswer(
 
 /**
  * Reads [input] to its end into one buffer of [max] bytes; null when there is
- * more. Nothing past [max] is kept.
+ * more. Nothing past [max] is kept. Throws once [stop] says so: a body that
+ * never ends must not depend on the cut alone.
  */
-internal fun readWithin(input: InputStream, max: Int): ByteArray? {
+internal fun readWithin(input: InputStream, max: Int, stop: () -> Boolean = { false }): ByteArray? {
     val buffer = ByteArray(max)
     var filled = 0
     while (filled < max) {
+        if (stop()) throw IOException("stopped")
         val read = input.read(buffer, filled, max - filled)
         if (read < 0) return buffer.copyOf(filled)
         filled += read
@@ -256,17 +258,17 @@ internal fun readWithin(input: InputStream, max: Int): ByteArray? {
  * The body of a 2xx answer, at most [max] bytes of it; null when it is longer.
  * Throws when it ends before its declared length: not every HTTP stack does.
  */
-private fun readBody(connection: HttpURLConnection, max: Int): ByteArray? {
-    val bytes = connection.inputStream.use { readWithin(it, max) } ?: return null
+private fun readBody(connection: HttpURLConnection, max: Int, watch: TransferWatch): ByteArray? {
+    val bytes = connection.inputStream.use { readWithin(it, max) { watch.isCut } } ?: return null
     if (connection.contentLengthLong > bytes.size) throw IOException("body ended early")
     return bytes
 }
 
 /** The text of an answer body (error answers included); null as in [ProtectedAnswer]. */
-private fun answerText(connection: HttpURLConnection, status: Int): String? =
+private fun answerText(connection: HttpURLConnection, status: Int, watch: TransferWatch): String? =
     try {
         val input = if (status >= 400) connection.errorStream else connection.inputStream
-        input?.use { readWithin(it, MAX_PROTECTED_ANSWER) }
+        input?.use { readWithin(it, MAX_PROTECTED_ANSWER) { watch.isCut } }
             ?.toString(Charsets.UTF_8)
             ?.takeIf { it.isNotEmpty() }
     } catch (error: IOException) {
@@ -330,6 +332,7 @@ internal fun postProtectedBlob(
             out.write(head)
             var at = 0
             while (at < ciphertext.size) {
+                if (watch.isCut) throw IOException("stopped")
                 val length = minOf(PROTECTED_WRITE_CHUNK, ciphertext.size - at)
                 out.write(ciphertext, at, length)
                 watch.wrote()
@@ -352,9 +355,9 @@ internal fun postProtectedBlob(
         status == 201 ->
             ProtectedAnswer(
                 201,
-                body = readBody(connection, MAX_PROTECTED_ANSWER)?.toString(Charsets.UTF_8),
+                body = readBody(connection, MAX_PROTECTED_ANSWER, watch)?.toString(Charsets.UTF_8),
             )
-        else -> ProtectedAnswer(status, body = answerText(connection, status))
+        else -> ProtectedAnswer(status, body = answerText(connection, status, watch))
     }
 }
 
@@ -367,15 +370,15 @@ internal fun getProtectedBlob(
     connection: HttpURLConnection,
     expected: Int,
     limits: TransferLimits = TransferLimits(PROTECTED_FETCH_TOTAL_MS),
-): ProtectedAnswer = exchange(connection, limits) {
+): ProtectedAnswer = exchange(connection, limits) { watch ->
     connection.requestMethod = "GET"
     connection.setRequestProperty("Accept-Encoding", "identity")
     val status = connection.responseCode
     when {
         status <= 0 -> ProtectedAnswer(0)
-        status != 200 -> ProtectedAnswer(status, body = answerText(connection, status))
+        status != 200 -> ProtectedAnswer(status, body = answerText(connection, status, watch))
         connection.contentLengthLong > expected -> ProtectedAnswer(200)
-        else -> ProtectedAnswer(200, bytes = readBody(connection, expected))
+        else -> ProtectedAnswer(200, bytes = readBody(connection, expected, watch))
     }
 }
 
