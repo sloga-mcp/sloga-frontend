@@ -48,7 +48,7 @@ export function TranslationPackHint() {
         </BarText>
         <BarActions>
           <Action type="button" onClick={openLanguagePacks}>
-            <Trans>Language packs</Trans>
+            <Trans>Language packs (beta)</Trans>
           </Action>
           <Dismiss
             type="button"
