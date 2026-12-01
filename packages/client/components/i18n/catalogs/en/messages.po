@@ -2750,8 +2750,8 @@ msgid "Nothing happened? Try again."
 msgstr "Nothing happened? Try again."
 
 #: components/auth/src/flows/FlowLogin.tsx
-msgid "Passkeys do not work in the desktop app yet. If your account signs in with a passkey, add a password in Settings on your phone to use the desktop app."
-msgstr "Passkeys do not work in the desktop app yet. If your account signs in with a passkey, add a password in Settings on your phone to use the desktop app."
+msgid "Passkeys do not work in the desktop app yet. If your account signs in with a passkey, add a password in Settings on your phone or at app.sloga.gg in a browser to use the desktop app."
+msgstr "Passkeys do not work in the desktop app yet. If your account signs in with a passkey, add a password in Settings on your phone or at app.sloga.gg in a browser to use the desktop app."
 
 #: components/auth/src/flows/FlowPasskeyLost.tsx
 #: components/auth/src/flows/FlowLogin.tsx
