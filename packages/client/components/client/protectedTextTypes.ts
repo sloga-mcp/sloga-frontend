@@ -208,7 +208,8 @@ export interface TextDecrypted {
 
 /**
  * A protected message's file as the UI sees it (S3 plan 2.3). Never a key,
- * blob reference or digest. S2 reports every file `failed`/`unsupported`.
+ * blob reference or digest. A file's state comes from the message's decrypt
+ * result or from the fetch that just ended, never from `_meta`.
  */
 export interface FileMeta {
   /** Position in the envelope's `files`. */
@@ -650,13 +651,19 @@ export interface TextCommandArgs {
   };
   e2ee_text_commit_lost: { groupId: string };
   e2ee_text_pending_commit: { groupId: string };
+  /** `attachments` (S3): local ids of uploaded files, in order; `[]` = none. */
   e2ee_text_encrypt: {
     channelId: string;
     userId: string;
     text: string;
     replies: string[];
+    attachments: string[];
   };
-  /** `nonce` is the message-level nonce (the cid), not `encrypted.nonce`. */
+  /**
+   * `nonce` is the message-level nonce (the cid), not `encrypted.nonce`.
+   * `blobIds` (S3): the message's outer file list as the server sent it,
+   * `[]` when absent.
+   */
   e2ee_text_decrypt: {
     channelId: string;
     messageId: string;
@@ -664,6 +671,7 @@ export interface TextCommandArgs {
     nonce: string;
     encrypted: EncryptedPayload;
     live: boolean;
+    blobIds: string[];
   };
   /**
    * `serverList` null only when the server holds no list (genesis).
@@ -811,6 +819,159 @@ export type _TextCommandArgsAlwaysSent = Assert<
 >;
 
 // ---------------------------------------------------------------------------
+// File commands (S3; 12). A list of their own, with their own dispatch in the
+// bridge: `TEXT_COMMANDS` never names one.
+// ---------------------------------------------------------------------------
+
+/** The channel file command allow-list, in the shells' table order. */
+export const TEXT_ATTACHMENT_COMMANDS = [
+  "e2ee_text_attachment_prepare",
+  "e2ee_text_attachment_ciphertext",
+  "e2ee_text_attachment_attach",
+  "e2ee_text_attachment_release",
+  "e2ee_text_attachment_budget",
+  "e2ee_text_attachment_fetch_target",
+  "e2ee_text_attachment_expected_len",
+  "e2ee_text_attachment_store",
+  "e2ee_text_attachment_unavailable",
+  "e2ee_text_attachment_meta",
+  "e2ee_text_attachment_export",
+  "e2ee_text_attachment_capability",
+] as const;
+
+export type TextAttachmentCommand = (typeof TEXT_ATTACHMENT_COMMANDS)[number];
+
+/**
+ * The commands whose file bytes are the raw body of the call (`body` here),
+ * their other arguments percent-encoded headers.
+ */
+export type TextAttachmentRawCommand =
+  | "e2ee_text_attachment_prepare"
+  | "e2ee_text_attachment_store";
+
+/** One file of a received message. */
+export interface TextAttachmentSlot {
+  channelId: string;
+  messageId: string;
+  idx: number;
+}
+
+/** Per-command arguments (camelCase, every key always sent). */
+export interface TextAttachmentCommandArgs {
+  e2ee_text_attachment_prepare: {
+    channelId: string;
+    name: string;
+    mime: string;
+    body: Uint8Array;
+  };
+  e2ee_text_attachment_ciphertext: { channelId: string; localId: string };
+  e2ee_text_attachment_attach: {
+    channelId: string;
+    localId: string;
+    blobId: string;
+  };
+  /** Only after an answer that proves the send `cid` stored nothing. */
+  e2ee_text_attachment_release: { channelId: string; cid: string };
+  e2ee_text_attachment_budget: {
+    channelId: string;
+    localIds: string[];
+    text: string;
+    replies: string[];
+  };
+  e2ee_text_attachment_fetch_target: TextAttachmentSlot;
+  e2ee_text_attachment_expected_len: TextAttachmentSlot;
+  e2ee_text_attachment_store: TextAttachmentSlot & { body: Uint8Array };
+  e2ee_text_attachment_unavailable: TextAttachmentSlot;
+  e2ee_text_attachment_meta: { channelId: string; messageId: string };
+  e2ee_text_attachment_export: TextAttachmentSlot;
+  e2ee_text_attachment_capability: Record<never, never>;
+}
+
+/** `e2ee_text_attachment_prepare` (camelCase; no key, no digest). */
+export interface ChannelPrepared {
+  localId: string;
+  /** Plaintext bytes. */
+  size: number;
+  /** Bytes to upload. */
+  ciphertextSize: number;
+}
+
+/** Per-command results. Rust `()` arrives as `null`. */
+export interface TextAttachmentCommandResult {
+  e2ee_text_attachment_prepare: ChannelPrepared;
+  e2ee_text_attachment_ciphertext: ArrayBuffer;
+  e2ee_text_attachment_attach: null;
+  /** Files made unsent again. */
+  e2ee_text_attachment_release: number;
+  e2ee_text_attachment_budget: null;
+  /** The server blob id to fetch. */
+  e2ee_text_attachment_fetch_target: string;
+  /** The exact ciphertext length. */
+  e2ee_text_attachment_expected_len: number;
+  e2ee_text_attachment_store: FileMeta;
+  e2ee_text_attachment_unavailable: FileMeta;
+  e2ee_text_attachment_meta: FileMeta[];
+  /** false = the user cancelled the native save dialog. */
+  e2ee_text_attachment_export: boolean;
+  /** 1. A shell without the command has no file plane. */
+  e2ee_text_attachment_capability: number;
+}
+
+export type _TextAttachmentArgsComplete = Assert<
+  Equal<TextAttachmentCommand, keyof TextAttachmentCommandArgs>
+>;
+export type _TextAttachmentResultComplete = Assert<
+  Equal<TextAttachmentCommand, keyof TextAttachmentCommandResult>
+>;
+/** No file command is a text command, so neither dispatch reaches the other. */
+export type _TextAttachmentDisjoint = Assert<
+  Equal<Extract<TextAttachmentCommand, TextCommand>, never>
+>;
+/** No file command argument is an optional key either. */
+export type _TextAttachmentArgsAlwaysSent = Assert<
+  Equal<
+    {
+      [C in TextAttachmentCommand]: AlwaysSent<TextAttachmentCommandArgs[C]>;
+    }[TextAttachmentCommand],
+    true
+  >
+>;
+
+/**
+ * The files of one protected send, both lists in `protectedFiles` order.
+ * Both empty: the message has files this session does not know, so only the
+ * send's stored entry may carry it; without one the send is refused
+ * (`files_not_uploaded`), never the text alone. No files at all is no
+ * `ProtectedSendFiles`.
+ */
+export interface ProtectedSendFiles {
+  /** `e2ee_text_encrypt.attachments`. */
+  localIds: string[];
+  /** The POST's `blob_ids`; stored with the send, re-sent with its bytes. */
+  blobIds: string[];
+}
+
+/** What the send flow may ask the bridge about its files. */
+export interface ProtectedAttachmentPort {
+  /**
+   * Current blob ids, in order; null unless all are uploaded for the channel
+   * and none is being uploaded again.
+   */
+  blobIds(channelId: string, localIds: readonly string[]): string[] | null;
+  /**
+   * Make the files of the send `cid` unsent again. ONLY after a received
+   * answer that proves nothing was stored, on the first attempt under `cid`
+   * (design 7.7.14); never after a lost one.
+   */
+  release(channelId: string, cid: string): Promise<number>;
+  /**
+   * Upload these files again, the SAME encrypted bytes (new blob ids, in
+   * order). After `release`.
+   */
+  reupload(channelId: string, localIds: readonly string[]): Promise<string[]>;
+}
+
+// ---------------------------------------------------------------------------
 // Native errors (`error.rs`: serde tag `type`, variant names snake_case)
 // ---------------------------------------------------------------------------
 
@@ -941,6 +1102,10 @@ export const NATIVE_ERROR_TAGS = [
   "catch_up_leaf_unresolvable",
   "unsupported_envelope_version",
   "history_link_invalid",
+  "attachment_budget_exceeded",
+  "attachment_scope_mismatch",
+  "attachment_busy",
+  "attachment_refetch_limit",
 ] as const;
 
 export type NativeErrorTag = (typeof NATIVE_ERROR_TAGS)[number];
@@ -955,7 +1120,9 @@ export type NativeErrorTag = (typeof NATIVE_ERROR_TAGS)[number];
  * `storage`, `not_enabled`) and any untyped rejection go to the fail-closed
  * catch-all. The S4 `history_link_invalid` is NOT listed: native never
  * rejects a command with it (it only appears in `HistoryImported.refused`),
- * so a thrown one is unknown and fails closed.
+ * so a thrown one is unknown and fails closed. The S3 `attachment_*` tags
+ * are not listed either: they concern one file or one send, never the
+ * channel's state (`toAttachmentError` maps them).
  */
 export const TEXT_NATIVE_ERROR_TAGS = [
   "unknown_epoch",
@@ -1146,7 +1313,12 @@ export type NativeError =
    * S4: one refused history link CANDIDATE (`group_id` / `epoch` name the
    * holder). Never thrown: read it from `HistoryImported.refused`.
    */
-  | HistoryRefusal;
+  | HistoryRefusal
+  // S3 (channel files): the tag is the whole payload
+  | { type: "attachment_budget_exceeded" }
+  | { type: "attachment_scope_mismatch" }
+  | { type: "attachment_busy" }
+  | { type: "attachment_refetch_limit" };
 
 /** Plan `TextNativeError`: the text-plane subset of `NativeError`. */
 export type TextNativeError = Extract<
@@ -1338,6 +1510,8 @@ export type ProtectedMessageView =
       belowBoundary: boolean;
       /** S4: show the "(history)" sender note instead of the S1 one. */
       historySender: boolean;
+      /** S3: the message's files, as the decrypt reported them; absent = none. */
+      files?: readonly FileMeta[];
     }
   | { status: "plain" }
   | { status: "checking" }
@@ -1474,6 +1648,8 @@ export interface ProtectedMessageRow {
   nonce: string | null;
   /** null: the row carries no `encrypted` (marker `unencrypted_row`). */
   encrypted: EncryptedPayload | null;
+  /** S3: the server's outer file list (`blob_ids`); absent = none. */
+  blobIds?: readonly string[];
 }
 
 /** The bridge-side port the manager drives everything through. */
@@ -1554,6 +1730,8 @@ export interface ProtectedTextPort {
    * history owner call.
    */
   historySetting?(): boolean;
+  /** S3: the files of a send. Optional: without it a send carries none. */
+  attachments?: ProtectedAttachmentPort;
 }
 
 /** Why a refresh runs (D8, D26). */
@@ -1762,6 +1940,7 @@ export interface MessageFlows {
     replies: string[],
     silent: boolean,
     key: string,
+    files?: ProtectedSendFiles,
   ): Promise<ProtectedSendOutcome>;
   /**
    * S4: `ops` may also carry the history lookups and the walk
@@ -1868,13 +2047,24 @@ export interface ProtectedTextManagerApi {
   pendingSeats(channelId: string): PendingSeats | null;
   /** S2 F3: `OwnerFlows.cancelPendingSeats` (pass-through). */
   cancelPendingSeats(channelId: string): CancelPendingSeatsResult;
+  /**
+   * `files` (S3) only on a manager with `sendsFiles`. A stored entry for
+   * `key` is re-sent as stored, its blob ids included, whatever is passed.
+   */
   send(
     channelId: string,
     text: string,
     replies: string[],
     silent: boolean,
     key: string,
+    files?: ProtectedSendFiles,
   ): Promise<ProtectedSendOutcome>;
+  /**
+   * S3: literal `true` only on a manager whose `send` encrypts `files` into
+   * the envelope and posts their blob ids. The bridge refuses a send with
+   * files on any other, so files are never dropped from a message.
+   */
+  readonly sendsFiles?: true;
   /**
    * S2 (design 7.5): a `ProtectedChannelChanged` refetch hint, `scope` as
    * received (unknown items are the manager's to ignore). Never a security

@@ -8,7 +8,9 @@
 //  P2  `sendProtectedMessage` sends the draft through `sendDraft` only, needs
 //      the `enabled` composer, and shows refusals through
 //      `protectedNoticeForError` / `errorUiCopy`, never `.message`;
-//  P3  the paste and drop collectors are inactive on a protected channel;
+//  P3  the paste and drop collectors are inactive on a protected channel,
+//      unless its file policy says yes (S3 F1g: `protectedHides` asks
+//      `canAttach` through `attachOpen`, and nothing else opens them);
 //  P4  every forbidden action (attach, camera, voice message, dice, GIF,
 //      stickers, polls, soft-reserve, timelock, schedule, disappearing
 //      timer, slash commands) is gated by the protected predicate;
@@ -16,6 +18,12 @@
 //      the composer is disabled while the shield loads (fail closed);
 //  P6  MessageBox has a `protected` tone in BOTH variant records and keeps
 //      its `never` exhaustiveness check.
+//  F1g (S3) the file policy: one `canAttach` behind the control, the paste,
+//      the drop, the pickers, the adding and the sending; the advert's limit,
+//      never the plaintext one; the functions themselves are cut out,
+//      type-stripped and RUN against the real `canAttach`.
+//  F1m (S3) the storage reading behind that policy: when it is asked for, that
+//      it refuses, that no failure of it does; the carousel's divider.
 //  F4  (W4d) the D10 `maybeUnsent` view flag renders a dismissible notice,
 //      in every shield state, dismissed per channel for the session.
 //  U4  (S2 W4-3) the composer rule in Composition.tsx's
@@ -30,7 +38,8 @@
 //
 // Run: node --test --conditions=browser \
 //   src/interface/channels/text/protectedComposer.scan.test.ts
-// `PROTECTED_COMPOSER_TSX=<path>` / `PROTECTED_MESSAGEBOX_TSX=<path>` scan
+// `PROTECTED_COMPOSER_TSX=<path>` / `PROTECTED_MESSAGEBOX_TSX=<path>` /
+// `PROTECTED_CAROUSEL_TSX=<path>` scan
 // another copy (named controls C-C4a/b/c, W4d C-F4, S2 W4-3 ctl/U4).
 
 import assert from "node:assert/strict";
@@ -41,6 +50,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
+import { canAttach } from "../../../../components/client/protectedAttachmentPolicy.ts";
 import {
   type ProtectedComposerMode,
   type ProtectedNoticeKind,
@@ -48,8 +58,13 @@ import {
   type ShieldInputs,
   explainShield,
   PROTECTED_SHIELD_STATES,
+  protectedActionsBlocked,
   shieldPresentation,
 } from "../../../../components/client/protectedShield.ts";
+import {
+  isStorageRefusal,
+  ProtectedStorageReadings,
+} from "../../../../components/client/protectedStorageMeter.ts";
 import type {
   ProtectedChannelView,
   TextChannelState,
@@ -64,6 +79,15 @@ const MESSAGE_BOX = readFileSync(
   process.env.PROTECTED_MESSAGEBOX_TSX ||
     new URL(
       "../../../../components/ui/components/features/messaging/composition/MessageBox.tsx",
+      import.meta.url,
+    ),
+  "utf8",
+);
+
+const CAROUSEL = readFileSync(
+  process.env.PROTECTED_CAROUSEL_TSX ||
+    new URL(
+      "../../../../components/ui/components/features/messaging/composition/FileCarousel.tsx",
       import.meta.url,
     ),
   "utf8",
@@ -183,7 +207,7 @@ const SEND_PROTECTED = functionBody(
 );
 const ERROR_TEXT = functionBody(
   COMPOSITION,
-  "function protectedSendErrorText(error: unknown): string {",
+  "function protectedSendErrorText(error: unknown, files: boolean): string {",
 );
 const ERROR_UI = functionBody(COMPOSITION, "function protectedSendErrorUi(");
 
@@ -262,7 +286,7 @@ test("P2 refusals go through protectedNoticeForError, never .message", () => {
   const send = code(SEND_PROTECTED);
   assert.match(
     send,
-    /catch \(error\) \{ openModal\(\{ type: "error2", error: new Error\(protectedSendErrorText\(error\)\), \}\); \}/,
+    /catch \(error\) \{ storageCalledFull\(channelId, error\); openModal\(\{ type: "error2", error: new Error\(protectedSendErrorText\(error, files\.length > 0\)\), \}\); \}/,
   );
   const text = code(ERROR_TEXT);
   assert.ok(
@@ -275,13 +299,28 @@ test("P2 refusals go through protectedNoticeForError, never .message", () => {
     ),
   );
   const files = code(functionBody(COMPOSITION, "function isFilesRefusal("));
-  assert.ok(files.includes('field === "attachments"'));
+  for (const field of ["attachments", "e2eeAttachments", "protectedFiles"]) {
+    assert.ok(files.includes(`field === "${field}"`), field);
+  }
   assert.ok(!/\.message\b/.test(files), "isFilesRefusal reads .message");
   assert.ok(text.includes("errorUiCopy(protectedSendErrorUi(cause"));
   const ui = code(ERROR_UI);
   assert.ok(ui.includes("ProtectedChannelUnavailable"));
   assert.ok(ui.includes("ProtectedFieldRefusedClient"));
-  assert.ok(ui.includes('protectedNoticeForError(cause, { op: "send" })'));
+  // S3: the op is the file's where a file failed, the send's otherwise
+  assert.ok(
+    ui.includes(
+      "protectedNoticeForError(cause, protectedSendContext(cause, files))",
+    ),
+  );
+  const context = functionBody(COMPOSITION, "function protectedSendContext(");
+  assert.equal(
+    code(context),
+    "const { name } = (cause ?? {}) as { name?: unknown }; " +
+      'return name === "ProtectedAttachmentError" || ' +
+      'name === "ProtectedAttachmentRefused" ' +
+      '? { op: "upload" } : { op: "send", files };',
+  );
 });
 
 // ---- P3 ---------------------------------------------------------------------
@@ -330,14 +369,27 @@ test("P3 paste and drop collectors are inactive on a protected channel", () => {
 // ---- P4 ---------------------------------------------------------------------
 
 test("P4 forbidden actions are gated by the protected predicate", () => {
-  assertGated(
+  // S3: the buttons exist twice (beside the shield, and as before); the one
+  // on a protected channel is under both conditions
+  for (const marker of [
     "<IconButton onPress={addFile}>",
-    /protectedHides\("attachments"\)/,
-  );
-  assertGated(
     "<IconButton onPress={addFolder}>",
-    /protectedHides\("attachments"\)/,
-  );
+  ]) {
+    const conditions = [...COMPOSITION.matchAll(new RegExp(marker, "g"))].map(
+      (m) => enclosingConditions(COMPOSITION, m.index!),
+    );
+    assert.equal(conditions.length, 2, marker);
+    const [onProtected, before] = conditions;
+    assert.ok(onProtected.includes('!protectedHides("attachments")'), marker);
+    assert.ok(onProtected.includes("protectedChannel()"), marker);
+    assert.ok(
+      before.includes(
+        'props.channel.havePermission("UploadFiles") && ' +
+          '!protectedHides("attachments")',
+      ),
+      marker,
+    );
+  }
   assertGated("<CameraMessageButton", /protectedHides\("camera"\)/);
   assertGated("<VoiceMessageButton", /protectedHides\("voice_message"\)/);
   assertGated("<Symbol>casino</Symbol>", /protectedHides\("dice"\)/);
@@ -546,6 +598,474 @@ test("P8 'Review owner change' only for a same-user owner change, on click", () 
   ]);
   assert.ok(COMPOSITION.includes("onClick={() => reviewOwnerChange()}"));
   assert.ok(COMPOSITION.includes("function reviewOwnerChange() {"));
+});
+
+// ---- F1g (S3): the file policy ----------------------------------------------
+
+/** Source of `const <name> = ...;` up to the `;` at depth 0. */
+function constSource(name: string): string {
+  const at = COMPOSITION.indexOf(`const ${name} = `);
+  assert.ok(at >= 0, `missing ${name}`);
+  let depth = 0;
+  for (let i = at; i < COMPOSITION.length; i++) {
+    const c = COMPOSITION[i];
+    if ("({[".includes(c)) depth++;
+    if (")}]".includes(c)) depth--;
+    if (c === ";" && depth === 0) return COMPOSITION.slice(at, i + 1);
+  }
+  assert.fail(`no end of ${name}`);
+}
+
+/** Source of `function <header>...`, header to closing brace. */
+function functionSource(header: string): string {
+  const at = COMPOSITION.indexOf(header);
+  assert.ok(at >= 0, `missing ${header}`);
+  const body = functionBody(COMPOSITION, header);
+  const end = COMPOSITION.indexOf(body, at) + body.length + 1;
+  return COMPOSITION.slice(at, end);
+}
+
+interface Policy {
+  attachmentSizeLimit(): number;
+  attachOpen(): boolean;
+  attachRefusal(files?: readonly { size: number }[]): string | undefined;
+  protectedHides(action: string): boolean;
+  zipTarget(): { owner: object; maxBytes?: number };
+  onFiles(files: File[], target?: object): void;
+  storageCalledFull(channelId: string, refusal: unknown): void;
+}
+
+/** The composer's own functions over stand-ins, with the real policy. */
+function policyOver(env: {
+  channel?: { id: string; permitted?: boolean };
+  protectedIds?: string[];
+  state?: ProtectedShieldState | null;
+  capability?: boolean | null;
+  flag?: object;
+  stripped?: boolean;
+}) {
+  const world = {
+    channel: { id: "P", permitted: true, ...env.channel },
+    protectedIds: env.protectedIds ?? ["P"],
+    state: env.state === undefined ? ("protected" as const) : env.state,
+    capability: env.capability === undefined ? true : env.capability,
+    flag: env.flag ?? { attachments: true },
+    stripped: env.stripped ?? false,
+    held: [] as number[],
+    /** Whether the draft's files were prepared by an earlier try. */
+    prepared: false,
+    /** What the storage route answers; undefined = 404. */
+    storage: undefined as unknown,
+    now: 0,
+  };
+  const asked: string[] = [];
+  const readings = new ProtectedStorageReadings(
+    async (path) => {
+      asked.push(path);
+      if (world.storage === undefined) throw { type: "NotFound" };
+      return world.storage;
+    },
+    () => world.now,
+  );
+  const added: { channelId: string; name: string; admitted: unknown }[] = [];
+  const modals: string[] = [];
+  const js = stripTypeScriptTypes(
+    [
+      ...[
+        "zipOwners",
+        "zipChannels",
+        "protectedGestures",
+        "zipTarget",
+        "protectedHides",
+        "attachDecision",
+        "attachOpen",
+      ].map(constSource),
+      ...[
+        "function zipOwnerFor(",
+        "function storageAllowance(",
+        "function storageCalledFull(",
+        "function attachRefusal(",
+        "function attachmentSizeLimit(",
+        "function onFiles(",
+        "function heldFiles(",
+        "function admitProtectedFiles(",
+        "function refuseProtectedFiles(",
+      ].map(functionSource),
+    ].join("\n"),
+    { mode: "strip" },
+  );
+  const deps: Record<string, unknown> = {
+    createMemo: (fn: unknown) => fn,
+    canAttach,
+    isStorageRefusal,
+    storageReadingsOf: () => readings,
+    protectedActionsBlocked,
+    attachRefusalCopy: (r: { reason: string }) => `refused:${r.reason}`,
+    noticeCopy: (kind: string) => `notice:${kind}`,
+    composerCopy: { filesRefused: () => "filesRefused" },
+    props: {
+      get channel() {
+        return {
+          id: world.channel.id,
+          havePermission: () => world.channel.permitted,
+        };
+      },
+    },
+    client: () => ({
+      configured: () => true,
+      configuration: {},
+      user: {},
+      isProtectedChannel: (id: string) => world.protectedIds.includes(id),
+      isProtectedFlagStripped: () => world.stripped,
+    }),
+    protectedChannel: () => world.protectedIds.includes(world.channel.id),
+    protectedShield: () =>
+      world.protectedIds.includes(world.channel.id) && world.state
+        ? { state: world.state }
+        : null,
+    attachCapability: () =>
+      world.protectedIds.includes(world.channel.id) ? world.capability : null,
+    e2ee: { protectedFlag: () => world.flag },
+    e2eeMode: () => undefined,
+    pickUploadLimit: () => PLAIN_LIMIT,
+    CONFIGURATION: { MAX_FILE_SIZE: 1, E2EE_MAX_ATTACHMENT_SIZE: 2 },
+    humanFileSize: String,
+    openModal: (m: { error: Error }) => modals.push(m.error.message),
+    t: (parts: TemplateStringsArray) => parts.join("_"),
+    state: {
+      draft: {
+        getDraft: (id: string) => ({
+          files: id === "P" ? world.held.map((_, i) => String(i)) : [],
+        }),
+        getFile: (id: string) => ({
+          file: { size: world.held[Number(id)] },
+          protectedFile: world.prepared ? {} : undefined,
+        }),
+        addFile: (channelId: string, file: File, admitted: unknown) =>
+          added.push({ channelId, name: file.name, admitted }),
+      },
+    },
+    console: { log: () => {} },
+  };
+  const make = new Function(
+    ...Object.keys(deps),
+    `${js}\nreturn { attachmentSizeLimit, attachOpen, attachRefusal, ` +
+      "protectedHides, zipTarget, onFiles, storageCalledFull };",
+  );
+  const policy = make(...Object.values(deps)) as Policy;
+  return { policy, world, added, modals, asked, readings };
+}
+
+/** The plaintext limit of these stand-ins; must never reach a protected one. */
+const PLAIN_LIMIT = 9_000_000_000;
+const DEFAULT_MAX = 20_971_520;
+
+const fileOf = (name: string, size = 1) => ({ name, size }) as unknown as File;
+
+test("F1g only canAttach opens the file plane; everything else stays hidden", () => {
+  const open = policyOver({});
+  assert.equal(open.policy.attachOpen(), true);
+  assert.equal(open.policy.protectedHides("attachments"), false);
+  for (const action of [
+    "camera",
+    "voice_message",
+    "gif",
+    "stickers",
+    "poll",
+    "schedule",
+    "edit",
+    "slash_commands",
+  ]) {
+    assert.equal(open.policy.protectedHides(action), true, action);
+  }
+  const shut: [string, Parameters<typeof policyOver>[0], string][] = [
+    ["frozen", { state: "frozen" }, "refused:frozen"],
+    ["unverified", { state: "unverified" }, "refused:unverified"],
+    ["loading", { state: null }, "refused:resecuring"],
+    ["no capability", { capability: false }, "refused:capability_missing"],
+    ["not read yet", { capability: null }, "refused:capability_unknown"],
+    ["flag off", { flag: {} }, "refused:flag_off"],
+    ["stripped", { stripped: true }, "refused:flag_stripped"],
+    [
+      "no UploadFiles",
+      { channel: { id: "P", permitted: false } },
+      "notice:files_not_permitted",
+    ],
+  ];
+  for (const [name, env, copy] of shut) {
+    const { policy, added, modals } = policyOver(env);
+    assert.equal(policy.attachOpen(), false, name);
+    assert.equal(policy.protectedHides("attachments"), true, name);
+    assert.equal(policy.attachRefusal(), copy, name);
+    policy.onFiles([fileOf("a")]);
+    assert.deepEqual(added, [], name);
+    assert.deepEqual(modals, [copy], name);
+  }
+});
+
+test("F1g the limit is the advert's, for the picker and for a captured drop", () => {
+  const { policy, world } = policyOver({
+    flag: { attachments: true, attachmentMaxSize: 1_000 },
+  });
+  assert.equal(policy.attachmentSizeLimit(), 1_000);
+  assert.equal(policy.zipTarget().maxBytes, 1_000);
+  world.flag = { attachments: true };
+  assert.equal(policy.zipTarget().maxBytes, DEFAULT_MAX);
+  // any other channel as before
+  world.channel.id = "plain";
+  assert.equal(policy.attachmentSizeLimit(), PLAIN_LIMIT);
+  assert.equal(policy.zipTarget().maxBytes, PLAIN_LIMIT);
+});
+
+test("F1g adding asks for the whole list: all of it or none", () => {
+  const { policy, world, added, modals } = policyOver({});
+  world.held = [1, 1, 1, 1];
+  policy.onFiles([fileOf("a"), fileOf("b")]);
+  assert.deepEqual(added, []);
+  assert.deepEqual(modals, ["refused:too_many"]);
+  policy.onFiles([fileOf("empty", 0)]);
+  assert.deepEqual(modals.at(-1), "refused:empty");
+  assert.deepEqual(added, []);
+  policy.onFiles([fileOf("ok")]);
+  assert.deepEqual(added, [{ channelId: "P", name: "ok", admitted: true }]);
+  // over the limit: the existing text, and it is not added
+  world.held = [];
+  policy.onFiles([fileOf("big", DEFAULT_MAX + 1)]);
+  assert.equal(added.length, 1);
+});
+
+test("F1g files of a gesture stay that channel's; one not made there is refused", () => {
+  // dropped on P, arrives while a plain channel is on screen
+  const moved = policyOver({});
+  const target = moved.policy.zipTarget();
+  moved.world.channel.id = "plain";
+  moved.policy.onFiles([fileOf("zip")], target);
+  assert.deepEqual(moved.added, [
+    { channelId: "P", name: "zip", admitted: true },
+  ]);
+  // even if P stops reading as protected meanwhile: still marked
+  moved.world.protectedIds = [];
+  moved.policy.onFiles([fileOf("zip2")], target);
+  assert.equal(moved.added[1].admitted, true);
+  // a drop on P while it refuses
+  const frozen = policyOver({ state: "frozen" });
+  const refused = frozen.policy.zipTarget();
+  frozen.world.channel.id = "plain";
+  frozen.policy.onFiles([fileOf("zip")], refused);
+  assert.deepEqual(frozen.added, []);
+  // dropped on a plain channel that is protected by the time it arrives
+  const late = policyOver({ channel: { id: "X" } });
+  const plainTarget = late.policy.zipTarget();
+  late.world.protectedIds = ["P", "X"];
+  late.world.channel.id = "plain";
+  late.policy.onFiles([fileOf("zip")], plainTarget);
+  assert.deepEqual(late.added, []);
+  // plain to plain, as before
+  const plain = policyOver({ channel: { id: "plain" } });
+  plain.policy.onFiles([fileOf("f")], plain.policy.zipTarget());
+  plain.policy.onFiles([fileOf("g")]);
+  assert.deepEqual(plain.added, [
+    { channelId: "plain", name: "f", admitted: false },
+    { channelId: "plain", name: "g", admitted: false },
+  ]);
+});
+
+test("F1g sending asks for the whole list first; the capability is asked once the channel is usable", () => {
+  const send = code(SEND_PROTECTED);
+  const ask =
+    "const files = heldFiles(props.channel.id); " +
+    "const refused = files.length > 0 ? attachRefusal(files) : undefined; " +
+    "if (refused !== undefined) { " +
+    'openModal({ type: "error2", error: new Error(refused) }); return; }';
+  assert.ok(send.includes(ask), send);
+  assert.ok(send.indexOf(ask) < send.indexOf("state.draft.sendDraft("));
+  assert.equal(
+    (send.match(/\bawait\b/g) ?? []).length,
+    1,
+    "nothing is awaited before sendDraft takes the draft",
+  );
+  const all = code(COMPOSITION);
+  assert.ok(
+    all.includes(
+      "createEffect(() => { const ask = protectedCapable(); " +
+        "setAttachCapability(null); if (!ask || !e2ee) return; " +
+        "let current = true; onCleanup(() => (current = false)); " +
+        "e2ee.protectedAttachmentsAvailable().then( " +
+        "(available) => current && setAttachCapability(available === true), " +
+        "() => current && setAttachCapability(false), ); });",
+    ),
+    "any error, and any answer but true, is no capability",
+  );
+  assert.equal((all.match(/\bsetAttachCapability\(/g) ?? []).length, 3);
+  assert.ok(
+    all.includes(
+      "const protectedCapable = createMemo( () => protectedChannel() && " +
+        "protectedShield()?.capable === true, );",
+    ),
+  );
+  // The file picker of a protected channel keeps that channel
+  const pick = code(functionBody(COMPOSITION, "function addFile() {"));
+  assert.ok(
+    pick.includes(
+      "const target = protectedChannel() ? zipTarget() : undefined;",
+    ),
+  );
+  assert.ok(pick.includes("onFiles([...files], target);"));
+  // No other way into the draft, and no bridge file call from the composer
+  assert.equal((all.match(/state\.draft\.addFile\(/g) ?? []).length, 1);
+  for (const call of [
+    "prepareProtectedAttachments",
+    "uploadProtectedAttachment",
+    "checkProtectedBudget",
+  ]) {
+    assert.ok(!all.includes(call), call);
+  }
+});
+
+/** Let the stand-in storage route answer. */
+const answered = () => new Promise((ok) => setTimeout(ok, 0));
+
+test("F1m storage: asked on an attach attempt, then the policy has it", async () => {
+  const { policy, world, added, modals, asked, readings } = policyOver({});
+  world.storage = { used: 90, reserved: 0, allowance: 100, share_limit: 50 };
+  // looking at the composer asks nothing
+  policy.attachOpen();
+  policy.attachmentSizeLimit();
+  policy.protectedHides("attachments");
+  policy.zipTarget();
+  policy.attachRefusal([fileOf("a", 20)]);
+  assert.deepEqual(asked, []);
+  // first attempt: unknown is allowed, and asked for
+  policy.onFiles([fileOf("first", 20)]);
+  assert.deepEqual(asked, ["/channels/P/protected_storage"]);
+  assert.equal(added.length, 1);
+  await answered();
+  // second: known not to fit, refused in words, and read again
+  policy.onFiles([fileOf("second", 20)]);
+  assert.equal(added.length, 1, "refused before the draft has it");
+  assert.deepEqual(modals, ["refused:storage_full"]);
+  assert.equal(asked.length, 2);
+  await answered();
+  // the send asks the same policy
+  assert.equal(policy.attachRefusal([fileOf("a", 20)]), "refused:storage_full");
+  // what fits still goes
+  assert.equal(policy.attachRefusal([fileOf("a", 10)]), undefined);
+  // a full channel keeps its control, which is where it is asked again
+  world.storage = { used: 100, reserved: 0, allowance: 100, share_limit: 50 };
+  await readings.refresh("P");
+  assert.equal(policy.attachOpen(), true);
+  assert.equal(policy.protectedHides("attachments"), false);
+  assert.equal(policy.attachRefusal([fileOf("a", 1)]), "refused:storage_full");
+  // space freed: the refusal above made it read again
+  world.storage = { used: 0, reserved: 0, allowance: 100, share_limit: 50 };
+  await answered();
+  await readings.refresh("P");
+  policy.onFiles([fileOf("third", 20)]);
+  assert.equal(added.length, 2);
+  // the share
+  policy.onFiles([fileOf("fourth", 60)]);
+  assert.equal(modals.at(-1), "refused:share_full");
+  // an old reading is unknown again
+  world.now += 60_000;
+  assert.equal(policy.attachRefusal([fileOf("a", 60)]), undefined);
+});
+
+test("F1m storage: a channel that answers 404 attaches as if never asked", async () => {
+  const { policy, added, modals, asked } = policyOver({});
+  for (let i = 0; i < 3; i++) {
+    policy.onFiles([fileOf(`f${i}`)]);
+    await answered();
+  }
+  assert.equal(added.length, 3);
+  assert.deepEqual(modals, []);
+  assert.equal(asked.length, 1, "a failure is not asked again at once");
+});
+
+test("F1m storage: not asked where the policy already says no, or elsewhere", async () => {
+  for (const env of [
+    { state: "frozen" },
+    { state: "not_seated" },
+    { capability: false },
+    { flag: {} },
+    { channel: { id: "plain" } },
+  ] as Parameters<typeof policyOver>[0][]) {
+    const { policy, asked } = policyOver(env);
+    policy.onFiles([fileOf("a")]);
+    policy.onFiles([fileOf("b")], policy.zipTarget());
+    await answered();
+    assert.deepEqual(asked, [], JSON.stringify(env));
+  }
+  // dropped on P while it refuses, and judged with another channel on screen
+  const moved = policyOver({ state: "frozen" });
+  const target = moved.policy.zipTarget();
+  moved.world.channel.id = "plain";
+  moved.policy.onFiles([fileOf("zip")], target);
+  await answered();
+  assert.deepEqual(moved.modals, ["refused:frozen"]);
+  assert.deepEqual(moved.asked, []);
+});
+
+test("F1m storage: files of an earlier try are the server's to judge", async () => {
+  const { policy, world, readings } = policyOver({});
+  world.storage = { used: 0, reserved: 90, allowance: 100, share_limit: 100 };
+  await readings.refresh("P");
+  world.held = [90];
+  assert.equal(policy.attachRefusal([fileOf("a", 90)]), "refused:storage_full");
+  // the reserved 90 are this draft's own
+  world.prepared = true;
+  assert.equal(policy.attachRefusal([fileOf("a", 90)]), undefined);
+});
+
+test("F1m storage: read again after the server called it full, and only then", async () => {
+  const { policy, asked } = policyOver({});
+  policy.storageCalledFull("P", { failure: { code: "too_large" } });
+  policy.storageCalledFull("P", new Error("x"));
+  assert.deepEqual(asked, []);
+  policy.storageCalledFull("P", { failure: { code: "storage_full" } });
+  await answered();
+  policy.storageCalledFull("P", { failure: { type: "ProtectedStorageFull" } });
+  assert.equal(asked.length, 2);
+  // the channel the message was for, taken before the send
+  const send = code(SEND_PROTECTED);
+  assert.ok(
+    send.includes(
+      "const channelId = props.channel.id; " +
+        "try { await state.draft.sendDraft(client(), props.channel); } " +
+        "catch (error) { storageCalledFull(channelId, error);",
+    ),
+  );
+  const all = code(COMPOSITION);
+  assert.equal((all.match(/\.refresh\(/g) ?? []).length, 1);
+  assert.equal((all.match(/\bstorageReadingsOf\(/g) ?? []).length, 4);
+  assert.doesNotMatch(all, /setInterval\([^)]*storage/i);
+  // the attach button asks once it was not refused
+  assert.ok(
+    code(functionBody(COMPOSITION, "function addFile() {")).startsWith(
+      "if (refuseProtectedFiles()) return; " +
+        "const target = protectedChannel() ? zipTarget() : undefined; " +
+        "if (target) void storageReadingsOf(client()).load(props.channel.id);",
+    ),
+  );
+});
+
+test("F1m the carousel's divider is the advert's count on a protected channel", () => {
+  const all = code(COMPOSITION);
+  assert.ok(
+    all.includes(
+      "maxFiles={protectedChannel() ? attachDecision().maxCount : undefined}",
+    ),
+  );
+  const carousel = code(CAROUSEL);
+  assert.ok(
+    carousel.includes(
+      "const limit = () => props.maxFiles ?? CONFIGURATION.MAX_ATTACHMENTS;",
+    ),
+  );
+  assert.equal((carousel.match(/MAX_ATTACHMENTS/g) ?? []).length, 1);
+  assert.ok(
+    carousel.includes("<Show when={index() === limit()}> <Divider /> </Show>"),
+  );
+  assert.ok(carousel.includes("<Entry ignored={index() >= limit()}>"));
 });
 
 // ---- F4 (W4d final audit) ---------------------------------------------------

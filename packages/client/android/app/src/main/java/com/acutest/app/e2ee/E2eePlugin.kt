@@ -24,11 +24,14 @@ import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
 import java.io.DataOutputStream
+import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import uniffi.acutest_e2ee.E2eeEngine
 import uniffi.acutest_e2ee.E2eeException
 import uniffi.acutest_e2ee.GroupGrowthPrompt
 import uniffi.acutest_e2ee.TextConfirm
@@ -45,6 +48,171 @@ import uniffi.acutest_e2ee.splitConfirmCopy
  * Autumn's larger blob ceiling.
  */
 private const val MAX_ATTACHMENT_CIPHERTEXT: Long = 21L * 1024 * 1024
+
+// ---- Protected channel files (S3) -----------------------------------------
+
+/**
+ * The longest `plaintextBase64` [E2eePlugin]'s `textAttachmentPrepare` decodes:
+ * 20 MiB (core's channel cap) in base64. Core refuses the odd byte above it.
+ */
+internal const val MAX_PROTECTED_BASE64: Int = 27_962_028
+
+/**
+ * The AE2A length of a 20 MiB file: no signed file of a channel is longer, so
+ * no fetch buffer is either. Moves with core's channel cap.
+ */
+internal const val MAX_PROTECTED_CIPHERTEXT: Int = 20_971_852
+
+/** The most of an upload or error answer that is read. */
+internal const val MAX_PROTECTED_ANSWER: Int = 64 * 1024
+
+/**
+ * File transfers run here, never on the plugin's executor: a slow transfer
+ * must not hold up a text command, and no more than 2 uploads and 2 fetches
+ * hold a file in memory at once (the next one waits). Process-wide, so a
+ * recreated activity does not raise the limit.
+ */
+private val protectedUploads: ExecutorService = Executors.newFixedThreadPool(2)
+private val protectedFetches: ExecutorService = Executors.newFixedThreadPool(2)
+
+/**
+ * The base64 of a file being prepared, out of the call's argument object:
+ * `resolveText` serializes that object, and a 27 MB string would be copied
+ * several times there for nothing. Serializes as an empty string.
+ */
+internal class HeldFileBody(val base64: String) {
+    override fun toString(): String = ""
+}
+
+/**
+ * One HTTP answer of a file transfer. [status] 0 = no answer. [body] is the
+ * answer text (an upload, or a fetch that did not answer 200), null when it
+ * is empty, unreadable or over [MAX_PROTECTED_ANSWER]. [bytes] is the body of
+ * a fetch that answered 200, null when it is over the expected length.
+ */
+internal class ProtectedAnswer(
+    val status: Int,
+    val body: String? = null,
+    val bytes: ByteArray? = null,
+)
+
+/**
+ * Reads [input] to its end into one buffer of [max] bytes; null when there is
+ * more. Nothing past [max] is kept.
+ */
+internal fun readWithin(input: InputStream, max: Int): ByteArray? {
+    val buffer = ByteArray(max)
+    var filled = 0
+    while (filled < max) {
+        val read = input.read(buffer, filled, max - filled)
+        if (read < 0) return buffer.copyOf(filled)
+        filled += read
+    }
+    return if (input.read() < 0) buffer else null
+}
+
+/**
+ * The body of a 2xx answer, at most [max] bytes of it; null when it is longer.
+ * Throws when it ends before its declared length: not every HTTP stack does.
+ */
+private fun readBody(connection: HttpURLConnection, max: Int): ByteArray? {
+    val bytes = connection.inputStream.use { readWithin(it, max) } ?: return null
+    if (connection.contentLengthLong > bytes.size) throw IOException("body ended early")
+    return bytes
+}
+
+/** The text of an answer body (error answers included); null as in [ProtectedAnswer]. */
+private fun answerText(connection: HttpURLConnection, status: Int): String? =
+    try {
+        val input = if (status >= 400) connection.errorStream else connection.inputStream
+        input?.use { readWithin(it, MAX_PROTECTED_ANSWER) }
+            ?.toString(Charsets.UTF_8)
+            ?.takeIf { it.isNotEmpty() }
+    } catch (error: IOException) {
+        null
+    }
+
+/** Runs one exchange; any failure of the network or of HTTP itself is status 0. */
+private inline fun exchange(
+    connection: HttpURLConnection,
+    body: () -> ProtectedAnswer,
+): ProtectedAnswer =
+    try {
+        body()
+    } catch (error: Exception) {
+        ProtectedAnswer(0)
+    } finally {
+        connection.disconnect()
+    }
+
+/**
+ * POST one ciphertext as the only part of a multipart body, once. Streamed
+ * with a fixed length, so the HTTP stack can neither buffer nor re-send it.
+ * The caller has opened the connection and set the auth header.
+ */
+internal fun postProtectedBlob(
+    connection: HttpURLConnection,
+    ciphertext: ByteArray,
+): ProtectedAnswer = exchange(connection) {
+    val boundary = "sloga-e2ee-" + System.nanoTime()
+    val head =
+        (
+            "--" + boundary + "\r\n" +
+                "Content-Disposition: form-data; name=\"file\"; filename=\"blob\"\r\n" +
+                "Content-Type: application/octet-stream\r\n\r\n"
+        ).toByteArray(Charsets.US_ASCII)
+    val tail = ("\r\n--" + boundary + "--\r\n").toByteArray(Charsets.US_ASCII)
+
+    connection.requestMethod = "POST"
+    connection.doOutput = true
+    connection.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary)
+    connection.setRequestProperty("x-blob-length", ciphertext.size.toString())
+    connection.setFixedLengthStreamingMode(head.size.toLong() + ciphertext.size + tail.size)
+    // Connects: a failure here ends the attempt.
+    val body = connection.outputStream
+    try {
+        body.use { out ->
+            out.write(head)
+            out.write(ciphertext)
+            out.write(tail)
+        }
+    } catch (error: IOException) {
+        // A server may answer (429, 413) and close before it has read the
+        // whole body; that answer is read below, or there is none.
+    }
+
+    val status = connection.responseCode
+    when {
+        status <= 0 -> ProtectedAnswer(0)
+        // A 201 whose body breaks is an answer that was lost: status 0.
+        status == 201 ->
+            ProtectedAnswer(
+                201,
+                body = readBody(connection, MAX_PROTECTED_ANSWER)?.toString(Charsets.UTF_8),
+            )
+        else -> ProtectedAnswer(status, body = answerText(connection, status))
+    }
+}
+
+/**
+ * GET one blob, once, keeping at most [expected] bytes of it. A 200 whose
+ * `Content-Length` or body is longer has null bytes. A connection that breaks
+ * in the middle of the body is status 0.
+ */
+internal fun getProtectedBlob(
+    connection: HttpURLConnection,
+    expected: Int,
+): ProtectedAnswer = exchange(connection) {
+    connection.requestMethod = "GET"
+    connection.setRequestProperty("Accept-Encoding", "identity")
+    val status = connection.responseCode
+    when {
+        status <= 0 -> ProtectedAnswer(0)
+        status != 200 -> ProtectedAnswer(status, body = answerText(connection, status))
+        connection.contentLengthLong > expected -> ProtectedAnswer(200)
+        else -> ProtectedAnswer(200, bytes = readBody(connection, expected))
+    }
+}
 
 /**
  * How long a declined group-growth dialog keeps that conversation from
@@ -136,6 +304,9 @@ internal fun keyguardBlocks(locked: Boolean?): Boolean = locked != false
  *    between the Rust core and Autumn natively, so multi-megabyte payloads
  *    never transit the JS bridge (and fetched bytes go straight into the
  *    core's mandatory digest verification).
+ *  - `protectedAttachmentUpload` / `protectedAttachmentFetch` (S3) do the same
+ *    for the files of protected channels. Of the twelve file commands
+ *    `call()` has only capability, prepare, budget and release.
  */
 @CapacitorPlugin(name = "E2ee")
 class E2eePlugin : Plugin() {
@@ -223,6 +394,8 @@ class E2eePlugin : Plugin() {
             call.reject("{\"type\":\"invalid_argument\",\"field\":\"name\"}")
             return
         }
+
+        if (name == "e2ee_text_attachment_prepare") holdFileBody(call)
 
         run(call) {
             val engine = engine()
@@ -710,7 +883,18 @@ class E2eePlugin : Plugin() {
                 // [executor] like every arm.
                 "e2ee_text_history_link_build" -> resolveText(call) { engine.textHistoryLinkBuild(it) }
                 "e2ee_text_history_import" -> resolveText(call) { engine.textHistoryImport(it) }
+                // Protected channel files (S3): the four file commands that
+                // carry no ciphertext, fetch target or blob id.
+                "e2ee_text_attachment_capability" -> resolveText(call) { engine.textAttachmentCapability() }
+                "e2ee_text_attachment_prepare" -> resolveText(call) { textAttachmentPrepare(engine, call) }
+                "e2ee_text_attachment_budget" -> resolveText(call) { engine.textAttachmentBudget(it) }
+                "e2ee_text_attachment_release" -> resolveText(call) { engine.textAttachmentRelease(it) }
                 // NOT here by design:
+                // the other eight file commands of protected channels: the
+                // bytes, the blob ids and the fetch state stay native (the
+                // protectedAttachmentUpload / protectedAttachmentFetch methods
+                // below), render is the WebView interceptor's, and Android has
+                // no export;
                 // e2ee_text_seat_list_sign, e2ee_text_owner_confirm_change,
                 // e2ee_text_owner_handover_sign and e2ee_text_authority_sign
                 // (each may need a native dialog the Rust flow asks for, and
@@ -2791,6 +2975,192 @@ class E2eePlugin : Plugin() {
             }
 
             resolveJson(call, org.json.JSONObject.quote(state))
+        }
+    }
+
+    // ================================================================
+    // Protected channels: files (S3)
+    //
+    // The ciphertext goes between the core and Autumn here and never crosses
+    // the JS bridge. JS decides on retries: one call is one HTTP attempt, and
+    // an HTTP answer (or none, status 0) RESOLVES with its status; only a
+    // refusal by the core or of the request rejects. URLs, the auth value,
+    // names and bodies are never logged.
+    // ================================================================
+
+    /** [run] on a transfer pool: at most 2 of its kind at once, the rest wait. */
+    private fun runTransfer(call: PluginCall, pool: ExecutorService, body: () -> Unit) {
+        pool.execute {
+            try {
+                body()
+            } catch (error: Throwable) {
+                rejectScrubbed(call, error)
+            }
+        }
+    }
+
+    /** Take the file's base64 out of what `resolveText` serializes. */
+    private fun holdFileBody(call: PluginCall) {
+        val base64 = call.data.opt("plaintextBase64") as? String ?: return
+        call.data.put("plaintextBase64", HeldFileBody(base64))
+    }
+
+    /**
+     * `e2ee_text_attachment_prepare`: decode the file and hand it to the core.
+     * The length is refused before anything is decoded.
+     */
+    private fun textAttachmentPrepare(engine: E2eeEngine, call: PluginCall): String {
+        val channelId = requireString(call, "channelId")
+        val name = requireString(call, "name")
+        val mime = requireString(call, "mime")
+        val held =
+            call.data.remove("plaintextBase64") as? HeldFileBody
+                ?: throw E2eeException.Failure(
+                    "{\"type\":\"invalid_argument\",\"field\":\"plaintextBase64\"}",
+                )
+        if (held.base64.length > MAX_PROTECTED_BASE64) {
+            throw E2eeException.Failure("{\"type\":\"invalid_argument\",\"field\":\"plaintext\"}")
+        }
+        val bytes =
+            try {
+                Base64.decode(held.base64, Base64.DEFAULT)
+            } catch (error: IllegalArgumentException) {
+                throw E2eeException.Failure("{\"type\":\"invalid_argument\",\"field\":\"plaintext\"}")
+            }
+        return engine.textAttachmentPrepare(channelId, name, mime, bytes)
+    }
+
+    /** A core JSON string result, decoded (never used with its quotes on). */
+    private fun jsonString(json: String): String =
+        org.json.JSONTokener(json).nextValue() as? String
+            ?: throw E2eeException.Failure("{\"type\":\"crypto_failure\"}")
+
+    /** A nullable string as JSON. */
+    private fun quoteOrNull(value: String?): String =
+        if (value == null) "null" else org.json.JSONObject.quote(value)
+
+    /**
+     * One upload attempt of a prepared, unsent file: the core's ciphertext to
+     * `POST <url>`, and on 201 the returned blob id attached in the core.
+     * Resolves `{json}` of `{"status", "body", "blobId"}`; `blobId` is set
+     * only once the core has it.
+     */
+    @PluginMethod
+    fun protectedAttachmentUpload(call: PluginCall) {
+        if (!MessageHandler.usingWebMessageListener) {
+            call.reject("{\"type\":\"unavailable\"}")
+            return
+        }
+        runTransfer(call, protectedUploads) {
+            val channelId = requireString(call, "channelId")
+            val localId = requireString(call, "localId")
+            val url = requireString(call, "url")
+            val authHeader = requireString(call, "authHeader")
+            val authValue = requireString(call, "authValue")
+
+            val engine = engine()
+            val ciphertext = engine.textAttachmentCiphertext(channelId, localId)
+            val connection = openAutumn(url)
+            connection.setRequestProperty(authHeader, authValue)
+            val answer = postProtectedBlob(connection, ciphertext)
+
+            var blobId: String? = null
+            if (answer.status == 201) {
+                blobId = answeredBlobId(answer.body)
+                if (blobId != null) {
+                    engine.textAttachmentAttach(
+                        org.json.JSONObject()
+                            .put("channelId", channelId)
+                            .put("localId", localId)
+                            .put("blobId", blobId)
+                            .toString(),
+                    )
+                }
+            }
+            val body = if (answer.status == 201) null else answer.body
+            resolveJson(
+                call,
+                "{\"status\":" + answer.status +
+                    ",\"body\":" + quoteOrNull(body) +
+                    ",\"blobId\":" + quoteOrNull(blobId) + "}",
+            )
+        }
+    }
+
+    /** The non-empty string `id` of a 201 answer, else null. */
+    private fun answeredBlobId(body: String?): String? =
+        try {
+            (org.json.JSONObject(body ?: "").opt("id") as? String)?.takeIf { it.isNotEmpty() }
+        } catch (error: org.json.JSONException) {
+            null
+        }
+
+    /**
+     * One fetch attempt of a received `pending` file: `GET <url>/<target>`,
+     * at most the signed ciphertext length kept, straight into the core (its
+     * length and digest checks come before anything is persisted). 404, 410
+     * and an over-long answer are recorded as unavailable (over-long too, or
+     * the same answer would be fetched again without limit). Any other answer
+     * leaves the file pending. Resolves `{json}` of
+     * `{"status", "body", "file"}`, `file` the core's FileMeta or null.
+     */
+    @PluginMethod
+    fun protectedAttachmentFetch(call: PluginCall) {
+        if (!MessageHandler.usingWebMessageListener) {
+            call.reject("{\"type\":\"unavailable\"}")
+            return
+        }
+        runTransfer(call, protectedFetches) {
+            val channelId = requireString(call, "channelId")
+            val messageId = requireString(call, "messageId")
+            val idx = call.data.opt("idx")
+            if (idx !is Int || idx < 0) {
+                throw E2eeException.Failure("{\"type\":\"invalid_argument\",\"field\":\"idx\"}")
+            }
+            val url = requireString(call, "url")
+            val authHeader = requireString(call, "authHeader")
+            val authValue = requireString(call, "authValue")
+
+            val engine = engine()
+            val slot =
+                org.json.JSONObject()
+                    .put("channelId", channelId)
+                    .put("messageId", messageId)
+                    .put("idx", idx)
+                    .toString()
+            val target = jsonString(engine.textAttachmentFetchTarget(slot))
+            val expected = engine.textAttachmentExpectedLen(slot).toLong()
+            if (expected < 1 || expected > MAX_PROTECTED_CIPHERTEXT) {
+                throw E2eeException.Failure(
+                    "{\"type\":\"attachment_unavailable\",\"state\":\"oversized\"}",
+                )
+            }
+
+            val connection = openAutumn(url + "/" + android.net.Uri.encode(target))
+            connection.setRequestProperty(authHeader, authValue)
+            val answer = getProtectedBlob(connection, expected.toInt())
+
+            val file: String? =
+                when (answer.status) {
+                    200 ->
+                        if (answer.bytes == null) engine.textAttachmentUnavailable(slot)
+                        else
+                            engine.textAttachmentStore(
+                                channelId,
+                                messageId,
+                                idx.toUInt(),
+                                answer.bytes,
+                            )
+                    404, 410 -> engine.textAttachmentUnavailable(slot)
+                    else -> null
+                }
+            val body = if (file == null) answer.body else null
+            resolveJson(
+                call,
+                "{\"status\":" + answer.status +
+                    ",\"body\":" + quoteOrNull(body) +
+                    ",\"file\":" + (file ?: "null") + "}",
+            )
         }
     }
 }

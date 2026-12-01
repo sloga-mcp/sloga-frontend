@@ -26,7 +26,10 @@
  *     resolve to non-empty, distinct copy, each in the en catalog;
  *  E10 no type in `PROTECTED_SERVER_ERROR_TYPES` lacks copy here, apart from
  *     the two this chain leaves generic on purpose (a set comparison);
- *  E11 the S2 strings of the protected block are unchanged.
+ *  E11 the S2 strings of the protected block are unchanged;
+ *  E12 S3 channel files: each type has the msgid the protected UI shows, only
+ *     `UploadFiles` changes `MissingPermission`, only `protected_attachments`
+ *     adds a `FeatureDisabled` line.
  *
  * `errors.ts` imports the lingui Solid macro, `@lingui/core` and stoat.js,
  * which only load inside the build. A module hook swaps them for stand-ins:
@@ -459,4 +462,47 @@ test("E11 the S2 strings of the protected block are unchanged", () => {
   for (const [body, text] of pins) {
     assert.equal(translate(body), text, JSON.stringify(body));
   }
+});
+
+test("E12 S3 channel files: the protected UI's msgids, and nothing else moves", () => {
+  const pairs: [object, string][] = [
+    [{ type: "ProtectedBlobInvalid" }, noticeCopy("files_send_failed")],
+    [
+      { type: "ProtectedStorageFull", used: 1, allowance: 2 },
+      noticeCopy("storage_full"),
+    ],
+    [
+      { type: "ProtectedStorageShareFull", used: 1, max_share: 2 },
+      noticeCopy("storage_share_full"),
+    ],
+    [
+      { type: "FeatureDisabled", feature: "protected_attachments" },
+      noticeCopy("files_unavailable"),
+    ],
+    [
+      { type: "MissingPermission", permission: "UploadFiles" },
+      noticeCopy("files_not_permitted"),
+    ],
+  ];
+  for (const [body, copy] of pairs) {
+    assert.equal(translate(body), copy);
+    assert.equal(translate(JSON.stringify(body)), copy);
+    assert.ok(copy.trim().length > 0);
+  }
+  assert.equal(new Set(pairs.map((x) => x[1])).size, pairs.length);
+  // any other permission or feature keeps the general copy
+  for (const permission of ["SendMessage", "uploadfiles", "", 7, undefined]) {
+    assert.equal(
+      translate({ type: "MissingPermission", permission }),
+      "You do not have permission to do this.",
+    );
+  }
+  assert.equal(
+    translate({ type: "MissingUserPermission", permission: "UploadFiles" }),
+    "You do not have permission to do this.",
+  );
+  assert.equal(
+    translate({ type: "FeatureDisabled", feature: "attachments" }),
+    "This feature is currently disabled.",
+  );
 });

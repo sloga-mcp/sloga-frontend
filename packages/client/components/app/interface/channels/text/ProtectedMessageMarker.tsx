@@ -32,8 +32,9 @@ import { Symbol } from "@revolt/ui/components/utils/Symbol";
  * - `ts_skew` / `sender_not_verified`: informational notes for an `ok`
  *   view's `tsSkew` / `!senderVerified`, rendered UNDER the decrypted body.
  * - `files_unsupported` (S2, OR-20): informational note for an `ok` view
- *   whose `filesUnsupported` is above 0, via `ProtectedFilesNote` (never
- *   the count, names or any file field).
+ *   with files, via `ProtectedFilesNote` (never the count, names or any file
+ *   field). S3: only where `ProtectedAttachments` can't list them (a shell
+ *   without the file plane, or files this build can't open).
  *
  * `unsupported_version` (S2, OR-19: a newer envelope version) is a gray
  * marker: this build is outdated, nothing is under attack.
@@ -171,14 +172,19 @@ export function ProtectedMessageMarker(props: Props) {
 
 /**
  * S2 (OR-20): the files note shows only for a real count above 0 (v1 rows
- * and v2 rows without files carry 0). Only the count is read; nothing about
- * the files reaches the UI.
+ * and v2 rows without files carry 0). S3: or for a view that carries files,
+ * whatever its count says, so files that can't be listed are never silent.
+ * Only that there are some is read; nothing about the files reaches the UI.
  */
 export function filesNoteShown(
-  view: Pick<ProtectedOkView, "filesUnsupported">,
+  view: Pick<ProtectedOkView, "filesUnsupported" | "files">,
 ): boolean {
   const n: unknown = view.filesUnsupported;
-  return typeof n === "number" && n > 0;
+  const files: unknown = view.files;
+  return (
+    (typeof n === "number" && n > 0) ||
+    (Array.isArray(files) && files.length > 0)
+  );
 }
 
 /** The files note for an `ok` view, rendered UNDER the decrypted body. */

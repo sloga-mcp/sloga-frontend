@@ -178,6 +178,40 @@ import {
   writeResumeRecord,
 } from "./mlsResumeKeep";
 import { IS_OVERLAY_WINDOW, IS_POPOUT_WINDOW } from "./popout";
+import {
+  type NativeFetchAnswer,
+  type NativeUploadAnswer,
+  type PreparedProtectedFile,
+  anySignal,
+  askCapability,
+  checkCiphertext,
+  checkPlaintextSize,
+  checkPrepared,
+  fetchToNative,
+  filesManagerOf,
+  nativeFetchResult,
+  nativeUploadAnswer,
+  orAborted,
+  postBlob,
+  prepareArgsOf,
+  prepareHeaders,
+  PROTECTED_FETCHES_IN_FLIGHT,
+  PROTECTED_MAX_FILES,
+  PROTECTED_UPLOADS_IN_FLIGHT,
+  ProtectedAttachmentError,
+  ProtectedAttachmentRefused,
+  protectedBlobsUrl,
+  ProtectedFileTracker,
+  protectedFileUrl,
+  RetryAfterGate,
+  SerialCalls,
+  storeArgsOf,
+  storeHeaders,
+  throwIfAborted,
+  toAttachmentError,
+  TransferLimiter,
+  uploadSameBytes,
+} from "./protectedAttachmentBridge.ts";
 import { fetchProtectedChannelsFlag } from "./protectedChannelsFlag";
 import { type OwnListingRequest, OwnListingCache } from "./protectedOwnListing";
 import {
@@ -212,6 +246,8 @@ import {
   decryptRow,
   encryptAndSend,
   markerForError,
+  protectedFileStates,
+  sendStoreKey,
 } from "./protectedTextMessages";
 import {
   cancelPendingSeats,
@@ -225,11 +261,14 @@ import {
   wipeHistory,
 } from "./protectedTextOwner";
 import {
+  type FileMeta,
   type ProtectedChannelInfo,
   type ProtectedChannelsFlag,
   type ProtectedChannelView,
   type ProtectedMessageRow,
   type ProtectedMessageView,
+  type ProtectedSendFiles,
+  type ProtectedTextManagerApi,
   type ProtectedTextManagerCallbacks,
   type ProtectedTextManagerDeps,
   type ProtectedTextPort,
@@ -238,10 +277,14 @@ import {
   type TextApiHeaders,
   type TextApiMethod,
   type TextApiResponse,
+  type TextAttachmentCommand,
+  type TextAttachmentCommandArgs,
+  type TextAttachmentCommandResult,
   type TextCommand,
   type TextCommandArgs,
   type TextCommandResult,
   type TimelineMarker,
+  TEXT_ATTACHMENT_COMMANDS,
   TEXT_COMMANDS,
 } from "./protectedTextTypes";
 
@@ -1340,6 +1383,29 @@ interface NativeTransport {
     authValue: string,
   ): Promise<"ready" | "expired" | "failed" | "pending">;
   /**
+   * Android only (S3): ONE native upload attempt of a prepared channel file,
+   * attached natively on 201. HTTP answers resolve; core refusals reject.
+   */
+  protectedAttachmentUpload?(request: {
+    channelId: string;
+    localId: string;
+    url: string;
+    authHeader: string;
+    authValue: string;
+  }): Promise<NativeUploadAnswer>;
+  /**
+   * Android only (S3): ONE native fetch of a received channel file, bounded
+   * to the signed length before any byte is kept. `url` is the blobs base.
+   */
+  protectedAttachmentFetch?(request: {
+    channelId: string;
+    messageId: string;
+    idx: number;
+    url: string;
+    authHeader: string;
+    authValue: string;
+  }): Promise<NativeFetchAnswer>;
+  /**
    * Present when the recovery-code surface is a native DIALOG rather than a
    * separate webview window (Capacitor: an Android dialog, an iOS sheet).
    * The desktop shell instead opens the bundled `e2ee-recovery` window and
@@ -1527,6 +1593,10 @@ class ElectronTransport implements NativeTransport {
         };
       } else if (command === "e2ee_attachment_store") {
         payload = { localId: headers["x-local-id"], body: args };
+      } else if (command === "e2ee_text_attachment_prepare") {
+        payload = { ...prepareArgsOf(headers), body: args };
+      } else if (command === "e2ee_text_attachment_store") {
+        payload = { ...storeArgsOf(headers), body: args };
       } else {
         throw { type: "invalid_argument", field: "args" };
       }
@@ -1615,6 +1685,16 @@ type E2eeCapacitorPlugin = {
   acceptIdentityChange(options: Record<string, unknown>): Promise<unknown>;
   attachmentUpload(options: Record<string, unknown>): Promise<{ json: string }>;
   attachmentFetch(options: Record<string, unknown>): Promise<{ json: string }>;
+  /**
+   * Protected channel files (S3), Android only: one native upload / fetch
+   * attempt; resolve the HTTP answer, reject a core refusal.
+   */
+  protectedAttachmentUpload(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  protectedAttachmentFetch(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
   /** Native-dialog CREATE: mints + displays the code, returns the bundle */
   backupCreate(options: Record<string, unknown>): Promise<{ json: string }>;
   /** Native-dialog ROTATE: as create, continuing the generation counter */
@@ -1924,6 +2004,43 @@ class CapacitorTransport implements NativeTransport {
         authValue,
       });
       return JSON.parse(json);
+    } catch (error) {
+      this.#rethrow(error);
+    }
+  }
+
+  /**
+   * Protected channel files (S3), Android only; refused anywhere else before
+   * the plugin is named (iOS has no protected text plane).
+   */
+  async protectedAttachmentUpload(request: {
+    channelId: string;
+    localId: string;
+    url: string;
+    authHeader: string;
+    authValue: string;
+  }): Promise<NativeUploadAnswer> {
+    if (Capacitor.getPlatform() !== "android") throw { type: "unavailable" };
+    try {
+      const { json } = await this.#plugin.protectedAttachmentUpload(request);
+      return JSON.parse(json) as NativeUploadAnswer;
+    } catch (error) {
+      this.#rethrow(error);
+    }
+  }
+
+  async protectedAttachmentFetch(request: {
+    channelId: string;
+    messageId: string;
+    idx: number;
+    url: string;
+    authHeader: string;
+    authValue: string;
+  }): Promise<NativeFetchAnswer> {
+    if (Capacitor.getPlatform() !== "android") throw { type: "unavailable" };
+    try {
+      const { json } = await this.#plugin.protectedAttachmentFetch(request);
+      return JSON.parse(json) as NativeFetchAnswer;
     } catch (error) {
       this.#rethrow(error);
     }
@@ -9701,6 +9818,18 @@ export class E2EEBridge implements E2EEAdapter {
     { row: ProtectedMessageRow; live: boolean }
   >();
   readonly #ptPendingMax = 2000;
+  /** S3: the one capability answer of this session; null = not asked. */
+  #ptFilesAsked: Promise<boolean> | null = null;
+  /** S3: that answer, once known (the render URL is synchronous). */
+  #ptFilesOk = false;
+  /** S3: prepared files of this session and their blob ids. */
+  readonly #ptFiles = new ProtectedFileTracker();
+  readonly #ptFetches = new TransferLimiter(PROTECTED_FETCHES_IN_FLIGHT);
+  readonly #ptUploads = new TransferLimiter(PROTECTED_UPLOADS_IN_FLIGHT);
+  /** S3: native's attaching calls of one file, in order, each settled. */
+  readonly #ptAttaches = new SerialCalls();
+  /** S3: no file request before a 429's `retry_after` is over. */
+  readonly #ptFileGate = new RetryAfterGate();
 
   /** Per-channel manager view (`ProtectedUiApi.protectedChannels`). */
   readonly protectedChannels = new ReactiveMap<string, ProtectedChannelView>();
@@ -10401,6 +10530,10 @@ export class E2EEBridge implements E2EEAdapter {
     if (!key || !userId || !deviceId) return;
 
     const life = new AbortController();
+    // S3: no file transfer outlives this manager, nor do its prepared files
+    // (every dispose aborts `life`).
+    const filesOver = () => this.#protectedFilesReset();
+    life.signal.addEventListener("abort", filesOver, { once: true });
     let manager: ProtectedTextManager | null = null;
     const current = () => manager !== null && this.#ptManager === manager;
     const callbacks: ProtectedTextManagerCallbacks &
@@ -10760,6 +10893,469 @@ export class E2EEBridge implements E2EEAdapter {
   }
 
   /**
+   * S3: the ONLY way a file command reaches native: listed in
+   * `TEXT_ATTACHMENT_COMMANDS` and, like every text command, refused unless
+   * `protectedTextCapable()`. A foreign store raises the A-1 latch.
+   */
+  #protectedAttachmentInvoke<C extends TextAttachmentCommand>(
+    cmd: C,
+    args: TextAttachmentCommandArgs[C],
+  ): Promise<TextAttachmentCommandResult[C]> {
+    if (!(TEXT_ATTACHMENT_COMMANDS as readonly string[]).includes(cmd)) {
+      return Promise.reject({ source: "client", reason: "not_allowed" });
+    }
+    if (!this.protectedTextCapable()) {
+      return Promise.reject({ source: "client", reason: "not_capable" });
+    }
+    return this.#protectedAttachmentDispatch(cmd, args).catch(
+      (error: unknown) => {
+        if (
+          (error as NativeError | null)?.type ===
+          "mls_store_owned_by_another_account"
+        ) {
+          this.#raiseStoreOwnedByAnotherAccount();
+        }
+        throw error;
+      },
+    );
+  }
+
+  /**
+   * `#protectedAttachmentInvoke`'s native call; nothing else calls it, and
+   * the text dispatch never names one of these. One literal arm per command
+   * (iOS gate G6-fe-dynamic; each is an `.out` row in E2eeCommands.swift).
+   * `_prepare` and `_store` send the file bytes as the raw body with
+   * percent-encoded headers; every other one is a plain call. Android's
+   * bridge has no raw body, so `_prepare` is a plain call there too, the
+   * bytes as base64 (`_store` is native there and never called).
+   */
+  #protectedAttachmentDispatch<C extends TextAttachmentCommand>(
+    cmd: C,
+    args: TextAttachmentCommandArgs[C],
+  ): Promise<TextAttachmentCommandResult[C]> {
+    type Out = TextAttachmentCommandResult[C];
+    type Args = TextAttachmentCommandArgs;
+    const a = args as unknown as Record<string, unknown>;
+    const command: TextAttachmentCommand = cmd;
+    switch (command) {
+      case "e2ee_text_attachment_prepare": {
+        const p = args as Args["e2ee_text_attachment_prepare"];
+        if (this.#transport.nativeBlobTransfer) {
+          const { channelId, name, mime, body } = p;
+          const plaintextBase64 = bytesToBase64(body);
+          return this.#invoke<Out>("e2ee_text_attachment_prepare", {
+            channelId,
+            name,
+            mime,
+            plaintextBase64,
+          });
+        }
+        const headers = prepareHeaders(p);
+        return this.#invoke<Out>("e2ee_text_attachment_prepare", p.body, {
+          headers,
+        });
+      }
+      case "e2ee_text_attachment_ciphertext":
+        return this.#invoke<Out>("e2ee_text_attachment_ciphertext", a);
+      case "e2ee_text_attachment_attach":
+        return this.#invoke<Out>("e2ee_text_attachment_attach", a);
+      case "e2ee_text_attachment_release":
+        return this.#invoke<Out>("e2ee_text_attachment_release", a);
+      case "e2ee_text_attachment_budget":
+        return this.#invoke<Out>("e2ee_text_attachment_budget", a);
+      case "e2ee_text_attachment_fetch_target":
+        return this.#invoke<Out>("e2ee_text_attachment_fetch_target", a);
+      case "e2ee_text_attachment_expected_len":
+        return this.#invoke<Out>("e2ee_text_attachment_expected_len", a);
+      case "e2ee_text_attachment_store": {
+        const p = args as Args["e2ee_text_attachment_store"];
+        const headers = storeHeaders(p);
+        return this.#invoke<Out>("e2ee_text_attachment_store", p.body, {
+          headers,
+        });
+      }
+      case "e2ee_text_attachment_unavailable":
+        return this.#invoke<Out>("e2ee_text_attachment_unavailable", a);
+      case "e2ee_text_attachment_meta":
+        return this.#invoke<Out>("e2ee_text_attachment_meta", a);
+      case "e2ee_text_attachment_export":
+        return this.#invoke<Out>("e2ee_text_attachment_export", a);
+      case "e2ee_text_attachment_capability":
+        return this.#invoke<Out>("e2ee_text_attachment_capability", a);
+      default: {
+        // Unreachable: the allow-list above already refused anything else.
+        const _exhaustive: never = command;
+        return Promise.reject({ source: "client", reason: "not_allowed" });
+      }
+    }
+  }
+
+  // ---- Protected channel files (S3) ----
+
+  /**
+   * Whether this shell has the file plane. Native is asked once per session;
+   * any error is "no". iOS is never asked. A window that is not capable (yet)
+   * answers false without using up the question.
+   */
+  async protectedAttachmentsAvailable(): Promise<boolean> {
+    if (this.#protectedTransportKind() === "capacitor") {
+      if (Capacitor.getPlatform() !== "android") return false;
+    }
+    if (!this.protectedTextCapable()) return false;
+    this.#ptFilesAsked ??= askCapability(() =>
+      this.#protectedAttachmentInvoke("e2ee_text_attachment_capability", {}),
+    ).then((ok) => {
+      this.#ptFilesOk = ok;
+      // `protectedAttachmentUrl` readers re-run
+      if (ok) this.#protectedPlatformChanged();
+      return ok;
+    });
+    return (await this.#ptFilesAsked) && this.protectedTextCapable();
+  }
+
+  /**
+   * The file plane, or throw. Needs a manager: its dispose is what ends the
+   * transfers (wipe, latches, sign-out).
+   */
+  async #protectedRequireFiles(): Promise<void> {
+    const available = await this.protectedAttachmentsAvailable();
+    this.#protectedEnsureManager();
+    if (!available || !this.#ptManager) {
+      throw new ProtectedAttachmentError({ code: "not_available" });
+    }
+  }
+
+  /** S3: the manager is gone: stop its transfers, forget its files. */
+  #protectedFilesReset(): void {
+    this.#ptFetches.clear();
+    this.#ptUploads.clear();
+    this.#ptFiles.clear();
+  }
+
+  /**
+   * Encrypt files for one message of a PROTECTED channel, natively, each
+   * once. Throws `ProtectedAttachmentRefused` before any byte is read for
+   * anything else, so a file can never fall through to plain storage.
+   */
+  async prepareProtectedAttachments(
+    channelId: string,
+    files: File[],
+  ): Promise<PreparedProtectedFile[]> {
+    const info = this.#protectedChannelInfo(channelId);
+    if (!info || (!info.serverProtected && !info.locallyPinned)) {
+      throw new ProtectedAttachmentRefused("not_protected");
+    }
+    if (!info.serverProtected) {
+      throw new ProtectedAttachmentRefused("flag_stripped");
+    }
+    if (files.length > PROTECTED_MAX_FILES) {
+      throw new ProtectedAttachmentRefused("too_many");
+    }
+    try {
+      await this.#protectedRequireFiles();
+    } catch {
+      throw new ProtectedAttachmentRefused("not_available");
+    }
+    for (const file of files) checkPlaintextSize(file.size);
+    const prepared: PreparedProtectedFile[] = [];
+    try {
+      for (const file of files) {
+        const name = file.name || "attachment";
+        const mime = file.type || "application/octet-stream";
+        const body = new Uint8Array(await file.arrayBuffer());
+        const answer = await this.#protectedAttachmentInvoke(
+          "e2ee_text_attachment_prepare",
+          { channelId, name, mime, body },
+        );
+        const one = checkPrepared(answer, name, mime);
+        this.#ptFiles.prepared(channelId, one);
+        prepared.push(one);
+      }
+    } catch (error) {
+      throw toAttachmentError(error);
+    }
+    return prepared;
+  }
+
+  /**
+   * Upload one prepared file and attach its blob id natively. The bytes are
+   * native's one ciphertext of the file; every retry sends those bytes again.
+   * Rejects with `ProtectedAttachmentError`, never with another route.
+   *
+   * Aborted: rejects at once and the file's blob id is unknown, so a send of
+   * it is refused until it is uploaded again. On Android the native POST may
+   * still finish and attach; the next upload of the file waits for that call
+   * to settle, then posts, so its own id is the one native holds in the end.
+   */
+  async uploadProtectedAttachment(
+    channelId: string,
+    prepared: PreparedProtectedFile,
+    opts?: { signal?: AbortSignal; onProgress?: (fraction: number) => void },
+  ): Promise<string> {
+    const key = `${channelId}/${prepared.localId}`;
+    // A later call starts over instead of joining the aborted upload.
+    const onAbort = () => this.#ptUploads.forget(key);
+    try {
+      throwIfAborted(opts?.signal);
+      await this.#protectedRequireFiles();
+      throwIfAborted(opts?.signal);
+      opts?.signal?.addEventListener("abort", onAbort, { once: true });
+      const job = (life: AbortSignal) =>
+        this.#protectedUpload(channelId, prepared, life, opts);
+      const blobId = await orAborted(
+        this.#ptUploads.run(key, job),
+        opts?.signal,
+      );
+      opts?.onProgress?.(1);
+      return blobId;
+    } catch (error) {
+      throw toAttachmentError(error);
+    } finally {
+      opts?.signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  async #protectedUpload(
+    channelId: string,
+    prepared: PreparedProtectedFile,
+    life: AbortSignal,
+    opts?: { signal?: AbortSignal; onProgress?: (fraction: number) => void },
+  ): Promise<string> {
+    const { localId } = prepared;
+    const { signal, stop } = anySignal(life, opts?.signal);
+    const gate = this.#ptFileGate;
+    const key = `${channelId}/${localId}`;
+    try {
+      throwIfAborted(signal);
+      const upload = this.#ptFiles.uploading(channelId, localId);
+      if (upload === null) {
+        // Not prepared here: no send could name it.
+        throw new ProtectedAttachmentError({
+          code: "wrong_state",
+          state: null,
+        });
+      }
+      // Every native call that attaches: after the file's earlier ones
+      // settled, and only for its newest upload.
+      const attaching = <T>(call: () => Promise<T>): Promise<T> =>
+        this.#ptAttaches.run(key, async () => {
+          throwIfAborted(signal);
+          if (!this.#ptFiles.isCurrent(channelId, localId, upload)) {
+            throw new ProtectedAttachmentError({ code: "aborted" });
+          }
+          return call();
+        });
+      const url = this.#protectedBlobsUrl(channelId);
+      const [authHeader, authValue] = this.#client.authenticationHeader;
+      const native = this.#transport.protectedAttachmentUpload;
+      let blobId: string;
+      if (this.#transport.nativeBlobTransfer && native) {
+        // Android: read, sent and attached natively; one attempt per call.
+        const request = { channelId, localId, url, authHeader, authValue };
+        const post = () =>
+          attaching(async () =>
+            nativeUploadAnswer(await native.call(this.#transport, request)),
+          );
+        blobId = await uploadSameBytes({ post, gate, channelId, signal });
+      } else {
+        const bytes = checkCiphertext(
+          await this.#protectedAttachmentInvoke(
+            "e2ee_text_attachment_ciphertext",
+            { channelId, localId },
+          ),
+          prepared.ciphertextSize,
+        );
+        const onProgress = opts?.onProgress;
+        const post = () =>
+          postBlob({ url, authHeader, authValue, bytes, signal, onProgress });
+        const id = await uploadSameBytes({ post, gate, channelId, signal });
+        await attaching(() =>
+          this.#protectedAttachmentInvoke("e2ee_text_attachment_attach", {
+            channelId,
+            localId,
+            blobId: id,
+          }),
+        );
+        blobId = id;
+      }
+      throwIfAborted(signal);
+      this.#ptFiles.attached(channelId, localId, blobId, upload);
+      return blobId;
+    } finally {
+      stop();
+    }
+  }
+
+  #protectedBlobsUrl(channelId: string): string {
+    const autumn = this.#client.configuration?.features.autumn.url;
+    if (!autumn) throw new ProtectedAttachmentError({ code: "not_available" });
+    return protectedBlobsUrl(autumn, channelId);
+  }
+
+  /** Whether these files fit one message; asked before any upload. */
+  async checkProtectedBudget(
+    channelId: string,
+    localIds: string[],
+    text: string,
+    replies: string[],
+  ): Promise<void> {
+    try {
+      await this.#protectedRequireFiles();
+      await this.#protectedAttachmentInvoke("e2ee_text_attachment_budget", {
+        channelId,
+        localIds,
+        text,
+        replies,
+      });
+    } catch (error) {
+      throw toAttachmentError(error);
+    }
+  }
+
+  /**
+   * Make the files of the send `cid` unsent again; resolves with how many.
+   * ONLY after a received answer that proves the server stored nothing, on
+   * the first attempt under `cid` (design 7.7.14).
+   */
+  async releaseProtectedAttachments(
+    channelId: string,
+    cid: string,
+  ): Promise<number> {
+    try {
+      await this.#protectedRequireFiles();
+      return await this.#protectedAttachmentInvoke(
+        "e2ee_text_attachment_release",
+        { channelId, cid },
+      );
+    } catch (error) {
+      throw toAttachmentError(error);
+    }
+  }
+
+  /**
+   * Fetch one pending file of a received message, now, once. Resolves with
+   * native's view of it afterwards (`ready`, still `pending`, or `failed`).
+   * Two at a time; a second call for the same file joins the first.
+   */
+  async fetchProtectedAttachment(
+    channelId: string,
+    messageId: string,
+    idx: number,
+  ): Promise<FileMeta> {
+    try {
+      await this.#protectedRequireFiles();
+      const file = await this.#ptFetches.run(
+        `${channelId}/${messageId}/${idx}`,
+        (life) => this.#protectedFetch(channelId, messageId, idx, life),
+      );
+      // Shared with every view of the message; idempotent.
+      protectedFileStates.fetched(channelId, messageId, file);
+      return file;
+    } catch (error) {
+      throw toAttachmentError(error);
+    }
+  }
+
+  async #protectedFetch(
+    channelId: string,
+    messageId: string,
+    idx: number,
+    signal: AbortSignal,
+  ): Promise<FileMeta> {
+    const slot = { channelId, messageId, idx };
+    const gate = this.#ptFileGate;
+    const url = this.#protectedBlobsUrl(channelId);
+    const [authHeader, authValue] = this.#client.authenticationHeader;
+    const native = this.#transport.protectedAttachmentFetch;
+    if (this.#transport.nativeBlobTransfer && native) {
+      throwIfAborted(signal);
+      gate.check("fetch", channelId);
+      const request = { ...slot, url, authHeader, authValue };
+      const answer = await orAborted(
+        native.call(this.#transport, request),
+        signal,
+      );
+      return nativeFetchResult(answer, gate, channelId);
+    }
+    return fetchToNative({
+      target: () =>
+        this.#protectedAttachmentInvoke(
+          "e2ee_text_attachment_fetch_target",
+          slot,
+        ),
+      expectedLen: () =>
+        this.#protectedAttachmentInvoke(
+          "e2ee_text_attachment_expected_len",
+          slot,
+        ),
+      get: (blobId, abort) =>
+        fetch(`${url}/${blobId}`, {
+          headers: { [authHeader]: authValue },
+          cache: "no-store",
+          redirect: "error",
+          signal: abort,
+        }),
+      store: (body) =>
+        this.#protectedAttachmentInvoke("e2ee_text_attachment_store", {
+          ...slot,
+          body,
+        }),
+      unavailable: () =>
+        this.#protectedAttachmentInvoke(
+          "e2ee_text_attachment_unavailable",
+          slot,
+        ),
+      gate,
+      channelId,
+      signal,
+    });
+  }
+
+  /**
+   * Ask the SHELL to save one received file: the native dialog is the
+   * consent and native writes it. false = cancelled. Not on Android.
+   */
+  async exportProtectedAttachment(
+    channelId: string,
+    messageId: string,
+    idx: number,
+  ): Promise<boolean> {
+    try {
+      await this.#protectedRequireFiles();
+      if (this.#transport.nativeBlobTransfer) {
+        throw new ProtectedAttachmentError({ code: "not_available" });
+      }
+      return await this.#protectedAttachmentInvoke(
+        "e2ee_text_attachment_export",
+        { channelId, messageId, idx },
+      );
+    } catch (error) {
+      throw toAttachmentError(error);
+    }
+  }
+
+  /**
+   * The URL a READY file renders from, or undefined where there is none (no
+   * capability, not known yet, not capable). Reactive. A popped-out chat
+   * window on Tauri gets a 404 for it (main window only, by the shell).
+   */
+  protectedAttachmentUrl(
+    channelId: string,
+    messageId: string,
+    idx: number,
+  ): string | undefined {
+    // A tracked read: a UI memo re-runs when the capability is known.
+    if (!this.protectedTextCapable() || !this.#ptFilesOk) return undefined;
+    return protectedFileUrl(
+      this.#protectedTransportKind(),
+      Capacitor.getPlatform(),
+      channelId,
+      messageId,
+      idx,
+    );
+  }
+
+  /**
    * D6 text courier. Never throws on a non-2xx (the manager owns the 429
    * policy); rejects only on a network failure or abort. Its own signal, no
    * call-plane 429 notifier, never `Idempotency-Key`.
@@ -10930,6 +11526,26 @@ export class E2EEBridge implements E2EEAdapter {
       formatsV2: () => this.protectedFlag().formatsV2 === true,
       // S4 (R-W4-9): the root advert's `history_setting`, read the same way.
       historySetting: () => this.protectedFlag().historySetting === true,
+      // S3: what the send flow may ask about a send's files.
+      attachments: {
+        blobIds: (channelId, localIds) =>
+          this.#ptFiles.blobIds(channelId, localIds),
+        release: (channelId, cid) =>
+          this.releaseProtectedAttachments(channelId, cid),
+        reupload: async (channelId, localIds) => {
+          const blobIds: string[] = [];
+          for (const localId of localIds) {
+            const file = this.#ptFiles.get(channelId, localId);
+            if (!file) throw { source: "client", reason: "files_not_uploaded" };
+            blobIds.push(
+              await this.uploadProtectedAttachment(channelId, file, {
+                signal: life,
+              }),
+            );
+          }
+          return blobIds;
+        },
+      },
     };
   }
 
@@ -11045,6 +11661,7 @@ export class E2EEBridge implements E2EEAdapter {
       authorId: message.authorId ?? "",
       nonce: message.nonce ?? null,
       encrypted: message.encrypted ?? null,
+      blobIds: (message as { blobIds?: string[] }).blobIds ?? [],
     };
   }
 
@@ -11052,9 +11669,10 @@ export class E2EEBridge implements E2EEAdapter {
 
   /**
    * Plan 4.1 choke point: encrypt natively and deliver, or THROW. The body
-   * carries only the text, reply ids and a 0/1 flags value; every other
+   * carries only the text, reply ids, a 0/1 flags value and (S3) the native
+   * local ids of files already uploaded for this channel; every other
    * non-empty field is refused (`ProtectedFieldRefusedClient`, D9b), never
-   * stripped. Every rejection is ONE `ProtectedSendError` whose `failure`
+   * stripped. Files alone are a message. Every rejection is ONE `ProtectedSendError` whose `failure`
    * is the cause (W4b audit M2); `.message` is never display copy.
    */
   async handleProtectedSend(
@@ -11070,7 +11688,12 @@ export class E2EEBridge implements E2EEAdapter {
       }
       const record = data as Record<string, unknown>;
       for (const [field, value] of Object.entries(record)) {
-        if (field === "content" || field === "replies" || field === "flags") {
+        if (
+          field === "content" ||
+          field === "replies" ||
+          field === "flags" ||
+          field === "protectedFiles"
+        ) {
           continue;
         }
         if (value === undefined || value === null) continue;
@@ -11080,7 +11703,17 @@ export class E2EEBridge implements E2EEAdapter {
         );
       }
       const text = typeof data.content === "string" ? data.content : "";
-      if (!text.trim()) throw { source: "client", reason: "empty_message" };
+      // S3: a send already stored under this key is re-sent as stored (its
+      // bytes and blob ids), so it needs neither text nor files here.
+      const stored = this.#protectedSendStored(channel.id, idempotencyKey);
+      const files = this.#protectedSendFiles(
+        channel.id,
+        record.protectedFiles,
+        stored,
+      );
+      if (!text.trim() && files === null && !stored) {
+        throw { source: "client", reason: "empty_message" };
+      }
       const flags = data.flags ?? 0;
       if (flags !== 0 && flags !== 1) {
         throw { source: "client", reason: "invalid_flags" };
@@ -11100,13 +11733,24 @@ export class E2EEBridge implements E2EEAdapter {
         }
         replies.push(r.id);
       }
-      const out = await manager.send(
-        channel.id,
-        text,
-        replies,
-        flags === 1,
-        idempotencyKey,
-      );
+      const out =
+        files === null
+          ? await manager.send(
+              channel.id,
+              text,
+              replies,
+              flags === 1,
+              idempotencyKey,
+            )
+          : await this.#protectedFilesManager(manager).send(
+              channel.id,
+              text,
+              replies,
+              flags === 1,
+              idempotencyKey,
+              files,
+            );
+      if (files !== null) this.#ptFiles.forget(files.localIds);
       const message = this.#client.messages.getOrCreate(
         out.messageId,
         out.raw as Parameters<Client["messages"]["getOrCreate"]>[1],
@@ -11117,6 +11761,49 @@ export class E2EEBridge implements E2EEAdapter {
     } catch (error) {
       throw toProtectedSendError(error);
     }
+  }
+
+  /** S3: whether a send is stored under `key` (an earlier, unsettled try). */
+  #protectedSendStored(channelId: string, key: string): boolean {
+    const userId = this.#client.user?.id;
+    if (!userId) return false;
+    try {
+      const stored = globalThis.localStorage.getItem(
+        sendStoreKey(userId, channelId, key),
+      );
+      return stored !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * S3: a send's files, all uploaded and attached for this channel, or null
+   * for none. A file this session does not know refuses the send, unless the
+   * send is stored. Then the lists are empty: the flow re-sends the stored
+   * bytes with their stored blob ids, or refuses; it never encrypts the text
+   * without its files.
+   */
+  #protectedSendFiles(
+    channelId: string,
+    protectedFiles: unknown,
+    stored: boolean,
+  ): ProtectedSendFiles | null {
+    const result = this.#ptFiles.sendFiles(channelId, protectedFiles);
+    if (result.ok) return result.files;
+    if (stored && result.reason === "files_not_uploaded") {
+      return { localIds: [], blobIds: [] };
+    }
+    throw { source: "client", reason: result.reason };
+  }
+
+  /** The manager, if its send carries files; refused otherwise. */
+  #protectedFilesManager(
+    manager: ProtectedTextManagerApi,
+  ): ProtectedTextManagerApi {
+    const files = filesManagerOf(manager);
+    if (!files) throw { source: "client", reason: "not_implemented" };
+    return files;
   }
 
   onProtectedMessage(message: Message): void {

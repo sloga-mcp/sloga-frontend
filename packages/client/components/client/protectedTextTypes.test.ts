@@ -4,7 +4,9 @@
 // Focus: the runtime tables every later lane trusts. `TEXT_COMMANDS` is the
 // bridge's text-command allow-list, so it must be exactly the 23 native
 // commands, and each command's `TextCommandArgs` keys must be exactly the
-// native Tauri parameters (all of them, always sent). `NATIVE_ERROR_TAGS` /
+// native Tauri parameters (all of them, always sent); S3's two appended
+// parameters and its 12 file commands (`TEXT_ATTACHMENT_COMMANDS`, a separate
+// list) are pinned the same way. `NATIVE_ERROR_TAGS` /
 // `TEXT_NATIVE_ERROR_TAGS` drive the total error mapping (plan D17), so a
 // native variant missing here would reach the UI untyped. The S4 wire types
 // are pinned key by key (names, and which keys may be absent) against the
@@ -36,7 +38,9 @@ import type { EncryptedPayload as SdkEncryptedPayload } from "stoat.js/lib/lib/p
 
 import type { BackupBundle, RestoreReport } from "./e2ee.ts";
 import {
+  type ChannelPrepared,
   type EncryptedPayload,
+  type FileMeta,
   type HistoryBuildRefusal,
   type HistoryEpochRef,
   type HistoryFloor,
@@ -53,15 +57,22 @@ import {
   type SeatListRejection,
   type TextApiHeaders,
   type TextApiResponse,
+  type TextAttachmentCommand,
+  type TextAttachmentCommandArgs,
   type TextChannelState,
   type TextCommand,
   type TextCommandArgs,
   type TextCommitInfo,
   type TextDecrypted,
   type TextProcessOutcome,
+  type _TextAttachmentArgsAlwaysSent,
+  type _TextAttachmentArgsComplete,
+  type _TextAttachmentDisjoint,
+  type _TextAttachmentResultComplete,
   type _TextCommandArgsAlwaysSent,
   type _TextCommandArgsComplete,
   NATIVE_ERROR_TAGS,
+  TEXT_ATTACHMENT_COMMANDS,
   TEXT_COMMANDS,
   TEXT_LEFT_REASONS,
   TEXT_NATIVE_ERROR_TAGS,
@@ -83,6 +94,11 @@ export const _messageEncryptedMatches: Mutual<
 // Compile-time: every command has args, and no arg is an optional key.
 export const _argsComplete: _TextCommandArgsComplete = true;
 export const _argsAlwaysSent: _TextCommandArgsAlwaysSent = true;
+// S3: the same for the file commands, none of which is a text command.
+export const _fileArgsComplete: _TextAttachmentArgsComplete = true;
+export const _fileResultComplete: _TextAttachmentResultComplete = true;
+export const _fileArgsAlwaysSent: _TextAttachmentArgsAlwaysSent = true;
+export const _fileDisjoint: _TextAttachmentDisjoint = true;
 
 // ---------------------------------------------------------------------------
 // Fixtures (always present) and the optional pinned sources
@@ -112,6 +128,9 @@ const COMMANDS = fixture<{
   named_in_native_sources: string[];
   tauri_commands: string[];
   tauri_args: Record<string, string[]>;
+  s3_args: Record<string, string[]>;
+  s3_attachment_args: Record<string, string[]>;
+  s3_file_meta: string[];
   s4_enums: Record<string, string[]>;
   s4_structs: Record<string, string[]>;
   s4_omitted: Record<string, string[]>;
@@ -124,6 +143,8 @@ const ERRORS = fixture<{
   w3_section: string[];
   s2_appended: string[];
   s4_appended: string[];
+  s3_appended: string[];
+  s3_source: Required<Source>;
   design_8_4_rows: string[];
   design_8_4_existing: string[];
   text_left_reason: string[];
@@ -300,6 +321,7 @@ const ARG_KEYS: {
     userId: true,
     text: true,
     replies: true,
+    attachments: true,
   },
   e2ee_text_decrypt: {
     channelId: true,
@@ -308,6 +330,7 @@ const ARG_KEYS: {
     nonce: true,
     encrypted: true,
     live: true,
+    blobIds: true,
   },
   e2ee_text_seat_list_sign: {
     channelId: true,
@@ -384,9 +407,17 @@ test("TextCommandArgs keys equal the native Tauri parameters", () => {
   for (const c of TEXT_COMMANDS) {
     assert.deepEqual(
       sorted(Object.keys(ARG_KEYS[c])),
-      sorted(COMMANDS.tauri_args[c]),
+      sorted([...COMMANDS.tauri_args[c], ...(COMMANDS.s3_args[c] ?? [])]),
       c,
     );
+  }
+  // S3 appends exactly these two, on commands the pin already has.
+  assert.deepEqual(COMMANDS.s3_args, {
+    e2ee_text_encrypt: ["attachments"],
+    e2ee_text_decrypt: ["blobIds"],
+  });
+  for (const [c, added] of Object.entries(COMMANDS.s3_args)) {
+    for (const a of added) assert.ok(!has(COMMANDS.tauri_args[c], a), a);
   }
   // The S2 parameters, by name (all always sent).
   assert.ok(has(COMMANDS.tauri_args.e2ee_text_commit_won, "removedReasons"));
@@ -418,13 +449,160 @@ test("TextCommandArgs keys equal the native Tauri parameters", () => {
   ]);
 });
 
+/** Every key of every file command, written out (tsc refuses a difference). */
+const FILE_ARG_KEYS: {
+  [C in TextAttachmentCommand]: {
+    [K in keyof TextAttachmentCommandArgs[C]]-?: true;
+  };
+} = {
+  e2ee_text_attachment_prepare: {
+    channelId: true,
+    name: true,
+    mime: true,
+    body: true,
+  },
+  e2ee_text_attachment_ciphertext: { channelId: true, localId: true },
+  e2ee_text_attachment_attach: {
+    channelId: true,
+    localId: true,
+    blobId: true,
+  },
+  e2ee_text_attachment_release: { channelId: true, cid: true },
+  e2ee_text_attachment_budget: {
+    channelId: true,
+    localIds: true,
+    text: true,
+    replies: true,
+  },
+  e2ee_text_attachment_fetch_target: {
+    channelId: true,
+    messageId: true,
+    idx: true,
+  },
+  e2ee_text_attachment_expected_len: {
+    channelId: true,
+    messageId: true,
+    idx: true,
+  },
+  e2ee_text_attachment_store: {
+    channelId: true,
+    messageId: true,
+    idx: true,
+    body: true,
+  },
+  e2ee_text_attachment_unavailable: {
+    channelId: true,
+    messageId: true,
+    idx: true,
+  },
+  e2ee_text_attachment_meta: { channelId: true, messageId: true },
+  e2ee_text_attachment_export: { channelId: true, messageId: true, idx: true },
+  e2ee_text_attachment_capability: {},
+};
+
+test("S3: TEXT_ATTACHMENT_COMMANDS is exactly the 12 file commands, none of them a text command", () => {
+  assert.equal(TEXT_ATTACHMENT_COMMANDS.length, 12);
+  assert.deepEqual(
+    [...TEXT_ATTACHMENT_COMMANDS],
+    Object.keys(COMMANDS.s3_attachment_args),
+  );
+  assert.equal(new Set(TEXT_ATTACHMENT_COMMANDS).size, 12);
+  for (const c of TEXT_ATTACHMENT_COMMANDS) {
+    assert.match(c, /^e2ee_text_attachment_[a-z_]+[a-z]$/, c);
+    assert.equal(has(TEXT_COMMANDS, c), false, c);
+    assert.equal(has(COMMANDS.tauri_commands, c), false, c);
+  }
+  // never a command: decrypted bytes and names stay in the shell
+  for (const c of ["render", "export_name", "save_to_path"]) {
+    assert.equal(
+      has(TEXT_ATTACHMENT_COMMANDS, `e2ee_text_attachment_${c}`),
+      false,
+    );
+  }
+});
+
+test("S3: the file command keys equal the native parameters; no key, ref or digest crosses", () => {
+  for (const c of TEXT_ATTACHMENT_COMMANDS) {
+    assert.deepEqual(
+      sorted(Object.keys(FILE_ARG_KEYS[c])),
+      sorted(COMMANDS.s3_attachment_args[c]),
+      c,
+    );
+    for (const k of Object.keys(FILE_ARG_KEYS[c])) {
+      assert.doesNotMatch(k, /key|digest|sha|ref$/i, `${c}.${k}`);
+    }
+  }
+  // `_prepare` is camelCase, FileMeta snake_case.
+  const prepared: Members<keyof ChannelPrepared & string> = {
+    localId: true,
+    size: true,
+    ciphertextSize: true,
+  };
+  assert.equal(Object.keys(prepared).length, 3);
+  const meta: Members<keyof FileMeta & string> = {
+    idx: true,
+    name: true,
+    mime: true,
+    size: true,
+    state: true,
+    fail_reason: true,
+  };
+  assert.deepEqual(sorted(Object.keys(meta)), sorted(COMMANDS.s3_file_meta));
+});
+
 test("NATIVE_ERROR_TAGS equals the native Error enum, in order", () => {
   assert.ok(ERRORS.error_enum.length >= 60);
   assert.equal(new Set(ERRORS.error_enum).size, ERRORS.error_enum.length);
-  assert.deepEqual([...NATIVE_ERROR_TAGS], ERRORS.error_enum);
+  // The pinned enum, then what S3 appended to it.
+  assert.deepEqual(
+    [...NATIVE_ERROR_TAGS],
+    [...ERRORS.error_enum, ...ERRORS.s3_appended],
+  );
 });
 
-test("S2 + S4: the three appended tags close the enum, in native order", () => {
+test("S3: the four appended file tags are native tags but not text-plane tags", () => {
+  assert.deepEqual(ERRORS.s3_appended, [
+    "attachment_budget_exceeded",
+    "attachment_scope_mismatch",
+    "attachment_busy",
+    "attachment_refetch_limit",
+  ]);
+  // They concern one file or one send, never the channel's state.
+  for (const t of ERRORS.s3_appended) {
+    assert.ok(has(NATIVE_ERROR_TAGS, t), t);
+    assert.equal(has(TEXT_NATIVE_ERROR_TAGS, t), false, t);
+  }
+});
+
+const S3_ERROR_SRC = (() => {
+  const { repo, commit, file } = ERRORS.s3_source;
+  try {
+    return execFileSync("git", ["-C", repo, "show", `${commit}:${file}`], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+  } catch {
+    return null;
+  }
+})();
+test(
+  "S3: the appended tags match the pinned S3 desktop commit",
+  {
+    skip: S3_ERROR_SRC
+      ? false
+      : `desktop ${ERRORS.s3_source.commit} not readable`,
+  },
+  () => {
+    const src = S3_ERROR_SRC as Buffer;
+    assert.equal(sha256(src), ERRORS.s3_source.sha256);
+    const body = enumBody(src.toString("utf8"), "Error");
+    assert.deepEqual(variants(body).map(snake), [
+      ...ERRORS.error_enum,
+      ...ERRORS.s3_appended,
+    ]);
+  },
+);
+
+test("S2 + S4: the three appended tags close the pinned enum, in native order", () => {
   assert.deepEqual(ERRORS.s2_appended, [
     "catch_up_leaf_unresolvable",
     "unsupported_envelope_version",
@@ -432,9 +610,12 @@ test("S2 + S4: the three appended tags close the enum, in native order", () => {
   assert.deepEqual(ERRORS.s4_appended, ["history_link_invalid"]);
   const appended = [...ERRORS.s2_appended, ...ERRORS.s4_appended];
   assert.deepEqual(ERRORS.error_enum.slice(-3), appended);
-  assert.deepEqual(NATIVE_ERROR_TAGS.slice(-3), appended);
+  // S3's four follow them.
+  const s3 = ERRORS.s3_appended.length;
+  assert.equal(s3, 4);
+  assert.deepEqual(NATIVE_ERROR_TAGS.slice(-3 - s3, -s3), appended);
   assert.equal(
-    NATIVE_ERROR_TAGS[NATIVE_ERROR_TAGS.length - 4],
+    NATIVE_ERROR_TAGS[NATIVE_ERROR_TAGS.length - 4 - s3],
     "handover_target_invalid",
   );
   // S4 added exactly one variant to the S2 enum (72 tags at desktop 876c034).

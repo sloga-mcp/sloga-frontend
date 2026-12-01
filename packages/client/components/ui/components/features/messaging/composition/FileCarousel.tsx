@@ -24,6 +24,11 @@ interface Props {
   files: string[];
 
   /**
+   * How many files one message takes here (default: the app's own limit)
+   */
+  maxFiles?: number;
+
+  /**
    * Get file by ID
    * @param fileId ID
    */
@@ -82,6 +87,11 @@ export function determineFileSize(size: number) {
 export function FileCarousel(props: Props) {
   const { t } = useLingui();
 
+  /**
+   * Files past this many are not in the next message
+   */
+  const limit = () => props.maxFiles ?? CONFIGURATION.MAX_ATTACHMENTS;
+
   return (
     <Show when={props.files.length || props.zipping?.length}>
       <Container>
@@ -108,11 +118,11 @@ export function FileCarousel(props: Props) {
 
               return (
                 <>
-                  <Show when={index() === CONFIGURATION.MAX_ATTACHMENTS}>
+                  <Show when={index() === limit()}>
                     <Divider />
                   </Show>
 
-                  <Entry ignored={index() >= CONFIGURATION.MAX_ATTACHMENTS}>
+                  <Entry ignored={index() >= limit()}>
                     <PreviewBox image={isImage()}>
                       <Switch
                         fallback={

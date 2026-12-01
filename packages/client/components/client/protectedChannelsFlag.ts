@@ -5,7 +5,8 @@
  *
  *   { features: { protected_channels: {
  *       enabled: bool, default_device_cap: u32, formats_v2: bool,
- *       history_setting: bool, ios: bool } } }
+ *       history_setting: bool, ios: bool, attachments: bool,
+ *       attachment_max_size?: u64, attachments_per_message?: usize } } }
  *
  * (backend `crates/delta/src/routes/root.rs` `ProtectedChannelsFeature`;
  * `enabled` is already the effective value, i.e. false unless E2EE is on as
@@ -13,7 +14,8 @@
  * configured value, advertised even with growth off, and absent on an S1
  * server; `history_setting` (S4) is the configured value too, not tied to
  * `enabled` or `formats_v2` by the server, and absent before S4; `ios` is
- * not read here.)
+ * not read here; `attachments` (S3) is effective too, i.e. false unless E2EE
+ * is on, and its two limits are sent only while it is true.)
  *
  * Fetched raw through `client.api.get("/")`. **Never read it from
  * `client.configuration`:** the controller pre-assigns a local stub there, so
@@ -22,12 +24,13 @@
  *
  * Parsing fails closed: an absent, malformed or failed advert is
  * `{ enabled: false, defaultDeviceCap: null, formatsV2: false,
- * historySetting: false }`. Unknown extra keys are tolerated (additive
- * server changes). The flag gates growth UI (protect, adding seats),
- * KeyPackage pre-publish (D12) and, through `historySetting`, the S4 history
- * writes and controls (R-W4-9); it never gates the shield, markers,
- * refusals, decrypt, or sends to an existing Protected channel, so "off" is
- * always the safe answer here.
+ * historySetting: false, attachments: false }` with the default limits.
+ * Unknown extra keys are tolerated (additive server changes). The flag gates
+ * growth UI (protect, adding seats), KeyPackage pre-publish (D12), through
+ * `historySetting` the S4 history writes and controls (R-W4-9) and, through
+ * `attachments`, attaching files (S3); it never gates the shield, markers,
+ * refusals, decrypt, or text sends to an existing Protected channel, so
+ * "off" is always the safe answer here.
  *
  * Pure: no Solid / SDK runtime imports, loadable by `node --test`.
  */
@@ -46,13 +49,79 @@ export interface ProtectedFlagClient {
   };
 }
 
+/**
+ * Plaintext bytes of one channel file when the advert names no limit: 20 MiB,
+ * the native channel scope's cap. Not the plaintext upload limit, which is
+ * smaller.
+ */
+export const PROTECTED_ATTACHMENT_DEFAULT_MAX_SIZE = 20_971_520;
+
+/**
+ * No advert raises the limit past this. Native refuses more than 20 MiB for
+ * a channel file today, and the file is read whole first; S3b raises both.
+ */
+export const PROTECTED_ATTACHMENT_SIZE_CEILING = 20_971_520;
+
+/** Most files of one message: the envelope's and the server's own cap. */
+export const PROTECTED_ATTACHMENTS_PER_MESSAGE_MAX = 5;
+
+/** The S3 part of the advert (design 7.1 "S3"). */
+export interface ProtectedAttachmentsFlag {
+  /** Only a literal true; never tied to `enabled`. */
+  attachments: boolean;
+  /** Plaintext bytes; always usable, 20 MiB when not advertised. */
+  attachmentMaxSize: number;
+  /** 1 to 5; 5 when not advertised. */
+  attachmentsPerMessage: number;
+}
+
+/** What the parser answers: the W4 flag plus the S3 fields. */
+export type ProtectedChannelsAdvert = ProtectedChannelsFlag &
+  ProtectedAttachmentsFlag;
+
+/**
+ * The size limit from an untrusted value. Malformed is the default; a limit
+ * never turns anything on.
+ */
+function attachmentMaxSize(v: unknown): number {
+  return typeof v === "number" && Number.isSafeInteger(v) && v > 0
+    ? Math.min(v, PROTECTED_ATTACHMENT_SIZE_CEILING)
+    : PROTECTED_ATTACHMENT_DEFAULT_MAX_SIZE;
+}
+
+/** The count limit from an untrusted value; out of 1 to 5 is 5. */
+function attachmentsPerMessage(v: unknown): number {
+  return typeof v === "number" &&
+    Number.isInteger(v) &&
+    v >= 1 &&
+    v <= PROTECTED_ATTACHMENTS_PER_MESSAGE_MAX
+    ? v
+    : PROTECTED_ATTACHMENTS_PER_MESSAGE_MAX;
+}
+
+/**
+ * The S3 fields of a flag object as it was stored (`protectedFlag()`), read
+ * as strictly as the advert: a flag without them, or none at all, is off.
+ */
+export function protectedAttachmentsFlagOf(
+  flag: object | null | undefined,
+): ProtectedAttachmentsFlag {
+  const f: Record<string, unknown> = isRecord(flag) ? flag : {};
+  return {
+    attachments: f.attachments === true,
+    attachmentMaxSize: attachmentMaxSize(f.attachmentMaxSize),
+    attachmentsPerMessage: attachmentsPerMessage(f.attachmentsPerMessage),
+  };
+}
+
 /** A fresh "off" flag (never a shared object a caller could mutate). */
-function flagOff(): ProtectedChannelsFlag {
+function flagOff(): ProtectedChannelsAdvert {
   return {
     enabled: false,
     defaultDeviceCap: null,
     formatsV2: false,
     historySetting: false,
+    ...protectedAttachmentsFlagOf(null),
   };
 }
 
@@ -83,12 +152,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * growth off nothing is offered. The server advertises the three keys
  * independently, so `history_setting` without `formats_v2` can really
  * arrive; that case is logged once.
+ *
+ * `attachments` (S3) is strict too and is NOT combined with `enabled`: a
+ * channel that is already protected keeps its files with growth off (design
+ * 7.1). A malformed advert is off whatever it says. The two limits fall back
+ * to their defaults and never move `attachments`.
  * @param raw The `features.protected_channels` value, as received
  * @returns The flag; all off when malformed
  */
 export function parseProtectedChannelsFeature(
   raw: unknown,
-): ProtectedChannelsFlag {
+): ProtectedChannelsAdvert {
   if (!isRecord(raw)) return flagOff();
 
   const enabled = raw.enabled;
@@ -117,7 +191,15 @@ export function parseProtectedChannelsFeature(
     );
   }
 
-  return { enabled, defaultDeviceCap: cap, formatsV2, historySetting };
+  return {
+    enabled,
+    defaultDeviceCap: cap,
+    formatsV2,
+    historySetting,
+    attachments: raw.attachments === true,
+    attachmentMaxSize: attachmentMaxSize(raw.attachment_max_size),
+    attachmentsPerMessage: attachmentsPerMessage(raw.attachments_per_message),
+  };
 }
 
 /**
@@ -128,7 +210,7 @@ export function parseProtectedChannelsFeature(
  */
 export async function fetchProtectedChannelsFlag(
   client: ProtectedFlagClient,
-): Promise<ProtectedChannelsFlag> {
+): Promise<ProtectedChannelsAdvert> {
   let body: unknown;
   try {
     body = await client.api.get("/");

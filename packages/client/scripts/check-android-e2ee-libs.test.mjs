@@ -57,6 +57,24 @@ const S2_COMMIT = "b011e7c7";
 // The two history commands S4 added. Named here, not read from TEXT_METHODS:
 // dropping one from the script's list must turn these tests red.
 const S4_METHODS = ["text_history_link_build", "text_history_import"];
+const S4_COMMIT = "b89f943b";
+// The channel file methods S3 added, by hand for the same reason.
+const S3_METHODS = [
+  "text_attachment_capability",
+  "text_attachment_prepare",
+  "text_attachment_ciphertext",
+  "text_attachment_attach",
+  "text_attachment_release",
+  "text_attachment_budget",
+  "text_attachment_fetch_target",
+  "text_attachment_expected_len",
+  "text_attachment_store",
+  "text_attachment_unavailable",
+  "text_attachment_meta",
+  "text_attachment_open_for_render",
+];
+// Methods one commit's bindings lack, in TEXT_METHODS order.
+const S4_AND_S3 = [...S4_METHODS, ...S3_METHODS].join(" ");
 const COMMIT = "e8939a5bd0209e410e718fee8214d0fdff0559c7";
 const OTHER_COMMIT = "0123456789abcdef0123456789abcdef01234567";
 
@@ -574,7 +592,7 @@ describe("negative controls (each must fail)", () => {
     const root = makeTree({ kt: goodKt({ methods: [] }) });
     assertFails(
       check(root),
-      /FAIL: .*acutest_e2ee\.kt lacks 24 of 24 protected-text methods \(stale bindings\?\)/,
+      /FAIL: .*acutest_e2ee\.kt lacks 36 of 36 protected-text methods \(stale bindings\?\)/,
     );
   });
 
@@ -593,7 +611,7 @@ describe("negative controls (each must fail)", () => {
     const root = makeTree({ kt });
     assertFails(
       check(root),
-      /acutest_e2ee\.kt lacks 24 of 24 protected-text methods/,
+      /acutest_e2ee\.kt lacks 36 of 36 protected-text methods/,
     );
   });
 
@@ -616,7 +634,10 @@ describe("negative controls (each must fail)", () => {
     const root = makeTree({ kt });
     assertFails(
       check(root),
-      /lacks 3 of 24 protected-text methods .*: text_authority_sign text_history_link_build text_history_import$/m,
+      new RegExp(
+        `lacks 15 of 36 protected-text methods .*: text_authority_sign ${S4_AND_S3}$`,
+        "m",
+      ),
     );
   });
 
@@ -635,11 +656,40 @@ describe("negative controls (each must fail)", () => {
       ),
       "it carries the S2 text plane",
     );
-    // As above: only the two methods S4 added can fail it.
+    // As above: only the methods S4 and S3 added can fail it.
     const root = makeTree({ kt });
     assertFails(
       check(root),
-      /lacks 2 of 24 protected-text methods .*: text_history_link_build text_history_import$/m,
+      new RegExp(
+        `lacks 14 of 36 protected-text methods .*: ${S4_AND_S3}$`,
+        "m",
+      ),
+    );
+  });
+
+  test(`stale .kt: the real S4 bindings at ${S4_COMMIT} (no channel files)`, () => {
+    const show = spawnSync(
+      "git",
+      ["-C", REPO, "show", `${S4_COMMIT}:packages/client/${KT_REL}`],
+      { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+    );
+    assert.equal(show.status, 0, `git show failed: ${show.stderr}`);
+    const kt = show.stdout;
+    assert.ok(kt.includes("package uniffi.acutest_e2ee"), "a uniffi .kt");
+    assert.ok(
+      kt.includes(
+        "lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_history_import()",
+      ),
+      "it carries the S4 history commands",
+    );
+    // As above: only the 12 methods S3 added can fail it.
+    const root = makeTree({ kt });
+    assertFails(
+      check(root),
+      new RegExp(
+        `lacks 12 of 36 protected-text methods .*: ${S3_METHODS.join(" ")}$`,
+        "m",
+      ),
     );
   });
 
@@ -651,38 +701,39 @@ describe("negative controls (each must fail)", () => {
     });
     assertFails(
       check(root),
-      /lacks 1 of 24 protected-text methods .*: text_capability$/m,
+      /lacks 1 of 36 protected-text methods .*: text_capability$/m,
     );
   });
 
-  test("TEXT_METHODS is 24 names and carries S4's history commands", () => {
-    assert.equal(TEXT_METHODS.length, 24);
-    assert.equal(new Set(TEXT_METHODS).size, 24);
-    for (const m of S4_METHODS) assert.ok(TEXT_METHODS.includes(m), m);
+  test("TEXT_METHODS is 36 names and ends with S4's and S3's methods", () => {
+    assert.equal(TEXT_METHODS.length, 36);
+    assert.equal(new Set(TEXT_METHODS).size, 36);
+    assert.equal(S3_METHODS.length, 12);
+    assert.deepEqual(TEXT_METHODS.slice(-14), [...S4_METHODS, ...S3_METHODS]);
   });
 
-  for (const m of S4_METHODS) {
-    const withS4 = [...new Set([...TEXT_METHODS, ...S4_METHODS])];
+  for (const m of [...S4_METHODS, ...S3_METHODS]) {
+    const all = [...new Set([...TEXT_METHODS, ...S4_METHODS, ...S3_METHODS])];
 
-    test(`stale .kt: S4's ${m} missing`, () => {
+    test(`stale .kt: ${m} missing`, () => {
       const root = makeTree({
-        kt: goodKt({ methods: withS4.filter((x) => x !== m) }),
+        kt: goodKt({ methods: all.filter((x) => x !== m) }),
       });
       assertFails(
         check(root),
-        new RegExp(`lacks 1 of 24 protected-text methods .*: ${m}$`, "m"),
+        new RegExp(`lacks 1 of 36 protected-text methods .*: ${m}$`, "m"),
       );
     });
 
-    test(`missing symbol: a lib without S4's ${m} function`, () => {
+    test(`missing symbol: a lib without the ${m} function`, () => {
       // The .kt does not name the fn symbol, so only the script's own list
       // can require it of the library.
       const fn = `uniffi_acutest_e2ee_fn_method_e2eeengine_${m}`;
-      const kt = goodKt({ methods: withS4 })
+      const kt = goodKt({ methods: all })
         .split("\n")
-        .filter((line, i, all) => {
+        .filter((line, i, lines) => {
           const decl = (l) => l.startsWith(`    fun ${fn}(`);
-          return !decl(line) && !(i > 0 && decl(all[i - 1]));
+          return !decl(line) && !(i > 0 && decl(lines[i - 1]));
         })
         .join("\n");
       assert.ok(!kt.includes(fn), "the .kt no longer binds the function");
@@ -697,10 +748,10 @@ describe("negative controls (each must fail)", () => {
       );
     });
 
-    test(`missing symbol: a lib without S4's ${m} checksum`, () => {
+    test(`missing symbol: a lib without the ${m} checksum`, () => {
       const sum = `uniffi_acutest_e2ee_checksum_method_e2eeengine_${m}`;
       const root = makeTree({
-        kt: goodKt({ methods: withS4 }),
+        kt: goodKt({ methods: all }),
         exports: (abi, s) =>
           abi === "armeabi-v7a" ? s.filter((x) => x.name !== sum) : s,
       });

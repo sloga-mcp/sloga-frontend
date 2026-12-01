@@ -72,6 +72,7 @@ import { InteractionContext } from "./InteractionContext";
 import { MessageComponents } from "./MessageComponents";
 import { MessageTranslation } from "./MessageTranslation";
 import { PollMessage, isPollMessage } from "./PollMessage";
+import { ProtectedAttachments } from "./ProtectedAttachment";
 import {
   ProtectedFilesNote,
   ProtectedMessageMarker,
@@ -713,7 +714,16 @@ export function Message(props: Props) {
                 <For each={protectedRowNotes(view())}>
                   {(note) => <ProtectedRowNote kind={note} />}
                 </For>
-                <ProtectedFilesNote view={view()} />
+                {/* The message's own files, from its ciphertext; the note
+                    where this device can't list them */}
+                <ProtectedAttachments
+                  view={view()}
+                  channelId={props.message.channelId}
+                  messageId={props.message.id}
+                  message={props.message}
+                  e2ee={e2ee}
+                  fallback={<ProtectedFilesNote view={view()} />}
+                />
               </>
             )}
           </Match>

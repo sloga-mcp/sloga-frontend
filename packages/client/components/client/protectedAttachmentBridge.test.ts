@@ -1,0 +1,1387 @@
+// Unit spec for the protected channel file bridge (S3 lane F1e). Run with
+// Node's built-in runner:
+//   node --test --conditions=browser components/client/protectedAttachmentBridge.test.ts
+// Every answer of design 7.7.14, the same-bytes retry counts, the 429 gate,
+// the bounded reader, the fetch, the in-flight limiter, the send-file check,
+// the headers and the render URL per shell. Nothing here reaches a network.
+// `PROTECTED_ATTACHMENT_BRIDGE=<path>` points it at another copy (controls).
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { pathToFileURL } from "node:url";
+
+import type { FileMeta } from "./protectedTextTypes.ts";
+
+const MODULE_URL = process.env.PROTECTED_ATTACHMENT_BRIDGE
+  ? pathToFileURL(process.env.PROTECTED_ATTACHMENT_BRIDGE)
+  : new URL("./protectedAttachmentBridge.ts", import.meta.url);
+const mod = (await import(
+  MODULE_URL.href
+)) as typeof import("./protectedAttachmentBridge.ts");
+type BlobAnswer = import("./protectedAttachmentBridge.ts").BlobAnswer;
+type BlobResponse = import("./protectedAttachmentBridge.ts").BlobResponse;
+type Failure =
+  import("./protectedAttachmentBridge.ts").ProtectedAttachmentFailure;
+type UploadXhr = import("./protectedAttachmentBridge.ts").UploadXhr;
+
+const {
+  anySignal,
+  askCapability,
+  checkCiphertext,
+  checkPlaintextSize,
+  checkPrepared,
+  classifyRefusal,
+  classifyUpload,
+  fetchLimit,
+  fetchToNative,
+  filesManagerOf,
+  headerValue,
+  nativeFetchResult,
+  nativeUploadAnswer,
+  orAborted,
+  postBlob,
+  prepareArgsOf,
+  prepareHeaders,
+  ProtectedAttachmentError,
+  ProtectedAttachmentRefused,
+  protectedBlobsUrl,
+  ProtectedFileTracker,
+  protectedFileUrl,
+  readBounded,
+  RetryAfterGate,
+  retryAfterMs,
+  SerialCalls,
+  storeArgsOf,
+  storeHeaders,
+  toAttachmentError,
+  TransferLimiter,
+  uploadHeaders,
+  uploadSameBytes,
+} = mod;
+
+const CH = "01CHANNEL0000000000000000A";
+const MSG = "01MESSAGE0000000000000000B";
+const BLOB = "01BLOB000000000000000000CC";
+
+/** The failure a promise (or call) rejects with. */
+async function failureOf(work: () => unknown): Promise<Failure> {
+  try {
+    await work();
+  } catch (error) {
+    assert.ok(
+      error instanceof ProtectedAttachmentError,
+      `a ProtectedAttachmentError, got ${String(error)}`,
+    );
+    assert.equal(error.message, "ProtectedAttachmentError", "no copy");
+    return error.failure;
+  }
+  return assert.fail("did not reject");
+}
+
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+// ---- limits -----------------------------------------------------------------
+
+test("limits: S3a caps, two fetches, one invalid re-send, bounded network re-sends", () => {
+  assert.equal(mod.PROTECTED_MAX_PLAINTEXT, 20 * 1024 * 1024);
+  assert.equal(mod.PROTECTED_MAX_CIPHERTEXT, 20_971_852, "design 7.7.3 step 7");
+  assert.equal(mod.PROTECTED_MAX_FILES, 5);
+  assert.equal(mod.PROTECTED_FETCHES_IN_FLIGHT, 2);
+  assert.equal(mod.PROTECTED_INVALID_RESENDS, 1);
+  assert.deepEqual([...mod.PROTECTED_NETWORK_RESENDS_MS], [1_000, 4_000]);
+});
+
+// ---- answers (7.7.14) -------------------------------------------------------
+
+const REFUSALS: [string, BlobAnswer, Failure][] = [
+  ["no answer", { status: 0, body: null }, { code: "network" }],
+  [
+    "over the allowance",
+    {
+      status: 409,
+      body: { type: "ProtectedStorageFull", used: 90, allowance: 100 },
+    },
+    { code: "storage_full", used: 90, allowance: 100 },
+  ],
+  [
+    "over the share",
+    {
+      status: 409,
+      body: { type: "ProtectedStorageShareFull", used: 60, max_share: 50 },
+    },
+    { code: "share_full", used: 60, maxShare: 50 },
+  ],
+  [
+    "frozen",
+    { status: 403, body: { type: "ProtTankFrozen" } },
+    { code: "frozen" },
+  ],
+  [
+    "access miss",
+    { status: 404, body: { type: "NotFound" } },
+    { code: "not_found" },
+  ],
+  ["404 without a body", { status: 404, body: null }, { code: "not_found" }],
+  [
+    "request bucket",
+    { status: 429, body: { retry_after: 4200 } },
+    { code: "rate_limited", retryAfterMs: 4200 },
+  ],
+  [
+    "egress budget",
+    { status: 429, body: { type: "InSlowmode", retry_after: 4200 } },
+    { code: "rate_limited", retryAfterMs: 4_200_000 },
+  ],
+  [
+    "flag off",
+    {
+      status: 400,
+      body: { type: "FeatureDisabled", feature: "protected_attachments" },
+    },
+    { code: "feature_disabled", feature: "protected_attachments" },
+  ],
+  [
+    "no SendMessage",
+    {
+      status: 403,
+      body: { type: "MissingPermission", permission: "SendMessage" },
+    },
+    { code: "missing_permission", permission: "SendMessage" },
+  ],
+  [
+    "pending removal",
+    {
+      status: 409,
+      body: { type: "ProtectedChannelResecuring", reason: "pending_removal" },
+    },
+    { code: "resecuring", reason: "pending_removal" },
+  ],
+  [
+    "lost signer",
+    {
+      status: 409,
+      body: { type: "ProtectedChannelResecuring", reason: "owner_device_lost" },
+    },
+    { code: "resecuring", reason: "owner_device_lost" },
+  ],
+  [
+    "empty",
+    { status: 422, body: { type: "FileTooSmall" } },
+    { code: "too_small" },
+  ],
+  [
+    "too large",
+    { status: 422, body: { type: "FileTooLarge", max: 20971852 } },
+    { code: "too_large", max: 20971852 },
+  ],
+  [
+    "blob invalid",
+    { status: 400, body: { type: "ProtectedBlobInvalid" } },
+    { code: "blob_invalid" },
+  ],
+  [
+    "bot or unbound session",
+    { status: 401, body: { type: "NotAuthenticated" } },
+    { code: "not_authenticated" },
+  ],
+  ["bare 401", { status: 401, body: null }, { code: "not_authenticated" }],
+  [
+    "store failure",
+    { status: 500, body: { type: "InternalError" } },
+    { code: "server", status: 500 },
+  ],
+  [
+    "proxy failure",
+    { status: 502, body: null },
+    { code: "server", status: 502 },
+  ],
+  [
+    "bad Range",
+    { status: 416, body: null },
+    { code: "refused", status: 416, type: null },
+  ],
+  [
+    "unknown",
+    { status: 418, body: { type: "Teapot" } },
+    { code: "refused", status: 418, type: "Teapot" },
+  ],
+  [
+    "a redirect or a 200 is never a success here",
+    { status: 200, body: { id: BLOB } },
+    { code: "refused", status: 200, type: null },
+  ],
+];
+
+for (const [why, answer, want] of REFUSALS) {
+  test(`classifyRefusal: ${why} -> ${want.code}`, () => {
+    assert.deepEqual(classifyRefusal(answer), want);
+  });
+}
+
+test("retryAfterMs: ms in the bucket body, seconds in InSlowmode, never zero by accident", () => {
+  assert.equal(retryAfterMs({ retry_after: 1500 }), 1500);
+  assert.equal(retryAfterMs({ type: "InSlowmode", retry_after: 1.5 }), 1500);
+  assert.equal(retryAfterMs({ retry_after: 0 }), 0);
+  for (const bad of [
+    null,
+    "x",
+    {},
+    { retry_after: "5" },
+    { retry_after: -1 },
+    { retry_after: Number.NaN },
+  ]) {
+    assert.equal(retryAfterMs(bad), mod.PROTECTED_DEFAULT_RETRY_MS);
+  }
+});
+
+test("classifyUpload: 201 with a plain id, the two re-sends, everything else final", () => {
+  assert.deepEqual(classifyUpload({ status: 201, body: { id: BLOB } }), {
+    kind: "uploaded",
+    blobId: BLOB,
+  });
+  for (const id of [undefined, "", 5, "a/b", "a".repeat(33)]) {
+    assert.deepEqual(classifyUpload({ status: 201, body: { id } }), {
+      kind: "failed",
+      failure: { code: "server", status: 201 },
+    });
+  }
+  for (const [why, answer, failure] of REFUSALS) {
+    const v = classifyUpload(answer);
+    if (failure.code === "network") {
+      assert.deepEqual(v, { kind: "resend", why: "network" }, why);
+    } else if (failure.code === "blob_invalid") {
+      assert.deepEqual(v, { kind: "resend", why: "invalid" }, why);
+    } else {
+      assert.deepEqual(v, { kind: "failed", failure }, why);
+    }
+  }
+});
+
+test("toAttachmentError: every native tag of the plane, typed", () => {
+  const of = (e: unknown) => toAttachmentError(e).failure;
+  assert.deepEqual(of({ type: "attachment_budget_exceeded" }), {
+    code: "budget_exceeded",
+  });
+  assert.deepEqual(of({ type: "attachment_busy" }), { code: "busy" });
+  assert.deepEqual(of({ type: "attachment_refetch_limit" }), {
+    code: "refetch_limit",
+  });
+  assert.deepEqual(of({ type: "attachment_digest_mismatch" }), {
+    code: "digest_mismatch",
+  });
+  assert.deepEqual(of({ type: "attachment_unavailable", state: "ready" }), {
+    code: "wrong_state",
+    state: "ready",
+  });
+  assert.deepEqual(of({ type: "attachment_scope_mismatch" }), {
+    code: "native",
+    type: "attachment_scope_mismatch",
+    field: null,
+  });
+  assert.deepEqual(of({ type: "invalid_argument", field: "plaintext" }), {
+    code: "native",
+    type: "invalid_argument",
+    field: "plaintext",
+  });
+  assert.deepEqual(of({ type: "unavailable" }), { code: "not_available" });
+  assert.deepEqual(of({ source: "client", reason: "not_capable" }), {
+    code: "not_available",
+  });
+  assert.deepEqual(of(new DOMException("x", "AbortError")), {
+    code: "aborted",
+  });
+  for (const e of ["command not found", null, undefined, new Error("x")]) {
+    assert.deepEqual(of(e), { code: "native", type: "unknown", field: null });
+  }
+  const own = new ProtectedAttachmentError({ code: "frozen" });
+  assert.equal(toAttachmentError(own), own, "never double-wrapped");
+  assert.equal(
+    new ProtectedAttachmentRefused("not_protected").reason,
+    "not_protected",
+  );
+});
+
+test("error flow: the shape protectedNoticeForError reads, with the answer's own body", async () => {
+  const flowOf = async (work: () => unknown) => {
+    try {
+      await work();
+    } catch (error) {
+      assert.ok(error instanceof ProtectedAttachmentError);
+      return error.flow;
+    }
+    return assert.fail("did not reject");
+  };
+  const post = (a: BlobAnswer) => () =>
+    uploadSameBytes({
+      post: async () => a,
+      gate: new RetryAfterGate(),
+      channelId: CH,
+      sleep: async () => undefined,
+    });
+  for (const [why, answer, failure] of REFUSALS) {
+    const want =
+      failure.code === "network"
+        ? { source: "transport" }
+        : {
+            source: "server",
+            status: answer.status,
+            type: (answer.body as { type?: string } | null)?.type ?? null,
+            body: answer.body,
+          };
+    assert.deepEqual(await flowOf(post(answer)), want, why);
+  }
+  const native = { type: "attachment_busy" };
+  assert.deepEqual(toAttachmentError(native).flow, {
+    source: "native",
+    error: native,
+  });
+  const gate = new RetryAfterGate(() => 0);
+  gate.note("fetch", CH, { status: 429, body: { retry_after: 7 } });
+  assert.deepEqual(await flowOf(() => gate.check("fetch", CH)), {
+    source: "server",
+    status: 429,
+    type: null,
+    body: { retry_after: 7 },
+  });
+  assert.deepEqual(
+    new ProtectedAttachmentError({ code: "not_available" }).flow,
+    {
+      source: "client",
+      reason: "not_available",
+    },
+  );
+  assert.deepEqual(new ProtectedAttachmentError({ code: "aborted" }).flow, {
+    source: "client",
+    reason: "upload_stopped",
+  });
+});
+
+// ---- upload -----------------------------------------------------------------
+
+interface UploadRun {
+  posts: number;
+  sleeps: number[];
+  result: string | Failure;
+}
+
+async function upload(
+  answers: BlobAnswer[],
+  gate = new RetryAfterGate(),
+): Promise<UploadRun> {
+  let posts = 0;
+  const sleeps: number[] = [];
+  const run = () =>
+    uploadSameBytes({
+      post: async () => answers[Math.min(posts++, answers.length - 1)],
+      gate,
+      channelId: CH,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+  let result: string | Failure;
+  try {
+    result = await run();
+  } catch (error) {
+    assert.ok(error instanceof ProtectedAttachmentError);
+    result = error.failure;
+  }
+  return { posts, sleeps, result };
+}
+
+const OK: BlobAnswer = { status: 201, body: { id: BLOB } };
+const INVALID: BlobAnswer = {
+  status: 400,
+  body: { type: "ProtectedBlobInvalid" },
+};
+const LOST: BlobAnswer = { status: 0, body: null };
+
+test("upload: one post when it works", async () => {
+  assert.deepEqual(await upload([OK]), { posts: 1, sleeps: [], result: BLOB });
+});
+
+test("upload: ProtectedBlobInvalid is re-sent once, at once", async () => {
+  assert.deepEqual(await upload([INVALID, OK]), {
+    posts: 2,
+    sleeps: [],
+    result: BLOB,
+  });
+  assert.deepEqual(await upload([INVALID]), {
+    posts: 2,
+    sleeps: [],
+    result: { code: "blob_invalid" },
+  });
+});
+
+test("upload: a lost answer is re-sent twice, with waits, then fails network", async () => {
+  assert.deepEqual(await upload([LOST, LOST, OK]), {
+    posts: 3,
+    sleeps: [1_000, 4_000],
+    result: BLOB,
+  });
+  assert.deepEqual(await upload([LOST]), {
+    posts: 3,
+    sleeps: [1_000, 4_000],
+    result: { code: "network" },
+  });
+});
+
+test("upload: the two re-send kinds count apart, so the total is bounded", async () => {
+  assert.deepEqual(await upload([INVALID, LOST, LOST, INVALID]), {
+    posts: 4,
+    sleeps: [1_000, 4_000],
+    result: { code: "blob_invalid" },
+  });
+});
+
+test("upload: every other answer is final after ONE post", async () => {
+  for (const [why, answer, failure] of REFUSALS) {
+    if (failure.code === "network" || failure.code === "blob_invalid") continue;
+    const run = await upload([answer, OK]);
+    assert.equal(run.posts, 1, why);
+    assert.deepEqual(run.result, failure, why);
+  }
+});
+
+test("upload: the same bytes object goes out every time", async () => {
+  const bytes = new ArrayBuffer(332 + 5);
+  const sent: unknown[] = [];
+  const lengths: string[] = [];
+  const answers = [LOST, INVALID, OK];
+  await uploadSameBytes({
+    post: async () => {
+      sent.push(bytes);
+      lengths.push(uploadHeaders("a", "b", bytes.byteLength)["x-blob-length"]);
+      return answers[sent.length - 1];
+    },
+    gate: new RetryAfterGate(),
+    channelId: CH,
+    sleep: async () => undefined,
+  });
+  assert.equal(sent.length, 3);
+  assert.ok(sent.every((b) => b === bytes));
+  assert.deepEqual(lengths, ["337", "337", "337"]);
+});
+
+test("upload: an abort stops before the next post, also during a wait", async () => {
+  const before = new AbortController();
+  before.abort();
+  let posts = 0;
+  assert.deepEqual(
+    await failureOf(() =>
+      uploadSameBytes({
+        post: async () => (posts++, OK),
+        gate: new RetryAfterGate(),
+        channelId: CH,
+        signal: before.signal,
+      }),
+    ),
+    { code: "aborted" },
+  );
+  assert.equal(posts, 0);
+
+  // During a post that never ends.
+  const during = new AbortController();
+  const hung = failureOf(() =>
+    uploadSameBytes({
+      post: () => (posts++, new Promise<BlobAnswer>(() => undefined)),
+      gate: new RetryAfterGate(),
+      channelId: CH,
+      signal: during.signal,
+    }),
+  );
+  await tick();
+  during.abort();
+  assert.deepEqual(await hung, { code: "aborted" });
+  assert.equal(posts, 1);
+
+  // During the real wait after a lost answer.
+  const waiting = new AbortController();
+  const slept = failureOf(() =>
+    uploadSameBytes({
+      post: async () => (posts++, LOST),
+      gate: new RetryAfterGate(),
+      channelId: CH,
+      signal: waiting.signal,
+    }),
+  );
+  await tick();
+  waiting.abort();
+  assert.deepEqual(await slept, { code: "aborted" });
+  assert.equal(posts, 2, "no second post");
+});
+
+test("429 gate: nothing is posted before retry_after; the units differ", async () => {
+  let now = 1_000;
+  const gate = new RetryAfterGate(() => now);
+  const bucket = await upload(
+    [{ status: 429, body: { retry_after: 500 } }],
+    gate,
+  );
+  assert.deepEqual(bucket.result, { code: "rate_limited", retryAfterMs: 500 });
+  assert.equal(bucket.posts, 1);
+  now += 499;
+  const early = await upload([OK], gate);
+  assert.equal(early.posts, 0, "held back by the gate");
+  assert.deepEqual(early.result, { code: "rate_limited", retryAfterMs: 1 });
+  now += 1;
+  assert.equal((await upload([OK], gate)).posts, 1);
+
+  // The bucket is per user and route; InSlowmode is per channel.
+  const g = new RetryAfterGate(() => now);
+  g.note("fetch", CH, {
+    status: 429,
+    body: { type: "InSlowmode", retry_after: 60 },
+  });
+  assert.throws(() => g.check("fetch", CH));
+  g.check("fetch", "OTHER");
+  g.check("upload", CH);
+  g.note("fetch", CH, { status: 429, body: { retry_after: 10 } });
+  assert.throws(() => g.check("fetch", "OTHER"));
+  now += 10;
+  g.check("fetch", "OTHER");
+  assert.throws(() => g.check("fetch", CH), "the longer wait still holds");
+  g.note("fetch", "OTHER", { status: 404, body: null });
+  g.check("fetch", "OTHER");
+});
+
+/** A fake XHR; `answer` is applied on send. */
+function fakeXhr(answer: { status: number; text: string } | "hang") {
+  const log = {
+    method: "",
+    url: "",
+    headers: {} as Record<string, string>,
+    body: null as FormData | null,
+    aborted: 0,
+  };
+  let end = () => undefined as void;
+  let progress: (e: {
+    lengthComputable: boolean;
+    loaded: number;
+    total: number;
+  }) => void = () => undefined;
+  const xhr: UploadXhr = {
+    upload: { addEventListener: (_t, l) => void (progress = l) },
+    status: 0,
+    responseText: "",
+    timeout: 0,
+    addEventListener: (_t, l) => void (end = l),
+    open: (m, u) => void ((log.method = m), (log.url = u)),
+    setRequestHeader: (n, v) => void (log.headers[n] = v),
+    send(body) {
+      log.body = body;
+      progress({ lengthComputable: true, loaded: 1, total: 4 });
+      progress({ lengthComputable: false, loaded: 2, total: 0 });
+      if (answer === "hang") return;
+      (this as { status: number }).status = answer.status;
+      (this as { responseText: string }).responseText = answer.text;
+      end();
+    },
+    abort() {
+      log.aborted++;
+      end();
+    },
+  };
+  return { xhr, log };
+}
+
+test("postBlob: x-blob-length is the exact byte length; one opaque `file` field", async () => {
+  const bytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7]).buffer;
+  const { xhr, log } = fakeXhr({ status: 201, text: `{"id":"${BLOB}"}` });
+  const seen: number[] = [];
+  const answer = await postBlob({
+    url: "https://autumn/protected/C/blobs",
+    authHeader: "X-Session-Token",
+    authValue: "tok",
+    bytes,
+    onProgress: (f) => seen.push(f),
+    xhr: () => xhr,
+  });
+  assert.deepEqual(answer, { status: 201, body: { id: BLOB } });
+  assert.equal(log.method, "POST");
+  assert.equal(log.url, "https://autumn/protected/C/blobs");
+  assert.deepEqual(log.headers, {
+    "X-Session-Token": "tok",
+    "x-blob-length": "7",
+  });
+  const fields = [...log.body!.entries()];
+  assert.deepEqual(
+    fields.map(([n]) => n),
+    ["file"],
+  );
+  const file = fields[0][1] as File;
+  assert.equal(file.name, "blob", "constant file name");
+  assert.equal(file.type, "application/octet-stream");
+  assert.equal(file.size, 7);
+  assert.deepEqual(
+    new Uint8Array(await file.arrayBuffer()),
+    new Uint8Array(bytes),
+  );
+  assert.deepEqual(seen, [0.25]);
+  assert.equal(xhr.timeout, mod.PROTECTED_UPLOAD_TIMEOUT_MS);
+});
+
+test("postBlob: no answer is status 0; a non-JSON answer is a null body; abort stops the request", async () => {
+  const p = {
+    url: "u",
+    authHeader: "a",
+    authValue: "b",
+    bytes: new ArrayBuffer(1),
+  };
+  const none = fakeXhr({ status: 0, text: "x" });
+  assert.deepEqual(await postBlob({ ...p, xhr: () => none.xhr }), LOST);
+  const html = fakeXhr({ status: 502, text: "<html>" });
+  assert.deepEqual(await postBlob({ ...p, xhr: () => html.xhr }), {
+    status: 502,
+    body: null,
+  });
+  const hang = fakeXhr("hang");
+  const stop = new AbortController();
+  const posted = postBlob({ ...p, signal: stop.signal, xhr: () => hang.xhr });
+  stop.abort();
+  assert.deepEqual(await posted, LOST);
+  assert.equal(hang.log.aborted, 1);
+  // Aborted before: nothing is opened.
+  const never = fakeXhr("hang");
+  assert.deepEqual(
+    await postBlob({ ...p, signal: stop.signal, xhr: () => never.xhr }),
+    LOST,
+  );
+  assert.equal(never.log.url, "");
+});
+
+test("checkCiphertext: only native's ArrayBuffer of the prepared length", async () => {
+  const ok = new ArrayBuffer(10);
+  assert.equal(checkCiphertext(ok, 10), ok);
+  for (const bad of [new ArrayBuffer(9), new Uint8Array(10), null, "x"]) {
+    assert.equal(
+      (await failureOf(() => checkCiphertext(bad, 10))).code,
+      "native",
+    );
+  }
+});
+
+// ---- bounded reader ---------------------------------------------------------
+
+/** A body that counts what was pulled and whether it was cancelled. */
+function body(
+  chunks: number[],
+  opts: { error?: boolean; hang?: boolean } = {},
+) {
+  const seen = { pulled: 0, cancelled: 0 };
+  let i = 0;
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      pull(c) {
+        if (i < chunks.length) {
+          seen.pulled++;
+          c.enqueue(new Uint8Array(chunks[i]).fill(i + 1));
+          i++;
+        } else if (opts.error) {
+          c.error(new TypeError("connection lost"));
+        } else if (opts.hang) {
+          return new Promise(() => undefined);
+        } else {
+          c.close();
+        }
+        return undefined;
+      },
+      cancel() {
+        seen.cancelled++;
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return { stream, seen };
+}
+
+const response = (
+  status: number,
+  stream: ReadableStream<Uint8Array> | null,
+  headers: Record<string, string> = {},
+): BlobResponse => ({
+  status,
+  headers: { get: (n) => headers[n.toLowerCase()] ?? null },
+  body: stream,
+});
+
+test("readBounded: the exact length, and a short body, are read whole", async () => {
+  const exact = body([4, 4, 2]);
+  const r = await readBounded(response(200, exact.stream), 10);
+  assert.equal(r.kind, "ok");
+  if (r.kind === "ok") {
+    assert.deepEqual([...r.bytes], [1, 1, 1, 1, 2, 2, 2, 2, 3, 3]);
+  }
+  const short = await readBounded(response(200, body([3]).stream), 10);
+  assert.ok(short.kind === "ok" && short.bytes.byteLength === 3);
+});
+
+test("readBounded: an over-length body is cancelled at the first chunk past the limit", async () => {
+  const long = body([4, 4, 4, 4, 4, 4, 4, 4]);
+  assert.deepEqual(await readBounded(response(200, long.stream), 10), {
+    kind: "over",
+  });
+  assert.equal(long.seen.pulled, 3, "read no further than the limit");
+  assert.equal(long.seen.cancelled, 1);
+  const byOne = body([10, 1]);
+  assert.deepEqual(await readBounded(response(200, byOne.stream), 10), {
+    kind: "over",
+  });
+});
+
+test("readBounded: an over-length Content-Length is refused unread", async () => {
+  const b = body([4]);
+  const r = response(200, b.stream, { "content-length": "11" });
+  assert.deepEqual(await readBounded(r, 10), { kind: "over" });
+  assert.equal(b.seen.pulled, 0);
+  assert.equal(b.seen.cancelled, 1);
+});
+
+test("readBounded: a broken, missing or stalled body is network; an abort is aborted", async () => {
+  assert.deepEqual(
+    await failureOf(() =>
+      readBounded(response(200, body([4], { error: true }).stream), 10),
+    ),
+    { code: "network" },
+  );
+  assert.deepEqual(
+    await failureOf(() => readBounded(response(200, null), 10)),
+    {
+      code: "network",
+    },
+  );
+  const stalled = body([4], { hang: true });
+  assert.deepEqual(
+    await failureOf(() =>
+      readBounded(response(200, stalled.stream), 10, { idleMs: 5 }),
+    ),
+    { code: "network" },
+  );
+  assert.equal(stalled.seen.cancelled, 1);
+  const stop = new AbortController();
+  const hung = body([4], { hang: true });
+  const read = failureOf(() =>
+    readBounded(response(200, hung.stream), 10, { signal: stop.signal }),
+  );
+  await tick();
+  stop.abort();
+  assert.deepEqual(await read, { code: "aborted" });
+  assert.equal(hung.seen.cancelled, 1);
+});
+
+test("fetchLimit: native's length only when it is one S3a can hold", async () => {
+  assert.equal(fetchLimit(1), 1);
+  assert.equal(fetchLimit(20_971_852), 20_971_852);
+  for (const bad of [0, -1, 1.5, 20_971_853, Number.NaN, "5", null]) {
+    assert.equal((await failureOf(() => fetchLimit(bad))).code, "native");
+  }
+});
+
+// ---- fetch ------------------------------------------------------------------
+
+const META = (state: string, fail_reason?: string): FileMeta => ({
+  idx: 0,
+  name: "a.png",
+  mime: "image/png",
+  size: 5,
+  state,
+  ...(fail_reason ? { fail_reason } : {}),
+});
+
+function fetchRun(
+  answer: () => Promise<BlobResponse>,
+  over: Partial<Parameters<typeof fetchToNative>[0]> = {},
+) {
+  const calls: string[] = [];
+  let stored: Uint8Array | null = null;
+  const run = () =>
+    fetchToNative({
+      target: async () => (calls.push("target"), BLOB),
+      expectedLen: async () => (calls.push("len"), 10),
+      get: (blobId) => {
+        calls.push(`get ${blobId}`);
+        return answer();
+      },
+      store: async (bytes) => {
+        calls.push("store");
+        stored = bytes;
+        return META("ready");
+      },
+      unavailable: async () => (calls.push("unavailable"), META("pending")),
+      gate: new RetryAfterGate(),
+      channelId: CH,
+      ...over,
+    });
+  return { run, calls, stored: () => stored };
+}
+
+const GOT = ["target", "len", `get ${BLOB}`];
+
+test("fetch: 200 goes to store with exactly the bytes; one GET", async () => {
+  const f = fetchRun(async () => response(200, body([6, 4]).stream));
+  assert.deepEqual(await f.run(), META("ready"));
+  assert.deepEqual(f.calls, [...GOT, "store"]);
+  assert.equal(f.stored()!.byteLength, 10);
+});
+
+test("fetch: 404, 410 and an over-length answer go to unavailable, never store, never again", async () => {
+  for (const answer of [
+    () => response(404, body([2]).stream),
+    () => response(410, null),
+    () => response(200, body([6, 6]).stream),
+    () => response(200, body([6]).stream, { "content-length": "999" }),
+  ]) {
+    const f = fetchRun(async () => answer());
+    assert.deepEqual(await f.run(), META("pending"));
+    assert.deepEqual(f.calls, [...GOT, "unavailable"]);
+  }
+});
+
+test("fetch: a short body still goes to native (it judges and counts it)", async () => {
+  const f = fetchRun(async () => response(200, body([3]).stream));
+  await f.run();
+  assert.deepEqual(f.calls, [...GOT, "store"]);
+  assert.equal(f.stored()!.byteLength, 3);
+});
+
+test("fetch: every other answer rejects typed after one GET; the file stays pending", async () => {
+  const json = (v: unknown) => {
+    const bytes = new TextEncoder().encode(JSON.stringify(v));
+    return new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(bytes);
+        c.close();
+      },
+    });
+  };
+  for (const [why, answer, failure] of REFUSALS) {
+    if ([0, 200, 404].includes(answer.status)) continue;
+    const f = fetchRun(async () =>
+      response(answer.status, answer.body ? json(answer.body) : null),
+    );
+    assert.deepEqual(await failureOf(f.run), failure, why);
+    assert.deepEqual(f.calls, GOT, why);
+  }
+  // 206 is not asked for, so it is not taken as the file.
+  const partial = fetchRun(async () => response(206, body([10]).stream));
+  assert.equal((await failureOf(partial.run)).code, "refused");
+  assert.deepEqual(partial.calls, GOT);
+});
+
+test("fetch: an error body is read to 64 KiB at most", async () => {
+  const huge = body(new Array(100).fill(16 * 1024));
+  const f = fetchRun(async () => response(500, huge.stream));
+  assert.deepEqual(await failureOf(f.run), { code: "server", status: 500 });
+  assert.ok(huge.seen.pulled <= 5, `pulled ${huge.seen.pulled}`);
+  assert.equal(huge.seen.cancelled, 1);
+});
+
+test("fetch: a network failure, a broken body or an abort stores nothing", async () => {
+  const net = fetchRun(() => Promise.reject(new TypeError("offline")));
+  assert.deepEqual(await failureOf(net.run), { code: "network" });
+  assert.deepEqual(net.calls, GOT);
+  const cut = fetchRun(async () =>
+    response(200, body([4], { error: true }).stream),
+  );
+  assert.deepEqual(await failureOf(cut.run), { code: "network" });
+  assert.deepEqual(cut.calls, GOT);
+  const stop = new AbortController();
+  const hung = fetchRun(() => new Promise(() => undefined), {
+    signal: stop.signal,
+  });
+  const done = failureOf(hung.run);
+  await tick();
+  stop.abort();
+  assert.deepEqual(await done, { code: "aborted" });
+  assert.deepEqual(hung.calls, GOT);
+  const late = fetchRun(async () => response(200, null), {
+    signal: stop.signal,
+  });
+  assert.deepEqual(await failureOf(late.run), { code: "aborted" });
+  assert.deepEqual(late.calls, [], "not even native is asked");
+});
+
+test("fetch: native's target and length are checked before any request", async () => {
+  const path = fetchRun(async () => response(200, null), {
+    target: async () => "../../admin",
+  });
+  assert.equal((await failureOf(path.run)).code, "native");
+  const big = fetchRun(async () => response(200, null), {
+    expectedLen: async () => 20_971_853,
+  });
+  assert.equal((await failureOf(big.run)).code, "native");
+  assert.ok(!big.calls.some((c) => c.startsWith("get")));
+});
+
+test("fetch: native's refusal comes through; a 429 closes the gate for the channel", async () => {
+  const busy = fetchRun(async () => response(200, body([10]).stream), {
+    store: () => Promise.reject({ type: "attachment_busy" }),
+  });
+  await assert.rejects(busy.run(), { type: "attachment_busy" });
+  let now = 0;
+  const gate = new RetryAfterGate(() => now);
+  const slow = new TextEncoder().encode(
+    '{"type":"InSlowmode","retry_after":2}',
+  );
+  const stream = () =>
+    new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(slow);
+        c.close();
+      },
+    });
+  const limited = fetchRun(async () => response(429, stream()), { gate });
+  assert.deepEqual(await failureOf(limited.run), {
+    code: "rate_limited",
+    retryAfterMs: 2000,
+  });
+  now = 1999;
+  const early = fetchRun(async () => response(200, body([10]).stream), {
+    gate,
+  });
+  assert.deepEqual(await failureOf(early.run), {
+    code: "rate_limited",
+    retryAfterMs: 1,
+  });
+  assert.deepEqual(early.calls, []);
+  now = 2000;
+  assert.deepEqual(await early.run(), META("ready"));
+});
+
+// ---- Android answers --------------------------------------------------------
+
+test("Android: a native upload answer classifies like the desktop one", () => {
+  const v = (a: Parameters<typeof nativeUploadAnswer>[0]) =>
+    classifyUpload(nativeUploadAnswer(a));
+  assert.deepEqual(v({ status: 201, body: null, blobId: BLOB }), {
+    kind: "uploaded",
+    blobId: BLOB,
+  });
+  assert.equal(v({ status: 201, body: "{}", blobId: null }).kind, "failed");
+  assert.deepEqual(v({ status: 0, body: null, blobId: null }), {
+    kind: "resend",
+    why: "network",
+  });
+  assert.deepEqual(
+    v({ status: 400, body: '{"type":"ProtectedBlobInvalid"}', blobId: null }),
+    { kind: "resend", why: "invalid" },
+  );
+  assert.deepEqual(
+    v({ status: 403, body: '{"type":"ProtTankFrozen"}', blobId: null }),
+    { kind: "failed", failure: { code: "frozen" } },
+  );
+});
+
+test("Android: a native fetch answer is the file, or the typed refusal", async () => {
+  let now = 0;
+  const gate = new RetryAfterGate(() => now);
+  const of = (a: Parameters<typeof nativeFetchResult>[0]) =>
+    nativeFetchResult(a, gate, CH);
+  assert.deepEqual(
+    of({ status: 200, body: null, file: META("ready") }),
+    META("ready"),
+  );
+  assert.deepEqual(
+    of({ status: 404, body: null, file: META("pending") }),
+    META("pending"),
+  );
+  for (const status of [200, 404, 410]) {
+    assert.deepEqual(
+      await failureOf(() => of({ status, body: null, file: null })),
+      {
+        code: "native",
+        type: "invalid_answer",
+        field: null,
+      },
+    );
+  }
+  assert.deepEqual(
+    await failureOf(() => of({ status: 0, body: null, file: null })),
+    {
+      code: "network",
+    },
+  );
+  assert.deepEqual(
+    await failureOf(() =>
+      of({
+        status: 429,
+        body: '{"type":"InSlowmode","retry_after":3}',
+        file: null,
+      }),
+    ),
+    { code: "rate_limited", retryAfterMs: 3000 },
+  );
+  assert.throws(() => gate.check("fetch", CH));
+  now = 3000;
+  gate.check("fetch", CH);
+});
+
+// ---- limiter ----------------------------------------------------------------
+
+test("limiter: never more than two at once, first come first served", async () => {
+  const limiter = new TransferLimiter(mod.PROTECTED_FETCHES_IN_FLIGHT);
+  const started: number[] = [];
+  const gates: (() => void)[] = [];
+  let running = 0;
+  let peak = 0;
+  const jobs = [0, 1, 2, 3, 4].map((n) =>
+    limiter.run(`k${n}`, async () => {
+      started.push(n);
+      peak = Math.max(peak, ++running);
+      await new Promise<void>((resolve) => (gates[n] = resolve));
+      running--;
+      return n;
+    }),
+  );
+  await tick();
+  assert.deepEqual(started, [0, 1]);
+  gates[1]();
+  await tick();
+  assert.deepEqual(started, [0, 1, 2]);
+  gates[0]();
+  gates[2]();
+  await tick();
+  assert.deepEqual(started, [0, 1, 2, 3, 4]);
+  gates[3]();
+  gates[4]();
+  assert.deepEqual(await Promise.all(jobs), [0, 1, 2, 3, 4]);
+  assert.equal(peak, 2);
+  assert.equal(limiter.running, 0);
+});
+
+test("limiter: one job per file; a settled one can run again; a failure frees the slot", async () => {
+  const limiter = new TransferLimiter(1);
+  let runs = 0;
+  const job = async () => ++runs;
+  const a = limiter.run("f", job);
+  const b = limiter.run("f", job);
+  assert.equal(a, b, "joined");
+  assert.deepEqual(await Promise.all([a, b]), [1, 1]);
+  assert.equal(await limiter.run("f", job), 2);
+  await assert.rejects(
+    limiter.run("g", () => {
+      throw new Error("sync throw");
+    }),
+  );
+  await assert.rejects(limiter.run("g", () => Promise.reject(new Error("x"))));
+  assert.equal(await limiter.run("g", job), 3, "the slot is free again");
+});
+
+test("limiter: clear aborts what runs, refuses what waits, and stays usable", async () => {
+  const limiter = new TransferLimiter(1);
+  let ran = false;
+  const running = failureOf(() =>
+    limiter.run("a", (life) => orAborted(new Promise(() => undefined), life)),
+  );
+  const queued = failureOf(() =>
+    limiter.run("b", async () => {
+      ran = true;
+    }),
+  );
+  await tick();
+  limiter.clear();
+  assert.deepEqual(await running, { code: "aborted" });
+  assert.deepEqual(await queued, { code: "aborted" });
+  assert.equal(ran, false);
+  await tick();
+  assert.equal(await limiter.run("a", async (life) => life.aborted), false);
+});
+
+test("anySignal: fires with either, and unhooks", () => {
+  const a = new AbortController();
+  const b = new AbortController();
+  const both = anySignal(a.signal, undefined, b.signal);
+  assert.equal(both.signal.aborted, false);
+  b.abort();
+  assert.equal(both.signal.aborted, true);
+  assert.equal(anySignal(b.signal).signal.aborted, true);
+  const c = new AbortController();
+  const off = anySignal(c.signal);
+  off.stop();
+  c.abort();
+  assert.equal(off.signal.aborted, false);
+});
+
+// ---- headers and URLs -------------------------------------------------------
+
+test("headers: percent-encoded, whatever the file is called, and read back equal", () => {
+  // e acute, CRLF and a header, a smile outside the BMP (by code point)
+  const name =
+    "r" +
+    String.fromCodePoint(0xe9) +
+    "sum 100%\r\nx-evil: 1 " +
+    String.fromCodePoint(0x1f600) +
+    ".pdf";
+  const h = prepareHeaders({
+    channelId: CH,
+    name,
+    mime: "text/plain; charset=utf-8",
+    body: new Uint8Array(),
+  });
+  assert.deepEqual(Object.keys(h), ["x-channel-id", "x-name", "x-mime"]);
+  for (const v of Object.values(h)) assert.match(v, /^[\x21-\x7e]+$/);
+  assert.deepEqual(prepareArgsOf(h), {
+    channelId: CH,
+    name,
+    mime: "text/plain; charset=utf-8",
+  });
+  // A lone surrogate would make encodeURIComponent throw.
+  const lone = String.fromCharCode(0xd800);
+  assert.equal(headerValue(`a${lone}b`), "a%EF%BF%BDb");
+  assert.equal(
+    decodeURIComponent(headerValue(String.fromCharCode(0xdc00))),
+    String.fromCharCode(0xfffd),
+  );
+  const s = storeHeaders({
+    channelId: CH,
+    messageId: MSG,
+    idx: 3,
+    body: new Uint8Array(),
+  });
+  assert.deepEqual(Object.keys(s), ["x-channel-id", "x-message-id", "x-idx"]);
+  assert.deepEqual(storeArgsOf(s), { channelId: CH, messageId: MSG, idx: 3 });
+  assert.ok(Number.isNaN(storeArgsOf({}).idx), "a missing idx is not file 0");
+});
+
+test("protectedBlobsUrl: one shape; an id that is not plain is refused", async () => {
+  assert.equal(
+    protectedBlobsUrl("https://cdn/autumn", CH),
+    `https://cdn/autumn/protected/${CH}/blobs`,
+  );
+  assert.equal(
+    protectedBlobsUrl("https://cdn/", CH),
+    `https://cdn/protected/${CH}/blobs`,
+  );
+  for (const bad of ["", "..", "a/b", "a?b", "a".repeat(33)]) {
+    assert.equal(
+      (await failureOf(() => protectedBlobsUrl("https://cdn", bad))).code,
+      "native",
+    );
+  }
+});
+
+test("protectedFileUrl: per shell, five-part channel form; nothing on iOS or the web", () => {
+  const url = (
+    t: Parameters<typeof protectedFileUrl>[0],
+    platform = "web",
+    ch = CH,
+    m = MSG,
+    i = 2,
+  ) => protectedFileUrl(t, platform, ch, m, i);
+  assert.equal(url("tauri"), `https://e2ee-att.localhost/c/${CH}/${MSG}/2`);
+  assert.equal(url("electron"), `e2ee-att://c/${CH}/${MSG}/2`);
+  assert.equal(url("capacitor", "android"), `/_e2ee-att/c/${CH}/${MSG}/2`);
+  assert.equal(url("capacitor", "ios"), undefined);
+  assert.equal(url("web"), undefined);
+  for (const bad of ["", "..", "a/b", "a%2fb", "a".repeat(33)]) {
+    assert.equal(url("tauri", "web", bad), undefined);
+    assert.equal(url("tauri", "web", CH, bad), undefined);
+  }
+  for (const bad of [-1, 1.5, Number.NaN, 1e9]) {
+    assert.equal(url("tauri", "web", CH, MSG, bad), undefined);
+  }
+});
+
+// ---- prepared files and sends -----------------------------------------------
+
+test("checkPlaintextSize / checkPrepared: refused before a byte is read; native's answer is checked", async () => {
+  checkPlaintextSize(1);
+  checkPlaintextSize(20_971_520);
+  assert.deepEqual(await failureOf(() => checkPlaintextSize(0)), {
+    code: "too_small",
+  });
+  assert.deepEqual(await failureOf(() => checkPlaintextSize(20_971_521)), {
+    code: "too_large",
+    max: 20_971_520,
+  });
+  assert.deepEqual(
+    checkPrepared({ localId: "L", size: 5, ciphertextSize: 337 }, "n", "m"),
+    { localId: "L", size: 5, ciphertextSize: 337, name: "n", mime: "m" },
+  );
+  for (const bad of [
+    null,
+    {},
+    { localId: "", size: 5, ciphertextSize: 337 },
+    { localId: "L", size: 5, ciphertextSize: 0 },
+    { localId: "L", size: "5", ciphertextSize: 337 },
+    // the DM shape: snake_case is not this command's answer
+    { local_id: "L", size: 5, ciphertext_size: 337 },
+  ]) {
+    assert.equal(
+      (await failureOf(() => checkPrepared(bad, "n", "m"))).code,
+      "native",
+    );
+  }
+});
+
+const FILE = (localId: string) => ({
+  localId,
+  size: 1,
+  ciphertextSize: 333,
+  name: "n",
+  mime: "m",
+});
+
+test("sendFiles: all uploaded and attached for THIS channel, in the given order", () => {
+  const t = new ProtectedFileTracker();
+  for (const id of ["a", "b"]) t.prepared(CH, FILE(id));
+  t.prepared("OTHER", FILE("x"));
+  assert.deepEqual(t.sendFiles(CH, undefined), { ok: true, files: null });
+  assert.deepEqual(t.sendFiles(CH, []), { ok: true, files: null });
+  const not = { ok: false, reason: "files_not_uploaded" };
+  assert.deepEqual(t.sendFiles(CH, ["a"]), not, "prepared is not uploaded");
+  const up = (ch: string, id: string, blobId: string) => {
+    const upload = t.uploading(ch, id);
+    t.attached(ch, id, blobId, upload ?? 0);
+    return upload;
+  };
+  up(CH, "a", "BA");
+  up(CH, "b", "BB");
+  up("OTHER", "x", "BX");
+  assert.equal(up(CH, "unknown", "BU"), null);
+  assert.equal(up(CH, "x", "EVIL"), null, "another channel's file");
+  assert.deepEqual(t.sendFiles(CH, ["b", "a"]), {
+    ok: true,
+    files: { localIds: ["b", "a"], blobIds: ["BB", "BA"] },
+  });
+  assert.deepEqual(t.sendFiles(CH, ["a", "x"]), not, "another channel's file");
+  assert.deepEqual(t.sendFiles(CH, ["unknown"]), not);
+  assert.equal(t.get("OTHER", "a"), null);
+  assert.equal(t.get(CH, "a")?.localId, "a");
+  up(CH, "a", "BA2");
+  assert.deepEqual(
+    t.blobIds(CH, ["a"]),
+    ["BA2"],
+    "a re-upload replaces the id",
+  );
+  assert.equal(up("OTHER", "a", "EVIL"), null);
+  assert.deepEqual(t.blobIds(CH, ["a"]), ["BA2"]);
+  for (const bad of [
+    "a",
+    {},
+    ["a", "a"],
+    [1],
+    [""],
+    ["1", "2", "3", "4", "5", "6"],
+  ]) {
+    assert.deepEqual(t.sendFiles(CH, bad), {
+      ok: false,
+      reason: "invalid_files",
+    });
+  }
+  t.forget(["a"]);
+  assert.deepEqual(t.sendFiles(CH, ["a"]), not);
+  t.clear();
+  assert.deepEqual(t.sendFiles(CH, ["b"]), not);
+});
+
+test("tracker: a blob id is unknown from the start of an upload until that upload, still the newest, ends", () => {
+  const t = new ProtectedFileTracker();
+  t.prepared(CH, FILE("a"));
+  const first = t.uploading(CH, "a")!;
+  t.attached(CH, "a", "B1", first);
+  assert.deepEqual(t.blobIds(CH, ["a"]), ["B1"]);
+  // A second upload begins: B1 may be replaced natively at any moment.
+  const second = t.uploading(CH, "a")!;
+  assert.notEqual(second, first);
+  assert.equal(t.blobIds(CH, ["a"]), null);
+  assert.deepEqual(t.sendFiles(CH, ["a"]), {
+    ok: false,
+    reason: "files_not_uploaded",
+  });
+  // The first one's late answer sets nothing.
+  t.attached(CH, "a", "B1", first);
+  assert.equal(t.blobIds(CH, ["a"]), null);
+  assert.equal(t.isCurrent(CH, "a", first), false);
+  assert.equal(t.isCurrent(CH, "a", second), true);
+  assert.equal(t.isCurrent("OTHER", "a", second), false);
+  t.attached(CH, "a", "B2", second);
+  assert.deepEqual(t.blobIds(CH, ["a"]), ["B2"]);
+  t.attached(CH, "a", "B1", first);
+  assert.deepEqual(t.blobIds(CH, ["a"]), ["B2"]);
+  t.clear();
+  assert.equal(t.isCurrent(CH, "a", second), false, "forgotten");
+});
+
+test("SerialCalls: one at a time per key, each after the one before SETTLED; keys are apart", async () => {
+  const q = new SerialCalls();
+  const log: string[] = [];
+  let endA = () => undefined as void;
+  let failB: (e: unknown) => void = () => undefined;
+  const a = q.run("f", () => {
+    log.push("a");
+    return new Promise<void>((resolve) => (endA = resolve));
+  });
+  const b = q.run("f", () => {
+    log.push("b");
+    return new Promise<void>((_resolve, reject) => (failB = reject));
+  });
+  const c = q.run("f", async () => {
+    log.push("c");
+    return 3;
+  });
+  const other = q.run("g", async () => log.push("g"));
+  await other;
+  assert.deepEqual(log, ["a", "g"]);
+  endA();
+  await a;
+  await tick();
+  assert.deepEqual(log, ["a", "g", "b"]);
+  failB(new Error("x"));
+  await assert.rejects(b);
+  assert.equal(await c, 3, "a failure does not stop the next one");
+  await tick();
+  assert.equal(q.size, 0, "settled keys are dropped");
+});
+
+test("limiter: a forgotten key starts its own job; the old one goes on", async () => {
+  const limiter = new TransferLimiter(2);
+  let end = () => undefined as void;
+  const a = limiter.run("f", () => new Promise<void>((r) => (end = r)));
+  await tick();
+  limiter.forget("f");
+  const b = limiter.run("f", async () => 2);
+  assert.notEqual(a as unknown, b as unknown);
+  assert.equal(await b, 2);
+  const c = limiter.run("f", () => new Promise<void>(() => undefined));
+  end();
+  await a;
+  assert.equal(
+    limiter.run("f", async () => undefined),
+    c,
+    "the old job's end does not drop the new one",
+  );
+});
+
+test("tracker: bounded, oldest first", () => {
+  const t = new ProtectedFileTracker(2);
+  for (const id of ["a", "b", "c"]) t.prepared(CH, FILE(id));
+  assert.equal(t.get(CH, "a"), null);
+  assert.ok(t.get(CH, "b") && t.get(CH, "c"));
+});
+
+test("filesManagerOf: only the literal true; anything else would drop the files", () => {
+  const ok = { sendsFiles: true as const };
+  assert.equal(filesManagerOf(ok), ok);
+  assert.equal(filesManagerOf(null), null);
+  for (const v of [undefined, false, 1, "true"]) {
+    assert.equal(filesManagerOf({ sendsFiles: v as unknown as true }), null);
+  }
+});
+
+test("askCapability: 1 is yes; any other answer and any error is no", async () => {
+  assert.equal(await askCapability(async () => 1), true);
+  for (const v of [0, 2, "1", true, null, undefined, {}]) {
+    assert.equal(await askCapability(async () => v), false, String(v));
+  }
+  assert.equal(
+    await askCapability(() => Promise.reject({ type: "unavailable" })),
+    false,
+  );
+  assert.equal(
+    await askCapability(() => {
+      throw new TypeError("invoke is not a function");
+    }),
+    false,
+  );
+});

@@ -58,6 +58,7 @@ import {
   WON_ROW_READ_BUDGET,
 } from "./protectedText.ts";
 import { textGroupId } from "./protectedTextIds.ts";
+import { decryptRow, protectedFileStates } from "./protectedTextMessages.ts";
 import {
   _resetOwnerFlowsForTest,
   publishStoreKey,
@@ -72,11 +73,13 @@ import {
   WELCOME_PIN_DEVICES_MAX,
 } from "./protectedTextPolicy.ts";
 import type {
+  FileMeta,
   MessageFlows,
   OwnerDeviceNotice,
   OwnerFlows,
   PendingCommit,
   ProtectedChannelView,
+  ProtectedMessageRow,
   ProtectedMessageView,
   ProtectedTextManagerCtor,
   ProtectedTextManagerDeps,
@@ -3083,6 +3086,362 @@ test("W4d X#4 (C-X4): the own view is native's decrypt of a BOUND row; an id wit
   m2.dispose();
 });
 
+// ---------------------------------------------------------------------------
+// S3 (lane F1d): the files of a send and of a view
+// ---------------------------------------------------------------------------
+
+const BLOB_LIST = ["01JB000000000000000000000A", "01JB000000000000000000000B"];
+
+function fileOf(idx: number, state: string, fail_reason?: string): FileMeta {
+  const f: FileMeta = {
+    idx,
+    name: `f${idx}.png`,
+    mime: "image/png",
+    size: 10,
+    state,
+  };
+  if (fail_reason !== undefined) f.fail_reason = fail_reason;
+  return f;
+}
+
+/** Views with files; `files` is asked for each decrypt of a row. */
+function fileDeps(
+  env: Env,
+  files: (row: ProtectedMessageRow, n: number) => FileMeta[],
+  over: Partial<MessageFlows> = {},
+) {
+  const rows: ProtectedMessageRow[] = [];
+  const deps = fakeDeps(env, {
+    messages: {
+      decryptRow: async (_ops, _port, r) => {
+        rows.push(r);
+        return {
+          status: "ok",
+          text: `text ${rows.length}`,
+          replies: [],
+          senderVerified: true,
+          tsSkew: false,
+          cid: r.nonce ?? "",
+          filesUnsupported: 0,
+          timingUnverified: false,
+          belowBoundary: false,
+          historySender: false,
+          files: files(r, rows.length),
+        };
+      },
+      ...over,
+    },
+  });
+  return { deps, rows };
+}
+
+const fileRow = (id: string, blobIds?: string[]): ProtectedMessageRow => ({
+  id,
+  channelId: CH,
+  authorId: PEER,
+  nonce: CID2,
+  encrypted: SENT_PAYLOAD,
+  ...(blobIds && { blobIds }),
+});
+
+/** What native answers: listed files are `pending`, the rest unavailable. */
+const listed = (r: ProtectedMessageRow): FileMeta[] =>
+  [0, 1].map((i) =>
+    r.blobIds?.includes(BLOB_LIST[i])
+      ? fileOf(i, "pending")
+      : fileOf(i, "failed", "unavailable"),
+  );
+
+const shownStates = (env: Env, id: string) => {
+  const v = env.msgViews.get(id);
+  return v?.status === "ok" ? v.files?.map((f) => f.state) : v?.status;
+};
+
+test("S3: the manager carries files: send hands them to the flow as given, and only then", async () => {
+  const env = new Env();
+  const seen: unknown[][] = [];
+  const { deps } = fileDeps(env, () => [], {
+    encryptAndSend: async (...args) => {
+      seen.push(args.slice(2));
+      return { messageId: "MSENT", cid: CID1, raw: sentRow() };
+    },
+  });
+  const m = make(env, deps);
+  assert.equal(m.sendsFiles, true);
+  const files = { localIds: ["L1"], blobIds: [BLOB_LIST[0]] };
+  await m.send(CH, "", [], false, "k1", files);
+  await m.send(CH, "t", [], true, "k2");
+  assert.deepEqual(seen, [
+    [CH, "", [], false, "k1", files],
+    [CH, "t", [], true, "k2"],
+  ]);
+  m.dispose();
+});
+
+test("S3: the own row is decrypted with the server row's blob list", async () => {
+  for (const [blob_ids, want] of [
+    [BLOB_LIST, BLOB_LIST],
+    [undefined, []],
+    ["x", []],
+    [[1], []],
+  ] as [unknown, string[]][]) {
+    const env = new Env();
+    const { deps, rows } = fileDeps(env, listed, {
+      encryptAndSend: async () => ({
+        messageId: "MSENT",
+        cid: CID1,
+        raw: sentRow(CH, { blob_ids }),
+      }),
+    });
+    const m = make(env, deps);
+    await m.send(CH, "t", [], false, "k1");
+    assert.deepEqual(rows[0].blobIds, want);
+    m.dispose();
+  }
+});
+
+test("S3: a cached view shown again keeps the fetched state; forget and dispose drop it", async () => {
+  const env = new Env();
+  const { deps, rows } = fileDeps(env, listed);
+  const m = make(env, deps);
+  m.onMessage(fileRow("M1", BLOB_LIST), true);
+  m.onMessage(fileRow("M2", BLOB_LIST), true);
+  await env.advance(0);
+  assert.deepEqual(shownStates(env, "M1"), ["pending", "pending"]);
+  protectedFileStates.fetched(CH, "M1", fileOf(0, "ready"));
+  m.decryptHistory(CH, [fileRow("M1", BLOB_LIST), fileRow("M1")]);
+  await env.advance(0);
+  assert.equal(rows.length, 2, "served from the cache, no list change");
+  assert.equal(protectedFileStates.get(CH, "M1", 0)?.state, "ready");
+  m.forget(["M1"]);
+  assert.equal(protectedFileStates.get(CH, "M1", 0), undefined);
+  assert.equal(protectedFileStates.get(CH, "M2", 0)?.state, "pending");
+  m.dispose();
+  assert.equal(protectedFileStates.get(CH, "M2", 0), undefined);
+});
+
+test("control S3: a blob list that arrives late asks for the files again: only they change, nothing twice", async () => {
+  const env = new Env();
+  const { deps, rows } = fileDeps(env, listed);
+  const m = make(env, deps);
+  m.onMessage(fileRow("M1"), true); // no list yet
+  await env.advance(0);
+  assert.deepEqual(shownStates(env, "M1"), ["failed", "failed"]);
+  const seen: string[] = [];
+  const set = env.msgViews.set.bind(env.msgViews);
+  env.msgViews.set = (id, v) => {
+    seen.push(v.status);
+    return set(id, v);
+  };
+  m.decryptHistory(CH, [fileRow("M1", BLOB_LIST)]);
+  await env.advance(0);
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows[1].blobIds, BLOB_LIST);
+  assert.deepEqual(shownStates(env, "M1"), ["pending", "pending"]);
+  const v = env.msgViews.get("M1");
+  assert.ok(v?.status === "ok" && v.text === "text 1", "only the files");
+  assert.ok(!seen.includes("pending"), "the row never blinks");
+  // The list does not go away again, and is not asked for twice.
+  protectedFileStates.fetched(CH, "M1", fileOf(0, "ready"));
+  m.decryptHistory(CH, [fileRow("M1"), fileRow("M1", BLOB_LIST)]);
+  m.onMessage(fileRow("M1"), true);
+  await env.advance(0);
+  assert.equal(rows.length, 2);
+  assert.equal(protectedFileStates.get(CH, "M1", 0)?.state, "ready");
+  // Another list later: a ready file is not downgraded by it.
+  m.decryptHistory(CH, [fileRow("M1", [BLOB_LIST[1]])]);
+  await env.advance(0);
+  assert.equal(rows.length, 3);
+  assert.deepEqual(shownStates(env, "M1"), ["ready", "pending"]);
+  m.dispose();
+});
+
+test("S3: a row seen again without its blob list is decrypted with the one it had", async () => {
+  const env = new Env();
+  const { deps, rows } = fileDeps(env, listed);
+  const m = make(env, deps);
+  m.decryptHistory(CH, [fileRow("M1", BLOB_LIST)]);
+  await env.advance(0);
+  m.onMessage(fileRow("M1"), true); // live: decrypted again
+  await env.advance(0);
+  assert.deepEqual(
+    rows.map((r) => r.blobIds),
+    [BLOB_LIST, BLOB_LIST],
+  );
+  assert.deepEqual(shownStates(env, "M1"), ["pending", "pending"]);
+  m.dispose();
+});
+
+test("S3: a list that changes while the files are asked again is asked for in turn", async () => {
+  const env = new Env();
+  const g = gate();
+  const { deps, rows } = fileDeps(env, listed);
+  const real = deps.messages.decryptRow;
+  deps.messages.decryptRow = async (...a) => {
+    const v = await real(...a);
+    if (rows.length === 2) await g.promise;
+    return v;
+  };
+  const m = make(env, deps);
+  m.onMessage(fileRow("M1"), true);
+  await env.advance(0);
+  m.decryptHistory(CH, [fileRow("M1", [BLOB_LIST[0]])]);
+  await env.advance(0);
+  m.decryptHistory(CH, [fileRow("M1", BLOB_LIST)]);
+  await env.advance(0);
+  assert.equal(rows.length, 2, "one at a time");
+  g.release();
+  await env.advance(0);
+  assert.deepEqual(rows[2].blobIds, BLOB_LIST);
+  assert.equal(rows.length, 3);
+  assert.deepEqual(shownStates(env, "M1"), ["pending", "pending"]);
+  m.dispose();
+});
+
+test("S3: a list that arrives while the first decrypt runs is not lost", async () => {
+  const env = new Env();
+  const g = gate();
+  const { deps, rows } = fileDeps(env, listed);
+  const real = deps.messages.decryptRow;
+  deps.messages.decryptRow = async (...a) => {
+    const v = await real(...a);
+    if (rows.length === 1) await g.promise;
+    return v;
+  };
+  const m = make(env, deps);
+  m.onMessage(fileRow("M1"), true);
+  await env.advance(0);
+  m.onMessage(fileRow("M1", BLOB_LIST), true);
+  await env.advance(0);
+  assert.equal(rows.length, 1, "one decrypt of the row at a time");
+  g.release();
+  await env.advance(0);
+  assert.equal(rows.length, 2);
+  assert.deepEqual(shownStates(env, "M1"), ["pending", "pending"]);
+  m.dispose();
+});
+
+test("S3: recheck is one more decrypt for the files alone; another row, a marker or another cid changes nothing", async () => {
+  const env = new Env();
+  let state = "ready";
+  const { deps, rows } = fileDeps(env, () => [fileOf(0, state)]);
+  const m = make(env, deps);
+  m.onMessage(fileRow("M1", BLOB_LIST), true);
+  await env.advance(0);
+  protectedFileStates.recheck("01OTHERCHANNEL", "M1");
+  protectedFileStates.recheck(CH, "M9");
+  await env.advance(0);
+  assert.equal(rows.length, 1);
+  state = "pending"; // evicted
+  protectedFileStates.recheck(CH, "M1");
+  protectedFileStates.recheck(CH, "M1");
+  await env.advance(0);
+  assert.equal(rows.length, 2, "one in flight");
+  assert.equal(protectedFileStates.get(CH, "M1", 0)?.state, "pending");
+  const v = env.msgViews.get("M1");
+  assert.ok(v?.status === "ok" && v.text === "text 1");
+
+  state = "ready";
+  const real = deps.messages.decryptRow;
+  const bad: (typeof real)[] = [
+    async () => ({ status: "marker", kind: "error" }),
+    async (...a) => {
+      const x = await real(...a);
+      return x.status === "ok" ? { ...x, cid: CID1 } : x;
+    },
+    async () => {
+      throw new Error("boom");
+    },
+  ];
+  for (const decrypt of bad) {
+    deps.messages.decryptRow = decrypt;
+    protectedFileStates.recheck(CH, "M1");
+    await env.advance(0);
+    assert.deepEqual(shownStates(env, "M1"), ["pending"]);
+    assert.equal(protectedFileStates.get(CH, "M1", 0)?.state, "pending");
+  }
+  deps.messages.decryptRow = real;
+  m.dispose();
+  const before = rows.length;
+  protectedFileStates.recheck(CH, "M1");
+  await env.advance(0);
+  assert.equal(rows.length, before, "unbound");
+});
+
+test("S3: a decrypt that was asked before a fetch ended does not undo it", async () => {
+  const env = new Env();
+  const g = gate();
+  let n = 0;
+  const deps = nativeDecryptDeps(env);
+  const answer = env.handlers.e2ee_text_decrypt as unknown as (
+    a: Record<string, unknown>,
+  ) => Record<string, unknown>;
+  env.handlers.e2ee_text_decrypt = (async (a: Record<string, unknown>) => {
+    n++;
+    if (n === 2) await g.promise;
+    return { ...answer(a), files: [fileOf(0, "pending")] };
+  }) as never;
+  deps.messages.decryptRow = decryptRow;
+  const m = make(env, deps);
+  m.onMessage(fileRow("M1", BLOB_LIST), true);
+  await env.advance(0);
+  protectedFileStates.recheck(CH, "M1");
+  await env.advance(0);
+  assert.equal(n, 2);
+  protectedFileStates.fetched(CH, "M1", fileOf(0, "ready"));
+  g.release();
+  await env.advance(0);
+  assert.equal(protectedFileStates.get(CH, "M1", 0)?.state, "ready");
+  assert.deepEqual(shownStates(env, "M1"), ["ready"]);
+  m.dispose();
+});
+
+test("S3 orphans: confirmed with the stored blob ids; a malformed list is a corrupt entry", async () => {
+  const key = `protected-send:${SELF}:${CH}:k1`;
+  for (const [stored, answered, sent] of [
+    [BLOB_LIST, BLOB_LIST, true],
+    [BLOB_LIST, [...BLOB_LIST].reverse(), false],
+    [BLOB_LIST, undefined, false],
+    [[1], [1], false],
+    [undefined, undefined, true],
+  ] as [unknown, unknown, boolean][]) {
+    const env = new Env();
+    env.storeMap.set(
+      key,
+      JSON.stringify({ nonce: CID1, blobIds: stored, encrypted: {} }),
+    );
+    env.routes.push((method, path) =>
+      method === "GET" && path.startsWith(`/channels/${CH}/messages?`)
+        ? ok([orphanRow({ blob_ids: answered })])
+        : undefined,
+    );
+    const m = make(env);
+    await m.start();
+    await env.advance(10_000);
+    assert.equal(
+      env.views.get(CH)?.maybeUnsent === true,
+      !sent,
+      JSON.stringify([stored, answered]),
+    );
+    assert.equal(env.storeMap.has(key), false);
+    assert.equal(env.api$("POST", /\/messages$/).length, 0);
+    m.dispose();
+  }
+});
+
+test("S3: a possibly delivered send answered not_member leaves and rejoins, like a plain refusal", async () => {
+  const env = new Env();
+  const m = make(env);
+  await m.refresh(CH, "open");
+  m.sendNotMember("01J9Z3K4M5N6P7Q8R9S0T1V2ZZ");
+  m.sendNotMember(CH);
+  await env.advance(1_000);
+  assert.deepEqual(env.calls("e2ee_text_mark_left"), [
+    { groupId: G0, reason: "not_member" },
+  ]);
+  m.dispose();
+});
+
 test("harness (11-28): flush() waits for product digests that land late in real time", async () => {
   // The X#4 flake: under host load an id-index digest finished after the old
   // fixed-wait flush returned, so the orphan confirm had not run yet when
@@ -3468,6 +3827,7 @@ function nativeDecryptDeps(env: Env): ProtectedTextManagerDeps {
             nonce: row.nonce ?? "",
             encrypted: SENT_PAYLOAD,
             live,
+            blobIds: [...(row.blobIds ?? [])],
           });
           return {
             status: "ok",

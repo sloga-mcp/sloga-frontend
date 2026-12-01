@@ -23,6 +23,9 @@
  *   walk (`walk: true`); `historyFloorNotice`, `historyOwnerNotice` and
  *   `rowNotes` route the walk's stop, the owner's history failures and the
  *   per-row notes (design 9.2 / 9.3 "S4").
+ * - S3 (channel files): the `upload` and `download` ops and a send with
+ *   `files: true` read the file rules first (`fileRule`); the `attachments`
+ *   action is hidden unless the caller's `canAttach` said yes.
  * - S5b (Prot tanks): `tankStage` drives step 3d (`frozen`) and the step 8
  *   `grace` split; `effectiveTankStage` adds the `ProtTankFrozen` refusal
  *   latch (contracts 22.1 item 3).
@@ -31,6 +34,10 @@
  */
 import type { ProtTankStage } from "stoat.js";
 
+import type {
+  ProtectedAttachmentFailureCode,
+  ProtectedAttachmentRefusedReason,
+} from "./protectedAttachmentBridge";
 import { isProtectedSendError } from "./protectedSendError.ts";
 import { holdsCurrentGroup } from "./protectedTextPolicy.ts";
 import type {
@@ -710,6 +717,23 @@ export const PROTECTED_NOTICE_KINDS = [
   "publish_in_flight",
   "invalid_reason",
   "create_predecessor_unknown",
+  // S3 channel files (design 7.7.14)
+  "files_send_failed",
+  "files_too_long",
+  "files_unavailable",
+  "files_not_on_device",
+  "files_too_many",
+  "files_not_permitted",
+  "files_retry_later",
+  "storage_full",
+  "storage_share_full",
+  "file_too_large",
+  "file_empty",
+  "upload_stopped",
+  "uploads_frozen",
+  "downloads_frozen",
+  "file_unavailable",
+  "file_load_failed",
 ] as const;
 
 export type ProtectedNoticeKind = (typeof PROTECTED_NOTICE_KINDS)[number];
@@ -721,7 +745,9 @@ export type ProtectedNoticeKind = (typeof PROTECTED_NOTICE_KINDS)[number];
  * - `send`: `_encrypt` or the protected POST;
  * - `owner`: protect, seats, owner-change confirm, re-create;
  * - `action`: a server action refused on a protected channel;
- * - `transfer`: a server ownership-transfer request.
+ * - `transfer`: a server ownership-transfer request;
+ * - `upload`: preparing, uploading or attaching a channel file (S3);
+ * - `download`: fetching, opening or saving a channel file (S3).
  */
 export type ProtectedErrorOp =
   | "message"
@@ -729,16 +755,21 @@ export type ProtectedErrorOp =
   | "send"
   | "owner"
   | "action"
-  | "transfer";
+  | "transfer"
+  | "upload"
+  | "download";
 
 export interface ProtectedErrorContext {
   op: ProtectedErrorOp;
   /** `message` + `unknown_epoch` ahead of `current`: one catch-up ran. */
   catchUpDone?: boolean;
+  /** S3, `send` only: the message carried files. */
+  files?: boolean;
 }
 
 /**
- * - `notice`: show this notice (`max` fills `{max}`, null when absent);
+ * - `notice`: show this notice (`max` fills `{max}`, null when absent; it is
+ *   bytes on `file_too_large` and seconds on `files_retry_later`);
  * - `marker`: render this marker instead of the message body. S4: `walk`
  *   is present (and true) only on an `unknown_epoch` row the history walk may
  *   still open; the marker is what the row shows until the walk imports its
@@ -811,9 +842,17 @@ function userIds(v: unknown): string[] {
 
 /** The fail-closed answer for anything unmapped. */
 function catchAll(ctx: ProtectedErrorContext): ProtectedErrorUi {
-  return ctx.op === "message"
-    ? marker("error", "unknown")
-    : notice("unverified", "unknown");
+  switch (ctx.op) {
+    case "message":
+      return marker("error", "unknown");
+    // A file that failed says nothing about the channel's verification.
+    case "upload":
+      return notice("files_send_failed", "unknown");
+    case "download":
+      return notice("file_load_failed", "unknown");
+    default:
+      return notice("unverified", "unknown");
+  }
 }
 
 /**
@@ -980,6 +1019,12 @@ export const PROTECTED_SERVER_ERROR_TYPES = [
   "HistoryLinkExists",
   // S5b: send / react / pin refused while the tank is stopped
   "ProtTankFrozen",
+  // S3 (design 7.6). Protected-only types; the generic types the file routes
+  // also answer (`MissingPermission`, `FileTooLarge`, ...) are in `fileRule`,
+  // never here: Overview reads this list for its own refusals.
+  "ProtectedBlobInvalid",
+  "ProtectedStorageFull",
+  "ProtectedStorageShareFull",
 ] as const;
 
 export type ProtectedServerErrorType =
@@ -1008,6 +1053,10 @@ const SERVER_RULES: Record<ProtectedServerErrorType, Rule> = {
     if (f.feature === "e2ee") return notice("encryption_unavailable", "");
     if (f.feature === "protected_channels") {
       return notice("protected_channels_unavailable", "");
+    }
+    // S3 (7.1): the channel keeps its text; only the file plane is off.
+    if (f.feature === "protected_attachments") {
+      return notice("files_unavailable", "");
     }
     return catchAll(c);
   },
@@ -1043,7 +1092,278 @@ const SERVER_RULES: Record<ProtectedServerErrorType, Rule> = {
     c.op === "channel" || c.op === "owner" ? none("") : catchAll(c),
   // S5b: the shield follows through `noteProtTankRefusal` (the latch).
   ProtTankFrozen: () => notice("tank_frozen", ""),
+  // S3: nothing was stored when it answers a FIRST attempt; whether it did is
+  // the bridge's to know (9.2). After a lost answer the bridge reports
+  // `maybe_unsent` instead and this is never reached.
+  ProtectedBlobInvalid: () => notice("files_send_failed", ""),
+  ProtectedStorageFull: () => notice("storage_full", ""),
+  ProtectedStorageShareFull: () => notice("storage_share_full", ""),
 };
+
+// ---------------------------------------------------------------------------
+// S3 channel files (design 7.7.14)
+// ---------------------------------------------------------------------------
+
+/** No retry hint longer than this is believed (a fetch waits a day at most). */
+const RETRY_AFTER_MAX_MS = 7 * 86_400_000;
+
+/**
+ * How long a 429 says to wait, in milliseconds; null when it does not say.
+ * The unit is the answer's own: `InSlowmode` is in SECONDS, the rate
+ * limiter's body (no `type`) in MILLISECONDS (design 4.9, 7.7.14). Takes a
+ * `ProtectedSendError`, a server `TextFlowFailure` or a bare body.
+ */
+export function protectedRetryAfterMs(err: unknown): number | null {
+  const cause = isProtectedSendError(err) ? err.failure : err;
+  if (!isRecord(cause)) return null;
+  if (cause.source !== undefined && cause.source !== "server") return null;
+  const body =
+    cause.source === undefined ? cause : isRecord(cause.body) ? cause.body : {};
+  const type = cause.type ?? body.type ?? null;
+  if (type !== null && type !== "InSlowmode") return null;
+  const after = body.retry_after;
+  if (typeof after !== "number" || !Number.isFinite(after) || after <= 0) {
+    return null;
+  }
+  const ms = Math.ceil(type === "InSlowmode" ? after * 1000 : after);
+  return ms <= RETRY_AFTER_MAX_MS ? ms : null;
+}
+
+/** Whole seconds, rounded up: never sooner than the server said. */
+function retryNotice(err: unknown, tag: string): ProtectedErrorUi {
+  const ms = protectedRetryAfterMs(err);
+  return notice(
+    "files_retry_later",
+    tag,
+    ms === null ? null : Math.ceil(ms / 1000),
+  );
+}
+
+const isFileOp = (c: ProtectedErrorContext): boolean =>
+  c.op === "upload" ||
+  c.op === "download" ||
+  (c.op === "send" && c.files === true);
+
+/**
+ * The native attachment errors, as they cross IPC. They are outside the text
+ * plane on purpose: off a file op they stay on the fail-closed catch-all.
+ */
+const NATIVE_FILE_TAGS: readonly string[] = [
+  "attachment_budget_exceeded",
+  "attachment_scope_mismatch",
+  "attachment_busy",
+  "attachment_refetch_limit",
+  "attachment_unavailable",
+  "attachment_digest_mismatch",
+];
+
+/** A native error while a file moves; null leaves it to the general rules. */
+function nativeFileRule(
+  tag: unknown,
+  c: ProtectedErrorContext,
+): ProtectedErrorUi | null {
+  if (typeof tag !== "string" || !NATIVE_FILE_TAGS.includes(tag)) return null;
+  if (c.op === "download") {
+    return notice(
+      tag === "attachment_refetch_limit"
+        ? "file_unavailable"
+        : "file_load_failed",
+      tag,
+    );
+  }
+  return notice(
+    tag === "attachment_budget_exceeded"
+      ? "files_too_long"
+      : "files_send_failed",
+    tag,
+  );
+}
+
+/**
+ * The server answers that mean something else (or only mean something) while
+ * a file moves; null leaves the error to the general rules.
+ */
+function serverFileRule(
+  type: unknown,
+  f: Fields,
+  err: Fields,
+  c: ProtectedErrorContext,
+): ProtectedErrorUi | null {
+  const down = c.op === "download";
+  // The rate limiter's own 429 has no type.
+  if (typeof type !== "string") {
+    if (type !== null && type !== undefined) return null;
+    return err.status === 429 || protectedRetryAfterMs(err) !== null
+      ? retryNotice(err, "429")
+      : null;
+  }
+  switch (type) {
+    case "InSlowmode":
+      return retryNotice(err, type);
+    case "MissingPermission":
+      return c.op === "upload" && f.permission === "SendMessage"
+        ? notice("files_not_permitted", type)
+        : null;
+    case "ProtTankFrozen":
+      // A refused send keeps the general line: text can't go either.
+      if (c.op === "send") return null;
+      return notice(down ? "downloads_frozen" : "uploads_frozen", type);
+    case "NotFound":
+      // Any access miss is the same 404, so nothing here says which.
+      return down ? notice("file_unavailable", type) : null;
+    case "FileTooLarge":
+      return c.op === "upload"
+        ? notice("file_too_large", type, count(f.max))
+        : null;
+    case "FileTooSmall":
+      return c.op === "upload" ? notice("file_empty", type) : null;
+    default:
+      return null;
+  }
+}
+
+/** A notice per direction: an upload (or a send), a download. */
+type FilePair = readonly [up: ProtectedNoticeKind, down: ProtectedNoticeKind];
+type FileFailureRule =
+  | FilePair
+  | ((f: Fields, c: ProtectedErrorContext) => ProtectedErrorUi);
+
+const FAILED: FilePair = ["files_send_failed", "file_load_failed"];
+
+/**
+ * The bridge's `ProtectedAttachmentError` codes. `Record`: a code added
+ * there without a rule here fails tsc.
+ */
+const FILE_FAILURE_RULES: Record<
+  ProtectedAttachmentFailureCode,
+  FileFailureRule
+> = {
+  storage_full: ["storage_full", "file_load_failed"],
+  share_full: ["storage_share_full", "file_load_failed"],
+  frozen: ["uploads_frozen", "downloads_frozen"],
+  not_found: ["files_send_failed", "file_unavailable"],
+  rate_limited: (f) => {
+    const ms = f.retryAfterMs;
+    const known = typeof ms === "number" && ms > 0 && ms <= RETRY_AFTER_MAX_MS;
+    return notice("files_retry_later", "", known ? Math.ceil(ms / 1000) : null);
+  },
+  feature_disabled: (f) =>
+    notice(
+      f.feature === "e2ee" ? "encryption_unavailable" : "files_unavailable",
+      "",
+    ),
+  missing_permission: ["files_not_permitted", "file_load_failed"],
+  resecuring: (f) =>
+    notice(
+      f.reason === "owner_device_lost" ? "owner_device_lost" : "resecuring",
+      "",
+    ),
+  too_small: ["file_empty", "file_load_failed"],
+  too_large: (f, c) =>
+    c.op === "download"
+      ? notice("file_load_failed", "")
+      : notice("file_too_large", "", count(f.max)),
+  blob_invalid: FAILED,
+  not_authenticated: FAILED,
+  server: FAILED,
+  refused: FAILED,
+  network: ["network_error", "network_error"],
+  // Stopped by the user or by leaving; a download just stays where it was.
+  aborted: (_f, c) =>
+    c.op === "download" ? none("") : notice("upload_stopped", ""),
+  not_available: ["files_not_on_device", "files_not_on_device"],
+  budget_exceeded: ["files_too_long", "file_load_failed"],
+  busy: FAILED,
+  refetch_limit: ["files_send_failed", "file_unavailable"],
+  digest_mismatch: FAILED,
+  wrong_state: FAILED,
+  native: FAILED,
+};
+
+/** `ProtectedAttachmentRefused`: nothing was read and nothing was sent. */
+const FILE_REFUSED_NOTICES: Record<
+  ProtectedAttachmentRefusedReason,
+  ProtectedNoticeKind
+> = {
+  not_protected: "files_send_failed",
+  flag_stripped: "flag_stripped",
+  not_available: "files_not_on_device",
+  too_many: "files_too_many",
+};
+
+/**
+ * The bridge's two file errors, by name (across realms, as
+ * `isProtectedSendError`); null for anything else. An unknown code or reason
+ * is the direction's plain failure.
+ */
+function bridgeFileRule(
+  err: Fields,
+  c: ProtectedErrorContext,
+): ProtectedErrorUi | null {
+  const down = c.op === "download";
+  const plain = notice(FAILED[down ? 1 : 0], "unknown");
+  if (err.name === "ProtectedAttachmentRefused") {
+    const reason = err.reason;
+    return typeof reason === "string" && own(FILE_REFUSED_NOTICES, reason)
+      ? notice(FILE_REFUSED_NOTICES[reason], reason)
+      : plain;
+  }
+  if (err.name !== "ProtectedAttachmentError") return null;
+  const f = isRecord(err.failure) ? err.failure : {};
+  const code = f.code;
+  if (typeof code !== "string" || !own(FILE_FAILURE_RULES, code)) return plain;
+  const rule = FILE_FAILURE_RULES[code];
+  return typeof rule === "function"
+    ? withTag(rule(f, c), code)
+    : notice(rule[down ? 1 : 0], code);
+}
+
+/** The bridge's client refusals of a send's file list. */
+const FILE_CLIENT_REASONS: readonly unknown[] = [
+  "invalid_files",
+  "files_not_uploaded",
+];
+
+/** The file rules over any accepted error shape; null = the general rules. */
+function fileRule(
+  err: Fields,
+  ctx: ProtectedErrorContext,
+): ProtectedErrorUi | null {
+  if (ctx.op === "message") return null;
+  const bridge = bridgeFileRule(err, ctx);
+  if (bridge !== null) return bridge;
+  if (
+    ctx.op === "send" &&
+    err.source === "client" &&
+    FILE_CLIENT_REASONS.includes(err.reason)
+  ) {
+    return notice("files_send_failed", "client");
+  }
+  const server = err.source === "server" || err.source === undefined;
+  if (server) {
+    const body =
+      err.source === undefined ? err : isRecord(err.body) ? err.body : {};
+    const type = err.type ?? body.type;
+    // Only a send with files needs `UploadFiles` (7.3), so it names files
+    // even when the caller did not say the send had any.
+    if (
+      type === "MissingPermission" &&
+      body.permission === "UploadFiles" &&
+      (ctx.op === "send" || ctx.op === "upload")
+    ) {
+      return notice("files_not_permitted", type);
+    }
+    if (!isFileOp(ctx)) return null;
+    const ui = serverFileRule(type, body, err, ctx);
+    if (ui !== null) return ui;
+  }
+  if (!isFileOp(ctx)) return null;
+  // A bare native error has no `source`.
+  if (err.source === undefined) return nativeFileRule(err.type, ctx);
+  return err.source === "native" && isRecord(err.error)
+    ? nativeFileRule(err.error.type, ctx)
+    : null;
+}
 
 /**
  * `TextFlowFailure.source === "client"` reasons that carry a notice of the
@@ -1059,6 +1379,9 @@ export const PROTECTED_CLIENT_REASONS = [
   "client_outdated",
   "invalid_reason",
   "create_predecessor_unknown",
+  // S3: the bridge's own file failures
+  "files_send_failed",
+  "upload_stopped",
 ] as const satisfies readonly ProtectedNoticeKind[];
 
 const isRecord = (v: unknown): v is Fields =>
@@ -1098,7 +1421,8 @@ function mapServer(
 /**
  * Plan D17, total. Accepts a `TextFlowFailure`, a bare native error
  * (`{type: <snake_case tag>, ...}`) or a bare server error body
- * (`{type: <PascalCase type>, ...}`). Anything else, any tag outside the
+ * (`{type: <PascalCase type>, ...}`), and S3's `ProtectedAttachmentError` /
+ * `ProtectedAttachmentRefused`. Anything else, any tag outside the
  * text plane (e.g. `busy`, `storage`) and any unlisted server type fails
  * closed: red `error` marker for `message`, `unverified` otherwise.
  */
@@ -1107,6 +1431,8 @@ export function protectedNoticeForError(
   ctx: ProtectedErrorContext,
 ): ProtectedErrorUi {
   if (!isRecord(err)) return catchAll(ctx);
+  const file = fileRule(err, ctx);
+  if (file !== null) return file;
   switch (err.source) {
     case "native":
       return isRecord(err.error) ? mapNative(err.error, ctx) : catchAll(ctx);
@@ -1375,14 +1701,33 @@ export type ProtectedAction =
   | (typeof PROTECTED_HIDDEN_ACTIONS)[number]
   | (typeof PROTECTED_KEPT_ACTIONS)[number];
 
+/** The hidden actions a caller's own policy may open (S3: files only). */
+export interface ProtectedActionAllowance {
+  /** `canAttach(...).ok` (`protectedAttachmentPolicy.ts`), computed now. */
+  attachments?: boolean;
+}
+
 /**
  * Whether `action` is hidden. On a protected or pinned channel only the
  * kept list is allowed; an unrecognised action (untyped caller) is hidden.
+ *
+ * S3: `attachments` is the one hidden action `allow` opens, and only with a
+ * literal true. A caller that passes nothing (row menus, settings) keeps it
+ * hidden. Camera, voice message, GIF and the rest put plaintext on the
+ * server or are not carried by the envelope: never opened here.
+ *
+ * Composer: `protectedActionsBlocked(protectedChannel(), action,
+ * { attachments: canAttach({...}).ok })`, the same answer for the button,
+ * paste, drop and the folder pick. Call `canAttach` without `files` for the
+ * control (so a full draft keeps it) and with the whole list before adding
+ * or sending; its refusal's text is `attachRefusalCopy(decision)`.
  */
 export function protectedActionsBlocked(
   isProtectedOrPinned: boolean,
   action: ProtectedAction,
+  allow: ProtectedActionAllowance = {},
 ): boolean {
   if (isProtectedOrPinned !== true) return false;
+  if (action === "attachments" && allow.attachments === true) return false;
   return !(PROTECTED_KEPT_ACTIONS as readonly string[]).includes(action);
 }

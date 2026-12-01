@@ -2,17 +2,19 @@
  * Message flows for Protected channels (text plane), W4 lane B4.
  *
  * - `encryptAndSend` (plan D10): native `_encrypt` mints the cid; the
- *   `{nonce, encrypted}` bytes persist per outbox key
- *   (`protected-send:<userId>:<channelId>:<key>`) BEFORE the POST and are
+ *   `{nonce, encrypted}` bytes (S3: with their `blobIds`) persist per outbox
+ *   key (`protected-send:<userId>:<channelId>:<key>`) BEFORE the POST and are
  *   re-sent byte for byte while the outcome is unknown. After an unknown
- *   outcome every non-2xx answer is confirmed by refetch first
- *   (`classifySendAnswer`); `DuplicateNonce` is never re-encrypted; the one
- *   Resecuring retry re-encrypts only after the earlier attempt is KNOWN to
- *   have failed.
+ *   outcome every refusal is confirmed by refetch (`classifySendAnswer`) and
+ *   the message is never sent again here; `DuplicateNonce` is never
+ *   re-encrypted; the one Resecuring retry, and S3's one retry after
+ *   `ProtectedBlobInvalid`, re-encrypt only when the earlier attempt is KNOWN
+ *   not to have been stored, and give its files back natively first.
  * - `decryptRow` (plan D22): a row without `encrypted` is a loud marker and
  *   never reaches native; `UnknownEpoch` ahead of `current` catches up and
- *   retries once. Never rejects: every failure is a marker. S2 (OR-20): an
- *   `ok` view carries only the COUNT of its files (`filesUnsupported`).
+ *   retries once. Never rejects: every failure is a marker. S3: an `ok` view
+ *   carries its files as the decrypt reported them; `protectedFileStates`
+ *   holds each file's current state (a fetch replaces one).
  * - `markerForError`: D17's message mapping (A2), fail closed.
  * - S4 (design 9.5): a row without `encrypted` goes through the row policy
  *   (`decidePlainRow`). It is `plain` only from a natively verified state
@@ -24,6 +26,7 @@
  * else (no request, no storage, no log). Logs carry ids only (D16).
  * Pure of Solid / livekit / lingui; tested over a fake port.
  */
+import { PROTECTED_MAX_FILES, isPlainId } from "./protectedAttachmentBridge.ts";
 import { type WalkGroupView, walkTrigger } from "./protectedHistoryWalk.ts";
 import { nativeHistoryInput, rowPolicy } from "./protectedRowPolicy.ts";
 import {
@@ -42,11 +45,13 @@ import {
 } from "./protectedTextPolicy.ts";
 import type {
   EncryptedPayload,
+  FileMeta,
   GroupOps,
   NativeError,
   ProtectedMarkerKind,
   ProtectedMessageRow,
   ProtectedMessageView,
+  ProtectedSendFiles,
   ProtectedSendOutcome,
   ProtectedTextPort,
   TextApiResponse,
@@ -143,7 +148,30 @@ function nativeErrorOf(e: unknown): Record<string, unknown> | null {
   return typeof e.type === "string" ? e : null;
 }
 
-function parseEntry(raw: string | null): TextEncrypted | null {
+/** One send as persisted: the exact bytes, and the blob ids they go with. */
+interface StoredSend extends TextEncrypted {
+  /** In `protectedFiles` order; empty = no files. */
+  blobIds: string[];
+}
+
+/**
+ * A stored entry's `blobIds`: absent = none (an entry from before S3),
+ * anything but a list the server could take = null.
+ */
+export function parseStoredBlobIds(v: unknown): string[] | null {
+  if (v === undefined) return [];
+  if (
+    !Array.isArray(v) ||
+    v.length > PROTECTED_MAX_FILES ||
+    !v.every(isPlainId) ||
+    new Set(v).size !== v.length
+  ) {
+    return null;
+  }
+  return [...(v as string[])];
+}
+
+function parseEntry(raw: string | null): StoredSend | null {
   if (raw === null) return null;
   try {
     const v: unknown = JSON.parse(raw);
@@ -155,27 +183,37 @@ function parseEntry(raw: string | null): TextEncrypted | null {
     ) {
       return null;
     }
+    const blobIds = parseStoredBlobIds(v.blobIds);
+    if (blobIds === null) return null;
     return {
       nonce: v.nonce,
       encrypted: v.encrypted as unknown as EncryptedPayload,
+      blobIds,
     };
   } catch {
     return null;
   }
 }
 
-function readEntry(port: ProtectedTextPort, k: string): TextEncrypted | null {
+/** The stored send; `lostFiles`: a dropped entry that named files. */
+function readEntry(
+  port: ProtectedTextPort,
+  k: string,
+): { entry: StoredSend | null; lostFiles: boolean } {
   const raw = port.store.get(k) ?? memo.get(k) ?? null;
   const entry = parseEntry(raw);
-  if (raw !== null && entry === null) {
-    deleteEntry(port, k);
-    port.log("warn", "[protected] corrupt stored send dropped", {});
-  }
-  return entry;
+  if (raw === null || entry !== null) return { entry, lostFiles: false };
+  deleteEntry(port, k);
+  port.log("warn", "[protected] corrupt stored send dropped", {});
+  return { entry, lostFiles: raw.includes('"blobIds"') };
 }
 
-function saveEntry(port: ProtectedTextPort, k: string, e: TextEncrypted) {
-  const raw = JSON.stringify({ nonce: e.nonce, encrypted: e.encrypted });
+function saveEntry(port: ProtectedTextPort, k: string, e: StoredSend) {
+  const raw = JSON.stringify({
+    nonce: e.nonce,
+    ...(e.blobIds.length > 0 && { blobIds: e.blobIds }),
+    encrypted: e.encrypted,
+  });
   memo.set(k, raw);
   if (!port.store.set(k, raw)) {
     port.log("warn", "[protected] send not persisted", { cid: e.nonce });
@@ -188,10 +226,13 @@ function deleteEntry(port: ProtectedTextPort, k: string) {
 }
 
 /** The POST body: the protected allowlist only (design 7.3). */
-function sendBody(e: TextEncrypted, silent: boolean) {
-  return silent
-    ? { nonce: e.nonce, encrypted: e.encrypted, flags: 1 }
-    : { nonce: e.nonce, encrypted: e.encrypted };
+function sendBody(e: StoredSend, silent: boolean) {
+  return {
+    nonce: e.nonce,
+    encrypted: e.encrypted,
+    ...(silent && { flags: 1 }),
+    ...(e.blobIds.length > 0 && { blob_ids: e.blobIds }),
+  };
 }
 
 /**
@@ -207,6 +248,21 @@ function outcomeOf(
   if (!ownSendRowBinds(raw, ctx) || !isRecord(raw)) return null;
   return { messageId: raw._id as string, cid: ctx.cid, raw };
 }
+
+const bodyType = (body: unknown): unknown =>
+  isRecord(body) ? body.type : undefined;
+
+const isNotMember = (body: unknown): boolean =>
+  bodyType(body) === "ProtectedChannelResecuring" &&
+  (body as Record<string, unknown>).reason === "not_member";
+
+/** The answer a confirm is run for when there is no refusal to name. */
+const POSSIBLY_DELIVERED: SendTrigger = {
+  status: 409,
+  type: "DuplicateNonce",
+  reason: null,
+  retryAfterMs: null,
+};
 
 function serverFailure(
   status: number,
@@ -250,16 +306,26 @@ async function encrypt(
   channelId: string,
   text: string,
   replies: string[],
-): Promise<TextEncrypted> {
-  const args = { channelId, userId: port.selfUserId, text, replies };
+  files: ProtectedSendFiles,
+): Promise<StoredSend> {
+  const args = {
+    channelId,
+    userId: port.selfUserId,
+    text,
+    replies,
+    attachments: [...files.localIds],
+  };
+  const { blobIds } = files;
   try {
     try {
-      return checkEncrypted(await port.invoke("e2ee_text_encrypt", args));
+      const out = await port.invoke("e2ee_text_encrypt", args);
+      return { ...checkEncrypted(out), blobIds: [...blobIds] };
     } catch (e) {
       const err = nativeErrorOf(e);
       if (err?.type !== "update_required") throw e;
       await ops.ensureJoined(channelId);
-      return checkEncrypted(await port.invoke("e2ee_text_encrypt", args));
+      const out = await port.invoke("e2ee_text_encrypt", args);
+      return { ...checkEncrypted(out), blobIds: [...blobIds] };
     }
   } catch (e) {
     const err = nativeErrorOf(e);
@@ -268,6 +334,142 @@ async function encrypt(
     }
     throw toFailure(e);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Files of a send (S3)
+// ---------------------------------------------------------------------------
+
+const NO_FILES: ProtectedSendFiles = { localIds: [], blobIds: [] };
+
+/** "These files couldn't be sent. Try again.": nothing was stored. */
+const FILES_REFUSED: TextFlowFailure = {
+  source: "server",
+  status: 400,
+  type: "ProtectedBlobInvalid",
+  body: { type: "ProtectedBlobInvalid" },
+};
+
+/**
+ * Before the encrypt of a send with no stored entry. Files that only a stored
+ * entry could have sent (an empty `files`, or a dropped entry that named
+ * some) refuse the send: the text never goes without its files.
+ */
+function checkSend(
+  text: string,
+  files: ProtectedSendFiles | undefined,
+  lostFiles: boolean,
+): ProtectedSendFiles {
+  if (files === undefined) {
+    if (lostFiles) throw clientFailure("files_not_uploaded");
+    if (text.trim() === "") throw clientFailure("empty_message");
+    return NO_FILES;
+  }
+  const { localIds, blobIds } = files;
+  if (localIds.length === 0) throw clientFailure("files_not_uploaded");
+  if (
+    localIds.length !== blobIds.length ||
+    parseStoredBlobIds([...blobIds]) === null
+  ) {
+    throw clientFailure("invalid_files");
+  }
+  return files;
+}
+
+/** Native refused the release: a message already carries this cid. */
+function isCidBound(e: unknown): boolean {
+  if (!isRecord(e)) return false;
+  const native = isRecord(e.failure) ? e.failure : nativeErrorOf(e);
+  return native?.type === "invalid_argument" && native.field === "cid";
+}
+
+/**
+ * Make the files of the send `cid` unsent again. Only for a cid whose answers
+ * were all received and which stored nothing. `bound`: native holds a message
+ * under it, so it was delivered after all.
+ */
+async function releaseFiles(
+  port: ProtectedTextPort,
+  channelId: string,
+  cid: string,
+): Promise<"released" | "bound" | "failed"> {
+  try {
+    if (port.attachments === undefined) return "failed";
+    await port.attachments.release(channelId, cid);
+    return "released";
+  } catch (e) {
+    if (isCidBound(e)) return "bound";
+    port.log("warn", "[protected] files not released", { channelId, cid });
+    return "failed";
+  }
+}
+
+/**
+ * Release a refused send's files, if any; true = it was delivered after all.
+ * A refusal without a `type` (a proxy's, not the server's) proves nothing
+ * about what was stored, so the files stay with the send.
+ */
+async function foundBound(
+  port: ProtectedTextPort,
+  channelId: string,
+  e: StoredSend,
+  refusal: string | null,
+): Promise<boolean> {
+  if (e.blobIds.length === 0 || refusal === null) return false;
+  return (await releaseFiles(port, channelId, e.nonce)) === "bound";
+}
+
+/**
+ * Release the files of the send `cid` for a new envelope; null when it was
+ * delivered after all. Rejects with `failure` when they stay with it.
+ */
+async function takeBackFiles(
+  port: ProtectedTextPort,
+  channelId: string,
+  cid: string,
+  files: ProtectedSendFiles,
+  failure: TextFlowFailure,
+): Promise<ProtectedSendFiles | null> {
+  // Never an envelope without the files of the one it replaces.
+  if (files.localIds.length === 0) throw failure;
+  const given = await releaseFiles(port, channelId, cid);
+  if (given === "bound") return null;
+  if (given === "failed") throw failure;
+  return files;
+}
+
+/**
+ * Upload the released files again: the server does not say which one it
+ * misses. The same encrypted bytes, so nothing is encrypted twice. A refusal
+ * of the upload is the send's (e.g. the channel's storage is full).
+ */
+async function uploadFilesAgain(
+  port: ProtectedTextPort,
+  channelId: string,
+  files: ProtectedSendFiles,
+): Promise<ProtectedSendFiles> {
+  const { localIds } = files;
+  let blobIds: string[] | undefined;
+  try {
+    blobIds = await port.attachments?.reupload(channelId, localIds);
+  } catch (e) {
+    const flow = isRecord(e) && isRecord(e.flow) ? e.flow : e;
+    throw isRecord(flow) && flow.source === "server" ? flow : FILES_REFUSED;
+  }
+  if (
+    blobIds === undefined ||
+    blobIds.length !== localIds.length ||
+    parseStoredBlobIds(blobIds) === null
+  ) {
+    throw FILES_REFUSED;
+  }
+  return { localIds, blobIds };
+}
+
+/** What a send may tell the manager beside `GroupOps`. */
+export interface SendOps {
+  /** A send whose outcome stays unknown was answered `not_member`. */
+  sendNotMember(channelId: string): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -314,6 +516,11 @@ async function confirmPage(
  * `getOrCreate(row, true)` + `noteOwnMessage`); rejects with a
  * `TextFlowFailure`. The stored entry is deleted on delivery or a
  * definitive refusal and KEPT whenever the outcome is still unknown.
+ *
+ * S3: `files` are the send's files, uploaded and attached. A stored entry is
+ * re-sent as stored, its blob ids included, whatever is passed; an empty
+ * `files` says the message has files only a stored entry can still send. A
+ * message may be files alone (`text` empty).
  */
 export async function encryptAndSend(
   ops: GroupOps,
@@ -323,23 +530,29 @@ export async function encryptAndSend(
   replies: string[],
   silent: boolean,
   key: string,
+  files?: ProtectedSendFiles,
 ): Promise<ProtectedSendOutcome> {
   const k = sendStoreKey(port.selfUserId, channelId, key);
   const signal = new AbortController().signal;
-  let entry = readEntry(port, k);
+  const stored = readEntry(port, k);
+  let entry = stored.entry;
   // A stored entry means an earlier attempt never resolved: unknown.
   let priorUnknown = entry !== null;
+  let sent = files ?? NO_FILES;
   if (entry === null) {
-    entry = await encrypt(ops, port, channelId, text, replies);
+    sent = checkSend(text, files, stored.lostFiles);
+    entry = await encrypt(ops, port, channelId, text, replies, sent);
     saveEntry(port, k, entry);
   }
   let resecureRetried = false;
+  let filesRetried = false;
+  let claimMissed = false;
   let failures = 0;
   let posts = 0;
   let pages = 0;
   let lastBody: unknown = null;
 
-  const current = (): TextEncrypted => entry as TextEncrypted;
+  const current = (): StoredSend => entry as StoredSend;
   const post = async (): Promise<SendAnswer> => {
     posts++;
     try {
@@ -349,6 +562,9 @@ export async function encryptAndSend(
         sendBody(current(), silent),
       );
       lastBody = response.body;
+      if (!priorUnknown && bodyType(lastBody) === "ProtectedBlobInvalid") {
+        claimMissed = true;
+      }
       return { kind: "response", response };
     } catch {
       return { kind: "transport_error" };
@@ -368,6 +584,22 @@ export async function encryptAndSend(
     await pause(ms);
     return post();
   };
+  /** Native holds a message under this cid: find it, never send again. */
+  const confirmBound = (): Promise<SendAnswer> => {
+    priorUnknown = true;
+    saveEntry(port, k, current()); // as long as it is not found
+    const after = confirmAfterId(current().nonce) as string;
+    return confirmPage(port, channelId, POSSIBLY_DELIVERED, after, null);
+  };
+  /** A new envelope replaces the entry; every answer so far was received. */
+  const replaceEntry = (next: StoredSend): Promise<SendAnswer> => {
+    entry = next;
+    saveEntry(port, k, next);
+    priorUnknown = false;
+    claimMissed = false;
+    failures = 0;
+    return post();
+  };
 
   let answer = await post();
   for (;;) {
@@ -376,8 +608,11 @@ export async function encryptAndSend(
       channelId,
       cid: current().nonce,
       encrypted: current().encrypted,
+      blobIds: current().blobIds,
       priorUnknown,
       resecureRetried,
+      filesRetried,
+      claimMissed,
       failures,
     };
     const action = classifySendAnswer(answer, ctx);
@@ -425,34 +660,86 @@ export async function encryptAndSend(
         continue;
       }
       case "resecure_retry": {
-        // The earlier attempt is KNOWN to have failed: refresh (catch up /
-        // commit the pending Remove), then ONE re-encrypt under a new cid.
+        // The earlier attempt is KNOWN to have failed: give its files back,
+        // refresh (catch up / commit the pending Remove), then ONE
+        // re-encrypt under a new cid.
         resecureRetried = true;
+        let next: StoredSend | null = null;
         try {
-          await ops.refresh(channelId, "resecuring");
-          entry = await encrypt(ops, port, channelId, text, replies);
+          const failed = serverFailure(
+            409,
+            "ProtectedChannelResecuring",
+            lastBody,
+          );
+          const cid = current().nonce;
+          const back =
+            current().blobIds.length === 0
+              ? sent
+              : await takeBackFiles(port, channelId, cid, sent, failed);
+          if (back !== null) {
+            await ops.refresh(channelId, "resecuring");
+            next = await encrypt(ops, port, channelId, text, replies, back);
+          }
         } catch (e) {
           deleteEntry(port, k);
           throw toFailure(e);
         }
-        saveEntry(port, k, entry);
-        priorUnknown = false;
-        failures = 0;
-        answer = await post();
+        answer = await (next === null ? confirmBound() : replaceEntry(next));
         continue;
       }
-      case "refused":
+      case "files_retry": {
+        // Nothing was stored and the cid is used up, so its entry goes at
+        // once: a re-send of it would be answered `DuplicateNonce`.
+        filesRetried = true;
         deleteEntry(port, k);
+        if (action.clientDefect) {
+          port.log("error", "[protected] used-up cid sent again", {
+            channelId,
+          });
+        }
+        let next: StoredSend | null = null;
+        try {
+          const cid = current().nonce;
+          const back = await takeBackFiles(
+            port,
+            channelId,
+            cid,
+            sent,
+            FILES_REFUSED,
+          );
+          if (back !== null) {
+            sent = await uploadFilesAgain(port, channelId, back);
+            next = await encrypt(ops, port, channelId, text, replies, sent);
+          }
+        } catch (e) {
+          deleteEntry(port, k);
+          throw toFailure(e);
+        }
+        answer = await (next === null ? confirmBound() : replaceEntry(next));
+        continue;
+      }
+      case "refused": {
         if (action.clientDefect) {
           port.log("error", "[protected] protected send field refused", {
             channelId,
             type: action.type,
           });
         }
-        throw serverFailure(action.status, action.type, lastBody);
-      case "maybe_unsent":
-        // Possibly delivered but not visible: never re-encrypt here.
         deleteEntry(port, k);
+        // Nothing was stored: its files may go into another send.
+        if (await foundBound(port, channelId, current(), action.type)) {
+          answer = await confirmBound();
+          continue;
+        }
+        throw serverFailure(action.status, action.type, lastBody);
+      }
+      case "maybe_unsent":
+        // Possibly delivered but not visible: never sent again here, and its
+        // files stay with it (never released after a lost answer).
+        deleteEntry(port, k);
+        if (isNotMember(lastBody)) {
+          (ops as Partial<SendOps>).sendNotMember?.(channelId);
+        }
         throw clientFailure("maybe_unsent");
     }
   }
@@ -490,10 +777,9 @@ const marker = (kind: ProtectedMarkerKind): ProtectedMessageView => ({
 });
 
 /**
- * The `ok` view this module builds. `filesUnsupported` (OR-20) counts the
- * message's files this client cannot show: every file in S2, whatever its
- * native `state` (S3 renders files). Names, mimes and sizes never reach
- * the view.
+ * The `ok` view this module builds. `files` (S3) are the message's files as
+ * the decrypt reported them, absent when there are none; `filesUnsupported`
+ * counts those this build cannot open (`failed` / `unsupported`, grey).
  */
 export type ProtectedOkView = Extract<
   ProtectedMessageView,
@@ -541,7 +827,7 @@ function markerAfterWalk(e: unknown): ProtectedMarkerKind {
 }
 
 /** Native `FileMeta` (mls/text/types.rs); `fail_reason` absent or a string. */
-function isFileMeta(f: unknown): boolean {
+function isFileMeta(f: unknown): f is FileMeta {
   return (
     isRecord(f) &&
     isCount(f.idx) &&
@@ -551,6 +837,196 @@ function isFileMeta(f: unknown): boolean {
     typeof f.state === "string" &&
     (f.fail_reason === undefined || typeof f.fail_reason === "string")
   );
+}
+
+/** A copy with the known fields only. */
+function copyMeta(f: FileMeta): FileMeta {
+  const { idx, name, mime, size, state } = f;
+  const out: FileMeta = { idx, name, mime, size, state };
+  if (f.fail_reason !== undefined) out.fail_reason = f.fail_reason;
+  return out;
+}
+
+const unsupportedFiles = (files: readonly FileMeta[]): number =>
+  files.filter((f) => f.state === "failed" && f.fail_reason === "unsupported")
+    .length;
+
+/** The view with another file list (none = no `files` key). */
+export function withFiles<V extends ProtectedMessageView>(
+  view: V,
+  files: readonly FileMeta[],
+): V {
+  if (view.status !== "ok" || (files.length === 0 && !view.files)) return view;
+  const next = { ...view, filesUnsupported: unsupportedFiles(files), files };
+  if (files.length === 0) delete (next as { files?: unknown }).files;
+  return next;
+}
+
+// ---------------------------------------------------------------------------
+// S3: the current state of each file
+// ---------------------------------------------------------------------------
+
+/** Messages whose file states are kept (the manager keeps as many views). */
+const FILE_STATES_MAX = 5_000;
+
+/** When (store order) the native decrypt of an ok view was asked. */
+const decryptAskedAt = new WeakMap<object, number>();
+
+/** One key of a blob list (ids hold no comma). */
+export const blobListKey = (ids: readonly string[] | undefined): string =>
+  (ids ?? []).join(",");
+
+interface FileSlot {
+  meta: FileMeta;
+  /** The blob list of the decrypt the file was last set by. */
+  under: string;
+  /** Store order of the last fetch result; 0 = none. */
+  fetchedAt: number;
+}
+
+/**
+ * The state of every file of the decrypted messages, by channel, message and
+ * position. A decrypt result sets a message's files; a fetch result replaces
+ * one file's state. Nothing else does (never `_meta`). Kept apart from the
+ * views, so a cached view shown again never undoes a fetch.
+ */
+export class ProtectedFileStates {
+  readonly #messages = new Map<string, Map<number, FileSlot>>();
+  readonly #listeners = new Map<string, Set<() => void>>();
+  #clock = 0;
+  #recheck: ((channelId: string, messageId: string) => void) | null = null;
+
+  #key(channelId: string, messageId: string): string {
+    return `${channelId}/${messageId}`;
+  }
+
+  /** A point in store order: a fetch that ends later is newer. */
+  mark(): number {
+    return ++this.#clock;
+  }
+
+  get(channelId: string, messageId: string, idx: number): FileMeta | undefined {
+    return this.#messages.get(this.#key(channelId, messageId))?.get(idx)?.meta;
+  }
+
+  /**
+   * The files a decrypt reported; returns them as they stand now. Two things
+   * outlive a decrypt: a fetch that ended after it was asked, and a `ready`
+   * file reported unavailable only because this decrypt ran with another
+   * blob list than the one the file became ready under (a late hydrate).
+   */
+  decrypted(
+    channelId: string,
+    messageId: string,
+    files: readonly FileMeta[],
+    blobIds: readonly string[] | undefined,
+    askedAt: number,
+  ): readonly FileMeta[] {
+    const key = this.#key(channelId, messageId);
+    const held = this.#messages.get(key);
+    const under = blobListKey(blobIds);
+    const next = new Map<number, FileSlot>();
+    for (const f of files) {
+      const slot = held?.get(f.idx);
+      const same =
+        slot !== undefined &&
+        slot.meta.name === f.name &&
+        slot.meta.mime === f.mime &&
+        slot.meta.size === f.size;
+      const keep =
+        same &&
+        (slot.fetchedAt > askedAt ||
+          (slot.meta.state === "ready" &&
+            slot.under !== under &&
+            f.state === "failed" &&
+            f.fail_reason === "unavailable"));
+      next.set(f.idx, keep ? slot : { meta: copyMeta(f), under, fetchedAt: 0 });
+    }
+    this.#messages.delete(key);
+    if (next.size > 0) this.#messages.set(key, next);
+    if (this.#messages.size > FILE_STATES_MAX) {
+      const oldest = this.#messages.keys().next().value;
+      if (oldest !== undefined) this.#messages.delete(oldest);
+    }
+    if (held !== undefined || next.size > 0) this.#emit(key);
+    return [...next.values()].map((slot) => slot.meta);
+  }
+
+  /**
+   * What `fetchProtectedAttachment` resolved with: the file's state after the
+   * fetch. Only the state is taken; a message or a file no decrypt reported
+   * is ignored.
+   */
+  fetched(channelId: string, messageId: string, meta: FileMeta): void {
+    if (!isFileMeta(meta)) return;
+    const key = this.#key(channelId, messageId);
+    const slot = this.#messages.get(key)?.get(meta.idx);
+    if (slot === undefined) return;
+    const { idx, name, mime, size } = slot.meta;
+    const { state, fail_reason } = meta;
+    slot.meta = copyMeta({ idx, name, mime, size, state, fail_reason });
+    slot.fetchedAt = this.mark();
+    this.#emit(key);
+  }
+
+  /** `fn` after any file of the message changed; returns the unsubscribe. */
+  subscribe(channelId: string, messageId: string, fn: () => void): () => void {
+    const key = this.#key(channelId, messageId);
+    let set = this.#listeners.get(key);
+    if (set === undefined) this.#listeners.set(key, (set = new Set()));
+    const mine = set;
+    mine.add(fn);
+    return () => {
+      mine.delete(fn);
+      if (mine.size === 0 && this.#listeners.get(key) === mine) {
+        this.#listeners.delete(key);
+      }
+    };
+  }
+
+  /** Ask the manager for one more decrypt of the message's files. */
+  recheck(channelId: string, messageId: string): void {
+    this.#recheck?.(channelId, messageId);
+  }
+
+  /** The manager's side of `recheck`; returns the unbind. */
+  bindRecheck(fn: (channelId: string, messageId: string) => void): () => void {
+    this.#recheck = fn;
+    return () => {
+      if (this.#recheck === fn) this.#recheck = null;
+    };
+  }
+
+  forget(messageId: string): void {
+    for (const key of [...this.#messages.keys()]) {
+      if (!key.endsWith(`/${messageId}`)) continue;
+      this.#messages.delete(key);
+      this.#emit(key);
+    }
+  }
+
+  clear(): void {
+    const keys = [...this.#messages.keys()];
+    this.#messages.clear();
+    for (const key of keys) this.#emit(key);
+  }
+
+  #emit(key: string): void {
+    for (const fn of [...(this.#listeners.get(key) ?? [])]) {
+      try {
+        fn();
+      } catch {
+        // one reader must not keep the others from re-reading
+      }
+    }
+  }
+}
+
+export const protectedFileStates = new ProtectedFileStates();
+
+/** When the decrypt behind `view` was asked; a view made elsewhere is new. */
+export function viewAskedAt(view: ProtectedMessageView): number {
+  return decryptAskedAt.get(view) ?? Infinity;
 }
 
 // ---------------------------------------------------------------------------
@@ -830,7 +1306,7 @@ function fromWalkOf(ops: RowOps, d: TextDecrypted): boolean {
 /**
  * Native's result, checked against the row. `files` is always serialized
  * (876c034): absent, not an array or any element not FileMeta-shaped is a
- * mismatch, never dropped to a count of 0.
+ * mismatch, never dropped to a count of 0. So is a position named twice.
  *
  * S4: `timing_unverified` is absent from an older shell, so only a literal
  * true counts. `historySender` follows the shield's rule for the
@@ -852,10 +1328,12 @@ function okView(
     !Array.isArray(d.replies) ||
     !d.replies.every((r) => typeof r === "string") ||
     !Array.isArray(d.files) ||
-    !d.files.every((f) => isFileMeta(f))
+    !d.files.every((f) => isFileMeta(f)) ||
+    new Set(d.files.map((f) => f.idx)).size !== d.files.length
   ) {
     return null;
   }
+  const files = d.files.map(copyMeta);
   const timingUnverified = d.timing_unverified === true;
   const view: ProtectedOkView = {
     status: "ok",
@@ -864,11 +1342,12 @@ function okView(
     senderVerified: d.sender_verified === true,
     tsSkew: d.ts_skew === true,
     cid: d.cid,
-    filesUnsupported: d.files.length,
+    filesUnsupported: unsupportedFiles(files),
     timingUnverified,
     belowBoundary: ctx.belowBoundary === true,
     historySender: ctx.fromWalk === true || timingUnverified,
   };
+  if (files.length > 0) view.files = files;
   return view;
 }
 
@@ -1005,14 +1484,19 @@ async function decryptOnce(
     nonce: row.nonce,
     encrypted: row.encrypted,
     live,
+    blobIds: [...(row.blobIds ?? [])],
   };
   const attempt = async (): Promise<ProtectedMessageView> => {
+    const askedAt = protectedFileStates.mark();
     const d = await port.invoke("e2ee_text_decrypt", args);
     const view = okView(row, d, {
       belowBoundary: belowBoundaryOf(ops, row),
       fromWalk: fromWalkOf(ops, d),
     });
-    if (view !== null) return view;
+    if (view !== null) {
+      decryptAskedAt.set(view, askedAt);
+      return view;
+    }
     port.log("error", "[protected] decrypt result mismatch", ids);
     return marker("error");
   };
@@ -1091,7 +1575,8 @@ function tagOf(e: unknown): string {
  * message id (and the same `live`) share one native decrypt: an own send
  * arrives as the POST answer AND as the live event. `live` is part of the
  * key so a history decrypt never swallows the live-only removed-sender
- * check (design 3.9 step 9). Never rejects.
+ * check (design 3.9 step 9), and so is the row's blob list (S3): a row whose
+ * list arrived late never gets the answer for the earlier one. Never rejects.
  *
  * `opts.batch` (S4): the `WalkBatch` of the `decryptHistory` call the row
  * belongs to, so its rows share one walk request per missing epoch.
@@ -1103,7 +1588,7 @@ export function decryptRow(
   live: boolean,
   opts?: { batch?: WalkBatch },
 ): Promise<ProtectedMessageView> {
-  const key = `${row.id}:${live ? "live" : "history"}`;
+  const key = `${row.id}:${live ? "live" : "history"}:${blobListKey(row.blobIds)}`;
   const prior = inflight.get(key);
   if (prior !== undefined) return prior;
   const p = decryptOnce(ops, port, row, live, opts?.batch ?? null)
@@ -1118,4 +1603,5 @@ export function _resetMessageFlowsForTest(): void {
   memo.clear();
   inflight.clear();
   walksInFlight = new WeakMap();
+  protectedFileStates.clear();
 }

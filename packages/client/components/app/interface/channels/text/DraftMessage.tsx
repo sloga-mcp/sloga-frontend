@@ -114,6 +114,14 @@ export function DraftMessage(props: Props) {
         {(id) => {
           const file = state.draft.getFile(id);
 
+          /** A file for a protected channel: uploaded is not yet sent */
+          const protectedText = () => {
+            const name = file.file.name;
+            return file.protectedFile?.uploaded
+              ? t`${name} was uploaded`
+              : t`${name} was not uploaded`;
+          };
+
           return (
             <>
               {/* Not wrapped in <Trans> on purpose: the catalogs can't be
@@ -121,9 +129,11 @@ export function DraftMessage(props: Props) {
                   hash. */}
               <Text class="label">
                 {props.draft.status !== "sending"
-                  ? file.autumnId
-                    ? `\`${file.file.name}\` uploaded`
-                    : `\`${file.file.name}\` was not uploaded`
+                  ? file.protectedFor
+                    ? protectedText()
+                    : file.autumnId
+                      ? `\`${file.file.name}\` uploaded`
+                      : `\`${file.file.name}\` was not uploaded`
                   : file.uploadProcessing[0]()
                     ? `Processing \`${file.file.name}\` on the server...`
                     : `Uploading file \`${file.file.name}\`... ${(
@@ -144,6 +154,13 @@ export function DraftMessage(props: Props) {
           );
         }}
       </For>
+      {/* A protected message whose files a reload lost: without this a row
+          of files alone is blank */}
+      <Show when={props.draft.hadFiles && !props.draft.files?.length}>
+        <Text class="label">
+          {t`This message has files that can no longer be shown here.`}
+        </Text>
+      </Show>
       <Show when={props.draft.status === "failed" && props.draft.error}>
         {/* Server reasons stay untranslated for the same reason as the upload
             label above. A paused sender, a send refused for not being

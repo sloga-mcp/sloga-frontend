@@ -8,7 +8,7 @@
 //      `markerCopy` copy, never the red box;
 //  M2  every other kind keeps its tone; an unknown kind is red;
 //  M3  the files note shows only when the ok view's `filesUnsupported` is a
-//      number above 0;
+//      number above 0 or (S3) the view carries files;
 //  M4  the files note is an info note with `messageCopy.filesUnsupported`
 //      copy, rendered only through that gate;
 //  M5  only copy is rendered: never ids, server text or file fields;
@@ -211,6 +211,12 @@ test("U1: the files note shows only when filesUnsupported is above 0", () => {
   };
   assert.equal(H.filesNoteShown(ok), false);
   assert.equal(H.filesNoteShown({ ...ok, filesUnsupported: 3 }), true);
+  // S3: the count is of unsupported files only, so a shell that can't list
+  // files still says the message has some.
+  assert.equal(H.filesNoteShown({ ...ok, files: [{ idx: 0 }] }), true);
+  for (const files of [[], undefined, null, {}, "x", 1]) {
+    assert.equal(H.filesNoteShown({ ...ok, files }), false, String(files));
+  }
 });
 
 // ---- M4 ---------------------------------------------------------------------
@@ -273,10 +279,17 @@ test("U1: only copy is rendered, never ids, server text or file fields", () => {
   }
 
   const all = code(SRC);
-  // No view or message field is read anywhere but the count.
+  // No view or message field is read anywhere but the count and (S3) that
+  // there are files, by length only.
   assert.doesNotMatch(
     all,
-    /\.(text|cid|replies|files|name|names|id|ids|content|senderVerified|status)\b/,
+    /\.(text|cid|replies|name|names|id|ids|content|senderVerified|status)\b/,
+  );
+  assert.equal(all.split(".files").length - 1, 3, "two counts, one list");
+  assert.equal([...all.matchAll(/\.files\b/g)].length, 1, "one list read");
+  assert.match(
+    functionSource("filesNoteShown"),
+    /const files: unknown = view\.files;\s+return \(\s+\(typeof n === "number" && n > 0\) \|\|\s+\(Array\.isArray\(files\) && files\.length > 0\)\s+\);/,
   );
   const reads = [...all.matchAll(/\bprops\.([A-Za-z_]+)/g)].map((m) => m[1]);
   assert.deepEqual([...new Set(reads)].sort(), ["kind", "view"]);
