@@ -11,6 +11,7 @@ import {
 import { Trans, useLingui } from "@lingui-solid/solid/macro";
 import { VirtualContainer } from "@minht11/solid-virtual-container";
 import { Channel, ServerMember, User } from "stoat.js";
+import { css } from "styled-system/css";
 import { styled } from "styled-system/jsx";
 
 import { floatingUserMenus } from "@revolt/app/menus/UserContextMenu";
@@ -35,6 +36,12 @@ import { DisplayName } from "@revolt/ui/components/features/DisplayName";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
 import { createTimedOutUntil } from "../../../lib/timedOut";
+
+import {
+  memberQueryWords,
+  memberSearchEntry,
+  searchMembers,
+} from "./memberSearch";
 
 interface Props {
   /**
@@ -108,6 +115,28 @@ export function ServerMemberSidebar(props: Props) {
       }
       return next;
     });
+
+  // What is typed into the search box
+  const [query, setQuery] = createSignal("");
+  const queryWords = createMemo(() => memberQueryWords(query()));
+  const searching = createMemo(() => queryWords().length > 0);
+
+  // A different server is a different list of people
+  createEffect(
+    on(
+      () => props.channel.serverId,
+      () => setQuery(""),
+      { defer: true },
+    ),
+  );
+
+  /**
+   * Update the search, starting again from the best match
+   */
+  function search(value: string) {
+    setQuery(value);
+    if (props.scrollTargetElement) props.scrollTargetElement.scrollTop = 0;
+  }
 
   // todo: useQuery
   createEffect(
@@ -215,6 +244,23 @@ export function ServerMemberSidebar(props: Props) {
     }));
   });
 
+  // Names to search through, only worked out while there is a search and not
+  // again for every letter of it
+  const searchEntries = createMemo(() =>
+    searching()
+      ? stage2().map((member) =>
+          memberSearchEntry(member, {
+            shown: member.nickname ?? member.user?.displayName,
+            others: [member.user?.displayName, member.user?.username],
+            tag:
+              member.user &&
+              `${member.user.username}#${member.user.discriminator}`,
+            online: member.user?.online,
+          }),
+        )
+      : [],
+  );
+
   type MemberRoleElement =
     | { t: 0; id: string; name: string; count: number; icon?: string | null }
     | { t: 1; member: ServerMember; icon?: never };
@@ -226,36 +272,37 @@ export function ServerMemberSidebar(props: Props) {
     const collapsedSet = collapsed();
     const elements: MemberRoleElement[] = [];
 
-    // Create elements
-    for (const role of roles()) {
-      const roleElement = objectCache.get(role.role.id + role.members.length);
-      if (roleElement) {
-        elements.push(roleElement);
-      } else {
-        elements.push({
-          t: 0,
-          id: role.role.id,
-          name: role.role.name,
-          icon: role.role.icon?.previewUrl,
-          count: role.members.length,
-        });
-      }
+    const pushMember = (member: ServerMember) =>
+      elements.push(
+        objectCache.get(`${member.id.server}-${member.id.user}`) ?? {
+          t: 1,
+          member,
+        },
+      );
 
-      // Collapsed categories only render their header, not their members
-      if (collapsedSet.has(role.role.id)) continue;
-
-      for (const member of role.members) {
-        const memberElement = objectCache.get(
-          `${member.id.server}-${member.id.user}`,
-        );
-        if (memberElement) {
-          elements.push(memberElement);
+    // Search results are one flat list, whatever is collapsed
+    if (searching()) {
+      searchMembers(searchEntries(), queryWords()).forEach(pushMember);
+    } else {
+      // Create elements
+      for (const role of roles()) {
+        const roleElement = objectCache.get(role.role.id + role.members.length);
+        if (roleElement) {
+          elements.push(roleElement);
         } else {
           elements.push({
-            t: 1,
-            member,
+            t: 0,
+            id: role.role.id,
+            name: role.role.name,
+            icon: role.role.icon?.previewUrl,
+            count: role.members.length,
           });
         }
+
+        // Collapsed categories only render their header, not their members
+        if (collapsedSet.has(role.role.id)) continue;
+
+        role.members.forEach(pushMember);
       }
     }
 
@@ -289,13 +336,23 @@ export function ServerMemberSidebar(props: Props) {
 
   return (
     <Container>
-      <Show when={!LARGE_SERVERS.includes(props.channel.serverId)}>
+      <MemberSearchField query={query()} setQuery={search} />
+
+      <Show
+        when={!searching() && !LARGE_SERVERS.includes(props.channel.serverId)}
+      >
         <MemberTitle bottomMargin="yes">
           <Row align>
             <UserStatus size="0.7em" status="Online" noTooltip />
             {onlineMembers()} members online
           </Row>
         </MemberTitle>
+      </Show>
+
+      <Show when={searching() && !elements().length}>
+        <NoMembers role="status">
+          <Trans>No members found.</Trans>
+        </NoMembers>
       </Show>
 
       <Deferred>
@@ -349,6 +406,65 @@ export function ServerMemberSidebar(props: Props) {
 }
 
 /**
+ * Search box that stays at the top while the member list scrolls under it
+ */
+function MemberSearchField(props: {
+  query: string;
+  setQuery: (query: string) => void;
+}) {
+  const { t } = useLingui();
+  let input: HTMLInputElement | undefined;
+
+  /**
+   * A native listener, not Solid's delegated `onKeyDown`: the Escape that
+   * clears the box has to stop before the body-level keybind handler sees it.
+   */
+  function onKeyDown(event: KeyboardEvent) {
+    if (event.key === "Escape" && !event.isComposing && props.query) {
+      event.preventDefault();
+      event.stopPropagation();
+      props.setQuery("");
+    }
+  }
+
+  return (
+    <SearchBar role="search">
+      <div class={searchField}>
+        <Symbol size={18}>search</Symbol>
+        <input
+          ref={input}
+          class={searchInput}
+          type="text"
+          inputmode="search"
+          enterkeyhint="search"
+          autocomplete="off"
+          spellcheck={false}
+          placeholder={t`Search members`}
+          aria-label={t`Search members`}
+          value={props.query}
+          onInput={(event) => props.setQuery(event.currentTarget.value)}
+          on:keydown={onKeyDown}
+        />
+        <Show when={props.query}>
+          <button
+            type="button"
+            class={searchClear}
+            aria-label={t`Clear search`}
+            title={t`Clear search`}
+            onClick={() => {
+              props.setQuery("");
+              input?.focus();
+            }}
+          >
+            <Symbol size={16}>close</Symbol>
+          </button>
+        </Show>
+      </div>
+    </SearchBar>
+  );
+}
+
+/**
  * Group Member Sidebar
  */
 export function GroupMemberSidebar(props: Props) {
@@ -390,6 +506,98 @@ const Container = styled("div", {
     paddingRight: "var(--gap-md)",
     paddingBottom: "var(--gap-lg)",
     width: "var(--layout-width-channel-sidebar)",
+  },
+});
+
+/**
+ * Keeps the search box in view; opaque, since rows scroll behind it. The left
+ * channel column and the member column share this surface.
+ */
+const SearchBar = styled("div", {
+  base: {
+    position: "sticky",
+    top: 0,
+    zIndex: 1,
+    padding: "8px 0 6px 12px",
+    background: "var(--md-sys-color-surface-container-low)",
+  },
+});
+
+const searchField = css({
+  display: "flex",
+  alignItems: "center",
+  gap: "6px",
+  height: "32px",
+  padding: "0 4px 0 10px",
+  borderRadius: "var(--borderRadius-full)",
+  border: "1px solid transparent",
+  background: "var(--md-sys-color-surface-container-high)",
+  color: "var(--md-sys-color-on-surface-variant)",
+
+  "&:focus-within": {
+    borderColor: "var(--md-sys-color-primary)",
+  },
+
+  // Big enough for a thumb
+  _phone: {
+    height: "40px",
+  },
+});
+
+const searchInput = css({
+  flex: 1,
+  minWidth: 0,
+  height: "100%",
+  border: "none",
+  outline: "none",
+  background: "transparent",
+  color: "var(--md-sys-color-on-surface)",
+  fontSize: "14px",
+  fontFamily: "inherit",
+
+  "&::placeholder": {
+    color: "var(--md-sys-color-on-surface-variant)",
+  },
+
+  // iOS zooms the page into any field with smaller text
+  _phone: {
+    fontSize: "16px",
+  },
+});
+
+const searchClear = css({
+  display: "flex",
+  flexShrink: 0,
+  alignItems: "center",
+  justifyContent: "center",
+  width: "24px",
+  height: "24px",
+  padding: 0,
+  border: "none",
+  borderRadius: "var(--borderRadius-full)",
+  background: "transparent",
+  color: "inherit",
+  cursor: "pointer",
+
+  "&:hover": {
+    color: "var(--md-sys-color-on-surface)",
+  },
+
+  _phone: {
+    width: "32px",
+    height: "32px",
+  },
+});
+
+/**
+ * Shown in place of the list when a search finds nobody
+ */
+const NoMembers = styled("div", {
+  base: {
+    padding: "12px 14px",
+    color: "var(--md-sys-color-on-surface-variant)",
+
+    ...typography.raw({ class: "label", size: "medium" }),
   },
 });
 
