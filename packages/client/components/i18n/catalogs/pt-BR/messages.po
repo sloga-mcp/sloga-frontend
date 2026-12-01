@@ -7000,8 +7000,8 @@ msgstr "As mensagens daqui podem ser traduzidas neste aparelho depois que você 
 
 #: components/app/interface/channels/text/TranslationPackHint.tsx
 #: components/app/interface/settings/user/Language.tsx
-msgid "Language packs"
-msgstr "Pacotes de idioma"
+msgid "Language packs (beta)"
+msgstr "Pacotes de idioma (beta)"
 
 #: components/app/menus/DraftMessageContextMenu.tsx
 msgid "Retry sending"
@@ -9199,8 +9199,8 @@ msgstr "Traduzir mensagens"
 
 #: components/app/interface/settings/user/Language.tsx
 #: components/app/interface/settings/user/Language.tsx
-msgid "On this device"
-msgstr "Neste aparelho"
+msgid "On this device (beta)"
+msgstr "Neste aparelho (beta)"
 
 #: components/app/interface/settings/user/Language.tsx
 #: components/app/interface/settings/user/Language.tsx

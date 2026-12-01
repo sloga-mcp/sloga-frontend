@@ -9625,8 +9625,8 @@ msgstr "Messages here can be translated on this device after you download a lang
 
 #: components/app/interface/channels/text/TranslationPackHint.tsx
 #: components/app/interface/settings/user/Language.tsx
-msgid "Language packs"
-msgstr "Language packs"
+msgid "Language packs (beta)"
+msgstr "Language packs (beta)"
 
 #: components/app/menus/DraftMessageContextMenu.tsx
 msgid "Retry sending"
@@ -13772,8 +13772,8 @@ msgstr "Translate messages"
 
 #: components/app/interface/settings/user/Language.tsx
 #: components/app/interface/settings/user/Language.tsx
-msgid "On this device"
-msgstr "On this device"
+msgid "On this device (beta)"
+msgstr "On this device (beta)"
 
 #: components/app/interface/settings/user/Language.tsx
 #: components/app/interface/settings/user/Language.tsx

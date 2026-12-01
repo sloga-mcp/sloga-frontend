@@ -256,8 +256,8 @@ function PickTranslationEngine() {
    */
   const options = (): Record<TranslationEngine, CategorySelectOption> => ({
     device: {
-      title: t`On this device`,
-      shortDesc: t`On this device`,
+      title: t`On this device (beta)`,
+      shortDesc: t`On this device (beta)`,
     },
     google: {
       title: t`Google Translate`,
@@ -441,7 +441,7 @@ function LanguagePacks() {
               </Trans>
             }
           >
-            <Trans>Language packs</Trans>
+            <Trans>Language packs (beta)</Trans>
           </CategoryButton>
           {/* Keyed by language code, not by status object: the store hands
               out new objects on every progress step, and rebuilding a row
