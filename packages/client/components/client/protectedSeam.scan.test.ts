@@ -36,7 +36,10 @@
 //      dispatch and guard, every literal site, the raw-body routes, the
 //      Android-only transfers, the send's `protectedFiles`. The file members
 //      are lifted out of the source and RUN over the real
-//      `protectedAttachmentBridge.ts`.
+//      `protectedAttachmentBridge.ts`, its fetch gate over the real shield
+//      and its attach gate over the real `canAttach`.
+//  S15 (FE-M1) the advert: a failed read keeps the last good one; re-read on
+//      a connect and an open, bounded. Lifted and RUN.
 //
 // Run: node --test --conditions=browser components/client/protectedSeam.scan.test.ts
 // `PROTECTED_SEAM_TS=<path>` scans another copy (named controls; the
@@ -50,7 +53,11 @@ import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
 
 import * as Bridge from "./protectedAttachmentBridge.ts";
-import { fetchProtectedChannelsFlag } from "./protectedChannelsFlag.ts";
+import { canAttach } from "./protectedAttachmentPolicy.ts";
+import {
+  fetchProtectedChannelsFlag,
+  FlagRereadGate,
+} from "./protectedChannelsFlag.ts";
 import {
   type ShellTransportKind,
   type StructuralInput,
@@ -63,6 +70,7 @@ import {
   ProtectedSendError,
   toProtectedSendError,
 } from "./protectedSendError.ts";
+import { computeShieldState, shieldInputsFromView } from "./protectedShield.ts";
 import {
   TEXT_ATTACHMENT_COMMANDS,
   TEXT_COMMANDS,
@@ -277,7 +285,7 @@ test("S1: every seam member is declared inside the block", () => {
   const block = seamBlock();
   const outside = SRC.replace(block, "");
   const decl =
-    /^ {2}(?:readonly |static |async |get )*(#pt\w+|#protected\w+|#textInvoke|textApi|protectedTextCapable|protectedFlag|protectedOpen|protectedClose|seatsSnapshot|disposeProtected|setProtectedOutboxKeys|handleProtectedSend|onProtectedMessage|decryptProtectedHistory|onProtectedFlagStripped|onChannelProtected|protectedChannels|protectedViews|protectedTimelineMarkers|protectedToast|protectedUi|protectedAttachmentsAvailable|prepareProtectedAttachments|uploadProtectedAttachment|checkProtectedBudget|releaseProtectedAttachments|fetchProtectedAttachment|exportProtectedAttachment|protectedAttachmentUrl)\b(?=\s*[(<=:])/gm;
+    /^ {2}(?:readonly |static |async |get )*(#pt\w+|#protected\w+|#textInvoke|textApi|protectedTextCapable|protectedFlag|protectedOpen|protectedClose|seatsSnapshot|disposeProtected|setProtectedOutboxKeys|handleProtectedSend|onProtectedMessage|decryptProtectedHistory|onProtectedFlagStripped|onChannelProtected|protectedChannels|protectedViews|protectedTimelineMarkers|protectedToast|protectedUi|protectedAttachmentsAvailable|prepareProtectedAttachments|uploadProtectedAttachment|checkProtectedBudget|releaseProtectedAttachments|fetchProtectedAttachment|exportProtectedAttachment|protectedAttachmentUrl|protectedFetchAllowed|cancelProtectedSend)\b(?=\s*[(<=:])/gm;
   const inBlock = [...block.matchAll(decl)].map((m) => m[1]);
   const elsewhere = [...outside.matchAll(decl)].map((m) => m[1]);
   assert.deepEqual(elsewhere, [], "no seam member outside the block");
@@ -298,6 +306,11 @@ test("S1: every seam member is declared inside the block", () => {
     "uploadProtectedAttachment",
     "fetchProtectedAttachment",
     "protectedAttachmentUrl",
+    "#protectedShieldState",
+    "#protectedRequireAttach",
+    "protectedFetchAllowed",
+    "cancelProtectedSend",
+    "#protectedRereadFlag",
   ]) {
     assert.ok(inBlock.includes(name), `declared in the block: ${name}`);
   }
@@ -666,9 +679,11 @@ test("S7: #onReady always ends in #protectedOnReady (finally, unconditional)", (
   const finBody = stripComments(
     onReady.slice(fin + 8, matchBrace(onReady, fin + 8)),
   );
+  // FE-M1 (F1 fix round): a connect also re-reads the flag, after the ready
+  // step, bounded inside `#protectedRereadFlag` (S15). Nothing else.
   assert.match(
     finBody,
-    /^\{\s*void this\.#protectedOnReady\(\);\s*\}$/,
+    /^\{\s*void this\.#protectedOnReady\(\)\.then\(\(\) => this\.#protectedRereadFlag\(\)\);\s*\}$/,
     "the finally only (and always) runs the seam's ready step",
   );
 });
@@ -2073,9 +2088,17 @@ test("S14: a file is encrypted in prepare only; the upload and fetch never do", 
   assert.ok(upload.length > 500, "upload members lifted");
   assert.equal(count(upload, "_prepare"), 0);
   assert.equal(count(upload, "e2ee_text_attachment_ciphertext"), 1);
+  // Re-pinned (F1 fix round L2): every attempt of one upload runs under one
+  // total limit, so a post takes that limit's signal; the attach does not.
+  // Each attempt asks the attach gate again (M2 / L5).
   assert.match(
     upload,
-    /const post = \(\) =>\s*postBlob\(\{ url, authHeader, authValue, bytes, signal, onProgress \}\);\s*const id = await uploadSameBytes\(\{ post, gate, channelId, signal \}\);\s*await attaching\(\(\) =>\s*this\.#protectedAttachmentInvoke\("e2ee_text_attachment_attach", \{\s*channelId,\s*localId,\s*blobId: id,\s*\}\),?\s*\);\s*blobId = id;/,
+    /const send = \(post: \(until: AbortSignal\) => Promise<BlobAnswer>\) =>\s*withDeadline\(PROTECTED_UPLOAD_TOTAL_MS, signal, \(until\) =>\s*uploadSameBytes\(\{\s*post: \(\) => \{\s*this\.#protectedRequireAttach\(channelId\);\s*return post\(until\);\s*\},\s*gate,\s*channelId,\s*signal: until,\s*\}\),\s*\);/,
+  );
+  assert.equal(count(upload, "uploadSameBytes("), 1);
+  assert.match(
+    upload,
+    /const post = \(until: AbortSignal\) =>\s*postBlob\(\{\s*url,\s*authHeader,\s*authValue,\s*bytes,\s*signal: until,\s*onProgress,\s*\}\);\s*const id = await send\(post\);\s*await attaching\(\(\) =>\s*this\.#protectedAttachmentInvoke\("e2ee_text_attachment_attach", \{\s*channelId,\s*localId,\s*blobId: id,\s*\}\),?\s*\);\s*blobId = id;/,
     "one ciphertext, re-posted as is, attached after the answer",
   );
   // Every call that attaches (the desktop attach, Android's whole transfer)
@@ -2087,11 +2110,23 @@ test("S14: a file is encrypted in prepare only; the upload and fetch never do", 
   );
   assert.match(
     upload,
-    /const attaching = <T>\(call: \(\) => Promise<T>\): Promise<T> =>\s*this\.#ptAttaches\.run\(key, async \(\) => \{\s*throwIfAborted\(signal\);\s*if \(!this\.#ptFiles\.isCurrent\(channelId, localId, upload\)\) \{\s*throw new ProtectedAttachmentError\(\{ code: "aborted" \}\);\s*\}\s*return call\(\);\s*\}\);/,
+    /const attaching = <T>\(\s*call: \(\) => Promise<T>,\s*until: AbortSignal = signal,\s*\): Promise<T> =>\s*this\.#ptAttaches\.run\(key, async \(\) => \{\s*throwIfAborted\(until\);\s*if \(!this\.#ptFiles\.isCurrent\(channelId, localId, upload\)\) \{\s*throw new ProtectedAttachmentError\(\{ code: "aborted" \}\);\s*\}\s*return call\(\);\s*\}\);/,
+  );
+  // Re-pinned (L3b): the 429 gate is asked again after the wait for the
+  // file's earlier native call, whose answer may have been a 429.
+  assert.match(
+    upload,
+    /const post = \(until: AbortSignal\) =>\s*attaching\(async \(\) => \{\s*gate\.check\("upload", channelId\);\s*return nativeUploadAnswer\(\s*await native\.call\(this\.#transport, request\),\s*\);\s*\}, until\);\s*blobId = await send\(post\);/,
+  );
+  // The attach gate: at the call, and again once the upload has its slot,
+  // before its blob id is made unknown and before the ciphertext is read.
+  assert.match(
+    upload,
+    /await this\.#protectedRequireFiles\(\);\s*throwIfAborted\(opts\?\.signal\);\s*this\.#protectedRequireAttach\(channelId\);/,
   );
   assert.match(
     upload,
-    /const post = \(\) =>\s*attaching\(async \(\) =>\s*nativeUploadAnswer\(await native\.call\(this\.#transport, request\)\),\s*\);/,
+    /throwIfAborted\(signal\);\s*this\.#protectedRequireAttach\(channelId\);\s*const upload = /,
   );
   assert.match(
     upload,
@@ -2122,6 +2157,29 @@ test("S14: the fetch is fetchToNative over the pinned ports, nothing buffered he
   for (const t of ["arrayBuffer", ".blob()", ".text()", ".json()"]) {
     assert.equal(count(body, t), 0, `no ${t}`);
   }
+  // The shield gate and the limits: desktop's are in fetchToNative (its own
+  // spec), handed the channel's shield; Android's native call has both here.
+  assert.match(
+    body,
+    /const ready = \(\) => this\.protectedFetchAllowed\(channelId\);/,
+  );
+  assert.match(
+    body,
+    /throwIfAborted\(signal\);\s*requireReady\(ready\);\s*gate\.check\("fetch", channelId\);/,
+  );
+  assert.match(
+    body,
+    /return withDeadline\(PROTECTED_NATIVE_FETCH_TOTAL_MS, signal, async \(\) =>\s*nativeFetchResult\(/,
+  );
+  assert.match(body, /\n\s*ready,\s*gate,\s*channelId,\s*signal,\s*\}\);/);
+  const asked = stripComments(
+    member(SRC, /\n {2}async fetchProtectedAttachment\(/),
+  );
+  assert.match(
+    asked,
+    /try \{\s*throwIfAborted\(opts\?\.signal\);\s*requireReady\(\(\) => this\.protectedFetchAllowed\(channelId\)\);\s*await this\.#protectedRequireFiles\(\);/,
+    "not ready: refused before any native call, the capability included",
+  );
   assert.match(
     SRC,
     /readonly #ptFetches = new TransferLimiter\(PROTECTED_FETCHES_IN_FLIGHT\);/,
@@ -2165,6 +2223,14 @@ interface FileHarness {
   /** `protectedFileStates.fetched` calls. */
   fetched: unknown[][];
   transport: Record<string, unknown>;
+  /** The manager's view of CH; its native verdict decides the shield. */
+  view: ReturnType<typeof greenView>;
+  permitted: boolean;
+  stripped: boolean;
+  flag: object;
+  tank: { stage: string } | undefined;
+  protectedFetchAllowed(c: string): boolean;
+  cancelProtectedSend(c: string, key: string): void;
   protectedAttachmentsAvailable(): Promise<boolean>;
   prepareProtectedAttachments(c: string, f: unknown[]): Promise<PreparedFile[]>;
   uploadProtectedAttachment(
@@ -2179,14 +2245,19 @@ interface FileHarness {
     r: string[],
   ): Promise<void>;
   releaseProtectedAttachments(c: string, cid: string): Promise<number>;
-  fetchProtectedAttachment(c: string, m: string, i: number): Promise<unknown>;
+  fetchProtectedAttachment(
+    c: string,
+    m: string,
+    i: number,
+    o?: { signal?: AbortSignal },
+  ): Promise<unknown>;
   exportProtectedAttachment(c: string, m: string, i: number): Promise<boolean>;
   protectedAttachmentUrl(c: string, m: string, i: number): string | undefined;
   send(data: unknown, key?: string): Promise<unknown>;
   port(): {
     blobIds(c: string, ids: string[]): string[] | null;
     release(c: string, cid: string): Promise<number>;
-    reupload(c: string, ids: string[]): Promise<string[]>;
+    reupload(c: string, ids: string[], s?: AbortSignal): Promise<string[]>;
   };
   manager: Record<string, unknown>;
 }
@@ -2194,6 +2265,25 @@ type PreparedFile = { localId: string; ciphertextSize: number };
 
 const CH = "01CHANNEL0000000000000000A";
 const BLOB = "01BLOB00000000000000000000";
+
+/** A manager view whose shield is `protected` (design 9.1 step 8). */
+const greenView = (over: Record<string, unknown> = {}) => ({
+  channelId: CH,
+  seatListError: null as string | null,
+  groupError: null as string | null,
+  native: {
+    verdict: "ok",
+    state: "active",
+    self_seated: true,
+    roster_matches_list: true,
+    owner_pin: { status: "pinned" },
+    members: [],
+    group_id: "G",
+    epoch: 1,
+    ...over,
+  } as Record<string, unknown> | null,
+  serverGroup: null as Record<string, unknown> | null,
+});
 
 function fileHarness(
   platform = "web",
@@ -2211,6 +2301,8 @@ function fileHarness(
     /\n {2}async handleProtectedSend\(/,
     /\n {2}#protectedSendStored\(/,
     /\n {2}#protectedFilesManager\(/,
+    /\n {2}cancelProtectedSend\(/,
+    /\n {2}async #protectedSending</,
   ].map((head) => memberDecl(SRC, head));
   // Its return type holds a brace-free union, its body is matched whole.
   const sendFiles = memberDecl(SRC, /\n {2}#protectedSendFiles\(/);
@@ -2227,7 +2319,18 @@ function fileHarness(
     authenticationHeader: ["X-Session-Token", "tok"],
     configuration: { features: { autumn: { url: "https://autumn" } } },
     messages: { getOrCreate: (id) => ({ id }) },
+    channels: { get: () => ({ havePermission: (p) => p === "UploadFiles" && this.permitted }) },
+    isProtectedFlagStripped: () => this.stripped,
+    protTanks: { get: () => this.tank },
   };
+  view = greenView();
+  permitted = true;
+  stripped = false;
+  flag = { enabled: true, attachments: true };
+  tank = undefined;
+  protectedChannels = { get: (id) => (id === "${CH}" ? this.view : undefined) };
+  protectedFlag() { return this.flag; }
+  #ptSends = new Map();
   get #transport() { return this.transport; }
   #ptManager = null;
   #protectedEnsureManager() { this.#ptManager = this.manager; }
@@ -2270,6 +2373,10 @@ function fileHarness(
     "globalThis",
     "bytesToBase64",
     "protectedFileStates",
+    "canAttach",
+    "computeShieldState",
+    "shieldInputsFromView",
+    "greenView",
     "toProtectedSendError",
     "sendStoreKey",
     "ProtectedChannelUnavailable",
@@ -2289,6 +2396,10 @@ function fileHarness(
     },
     (b: Uint8Array) => Buffer.from(b).toString("base64"),
     { fetched: (...a: unknown[]) => fetched.push(a) },
+    canAttach,
+    computeShieldState,
+    shieldInputsFromView,
+    greenView,
     toProtectedSendError,
     (u: string, c: string, k: string) => `protected-send:${u}:${c}:${k}`,
     class extends Error {},
@@ -2951,9 +3062,10 @@ test("S14 run: fetch reads at most _expected_len, joins a second call, and repor
     "wrong_state",
   );
   assert.equal(gets, 2);
-  // Every resolved call tells the shared file states; a refused one nothing.
+  // Every fetch that ended tells the shared file states; a refused one nothing.
+  // Once per fetch, not per caller (L14: a caller may be gone by then).
   const told = (state: string) => [CH, "M", { idx: 0, state }];
-  assert.deepEqual(h.fetched, [told("ready"), told("ready"), told("pending")]);
+  assert.deepEqual(h.fetched, [told("ready"), told("pending")]);
 });
 
 test("S14 run: budget, release and export are typed pass-throughs", async () => {
@@ -3023,7 +3135,15 @@ test("S14 run: a send takes only files uploaded for its channel, in order; files
   );
   assert.equal(
     await reasonOf(h.send({ content: "x", protectedFiles: ["L1", "L9"] })),
+    "files_unknown",
+  );
+  const [three] = await h.prepareProtectedAttachments(CH, [aFile(3).file]);
+  assert.equal(
+    await reasonOf(
+      h.send({ content: "x", protectedFiles: ["L1", three.localId] }),
+    ),
     "files_not_uploaded",
+    "known, not uploaded: not the same refusal",
   );
   assert.equal(
     await reasonOf(h.send({ content: "x", protectedFiles: "L1" })),
@@ -3036,16 +3156,25 @@ test("S14 run: a send takes only files uploaded for its channel, in order; files
   );
   assert.equal(calls().length, 0);
   await h.send({ content: "", protectedFiles: ["L2", "L1"] });
-  assert.deepEqual(calls(), [
-    [CH, "", [], false, "K", { localIds: ["L2", "L1"], blobIds: [BLOB, BLOB] }],
-  ]);
+  // L4: every send carries the signal `cancelProtectedSend` fires.
+  const opts = { signal: new AbortController().signal };
+  const files = { localIds: ["L2", "L1"], blobIds: [BLOB, BLOB] };
+  assert.deepEqual(calls(), [[CH, "", [], false, "K", files, opts]]);
   assert.equal(
     await reasonOf(h.send({ content: "x", protectedFiles: ["L1"] })),
-    "files_not_uploaded",
+    "files_unknown",
     "a delivered send's files are forgotten",
   );
   await h.send({ content: "text only" });
-  assert.deepEqual(calls()[1], [CH, "text only", [], false, "K"]);
+  assert.deepEqual(calls()[1], [
+    CH,
+    "text only",
+    [],
+    false,
+    "K",
+    undefined,
+    opts,
+  ]);
 });
 
 test("S14 run: a manager that does not carry files refuses the send instead of dropping them", async () => {
@@ -3065,12 +3194,13 @@ test("S14 run: a stored send re-sends after a reload, file-only too, with files 
   await h.send({ content: "", protectedFiles: ["lost"] });
   await h.send({ content: "text", protectedFiles: ["lost"] });
   // Empty lists: "has files, only the stored entry may carry it". The flow
-  // must be able to tell that from a text send (no sixth argument).
+  // must be able to tell that from a text send (no files argument).
   const lost = { localIds: [], blobIds: [] };
+  const opts = { signal: new AbortController().signal };
   assert.deepEqual(h.manager.calls, [
-    [CH, "", [], false, "K"],
-    [CH, "", [], false, "K", lost],
-    [CH, "text", [], false, "K", lost],
+    [CH, "", [], false, "K", undefined, opts],
+    [CH, "", [], false, "K", lost, opts],
+    [CH, "text", [], false, "K", lost, opts],
   ]);
   delete h.manager.sendsFiles;
   assert.equal(
@@ -3079,7 +3209,7 @@ test("S14 run: a stored send re-sends after a reload, file-only too, with files 
   );
   assert.equal(
     await reasonOf(h.send({ content: "", protectedFiles: ["gone"] }, "K2")),
-    "files_not_uploaded",
+    "files_unknown",
     "another key is not stored",
   );
   assert.equal(
@@ -3106,9 +3236,446 @@ test("S14 run: the send flow's port re-uploads the same bytes under new blob ids
     sent.slice(2).map((s) => s.size),
     [334, 333],
   );
-  await assert.rejects(port.reupload(CH, ["unknown"]), {
+  // Unknown ids are named, before anything is uploaded.
+  const at = h.native.length;
+  await assert.rejects(port.reupload(CH, ["L1", "unknown"]), {
     source: "client",
-    reason: "files_not_uploaded",
+    reason: "files_unknown",
+    localIds: ["unknown"],
   });
+  assert.equal(h.native.length, at);
+  // The send's own signal stops it between two files.
+  const stop = new AbortController();
+  h.answers.e2ee_text_attachment_attach = () => (stop.abort(), null);
+  await assert.rejects(
+    port.reupload(CH, ["L1", "L2"], stop.signal),
+    Bridge.ProtectedAttachmentError,
+  );
+  assert.deepEqual(commands(h).slice(at), ["ciphertext", "attach"]);
   assert.equal(port.blobIds("OTHER", ["L1"]), null);
+});
+
+test("S14 run: prepare and upload refuse unless canAttach and the permission say yes, before a byte moves", async () => {
+  const cases: [string, (h: FileHarness) => void, string][] = [
+    [
+      "re-keying",
+      (h) => (h.view = greenView({ verdict: "joining" })),
+      "resecuring",
+    ],
+    ["loading", (h) => (h.view = undefined as never), "resecuring"],
+    [
+      "unseated",
+      (h) => (h.view = greenView({ verdict: "not_seated" })),
+      "not_seated",
+    ],
+    [
+      "failed",
+      (h) => (h.view = { ...greenView(), groupError: "bad_sig" }),
+      "unverified",
+    ],
+    ["frozen", (h) => (h.tank = { stage: "Frozen" }), "frozen"],
+    ["advert off", (h) => (h.flag = { enabled: true }), "flag_off"],
+    ["stripped", (h) => (h.stripped = true), "flag_stripped"],
+    ["no permission", (h) => (h.permitted = false), "not_permitted"],
+  ];
+  for (const [why, break_, reason] of cases) {
+    const { h, sent } = await uploaded([1]);
+    const f = aFile(5);
+    const before = h.native.length;
+    break_(h);
+    assert.equal(
+      await codeOf(h.prepareProtectedAttachments(CH, [f.file])),
+      reason,
+      why,
+    );
+    assert.equal(f.state.reads, 0, why);
+    const file = { localId: "L1", ciphertextSize: 333 };
+    assert.equal(
+      await codeOf(h.uploadProtectedAttachment(CH, file)),
+      reason,
+      why,
+    );
+    assert.equal(h.native.length, before, `${why}: native not asked`);
+    assert.equal(sent.length, 1, why);
+    assert.deepEqual(
+      h.port().blobIds(CH, ["L1"]),
+      [BLOB],
+      `${why}: the uploaded id still counts`,
+    );
+  }
+  // Grace attaches; the advert's own limits apply here too.
+  const { h } = await uploaded([]);
+  h.tank = { stage: "Grace" };
+  await h.prepareProtectedAttachments(CH, [aFile(5).file]);
+  h.flag = {
+    attachments: true,
+    attachmentMaxSize: 4,
+    attachmentsPerMessage: 1,
+  };
+  const f = aFile(5);
+  assert.equal(
+    await codeOf(h.prepareProtectedAttachments(CH, [f.file])),
+    "too_large",
+  );
+  assert.equal(
+    await codeOf(h.prepareProtectedAttachments(CH, [f.file, f.file])),
+    "too_many",
+  );
+  assert.equal(f.state.reads, 0);
+});
+
+test("S14 run: the attach gate is asked again after a file read, after a wait for a slot and before a re-send", async () => {
+  // The file read takes a while; the channel re-keys meanwhile.
+  const { h } = await uploaded([]);
+  const f = aFile(5);
+  const slow = {
+    ...f.file,
+    arrayBuffer: async () => {
+      h.view = greenView({ verdict: "joining" });
+      return new ArrayBuffer(5);
+    },
+  };
+  assert.equal(
+    await codeOf(h.prepareProtectedAttachments(CH, [slow])),
+    "resecuring",
+  );
+  assert.ok(!commands(h).includes("prepare"), "nothing encrypted");
+  h.view = greenView();
+
+  // Two uploads hold the slots; the third waits.
+  const files = [];
+  for (const n of [1, 2, 3]) {
+    files.push(...(await h.prepareProtectedAttachments(CH, [aFile(n).file])));
+  }
+  const hold: (() => void)[] = [];
+  h.answers.e2ee_text_attachment_ciphertext = (a) =>
+    new Promise((resolve) =>
+      hold.push(() =>
+        resolve(new ArrayBuffer(Number(String(a.localId).slice(1)) + 332)),
+      ),
+    );
+  const work = files.map((file) =>
+    h.uploadProtectedAttachment(CH, file).catch((e) => e.reason),
+  );
+  await turns();
+  assert.equal(hold.length, 2);
+  h.permitted = false;
+  for (const end of hold) end();
+  assert.deepEqual(await Promise.all(work), [
+    "not_permitted",
+    "not_permitted",
+    "not_permitted",
+  ]);
+  assert.equal(commands(h).filter((c) => c === "ciphertext").length, 2);
+
+  // Between two posts of one upload.
+  const { sent, Xhr } = xhrClass([
+    { status: 400, text: '{"type":"ProtectedBlobInvalid"}' },
+  ]);
+  const again = fileHarness("web", {
+    xhr: class extends Xhr {
+      send(body: FormData) {
+        again.view = greenView({ verdict: "joining" });
+        super.send(body);
+      }
+    },
+  });
+  again.answers.e2ee_text_attachment_prepare = READY_PREPARE;
+  again.answers.e2ee_text_attachment_ciphertext = () => new ArrayBuffer(337);
+  const [one] = await again.prepareProtectedAttachments(CH, [aFile(5).file]);
+  assert.equal(
+    await codeOf(again.uploadProtectedAttachment(CH, one)),
+    "resecuring",
+  );
+  assert.equal(sent.length, 1, "not re-sent");
+});
+
+test("S14 run: no fetch unless the shield is protected or grace: no native call at all, not even the capability", async () => {
+  const cases: [string, (h: FileHarness) => void, boolean][] = [
+    ["protected", () => undefined, true],
+    ["grace", (h) => (h.tank = { stage: "Grace" }), true],
+    ["frozen", (h) => (h.tank = { stage: "Frozen" }), false],
+    ["an unknown tank stage", (h) => (h.tank = { stage: "Later" }), false],
+    ["joining", (h) => (h.view = greenView({ verdict: "joining" })), false],
+    ["unseated", (h) => (h.view = greenView({ verdict: "not_seated" })), false],
+    ["loading", (h) => (h.view = undefined as never), false],
+    [
+      "behind the server's epoch",
+      (h) =>
+        (h.view.serverGroup = {
+          group_id: "G",
+          current_epoch: 2,
+          pending_removals: [],
+        }),
+      false,
+    ],
+    ["failed", (h) => (h.view.seatListError = "bad_sig"), false],
+    ["stripped", (h) => (h.stripped = true), false],
+    ["not capable", (h) => (h.capable = false), false],
+    [
+      "not protected",
+      (h) => (h.info = { serverProtected: false, locallyPinned: false }),
+      false,
+    ],
+    ["not cached", (h) => (h.info = null), false],
+  ];
+  for (const [why, set, allowed] of cases) {
+    const h = fileHarness("web", { fetch: () => assert.fail(why) });
+    h.answers.e2ee_text_attachment_fetch_target = () => {
+      throw { type: "attachment_busy" };
+    };
+    set(h);
+    assert.equal(h.protectedFetchAllowed(CH), allowed, why);
+    assert.equal(
+      await codeOf(h.fetchProtectedAttachment(CH, "M", 0)),
+      allowed ? "busy" : "not_ready",
+      why,
+    );
+    assert.deepEqual(
+      commands(h),
+      allowed ? ["capability", "fetch_target"] : [],
+      why,
+    );
+    assert.deepEqual(h.fetched, [], why);
+  }
+  // Android: the native transfer is not started either.
+  const android = fileHarness("android");
+  android.kind = "capacitor";
+  android.transport = {
+    nativeBlobTransfer: true,
+    protectedAttachmentFetch: () => assert.fail("native fetch"),
+  };
+  android.view = greenView({ verdict: "joining" });
+  assert.equal(
+    await codeOf(android.fetchProtectedAttachment(CH, "M", 0)),
+    "not_ready",
+  );
+  assert.deepEqual(android.native, []);
+});
+
+test("S14 run: a 404 that arrives while the channel re-keys is not reported; once ready it is", async () => {
+  let status = 404;
+  let rekey = true;
+  const h: FileHarness = fileHarness("web", {
+    fetch: async () => {
+      if (rekey) h.view = greenView({ verdict: "joining" });
+      return { status, headers: { get: () => null }, body: null };
+    },
+  });
+  h.answers.e2ee_text_attachment_fetch_target = () => BLOB;
+  h.answers.e2ee_text_attachment_expected_len = () => 10;
+  h.answers.e2ee_text_attachment_unavailable = () => ({
+    idx: 0,
+    state: "pending",
+  });
+  for (status of [404, 410]) {
+    h.view = greenView();
+    assert.equal(
+      await codeOf(h.fetchProtectedAttachment(CH, "M", 0)),
+      "not_ready",
+    );
+  }
+  assert.ok(!commands(h).includes("unavailable"), "nothing counted");
+  assert.deepEqual(h.fetched, []);
+  rekey = false;
+  h.view = greenView();
+  await h.fetchProtectedAttachment(CH, "M", 0);
+  assert.equal(commands(h).filter((c) => c === "unavailable").length, 1);
+});
+
+test("S14 run: queued fetches of a closed channel are dropped unasked; a running one still reports", async () => {
+  const answers: (() => void)[] = [];
+  const h = fileHarness("web", {
+    fetch: () =>
+      new Promise((resolve) =>
+        answers.push(() =>
+          resolve({ status: 404, headers: { get: () => null }, body: null }),
+        ),
+      ),
+  });
+  h.answers.e2ee_text_attachment_fetch_target = () => BLOB;
+  h.answers.e2ee_text_attachment_expected_len = () => 10;
+  h.answers.e2ee_text_attachment_unavailable = () => ({
+    idx: 0,
+    state: "pending",
+  });
+  const stop = new AbortController();
+  const work = [0, 1, 2, 3].map((i) =>
+    codeOf(h.fetchProtectedAttachment(CH, "M", i, { signal: stop.signal })),
+  );
+  const kept = h.fetchProtectedAttachment(CH, "M", 3);
+  await turns();
+  assert.equal(answers.length, 2, "two at a time");
+  stop.abort();
+  assert.deepEqual(await Promise.all(work), new Array(4).fill("aborted"));
+  for (const a of answers) a();
+  await turns();
+  assert.equal(answers.length, 3, "only the file someone still wants");
+  answers[2]();
+  assert.deepEqual(await kept, { idx: 0, state: "pending" });
+  assert.equal(h.fetched.length, 3, "the running ones told the file states");
+  const before = h.native.length;
+  assert.equal(
+    await codeOf(
+      h.fetchProtectedAttachment(CH, "M", 4, { signal: stop.signal }),
+    ),
+    "aborted",
+  );
+  assert.equal(h.native.length, before);
+});
+
+test("S14 run (Android): an aborted upload's late 429 closes the gate, and the upload that waited behind it does not post", async () => {
+  const { h, file } = await androidUploads();
+  const native: ((v: unknown) => void)[] = [];
+  h.transport.protectedAttachmentUpload = () =>
+    new Promise((resolve) => native.push(resolve));
+  const stop = new AbortController();
+  const first = codeOf(
+    h.uploadProtectedAttachment(CH, file, { signal: stop.signal }),
+  );
+  await turns();
+  stop.abort();
+  assert.equal(await first, "aborted");
+  const second = codeOf(h.uploadProtectedAttachment(CH, file));
+  await turns();
+  native[0]({ status: 429, body: '{"retry_after":60000}', blobId: null });
+  assert.equal(await second, "rate_limited");
+  assert.equal(native.length, 1, "no POST before retry_after");
+  assert.equal(
+    await codeOf(h.uploadProtectedAttachment(CH, file)),
+    "rate_limited",
+  );
+  assert.equal(native.length, 1);
+});
+
+test("S14 run: cancelProtectedSend fires the running send's signal, only that one, and never throws", async () => {
+  const { h } = await uploaded([]);
+  const signals: AbortSignal[] = [];
+  const ends: (() => void)[] = [];
+  h.manager.send = (...a: unknown[]) => {
+    signals.push((a[6] as { signal: AbortSignal }).signal);
+    return new Promise((resolve) =>
+      ends.push(() => resolve({ messageId: "M", raw: {} })),
+    );
+  };
+  h.cancelProtectedSend(CH, "K"); // none runs
+  const a = h.send({ content: "a" }, "K");
+  const b = h.send({ content: "b" }, "K2");
+  await turns();
+  h.cancelProtectedSend("OTHER", "K");
+  h.cancelProtectedSend(CH, "nope");
+  assert.deepEqual(
+    signals.map((s) => s.aborted),
+    [false, false],
+  );
+  h.cancelProtectedSend(CH, "K");
+  assert.deepEqual(
+    signals.map((s) => s.aborted),
+    [true, false],
+  );
+  for (const end of ends) end();
+  await Promise.all([a, b]);
+  h.cancelProtectedSend(CH, "K2");
+  assert.equal(signals[1].aborted, false, "an ended send is forgotten");
+});
+
+// ---- S15 the flag keeps its last good value (FE-M1) --------------------------
+
+/** The REAL flag members over a counting `GET /`. */
+function flagHarness() {
+  const members = [
+    /\n {2}async #protectedFlagFetch\(\): Promise<\{\s*event: FlagEvent;\s*flag: ProtectedChannelsFlag;\s*\}> /,
+    /\n {2}async #protectedRefreshFlag\(\): Promise<void> /,
+    /\n {2}#protectedRereadFlag\(\): void /,
+    /\n {2}protectedFlag\(\): ProtectedChannelsFlag /,
+    /\n {2}protectedOpen\(channelId: string\): void /,
+  ].map((head) => memberDecl(SRC, head));
+  const ts = `class FlagHarness {
+  now = 1_000_000; manager = {}; gets = []; events = []; replenished = 0;
+  get #ptManager() { return this.manager; }
+  #ptFlagState = new Map();
+  #ptFlagReread = new FlagRereadGate(undefined, () => this.now);
+  #ptOpen = new Set();
+  #client = { api: { get: () => new Promise((resolve, reject) => this.gets.push({ resolve, reject })) } };
+  #protectedFlagEvent(event) { this.events.push(event.kind); }
+  async #protectedReplenish() { this.replenished++; }
+  #protectedEnsureManager() {}
+  async #protectedOpen() {}
+  refresh() { return this.#protectedRefreshFlag(); }
+  reread() { this.#protectedRereadFlag(); }
+  ${members.join("\n  ")}
+}`;
+  const Cls = new Function(
+    "fetchProtectedChannelsFlag",
+    "FlagRereadGate",
+    "errorName",
+    `${stripTypeScriptTypes(ts)}\nreturn FlagHarness;`,
+  )(fetchProtectedChannelsFlag, FlagRereadGate, String);
+  return new Cls() as {
+    now: number;
+    manager: unknown;
+    gets: { resolve(v: unknown): void; reject(e: unknown): void }[];
+    events: string[];
+    refresh(): Promise<void>;
+    reread(): void;
+    protectedOpen(c: string): void;
+    protectedFlag(): { enabled: boolean; attachments?: boolean };
+  };
+}
+
+const ADVERT = (attachments: boolean) => ({
+  features: {
+    protected_channels: { enabled: true, default_device_cap: 0, attachments },
+  },
+});
+
+test("S15: a failed read keeps the last good flag, also one that landed while it ran; an answer replaces it", async () => {
+  const h = flagHarness();
+  const failedFirst = h.refresh();
+  h.gets[0].reject(new Error("offline"));
+  await failedFirst;
+  assert.equal(h.protectedFlag().enabled, false, "never read: off");
+  const slow = h.refresh();
+  const quick = h.refresh();
+  h.gets[2].resolve(ADVERT(true));
+  await quick;
+  const good = h.protectedFlag();
+  assert.equal(good.attachments, true);
+  h.gets[1].reject(new Error("timeout"));
+  await slow;
+  assert.equal(h.protectedFlag(), good, "the good answer, untouched");
+  assert.deepEqual(h.events, ["fetch_failed", "fetch_ok", "fetch_failed"]);
+  const off = h.refresh();
+  h.gets[3].resolve(ADVERT(false));
+  await off;
+  assert.equal(h.protectedFlag().attachments, false);
+});
+
+test("S15: the flag is re-read on a protected channel's open, at most once per 30 s, only with a manager", async () => {
+  const h = flagHarness();
+  h.manager = null;
+  h.protectedOpen("C1");
+  assert.equal(h.gets.length, 0, "no manager: the boot probe's job");
+  h.manager = {};
+  h.protectedOpen("C1");
+  h.protectedOpen("C2");
+  h.reread();
+  assert.equal(h.gets.length, 1);
+  h.now += 29_999;
+  h.protectedOpen("C1");
+  assert.equal(h.gets.length, 1, "29.999 s");
+  h.now += 1;
+  h.protectedOpen("C1");
+  assert.equal(h.gets.length, 2, "the first one still hangs");
+  h.gets[0].reject(new Error("offline"));
+  await settle();
+  h.gets[1].resolve(ADVERT(true));
+  await settle();
+  assert.equal(h.protectedFlag().attachments, true, "a failed start recovers");
+  // The manager's own first read counts as one.
+  assert.match(
+    stripComments(member(SRC, /\n {2}#protectedEnsureManager\(\): void /)),
+    /this\.#ptFlagReread\.note\(\);\s*void this\.#protectedRefreshFlag\(\);\s*\}$/,
+  );
+  assert.equal(count(SRC, "this.#protectedRereadFlag()"), 2, "connect, open");
 });

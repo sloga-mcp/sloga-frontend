@@ -3178,6 +3178,28 @@ test("S3: the manager carries files: send hands them to the flow as given, and o
   m.dispose();
 });
 
+test("F1-FR L4: the manager hands the send's signal to the flow, with and without files", async () => {
+  const env = new Env();
+  const seen: unknown[][] = [];
+  const { deps } = fileDeps(env, () => [], {
+    encryptAndSend: async (...args) => {
+      seen.push(args.slice(2));
+      return { messageId: "MSENT", cid: CID1, raw: sentRow() };
+    },
+  });
+  const m = make(env, deps);
+  const files = { localIds: ["L1"], blobIds: [BLOB_LIST[0]] };
+  const opts = { signal: new AbortController().signal };
+  await m.send(CH, "", [], false, "k1", files, opts);
+  await m.send(CH, "t", [], false, "k2", undefined, opts);
+  assert.deepEqual(seen, [
+    [CH, "", [], false, "k1", files, opts],
+    [CH, "t", [], false, "k2", undefined, opts],
+  ]);
+  assert.equal(seen[0][6], opts);
+  m.dispose();
+});
+
 test("S3: the own row is decrypted with the server row's blob list", async () => {
   for (const [blob_ids, want] of [
     [BLOB_LIST, BLOB_LIST],

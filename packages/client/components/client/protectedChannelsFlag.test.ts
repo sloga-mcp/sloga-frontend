@@ -29,12 +29,15 @@ import { test } from "node:test";
 import type { Client } from "stoat.js";
 
 import {
+  type ProtectedChannelsAdvert,
   type ProtectedFlagClient,
   fetchProtectedChannelsFlag,
+  FlagRereadGate,
   parseProtectedChannelsFeature,
   PROTECTED_ATTACHMENT_DEFAULT_MAX_SIZE,
   PROTECTED_ATTACHMENT_SIZE_CEILING,
   PROTECTED_ATTACHMENTS_PER_MESSAGE_MAX,
+  PROTECTED_FLAG_REREAD_MS,
   protectedAttachmentsFlagOf,
 } from "./protectedChannelsFlag.ts";
 
@@ -851,6 +854,60 @@ const STRUCT_FIELDS = [
 
 /** `pub name: type,` of every struct field, generics included. */
 const FIELD = /pub (\w+): ([\w<>]+),/g;
+
+test("FE-M1 fetch: a failed request keeps the last good flag, the same object; an answer never does", async () => {
+  const good = parseProtectedChannelsFeature({
+    enabled: true,
+    default_device_cap: 7,
+    attachments: true,
+  });
+  let asked = 0;
+  const last = () => (asked++, good);
+  const failing = fakeClient(() => Promise.reject(new Error("offline")));
+  assert.equal(await fetchProtectedChannelsFlag(failing.client, last), good);
+  assert.equal(asked, 1);
+  const none = await fetchProtectedChannelsFlag(
+    failing.client,
+    () => undefined,
+  );
+  assert.deepEqual(none, OFF, "no good answer yet");
+  // Asked only once the request has failed: a newer answer counts.
+  let newest: ProtectedChannelsAdvert = OFF;
+  let reject: (e: unknown) => void = () => undefined;
+  const slow = fetchProtectedChannelsFlag(
+    fakeClient(() => new Promise((_resolve, r) => (reject = r))).client,
+    () => newest,
+  );
+  newest = good;
+  reject(new Error("timeout"));
+  assert.equal(await slow, good);
+  // An answer replaces it, also a malformed or an off one.
+  for (const body of [null, "x", {}, root(undefined), root({ enabled: "x" })]) {
+    const { client } = fakeClient(() => Promise.resolve(body));
+    assert.deepEqual(await fetchProtectedChannelsFlag(client, last), OFF);
+  }
+  assert.equal(asked, 1, "never asked for an answer");
+});
+
+test("FE-M1 the re-read bound: at most once per 30 s, whoever started the last read", () => {
+  let now = 5_000;
+  const gate = new FlagRereadGate(undefined, () => now);
+  assert.equal(PROTECTED_FLAG_REREAD_MS, 30_000);
+  assert.equal(gate.take(), true, "the first");
+  now += 29_999;
+  assert.equal(gate.take(), false);
+  now += 1;
+  assert.equal(gate.take(), true);
+  now += 20_000;
+  gate.note();
+  now += 20_000;
+  assert.equal(gate.take(), false, "a noted read counts");
+  now += 10_000;
+  assert.equal(gate.take(), true);
+  now -= 60_000;
+  assert.equal(gate.take(), true, "a clock that went back is due");
+  assert.equal(gate.take(), false);
+});
 
 test("pinned backend advert shape drives the parser", async () => {
   assert.deepEqual(BACKEND.struct_fields, STRUCT_FIELDS);

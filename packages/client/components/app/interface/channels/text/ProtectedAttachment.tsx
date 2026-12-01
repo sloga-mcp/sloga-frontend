@@ -7,6 +7,7 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  on,
   onCleanup,
   untrack,
 } from "solid-js";
@@ -18,6 +19,7 @@ import { css } from "styled-system/css";
 import { styled } from "styled-system/jsx";
 
 import type { E2EEBridge } from "@revolt/client";
+import { protectedFileState } from "@revolt/client/protectedAttachmentPolicy";
 import { fileStateCopy, noticeCopy } from "@revolt/client/protectedCopy";
 import { protectedNoticeForError } from "@revolt/client/protectedShield";
 import { protectedFileStates } from "@revolt/client/protectedTextMessages";
@@ -25,6 +27,7 @@ import type {
   FileMeta,
   ProtectedMessageView,
 } from "@revolt/client/protectedTextTypes";
+import { useProtectedShield } from "@revolt/client/useProtectedChannel";
 import { useModals } from "@revolt/modal";
 import { MediaSaveButton } from "@revolt/ui/components/features/messaging/elements/MediaSaveButton";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
@@ -34,14 +37,19 @@ import { humanFileSize } from "@revolt/ui/components/utils/files/humanFileSize";
 import { MessageContextMenu } from "../../../menus/MessageContextMenu";
 import { useMessage } from "./Message";
 import {
+  type FileHold,
   type FileTone,
-  type FileWork,
   afterFetch,
-  afterFetchError,
   autoFetchWanted,
   fetchHeldMs,
+  fetchIsRetry,
   fetchOffered,
+  fileAttemptKey,
+  fileAttemptsOf,
+  fileHold,
   fileTone,
+  nextWakeMs,
+  protectedFetchAllowed,
   protectedFileName,
   protectedFileRows,
   protectedFilesMode,
@@ -61,7 +69,9 @@ import {
  * Bytes never reach this realm: native fetches, verifies and decrypts; a
  * ready file renders from the shell's channel URL and is saved by the
  * shell's own dialog. No copy-image. Fetches are lazy: a file is downloaded
- * once it is on screen, and after a refusal only when asked.
+ * once it is on screen, and after a refusal only when asked. None is started
+ * while the bridge says the channel may not fetch, pressed or not: an access
+ * miss answers like a missing file and uses up the file's fetches of the day.
  *
  * A file that can't be shown says so in grey or in a plain card, never with
  * the red message marker. Where the files can't be listed (a shell without
@@ -103,26 +113,49 @@ export function ProtectedAttachments(props: {
       when={protectedFilesMode(props.view, available()) === "files"}
       fallback={props.fallback}
     >
-      <div class={list}>
-        <For each={indexes()}>
-          {(idx) => (
-            <Show when={rows().find((f) => f.idx === idx)}>
-              {(meta) => (
-                <ProtectedAttachment
-                  meta={meta()}
-                  channelId={props.channelId}
-                  messageId={props.messageId}
-                  message={props.message}
-                  e2ee={props.e2ee}
-                  available={available()}
-                />
-              )}
-            </Show>
-          )}
-        </For>
-      </div>
+      <FileList channelId={props.channelId} e2ee={props.e2ee}>
+        {(channel) => (
+          <For each={indexes()}>
+            {(idx) => (
+              <Show when={rows().find((f) => f.idx === idx)}>
+                {(meta) => (
+                  <ProtectedAttachment
+                    meta={meta()}
+                    channelId={props.channelId}
+                    messageId={props.messageId}
+                    message={props.message}
+                    e2ee={props.e2ee}
+                    available={available()}
+                    allowed={channel.allowed()}
+                    hold={channel.hold()}
+                  />
+                )}
+              </Show>
+            )}
+          </For>
+        )}
+      </FileList>
     </Show>
   );
+}
+
+/** The list, with one reading of the channel for all its files. */
+function FileList(props: {
+  channelId: string;
+  e2ee: E2EEBridge | undefined;
+  children: (channel: {
+    allowed: () => boolean;
+    hold: () => FileHold | null;
+  }) => JSX.Element;
+}) {
+  const shield = useProtectedShield(() => props.channelId);
+  const allowed = createMemo(() =>
+    protectedFetchAllowed(props.e2ee, props.channelId),
+  );
+  const hold = createMemo(() =>
+    fileHold({ allowed: allowed(), shield: shield() }),
+  );
+  return <div class={list}>{props.children({ allowed, hold })}</div>;
 }
 
 /** One file. */
@@ -133,23 +166,29 @@ function ProtectedAttachment(props: {
   message?: Message;
   e2ee: E2EEBridge | undefined;
   available: boolean | null;
+  /** `protectedFetchAllowed` for the channel. */
+  allowed: boolean;
+  /** Why nothing may be downloaded in the channel, when nothing may. */
+  hold: FileHold | null;
 }) {
   const { t } = useLingui();
   const { openModal, showError } = useModals();
   const { reactPicker } = useMessage();
 
   const [host, setHost] = createSignal<HTMLDivElement>();
-  const [work, setWork] = createSignal<FileWork>({ kind: "idle" });
   const [visible, setVisible] = createSignal(false);
-  const [tried, setTried] = createSignal(false);
-  /** A 429's wait is still running. */
-  const [held, setHeld] = createSignal(false);
+  /** Read by what depends on the time; set when that changes. */
+  const [now, setNow] = createSignal(Date.now(), { equals: false });
+  /** The user pressed for a download here, so its state lines are read out. */
+  const [asked, setAsked] = createSignal(false);
   /** The preview failed to load (a chat window, or the bytes are gone). */
   const [broken, setBroken] = createSignal(false);
   /** A file of this message changed in the file state store. */
   const [changed, setChanged] = createSignal(0, { equals: false });
   let saving = false;
   let rechecked = false;
+  /** Aborted when this row leaves or shows another file. */
+  let leaving = new AbortController();
 
   createEffect(() =>
     onCleanup(
@@ -158,6 +197,32 @@ function ProtectedAttachment(props: {
       ),
     ),
   );
+
+  const attempts = () => fileAttemptsOf(props.e2ee);
+  const key = createMemo(() =>
+    fileAttemptKey(props.channelId, props.messageId, props.meta.idx),
+  );
+  /** This session's attempts, which outlive the row. */
+  const [attempted, setAttempted] = createSignal(0, { equals: false });
+  createEffect(() =>
+    onCleanup(
+      attempts().subscribe(key(), () => {
+        setNow(Date.now());
+        setAttempted(0);
+      }),
+    ),
+  );
+  const attempt = createMemo(() => {
+    attempted();
+    return attempts().get(key());
+  });
+
+  createEffect(() => {
+    key();
+    const mine = new AbortController();
+    leaving = mine;
+    onCleanup(() => mine.abort());
+  });
 
   /** The file as it stands: the store's verdict, else the view's. */
   const file = createMemo(() => {
@@ -175,9 +240,18 @@ function ProtectedAttachment(props: {
   const mobileShell = Capacitor.isNativePlatform();
 
   const state = createMemo(() =>
-    shownState({ file: file(), work: work(), mobileShell }),
+    shownState({
+      file: file(),
+      attempt: attempt(),
+      mobileShell,
+      hold: props.hold,
+      now: now(),
+    }),
   );
-  const refusal = createMemo(() => shownRefusal(state(), work()));
+  const refusal = createMemo(() => shownRefusal(state(), attempt().work));
+  /** What is left of a 429's wait; 0 without one. */
+  const heldMs = createMemo(() => fetchHeldMs(refusal(), now()));
+  const held = () => heldMs() > 0;
   const name = () => protectedFileName(props.meta.name);
   const humanSize = () => humanFileSize(props.meta.size);
 
@@ -213,34 +287,45 @@ function ProtectedAttachment(props: {
     fetchOffered({
       state: state(),
       available: props.available,
+      allowed: props.allowed,
       refusal: refusal(),
+      attempt: attempt(),
+      now: now(),
     });
+  const retries = () => fetchIsRetry(refusal(), attempt());
 
   const recheck = () =>
     protectedFileStates.recheck(props.channelId, props.messageId);
 
-  async function download() {
+  async function download(pressed: boolean) {
     const bridge = props.e2ee;
     if (!bridge || held() || !canFetch()) return;
     const channelId = props.channelId;
+    // Not only the memo: asked again at the moment of the fetch.
+    if (!protectedFetchAllowed(bridge, channelId)) return;
     const messageId = props.messageId;
     const meta = props.meta;
-    setTried(true);
-    setWork({ kind: "busy" });
+    const tries = attempts();
+    const id = key();
+    const { signal } = leaving;
+    const unavailable = protectedFileState(file()) === "unavailable";
+    if (pressed) setAsked(true);
+    tries.started(id, pressed);
     try {
       const got = await bridge.fetchProtectedAttachment(
         channelId,
         messageId,
         meta.idx,
+        { signal },
       );
       const after = afterFetch(meta, got);
       setBroken(false);
       if (after.file) {
         protectedFileStates.fetched(channelId, messageId, after.file);
       }
-      setWork(after.work);
+      tries.resolved(id, after, Date.now());
     } catch (error) {
-      setWork(afterFetchError(error, Date.now()));
+      tries.rejected(id, error, pressed, unavailable, Date.now());
       if (recheckAfter(error)) recheck();
     }
   }
@@ -300,35 +385,68 @@ function ProtectedAttachment(props: {
     const wanted = autoFetchWanted({
       state: state(),
       available: props.available,
+      allowed: props.allowed,
       visible: visible(),
-      tried: tried(),
+      attempt: attempt(),
     });
-    if (wanted) void untrack(download);
+    if (wanted) void untrack(() => download(false));
+  });
+
+  // A file that waited for the channel may go when it is ready again, or when
+  // a row shows it again: once per such change, never in a loop.
+  createEffect(
+    on(
+      () => props.allowed,
+      (allowed, before) => {
+        if (allowed && before !== true) attempts().ready(key());
+      },
+    ),
+  );
+
+  createEffect(() => {
+    if (protectedFileState(file()) === "unavailable") {
+      attempts().sawUnavailable(key(), Date.now());
+    }
   });
 
   createEffect(() => {
-    const wait = fetchHeldMs(refusal(), Date.now());
-    setHeld(wait > 0);
-    if (wait <= 0) return;
-    const timer = setTimeout(
-      () => setHeld(false),
-      Math.min(wait, MAX_TIMER_MS),
-    );
+    const wait = nextWakeMs({
+      heldMs: heldMs(),
+      day: attempt().day,
+      now: now(),
+    });
+    if (wait === null) return;
+    const timer = setTimeout(() => setNow(Date.now()), wait);
     onCleanup(() => clearTimeout(timer));
   });
 
   /** The state line: the last refusal, else the state's own copy. */
   const hint = () => {
     const refused = refusal();
-    // a 429's wait is named only while it runs
-    if (refused && (refused.retryAt === null || held())) {
+    // a 429's wait is named only while it runs, with what is left of it
+    if (refused && held()) {
+      const left = refused.max === null ? null : Math.ceil(heldMs() / 1000);
+      return noticeCopy(refused.notice, left);
+    }
+    if (refused && refused.retryAt === null) {
       return noticeCopy(refused.notice, refused.max);
     }
     // a preview that would not load, with no Save to fall back on
     if (broken() && state() === "ready" && !canSave()) {
-      return fileStateCopy("failed");
+      return fileStateCopy("type_unsupported");
     }
     return fileStateCopy(state());
+  };
+  /** Read out only after a press here, and never each second of a wait. */
+  const hintRole = () => (asked() && !held() ? "status" : undefined);
+
+  const downloadLabel = () => {
+    const file = name();
+    return retries() ? t`Try to download ${file} again` : t`Download ${file}`;
+  };
+  const saveLabel = () => {
+    const file = name();
+    return t`Save ${file}`;
   };
   const tone = (): FileTone => {
     const refused = refusal();
@@ -361,25 +479,25 @@ function ProtectedAttachment(props: {
               <FileName dir="auto">{name()}</FileName>
               <Hint>{humanSize()}</Hint>
               <Show when={hint()}>
-                {(text) => <Hint role="status">{text()}</Hint>}
+                {(text) => <Hint role={hintRole()}>{text()}</Hint>}
               </Show>
             </Details>
             <Show when={canFetch()}>
               <CardAction
                 type="button"
-                aria-label={refusal() ? t`Try again` : t`Download`}
-                title={refusal() ? t`Try again` : t`Download`}
+                aria-label={downloadLabel()}
+                title={downloadLabel()}
                 disabled={held()}
-                onClick={() => void download()}
+                onClick={() => void download(true)}
               >
-                <Symbol>{refusal() ? "refresh" : "download"}</Symbol>
+                <Symbol>{retries() ? "refresh" : "download"}</Symbol>
               </CardAction>
             </Show>
             <Show when={canSave()}>
               <CardAction
                 type="button"
-                aria-label={t`Save`}
-                title={t`Save`}
+                aria-label={saveLabel()}
+                title={saveLabel()}
                 onClick={() => void save()}
               >
                 <Symbol>download</Symbol>
@@ -414,7 +532,7 @@ function ProtectedAttachment(props: {
               />
               <Show when={canSave()}>
                 <MediaSaveButton
-                  label={t`Save file`}
+                  label={saveLabel()}
                   onSave={() => void save()}
                 />
               </Show>
@@ -436,7 +554,7 @@ function ProtectedAttachment(props: {
               <Show when={canSave()}>
                 <MediaSaveButton
                   video
-                  label={t`Save file`}
+                  label={saveLabel()}
                   onSave={() => void save()}
                 />
               </Show>
@@ -449,6 +567,7 @@ function ProtectedAttachment(props: {
               <Details>
                 <FileName dir="auto">{name()}</FileName>
                 <audio
+                  class={audio}
                   controls
                   src={src()}
                   onError={previewFailed}
@@ -458,8 +577,8 @@ function ProtectedAttachment(props: {
               <Show when={canSave()}>
                 <CardAction
                   type="button"
-                  aria-label={t`Save`}
-                  title={t`Save`}
+                  aria-label={saveLabel()}
+                  title={saveLabel()}
                   onClick={() => void save()}
                 >
                   <Symbol>download</Symbol>
@@ -472,9 +591,6 @@ function ProtectedAttachment(props: {
     </div>
   );
 }
-
-/** `setTimeout`'s own ceiling; the bridge's gate holds past it anyway. */
-const MAX_TIMER_MS = 2_147_483_647;
 
 /** The row's glyph; never the red marker's. */
 function glyph(tone: FileTone, busy: boolean): string {
@@ -523,6 +639,11 @@ const media = css({
   maxWidth: "100%",
   maxHeight: "420px",
   borderRadius: "var(--borderRadius-md)",
+});
+
+/** A player is wider than a narrow window by itself. */
+const audio = css({
+  maxWidth: "100%",
 });
 
 const FileCard = styled("div", {

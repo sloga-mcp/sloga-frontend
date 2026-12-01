@@ -28,9 +28,15 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import uniffi.acutest_e2ee.E2eeEngine
 import uniffi.acutest_e2ee.E2eeException
 import uniffi.acutest_e2ee.GroupGrowthPrompt
@@ -67,6 +73,28 @@ internal const val MAX_PROTECTED_CIPHERTEXT: Int = 20_971_852
 internal const val MAX_PROTECTED_ANSWER: Int = 64 * 1024
 
 /**
+ * One transfer attempt, connect to the last byte of the answer; then the
+ * connection is cut and its slot is free. The read timeout alone lets a server
+ * that sends a byte now and then hold a slot for ever. 20 MiB at 1 Mbit/s is
+ * about 3 minutes. The upload's limit is past the server's own 10 minutes; the
+ * fetch's is before the webview's 11.
+ */
+internal const val PROTECTED_UPLOAD_TOTAL_MS: Long = 11 * 60_000L
+internal const val PROTECTED_FETCH_TOTAL_MS: Long = 10 * 60_000L
+
+/** An upload the connection takes no byte of for this long is cut. */
+internal const val PROTECTED_WRITE_STALL_MS: Long = 2 * 60_000L
+
+/**
+ * The read timeout of an upload. The wait for its answer starts while the
+ * last bytes are still in the phone's send buffer.
+ */
+internal const val PROTECTED_ANSWER_WAIT_MS: Int = 2 * 60_000
+
+/** One write of an upload; what the stall limit counts. */
+private const val PROTECTED_WRITE_CHUNK: Int = 64 * 1024
+
+/**
  * File transfers run here, never on the plugin's executor: a slow transfer
  * must not hold up a text command, and no more than 2 uploads and 2 fetches
  * hold a file in memory at once (the next one waits). Process-wide, so a
@@ -74,6 +102,119 @@ internal const val MAX_PROTECTED_ANSWER: Int = 64 * 1024
  */
 private val protectedUploads: ExecutorService = Executors.newFixedThreadPool(2)
 private val protectedFetches: ExecutorService = Executors.newFixedThreadPool(2)
+
+/**
+ * Prepares run one at a time: each holds a file in memory several times over.
+ * At most 4 wait behind it, each with its base64 (one message has 5 files, and
+ * the webview sends them one after another); the next one is refused.
+ */
+private val protectedPrepares: ExecutorService =
+    ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(4))
+
+/** One thread per transfer that can run, so a slow cut delays no other. */
+private val transferWatches = ScheduledThreadPoolExecutor(4).apply { removeOnCancelPolicy = true }
+
+private const val WATCH_RUNNING = 0
+private const val WATCH_DONE = 1
+private const val WATCH_CUT = 2
+
+/** The time limits of one transfer, looked at every [tickMs]. */
+internal class TransferLimits(
+    val totalMs: Long,
+    val stallMs: Long = PROTECTED_WRITE_STALL_MS,
+    val tickMs: Long = 5_000L,
+)
+
+/**
+ * Cuts [connection] once its transfer is over one of [limits], and again at
+ * every tick until [finish]: a cut before there is a socket does nothing. The
+ * cut ends a connect, a TLS handshake, a read and a write alike.
+ */
+private class TransferWatch(
+    private val connection: HttpURLConnection,
+    private val limits: TransferLimits,
+) {
+    private val state = AtomicInteger(WATCH_RUNNING)
+    private val begunAt = System.nanoTime()
+
+    @Volatile private var writing = false
+
+    @Volatile private var wroteAt = begunAt
+
+    private val ticks =
+        transferWatches.scheduleWithFixedDelay(
+            { check() },
+            limits.tickMs,
+            limits.tickMs,
+            TimeUnit.MILLISECONDS,
+        )
+
+    val isCut: Boolean
+        get() = state.get() == WATCH_CUT
+
+    /** Body bytes were taken (or are about to be offered). */
+    fun wrote() {
+        wroteAt = System.nanoTime()
+        writing = true
+    }
+
+    fun wroteAll() {
+        writing = false
+    }
+
+    /** The exchange is over. True when it was cut. */
+    fun finish(): Boolean {
+        ticks.cancel(false)
+        return !state.compareAndSet(WATCH_RUNNING, WATCH_DONE)
+    }
+
+    private fun check() {
+        val now = System.nanoTime()
+        val over = now - begunAt >= TimeUnit.MILLISECONDS.toNanos(limits.totalMs)
+        val stalled = writing && now - wroteAt >= TimeUnit.MILLISECONDS.toNanos(limits.stallMs)
+        if (over || stalled) state.compareAndSet(WATCH_RUNNING, WATCH_CUT)
+        if (!isCut) return
+        try {
+            connection.disconnect()
+        } catch (error: Exception) {
+            // the next tick tries again
+        }
+    }
+}
+
+/** Core's id rule: 1 to 32 ASCII letters and digits. */
+private val PLAIN_ID = Regex("[A-Za-z0-9]{1,32}")
+
+private const val MAX_TRANSFER_URL = 2048
+
+/**
+ * The blobs url of a channel: https, any host (as in [E2eePlugin]'s
+ * `openAutumn`), an optional port, the path Autumn is mounted under (plain
+ * segments; `/media` in production), then exactly `/protected/<id>/blobs`. No
+ * user info, query, fragment, percent-encoding, dot or empty segment.
+ */
+private val PROTECTED_BLOBS_URL =
+    Regex(
+        "[Hh][Tt][Tt][Pp][Ss]://(?:[A-Za-z0-9._-]{1,253}|\\[[0-9A-Fa-f:.]{2,45}\\])(?::[0-9]{1,5})?" +
+            "(?:/[A-Za-z0-9_-][A-Za-z0-9._~-]*)*/protected/([A-Za-z0-9]{1,32})/blobs",
+    )
+
+/** Whether [url] is the blobs url of exactly [channelId]. */
+internal fun isProtectedBlobsUrl(url: String, channelId: String): Boolean =
+    url.length <= MAX_TRANSFER_URL &&
+        PROTECTED_BLOBS_URL.matchEntire(url)?.groupValues?.get(1) == channelId
+
+/** The url of one blob under a checked blobs url, null for an id that is none. */
+internal fun protectedBlobUrl(blobsUrl: String, blobId: String): String? =
+    if (PLAIN_ID.matches(blobId)) blobsUrl + "/" + blobId else null
+
+/** The two headers the SDK authenticates with; nothing else can be set. */
+internal fun isProtectedAuthHeader(name: String): Boolean =
+    name == "X-Session-Token" || name == "X-Bot-Token"
+
+/** A token: visible ASCII, so it can neither end nor add a header. */
+internal fun isProtectedAuthValue(value: String): Boolean =
+    value.length in 1..1024 && value.all { it in '!'..'~' }
 
 /**
  * The base64 of a file being prepared, out of the call's argument object:
@@ -132,18 +273,30 @@ private fun answerText(connection: HttpURLConnection, status: Int): String? =
         null
     }
 
-/** Runs one exchange; any failure of the network or of HTTP itself is status 0. */
+/**
+ * Runs one exchange under [limits]; any failure of the network or of HTTP
+ * itself is status 0, and so is a 2xx that was cut (its body may have looked
+ * like it ended). Any other answer keeps its status: a 429 counts even when
+ * its body was cut.
+ */
 private inline fun exchange(
     connection: HttpURLConnection,
-    body: () -> ProtectedAnswer,
-): ProtectedAnswer =
-    try {
-        body()
-    } catch (error: Exception) {
-        ProtectedAnswer(0)
-    } finally {
-        connection.disconnect()
-    }
+    limits: TransferLimits,
+    body: (TransferWatch) -> ProtectedAnswer,
+): ProtectedAnswer {
+    val watch = TransferWatch(connection, limits)
+    var cut = false
+    val answer =
+        try {
+            body(watch)
+        } catch (error: Exception) {
+            ProtectedAnswer(0)
+        } finally {
+            cut = watch.finish()
+            connection.disconnect()
+        }
+    return if (cut && answer.status in 200..299) ProtectedAnswer(0) else answer
+}
 
 /**
  * POST one ciphertext as the only part of a multipart body, once. Streamed
@@ -153,7 +306,8 @@ private inline fun exchange(
 internal fun postProtectedBlob(
     connection: HttpURLConnection,
     ciphertext: ByteArray,
-): ProtectedAnswer = exchange(connection) {
+    limits: TransferLimits = TransferLimits(PROTECTED_UPLOAD_TOTAL_MS),
+): ProtectedAnswer = exchange(connection, limits) { watch ->
     val boundary = "sloga-e2ee-" + System.nanoTime()
     val head =
         (
@@ -172,13 +326,23 @@ internal fun postProtectedBlob(
     val body = connection.outputStream
     try {
         body.use { out ->
+            watch.wrote()
             out.write(head)
-            out.write(ciphertext)
+            var at = 0
+            while (at < ciphertext.size) {
+                val length = minOf(PROTECTED_WRITE_CHUNK, ciphertext.size - at)
+                out.write(ciphertext, at, length)
+                watch.wrote()
+                at += length
+            }
             out.write(tail)
         }
     } catch (error: IOException) {
+        if (watch.isCut) throw error
         // A server may answer (429, 413) and close before it has read the
         // whole body; that answer is read below, or there is none.
+    } finally {
+        watch.wroteAll()
     }
 
     val status = connection.responseCode
@@ -202,7 +366,8 @@ internal fun postProtectedBlob(
 internal fun getProtectedBlob(
     connection: HttpURLConnection,
     expected: Int,
-): ProtectedAnswer = exchange(connection) {
+    limits: TransferLimits = TransferLimits(PROTECTED_FETCH_TOTAL_MS),
+): ProtectedAnswer = exchange(connection, limits) {
     connection.requestMethod = "GET"
     connection.setRequestProperty("Accept-Encoding", "identity")
     val status = connection.responseCode
@@ -344,13 +509,24 @@ class E2eePlugin : Plugin() {
         call.reject(json)
     }
 
+    /**
+     * A call with a held file body (a prepare, and nothing else) waits for
+     * [protectedPrepares]; an overlong one only comes to be refused, at once.
+     */
     private fun run(call: PluginCall, body: () -> Unit) {
-        executor.execute {
-            try {
-                body()
-            } catch (error: Throwable) {
-                rejectScrubbed(call, error)
+        val held = call.data.opt("plaintextBase64") as? HeldFileBody
+        val prepares = held != null && held.base64.length <= MAX_PROTECTED_BASE64
+        val pool = if (prepares) protectedPrepares else executor
+        try {
+            pool.execute {
+                try {
+                    body()
+                } catch (error: Throwable) {
+                    rejectScrubbed(call, error)
+                }
             }
+        } catch (error: RejectedExecutionException) {
+            call.reject("{\"type\":\"attachment_busy\"}")
         }
     }
 
@@ -3030,6 +3206,24 @@ class E2eePlugin : Plugin() {
         return engine.textAttachmentPrepare(channelId, name, mime, bytes)
     }
 
+    /** Where a transfer goes and as whom. */
+    private class TransferRequest(val url: String, val authHeader: String, val authValue: String)
+
+    /** The checked request of a transfer of [channelId]; nothing is opened before this. */
+    private fun transferRequest(call: PluginCall, channelId: String): TransferRequest {
+        val url = requireString(call, "url")
+        val authHeader = requireString(call, "authHeader")
+        val authValue = requireString(call, "authValue")
+        val refused =
+            when {
+                !isProtectedBlobsUrl(url, channelId) -> "url"
+                !isProtectedAuthHeader(authHeader) -> "authHeader"
+                !isProtectedAuthValue(authValue) -> "authValue"
+                else -> return TransferRequest(url, authHeader, authValue)
+            }
+        throw E2eeException.Failure("{\"type\":\"invalid_argument\",\"field\":\"" + refused + "\"}")
+    }
+
     /** A core JSON string result, decoded (never used with its quotes on). */
     private fun jsonString(json: String): String =
         org.json.JSONTokener(json).nextValue() as? String
@@ -3043,7 +3237,8 @@ class E2eePlugin : Plugin() {
      * One upload attempt of a prepared, unsent file: the core's ciphertext to
      * `POST <url>`, and on 201 the returned blob id attached in the core.
      * Resolves `{json}` of `{"status", "body", "blobId"}`; `blobId` is set
-     * only once the core has it.
+     * only once the core has it. An answer always settles the call, whether or
+     * not the webview still wants the file: a 429 reaches its gate either way.
      */
     @PluginMethod
     fun protectedAttachmentUpload(call: PluginCall) {
@@ -3054,14 +3249,13 @@ class E2eePlugin : Plugin() {
         runTransfer(call, protectedUploads) {
             val channelId = requireString(call, "channelId")
             val localId = requireString(call, "localId")
-            val url = requireString(call, "url")
-            val authHeader = requireString(call, "authHeader")
-            val authValue = requireString(call, "authValue")
+            val request = transferRequest(call, channelId)
 
             val engine = engine()
             val ciphertext = engine.textAttachmentCiphertext(channelId, localId)
-            val connection = openAutumn(url)
-            connection.setRequestProperty(authHeader, authValue)
+            val connection = openAutumn(request.url)
+            connection.readTimeout = PROTECTED_ANSWER_WAIT_MS
+            connection.setRequestProperty(request.authHeader, request.authValue)
             val answer = postProtectedBlob(connection, ciphertext)
 
             var blobId: String? = null
@@ -3117,9 +3311,7 @@ class E2eePlugin : Plugin() {
             if (idx !is Int || idx < 0) {
                 throw E2eeException.Failure("{\"type\":\"invalid_argument\",\"field\":\"idx\"}")
             }
-            val url = requireString(call, "url")
-            val authHeader = requireString(call, "authHeader")
-            val authValue = requireString(call, "authValue")
+            val request = transferRequest(call, channelId)
 
             val engine = engine()
             val slot =
@@ -3136,8 +3328,11 @@ class E2eePlugin : Plugin() {
                 )
             }
 
-            val connection = openAutumn(url + "/" + android.net.Uri.encode(target))
-            connection.setRequestProperty(authHeader, authValue)
+            val blobUrl =
+                protectedBlobUrl(request.url, target)
+                    ?: throw E2eeException.Failure("{\"type\":\"crypto_failure\"}")
+            val connection = openAutumn(blobUrl)
+            connection.setRequestProperty(request.authHeader, request.authValue)
             val answer = getProtectedBlob(connection, expected.toInt())
 
             val file: String? =

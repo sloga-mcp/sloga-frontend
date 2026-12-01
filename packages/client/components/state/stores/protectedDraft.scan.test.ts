@@ -13,7 +13,8 @@
  * Known-bad control: set `PROTECTED_DRAFT_UNDER_TEST` to an absolute path of
  * another copy of `Draft.ts` (the one at 7a1e03ca, or a mutant of this one)
  * and the specs it breaks fail. The copy may live anywhere: all of its
- * relative imports are substituted.
+ * relative imports are substituted. `PROTECTED_DRAFT_VIEW_TSX` does the same
+ * for `DraftMessage.tsx` (S11).
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -89,6 +90,8 @@ const FILE_IDS = () =>
     SRC,
     /\n {2}private async protectedFileIds\([\s\S]*?Promise<string\[\]>/,
   );
+const CANCEL = () => member(SRC, /\n {2}cancelSend\(/);
+const RESET = () => member(SRC, /\n {2}private resetProtectedFiles\(/);
 const BIND = () => member(SRC, /\n {2}bindClient\(client: Client\)/);
 
 // ---- S: source scans -------------------------------------------------------
@@ -280,8 +283,11 @@ describe("protected Draft source scans", () => {
   it("S6 (C-C5d/e/f): one copy per rejection: undelivered → composer, else failed entry; always rethrown", () => {
     // S3 (F1f): the files go back with the text; a file phase that failed
     // (`!posted`) is a send never posted; two early ends are new: the user
-    // deleted the entry during its uploads, and an entry with nothing in it
-    const m = /\} catch \(error\) \{([\s\S]*?)\n {4}\}/.exec(SEND_PROTECTED());
+    // deleted the entry (FR-C: at any point, not only during its uploads),
+    // and an entry with nothing in it
+    const m = /\n {4}\} catch \(error\) \{([\s\S]*?)\n {4}\}/.exec(
+      SEND_PROTECTED(),
+    );
     assert.ok(m, "the send has a catch");
     const body = m[1];
     assert.match(
@@ -298,8 +304,8 @@ describe("protected Draft source scans", () => {
     assert.equal(count(body, "cancelSend("), 2);
     assert.match(
       body,
-      /^\s*if \(files && !posted && !this\.isPending\(channel\.id, idempotencyKey\)\) \{\s*files\.forEach\(\(id\) => this\.deleteFile\(id\)\);\s*return;\s*\}/,
-      "a send the user deleted during its uploads ends quietly",
+      /^\s*if \(!this\.isPending\(channel\.id, idempotencyKey\)\) \{\s*files\?\.forEach\(\(id\) => this\.deleteFile\(id\)\);\s*return;\s*\}/,
+      "a send the user deleted ends quietly, and nothing comes back",
     );
     assert.match(
       body,
@@ -325,6 +331,82 @@ describe("protected Draft source scans", () => {
     assert.match(restore, /return true;\s*\}$/);
   });
 
+  it("S15 (FR-C, sec-M1/NIT): only a refusal before the encrypt is tried again by itself, once, and only its uploads", () => {
+    const inner = /\n {10}\} catch \(error\) \{([\s\S]*?)\n {10}\}/.exec(
+      SEND_PROTECTED(),
+    );
+    assert.ok(inner, "the send with files has its own catch");
+    assert.match(
+      inner[1],
+      /^\s*if \(\s*!first \|\|\s*resend \|\|\s*lost \|\|\s*stop\.signal\.aborted \|\|\s*filesRefusalOf\(error\) !== "files_not_uploaded"\s*\) \{\s*throw error;\s*\}\s*posted = false;\s*this\.resetProtectedFiles\(files \?\? \[\], error\);\s*$/,
+    );
+    assert.match(
+      SEND_PROTECTED(),
+      /for \(let first = true; ; first = false\) \{/,
+      "bounded",
+    );
+    // "prepared" (a second encrypt) only where the bytes are gone
+    const spent = member(SRC, /\nfunction spentProtectedFiles\(/);
+    assert.match(
+      spent,
+      /if \(refusal\) return refusal === "files_unknown" \? "prepared" : "uploaded";/,
+    );
+    assert.match(
+      RESET(),
+      /\(left\.get\(entry\.protectedFile\.prepared\.localId\) \?\? "uploaded"\)/,
+      "a file the bridge's list does not name is uploaded again",
+    );
+    assert.match(
+      RESET(),
+      /else if \(spent === "prepared"\) entry\.protectedFile = undefined;/,
+    );
+    assert.equal(count(SRC, "protectedFile = undefined"), 2, "and bindClient");
+  });
+
+  it("S16 (FR-C, sec-L4): one signal per protected send, aborted by cancelSend, which also stops the bridge's send", () => {
+    const send = SEND_PROTECTED();
+    assert.match(
+      send,
+      /const stop = new AbortController\(\);\s*this\.protectedSends\.set\(idempotencyKey, stop\);/,
+    );
+    assert.match(
+      send,
+      /\} finally \{\s*this\.protectedSends\.delete\(idempotencyKey\);\s*\}/,
+    );
+    assert.match(
+      CANCEL(),
+      /^\{\s*const running = this\.protectedSends\.get\(idempotencyKey\);\s*running\?\.abort\(\);\s*this\.set\(/,
+    );
+    assert.match(
+      CANCEL(),
+      /if \(running\) \{[\s\S]*?e2ee\?\.cancelProtectedSend\?\.\(channel\.id, idempotencyKey\);\s*\}\s*\}$/,
+    );
+    assert.equal(count(SRC, "new AbortController()"), 1);
+    assert.match(FILE_IDS(), /signal: stop,/);
+  });
+
+  it("S17 (FR-C, sec-L6): the plaintext path refuses a protected entry that has files before anything else of it", () => {
+    const guard = at(
+      SEND_DRAFT(),
+      "if (kept?.hadFiles || kept?.filesPosted) {",
+    );
+    for (const later of [
+      "this.popDraft(",
+      "this.cancelSend(",
+      "willSplitFirstSend",
+      "prepareDraftAttachments",
+      "uploadFileChunked(",
+      "new XMLHttpRequest()",
+      "channel.sendMessage(",
+    ]) {
+      assert.ok(guard < at(SEND_DRAFT(), later), `guard precedes ${later}`);
+    }
+    assert.match(
+      SEND_DRAFT().slice(guard),
+      /^[^{]*\{\s*const error = new StoatSdk\.ProtectedFieldRefusedClient\("protectedFiles"\);\s*const posted = kept\.filesPosted === true;\s*if \(retryOf\) \{\s*this\.markProtectedFailed\([^;]*\);\s*\}\s*throw error;\s*\}/,
+    );
+  });
+
   it("S9: undelivered is decided from the failure cause, unknown by default", () => {
     const fn = member(SRC, /\nfunction protectedSendUndelivered\(/);
     assert.match(
@@ -340,7 +422,13 @@ describe("protected Draft source scans", () => {
     const reasons =
       /const UNDELIVERED_CLIENT_REASONS = new Set\(\[([\s\S]*?)\]\);/.exec(SRC);
     assert.ok(reasons);
-    for (const unknown of ["maybe_unsent", "unexpected_error", "unexpected"]) {
+    // `send_stopped` (FR-B): the user deleted it, so it goes nowhere
+    for (const unknown of [
+      "maybe_unsent",
+      "unexpected_error",
+      "unexpected",
+      "send_stopped",
+    ]) {
       assert.equal(
         count(reasons[1], `"${unknown}"`),
         0,
@@ -355,6 +443,8 @@ describe("protected Draft source scans", () => {
     // After the first POST, encryptAndSend only throws TRANSPORT (bytes kept,
     // unknown), or a refusal / maybe_unsent / re-secure failure after deleting
     // the stored bytes. A new throw there must be re-classified here first.
+    // FR-B: a long 429 is a server refusal (stored bytes deleted); an abort
+    // (`send_stopped`) only follows a deleted entry, which Draft checks first.
     const B4 = stripComments(
       readFileSync(
         fileURLToPath(
@@ -366,27 +456,39 @@ describe("protected Draft source scans", () => {
     const send = member(B4, /\nexport async function encryptAndSend\(/);
     const afterPost = send.slice(at(send, "let answer = await post();"));
     const throws = afterPost.match(/throw [^;]+;/g) ?? [];
-    assert.deepEqual([...new Set(throws)].sort(), [
+    const flat = throws.map((t) => t.replace(/\s+/g, " "));
+    assert.deepEqual([...new Set(flat)].sort(), [
       "throw TRANSPORT;",
+      'throw action.kind === "rate_limited" ? rateLimitedFailure(action.type, action.waitMs) : serverFailure(action.status, action.type, lastBody);',
       'throw clientFailure("maybe_unsent");',
-      "throw serverFailure(action.status, action.type, lastBody);",
-      "throw toFailure(e);",
+      "throw toFailure(aborted() ? SEND_STOPPED : e);",
     ]);
-    assert.match(afterPost, /deleteEntry\(port, k\);\s*throw toFailure\(e\);/);
     assert.match(
       afterPost,
-      /deleteEntry\(port, k\);[\s\S]{0,300}throw serverFailure\(/,
+      /deleteEntry\(port, k\);\s*throw toFailure\(aborted\(\) \? SEND_STOPPED : e\);/,
     );
-    for (const helper of [
-      /\n {2}const pause = async/,
-      /\n {2}const resend = async/,
-    ]) {
+    assert.match(
+      afterPost,
+      /deleteEntry\(port, k\);\s*if \(aborted\(\)\) \{[^}]*\}\s*if \(await foundBound\(port, channelId, current\(\)\)\) \{[^}]*\}\s*throw action\.kind === "rate_limited"/,
+    );
+    for (const [helper, thrown] of [
+      [/\n {2}const pause = async/, "throw TRANSPORT;"],
+      [/\n {2}const post = async/, "throw TRANSPORT;"],
+      [/\n {2}const resend = async/, "throw TRANSPORT;"],
+      [/\n {2}const stop = async/, "throw SEND_STOPPED;"],
+    ] as const) {
       const h = member(send, helper);
-      assert.deepEqual(
-        [...new Set(h.match(/throw [^;]+;/g))],
-        ["throw TRANSPORT;"],
-      );
+      assert.deepEqual([...new Set(h.match(/throw [^;]+;/g))], [thrown]);
     }
+    assert.match(
+      B4,
+      /const SEND_STOPPED: TextFlowFailure = clientFailure\("send_stopped"\);/,
+    );
+    assert.match(
+      send,
+      /\n {2}const stop = async \(\): Promise<SendAnswer> => \{\s*if \(priorUnknown\) return confirmNow\(\);/,
+      "a stop after a post of unknown outcome confirms",
+    );
     // B5 wraps every rejection, including anything thrown after delivery,
     // whose cause then is not a TextFlowFailure (counted unknown above).
     const B5 = stripComments(
@@ -399,6 +501,11 @@ describe("protected Draft source scans", () => {
     assert.match(
       hps,
       /\} catch \(error\) \{\s*throw toProtectedSendError\(error\);\s*\}\s*\}$/,
+    );
+    // FR-A: what cancelSend reaches
+    assert.match(
+      member(B5, /\n {2}cancelProtectedSend\(/),
+      /^\{\s*this\.#ptSends\.get\(`\$\{channelId\}\/\$\{idempotencyKey\}`\)\?\.abort\(\);\s*\}$/,
     );
   });
 
@@ -428,14 +535,19 @@ describe("protected Draft source scans", () => {
       stripComments(
         readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8"),
       );
-    const view = text("../../app/interface/channels/text/DraftMessage.tsx");
+    const view = process.env.PROTECTED_DRAFT_VIEW_TSX
+      ? stripComments(
+          readFileSync(process.env.PROTECTED_DRAFT_VIEW_TSX, "utf8"),
+        )
+      : text("../../app/interface/channels/text/DraftMessage.tsx");
     assert.match(
       view,
       /import \{ noticeCopy \} from "@revolt\/client\/protectedCopy";/,
     );
     assert.match(
       view,
-      /<Show\s+when=\{props\.draft\.status === "failed" && props\.draft\.protectedNotice\}\s*>\s*\{\(kind\) => \(\s*<SendError>\s*\{noticeCopy\(kind\(\), props\.draft\.protectedNoticeMax \?\? null\)\}/,
+      /<Show\s+when=\{props\.draft\.status === "failed" && props\.draft\.protectedNotice\}\s*>\s*\{\(kind\) => \(\s*<SendError>\s*\{props\.draft\.filesLost && kind\(\) !== "maybe_unsent"\s*\? t`This message can't be sent\. Its files are no longer on this device\.`\s*: noticeCopy\(kind\(\), props\.draft\.protectedNoticeMax \?\? null\)\}/,
+      "FE-L8: never 'Try again' where nothing can be tried",
     );
     // F1m: a file picked for a protected channel reads its own upload flag
     // (never `autumnId`), and a row whose files a reload lost says so
@@ -460,6 +572,14 @@ describe("protected Draft source scans", () => {
           "</Text> </Show>",
       ),
     );
+    // FE-L6: a protected upload without a percentage (Android) shows none
+    assert.ok(
+      squashed.includes(
+        "return file.protectedFor && progress === 0 " +
+          "? `Uploading file \\`${file.file.name}\\`...` " +
+          ": `Uploading file \\`${file.file.name}\\`... ${( progress * 100 ).toFixed()}%`;",
+      ),
+    );
     const menu = text("../../app/menus/DraftMessageContextMenu.tsx");
     assert.match(
       menu,
@@ -468,7 +588,7 @@ describe("protected Draft source scans", () => {
     const failed = member(SRC, /\n {2}private markProtectedFailed\(/);
     assert.match(
       failed,
-      /error: undefined,\s*protectedNotice: notice,\s*protectedNoticeMax: max,\s*\.\.\.\(files\?\.filesPosted && \{ filesPosted: true as const \}\),/,
+      /error: undefined,\s*protectedNotice: notice,\s*protectedNoticeMax: max,\s*\.\.\.\(files\?\.filesPosted && \{ filesPosted: true as const \}\),\s*\.\.\.\(files\?\.filesLost && \{ filesLost: true as const \}\),/,
     );
   });
 
@@ -501,6 +621,7 @@ describe("protected Draft source scans", () => {
     );
     assert.equal(count(clean, "msg.files ="), 0);
     assert.equal(count(clean, "protectedFile"), 0, "no local ids on disk");
+    assert.equal(count(clean, "filesLost"), 0, "asked again after a reload");
   });
 });
 
@@ -1318,6 +1439,7 @@ describe("protected Draft files (S3)", () => {
     assert.equal(data.outbox[P].length, 1);
     assert.equal(data.outbox[P][0].status, "failed");
     assert.equal(data.outbox[P][0].protectedNotice, "files_send_failed");
+    assert.equal(data.outbox[P][0].filesLost, true);
 
     // No marker, no text: the bridge is asked first (it may hold bytes)
     data.outbox[P] = [{ idempotencyKey: "k2", content: "", status: "unsent" }];
@@ -1559,6 +1681,386 @@ describe("protected Draft files (S3)", () => {
     await done;
     assert.equal(entry.uploadProgress[0](), 1);
     assert.equal(entry.uploadProcessing[0](), false);
+  });
+
+  const clientRefusal = (reason: string, more: object = {}) =>
+    new ProtectedSendError({ source: "client", reason, ...more });
+
+  it("B29 (FR-C, sec-M1/NIT): files_not_uploaded uploads the same bytes again within the send: one send for the user, no error, nothing encrypted again", async () => {
+    const made = makeDraft();
+    const { draft, data } = made;
+    const { client, log } = makeFileClient([P]);
+    await withFiles(made, client, ["a", "b"], "hi");
+    const answers: unknown[] = [clientRefusal("files_not_uploaded"), null];
+    const { channel, sent } = makeChannel(P, data, async () => {
+      const answer = answers.shift();
+      if (answer) throw answer;
+      return {};
+    });
+    await draft.sendDraft(client as never, channel as never);
+    assert.equal(sent.length, 2);
+    assert.equal(sent[0].key, sent[1].key);
+    assert.deepEqual(sent[1].data, sent[0].data);
+    assert.equal(step(log, "prepare").length, 2);
+    assert.equal(step(log, "upload").length, 4);
+    assert.deepEqual(data.outbox[P], []);
+
+    // Refused again: reported, and still nothing is encrypted again
+    log.length = 0;
+    await withFiles(made, client, ["c"], "again");
+    const error = clientRefusal("files_not_uploaded");
+    answers.push(error, error);
+    await assert.rejects(
+      draft.sendDraft(client as never, channel as never),
+      (thrown: unknown) => thrown === error,
+    );
+    assert.equal(sent.length, 4, "once, not a loop");
+    await draft.sendDraft(client as never, channel as never);
+    assert.equal(step(log, "prepare").length, 1);
+    assert.equal(step(log, "upload").length, 3);
+  });
+
+  it("B30 (FR-C, sec-M1): files_unknown prepares again, on the next try only", async () => {
+    const made = makeDraft();
+    const { draft, data } = made;
+    const { client, log } = makeFileClient([P]);
+    const ids = await withFiles(made, client, ["a"], "hi");
+    let error: unknown = clientRefusal("files_unknown");
+    const { channel, sent } = makeChannel(P, data, async () => {
+      if (error) throw error;
+      return {};
+    });
+    await assert.rejects(draft.sendDraft(client as never, channel as never));
+    assert.equal(sent.length, 1, "a file is never encrypted twice for a send");
+    assert.equal(step(log, "prepare").length, 1);
+    assert.deepEqual(data.drafts[P].files, ids, "known undelivered: back");
+    assert.deepEqual(data.outbox[P], []);
+
+    error = null;
+    await draft.sendDraft(client as never, channel as never);
+    assert.equal(step(log, "prepare").length, 2);
+    assert.deepEqual(sent[1].data.protectedFiles, ["local-a-2"]);
+  });
+
+  it("B31 (FR-C, sec-M1): a refused re-upload keeps every prepared file; the bridge's list decides file by file", async () => {
+    const full = {
+      source: "server",
+      status: 409,
+      type: "ProtectedStorageFull",
+    };
+    for (const [files, uploads, prepares] of [
+      // no list: unchanged, the next answer says which
+      [undefined, [], []],
+      [
+        {
+          uploaded: ["local-a-1"],
+          uploadAgain: ["local-b-2"],
+          prepareAgain: [],
+        },
+        ["upload local-b-2"],
+        [],
+      ],
+      // not named at all: uploaded again, not encrypted again
+      [
+        { uploaded: [], uploadAgain: ["local-b-2"], prepareAgain: [] },
+        ["upload local-a-1", "upload local-b-2"],
+        [],
+      ],
+      [
+        {
+          uploaded: ["local-a-1"],
+          uploadAgain: [],
+          prepareAgain: ["local-b-2"],
+        },
+        ["upload local-b-3"],
+        ["prepare local-b-3"],
+      ],
+      // not a list: the failure's type decides (a full store spends nothing)
+      [{ uploaded: "local-a-1" }, [], []],
+    ] as const) {
+      const made = makeDraft();
+      const { draft, data } = made;
+      const { client, log } = makeFileClient([P]);
+      const ids = await withFiles(made, client, ["a", "b"], "hi");
+      let failure: unknown = new ProtectedSendError({ ...full, files });
+      const { channel, sent } = makeChannel(P, data, async () => {
+        if (failure) throw failure;
+        return {};
+      });
+      await assert.rejects(draft.sendDraft(client as never, channel as never));
+      assert.deepEqual(data.drafts[P].files, ids);
+      log.length = 0;
+      failure = null;
+      await draft.sendDraft(client as never, channel as never);
+      assert.deepEqual(step(log, "prepare"), prepares);
+      assert.deepEqual(step(log, "upload"), uploads);
+      assert.equal(sent.length, 2);
+    }
+
+    // The list wins over the type: ProtectedBlobInvalid alone is "all again"
+    const made = makeDraft();
+    const { client, log } = makeFileClient([P]);
+    await withFiles(made, client, ["a", "b"], "hi");
+    let failure: unknown = new ProtectedSendError({
+      source: "server",
+      status: 400,
+      type: "ProtectedBlobInvalid",
+      files: {
+        uploaded: ["local-a-1"],
+        uploadAgain: ["local-b-2"],
+        prepareAgain: [],
+      },
+    });
+    const { channel } = makeChannel(P, made.data, async () => {
+      if (failure) throw failure;
+      return {};
+    });
+    await assert.rejects(
+      made.draft.sendDraft(client as never, channel as never),
+    );
+    log.length = 0;
+    failure = null;
+    await made.draft.sendDraft(client as never, channel as never);
+    assert.deepEqual(step(log, "upload"), ["upload local-b-2"]);
+  });
+
+  it("B32 (FR-C, sec-L4): an entry deleted while its send waits or retries stops the bridge and never comes back, whatever the answer", async () => {
+    const answers = [
+      null,
+      clientRefusal("send_stopped"),
+      clientRefusal("maybe_unsent"),
+      clientRefusal("files_not_uploaded"),
+      new ProtectedSendError({ source: "transport" }),
+      new ProtectedSendError({
+        source: "server",
+        status: 403,
+        type: "NotSeated",
+        body: null,
+      }),
+    ];
+    for (const names of [["a"], []]) {
+      for (const answer of answers) {
+        const made = makeDraft();
+        const { draft, data } = made;
+        const { client, log } = makeFileClient([P]);
+        const cancelled: unknown[] = [];
+        Object.assign(client.e2ee, {
+          cancelProtectedSend: (...args: unknown[]) => cancelled.push(args),
+        });
+        const ids = names.length
+          ? await withFiles(made, client, names, "secret")
+          : [];
+        data.drafts[P] = { ...data.drafts[P], content: "secret" };
+        let answerNow = () => {};
+        const { channel, sent } = makeChannel(
+          P,
+          data,
+          () =>
+            new Promise((resolve, reject) => {
+              answerNow = () => (answer ? reject(answer) : resolve({}));
+            }),
+        );
+        const done = draft.sendDraft(client as never, channel as never);
+        for (let i = 0; i < 5; i++) await tick();
+        assert.equal(sent.length, 1);
+        draft.cancelSend(channel as never, sent[0].key);
+        assert.deepEqual(cancelled, [[P, sent[0].key]]);
+        answerNow();
+        await done;
+        assert.equal(sent.length, 1, "never sent again");
+        assert.equal(step(log, "prepare").length, names.length);
+        assert.equal(step(log, "upload").length, names.length);
+        assert.deepEqual(data.outbox[P], []);
+        assert.equal(data.drafts[P].content, "", "deleted, not restored");
+        assert.deepEqual(data.drafts[P].files ?? [], []);
+        for (const id of ids) assert.equal(draft.getFile(id), undefined);
+
+        // Nothing runs under the key any more: only a running send is stopped
+        draft.cancelSend(channel as never, sent[0].key);
+        assert.equal(cancelled.length, 1);
+      }
+    }
+  });
+
+  it("B33 (FR-C, sec-L6): a protected entry that has files never goes out in plaintext, its text alone neither", async () => {
+    for (const marks of [
+      { hadFiles: true },
+      { filesPosted: true },
+      { hadFiles: true, filesPosted: true },
+    ]) {
+      for (const content of ["secret", ""]) {
+        const { draft, data } = makeDraft();
+        const { client, prepared } = makeClient([]); // reads as plain now
+        data.outbox[P] = [
+          { idempotencyKey: "k", content, status: "unsent", ...marks },
+        ];
+        const { channel, sent } = makeChannel(P, data);
+        const before = { xhrs, uploads: uploads() };
+        const errors: { name?: string; field?: string }[] = [];
+        draft.retrySend(
+          client as never,
+          channel as never,
+          "k",
+          (e: { name?: string }) => errors.push(e),
+        );
+        await tick();
+        assert.equal(sent.length, 0);
+        assert.equal(prepared(), 0);
+        assert.equal(xhrs, before.xhrs);
+        assert.equal(uploads(), before.uploads);
+        assert.equal(errors[0].name, "ProtectedFieldRefusedClient");
+        assert.equal(errors[0].field, "protectedFiles");
+        const [entry] = data.outbox[P];
+        assert.equal(entry.content, content, "kept");
+        assert.equal(entry.status, "failed");
+        assert.equal(entry.hadFiles ?? entry.filesPosted, true);
+        assert.equal(
+          entry.protectedNotice,
+          "filesPosted" in marks ? "maybe_unsent" : "send_refused",
+        );
+        assert.equal(entry.error, undefined);
+      }
+    }
+  });
+
+  it("B34 (FR-C, FE-L8): files nothing can send any more mark the entry; a later answer, a reload and any other refusal don't", async () => {
+    const entryOf = async (
+      marks: object,
+      error: unknown,
+      held: string[] = [],
+    ) => {
+      const made = makeDraft();
+      const { client } = makeFileClient([P]);
+      const files = held.length
+        ? await withFiles(made, client, held, "")
+        : undefined;
+      made.data.outbox[P] = [
+        {
+          idempotencyKey: "k",
+          content: "",
+          status: "unsent",
+          hadFiles: true,
+          ...(files && { files }),
+          ...marks,
+        },
+      ];
+      const { channel } = makeChannel(P, made.data, () =>
+        Promise.reject(error),
+      );
+      made.draft.retrySend(client as never, channel as never, "k");
+      for (let i = 0; i < 6; i++) await tick();
+      return { ...made, entry: made.data.outbox[P][0] };
+    };
+    for (const reason of ["files_not_uploaded", "files_unknown"]) {
+      const lost = await entryOf({}, clientRefusal(reason));
+      assert.equal(lost.entry.filesLost, true, reason);
+      assert.equal(lost.entry.filesPosted, undefined);
+      // not kept across a reload
+      const disk = JSON.parse(JSON.stringify(lost.data));
+      assert.equal(lost.draft.clean(disk).outbox[P][0].filesLost, undefined);
+      // it may have been sent: that line stays
+      const posted = await entryOf(
+        { filesPosted: true },
+        clientRefusal(reason),
+      );
+      assert.equal(posted.entry.filesLost, true);
+      assert.equal(posted.entry.protectedNotice, "maybe_unsent");
+      // files still held: not lost
+      const held = await entryOf({}, clientRefusal(reason), ["a"]);
+      assert.equal(held.entry.filesLost, undefined, reason);
+    }
+    for (const error of [
+      new ProtectedSendError({ source: "transport" }),
+      clientRefusal("maybe_unsent"),
+      clientRefusal("no_group"),
+      new ProtectedSendError({
+        source: "native",
+        error: { type: "attachment_unavailable" },
+      }),
+    ]) {
+      assert.equal((await entryOf({}, error)).entry.filesLost, undefined);
+    }
+  });
+
+  it("B35 (FR-C, FE-L6/M2): uploading is known while the files are encrypted and uploaded; a retry's files are named only while it would upload them", async () => {
+    const made = makeDraft();
+    const { draft, data } = made;
+    const { client, hold } = makeFileClient([P]);
+    const ids = await withFiles(made, client, ["a"], "x");
+    hold.uploads = true;
+    let answerNow = () => {};
+    const { channel, sent } = makeChannel(
+      P,
+      data,
+      () =>
+        new Promise((_resolve, reject) => {
+          answerNow = () =>
+            reject(new ProtectedSendError({ source: "transport" }));
+        }),
+    );
+    const done = draft.sendDraft(client as never, channel as never);
+    const key = data.outbox[P][0].idempotencyKey as string;
+    assert.equal(draft.isUploading(key), true, "from the start");
+    for (let i = 0; i < 3; i++) await tick();
+    assert.equal(draft.isUploading(key), true);
+    assert.equal(draft.isUploading("other"), false);
+    hold.held[0].done();
+    for (let i = 0; i < 3; i++) await tick();
+    assert.equal(sent.length, 1);
+    assert.equal(draft.isUploading(key), false, "not while it is posted");
+    assert.deepEqual(draft.filesToUpload(P, key), ids);
+    answerNow();
+    await assert.rejects(done);
+    assert.equal(data.outbox[P][0].filesPosted, true);
+    assert.deepEqual(draft.filesToUpload(P, key), [], "only asked after");
+    assert.deepEqual(draft.filesToUpload(P, "none"), []);
+    data.outbox[P] = [
+      { idempotencyKey: "p", content: "", status: "failed", files: ids },
+      { idempotencyKey: "l", content: "", status: "unsent", hadFiles: true },
+    ];
+    assert.deepEqual(draft.filesToUpload(P, "p"), [], "not a protected entry");
+    assert.deepEqual(draft.filesToUpload(P, "l"), [], "nothing held");
+
+    // Also after a failed upload and a stopped one
+    await withFiles(made, client, ["b"], "y");
+    const second = draft.sendDraft(client as never, channel as never);
+    const key2 = data.outbox[P].at(-1)!.idempotencyKey as string;
+    for (let i = 0; i < 3; i++) await tick();
+    draft.cancelSend(channel as never, key2);
+    await second;
+    assert.equal(draft.isUploading(key2), false);
+  });
+
+  it("B36 (FR-C, FE-L9): a file counts from the moment it is added, once, until it is in the draft", async () => {
+    const { draft, data } = makeDraft();
+    const { client } = makeFileClient([P]);
+    draft.bindClient(client as never);
+    const a = new File(["a"], "a");
+    const b = new File(["b"], "b");
+    const total = () =>
+      draft.attachingFiles(P).length +
+      ((data.drafts[P]?.files as string[] | undefined)?.length ?? 0);
+    const added = [
+      draft.addFile(P, a, true),
+      draft.addFile(P, b, true),
+      draft.addFile(P, a, true),
+    ];
+    assert.deepEqual(draft.attachingFiles(P), [a, b, a]);
+    assert.deepEqual(draft.attachingFiles(PLAIN), []);
+    for (const one of added) {
+      await one;
+      assert.equal(total(), 3);
+    }
+    assert.deepEqual(draft.attachingFiles(P), []);
+
+    // refused at once, or after the read: not counted
+    await draft.addFile(P, a);
+    assert.deepEqual(draft.attachingFiles(P), []);
+    const turned = draft.addFile(PLAIN, a);
+    assert.equal(draft.attachingFiles(PLAIN).length, 1);
+    setProtectedChannelResolver(() => true);
+    await turned;
+    assert.deepEqual(draft.attachingFiles(PLAIN), []);
   });
 });
 

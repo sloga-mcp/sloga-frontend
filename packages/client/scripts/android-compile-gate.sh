@@ -107,7 +107,7 @@ GATE_TESTS=(
 # treat them exactly like the screen-share rows.
 GATE_E2EE_TEST_PKG=com.acutest.app.e2ee
 GATE_E2EE_TESTS=(
-  E2eeGenericCallTest:28
+  E2eeGenericCallTest:41
 )
 # The JVM unit tests in the app's own package, same row format:
 # android/app/src/test/java/com/acutest/app/<class>.java (PasskeyJsonTest is

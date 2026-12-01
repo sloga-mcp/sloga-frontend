@@ -9,7 +9,9 @@
  *   the message is never sent again here; `DuplicateNonce` is never
  *   re-encrypted; the one Resecuring retry, and S3's one retry after
  *   `ProtectedBlobInvalid`, re-encrypt only when the earlier attempt is KNOWN
- *   not to have been stored, and give its files back natively first.
+ *   not to have been stored, and give its files back natively first. Nothing
+ *   is posted before a 429's `retry_after` is over, and nothing is encrypted,
+ *   uploaded, released or posted after the caller's abort.
  * - `decryptRow` (plan D22): a row without `encrypted` is a loud marker and
  *   never reaches native; `UnknownEpoch` ahead of `current` catches up and
  *   retries once. Never rejects: every failure is a marker. S3: an `ok` view
@@ -26,7 +28,7 @@
  * else (no request, no storage, no log). Logs carry ids only (D16).
  * Pure of Solid / livekit / lingui; tested over a fake port.
  */
-import { PROTECTED_MAX_FILES, isPlainId } from "./protectedAttachmentBridge.ts";
+import { isPlainId, PROTECTED_MAX_FILES } from "./protectedAttachmentBridge.ts";
 import { type WalkGroupView, walkTrigger } from "./protectedHistoryWalk.ts";
 import { nativeHistoryInput, rowPolicy } from "./protectedRowPolicy.ts";
 import {
@@ -40,8 +42,11 @@ import {
   type SendTrigger,
   classifySendAnswer,
   confirmAfterId,
+  errorTypeOf,
   ownSendRowBinds,
   publishBackoffMs,
+  RETRY_AFTER_MAX_MS,
+  statedWaitMs,
 } from "./protectedTextPolicy.ts";
 import type {
   EncryptedPayload,
@@ -52,6 +57,7 @@ import type {
   ProtectedMessageRow,
   ProtectedMessageView,
   ProtectedSendFiles,
+  ProtectedSendOptions,
   ProtectedSendOutcome,
   ProtectedTextPort,
   TextApiResponse,
@@ -105,6 +111,9 @@ export function parseSendStoreKey(
 /** In-memory copy, so a failed storage write still reuses the bytes. */
 const memo = new Map<string, string>();
 
+/** Until when the server takes no send, by user and channel (429 answers). */
+const holds = new Map<string, { until: number; type: string | null }>();
+
 /** In-flight decrypts by message id (own row: POST answer + live event). */
 const inflight = new Map<string, Promise<ProtectedMessageView>>();
 
@@ -128,6 +137,9 @@ const clientFailure = (reason: string): TextFlowFailure => ({
 });
 
 const TRANSPORT: TextFlowFailure = { source: "transport" };
+
+/** The caller's abort, with nothing sent and nothing that ever will be. */
+const SEND_STOPPED: TextFlowFailure = clientFailure("send_stopped");
 
 const FAILURE_SOURCES = ["native", "server", "transport", "client"];
 
@@ -273,6 +285,59 @@ function serverFailure(
 }
 
 // ---------------------------------------------------------------------------
+// 429 (7.7.14: never again before `retry_after`)
+// ---------------------------------------------------------------------------
+
+const holdKey = (port: ProtectedTextPort, channelId: string): string =>
+  `${port.selfUserId}:${channelId}`;
+
+/** Remember a 429's wait for every send of the channel. */
+function noteRateLimit(
+  port: ProtectedTextPort,
+  channelId: string,
+  response: TextApiResponse,
+) {
+  const ms = statedWaitMs(response);
+  if (ms === null) return;
+  const key = holdKey(port, channelId);
+  const until = port.now() + ms;
+  const held = holds.get(key);
+  if (held !== undefined && held.until >= until) return;
+  holds.set(key, { until, type: errorTypeOf(response.body) });
+}
+
+/** The wait the channel's sends are still under; null when none. */
+function rateLimitLeft(
+  port: ProtectedTextPort,
+  channelId: string,
+): { ms: number; until: number; type: string | null } | null {
+  const key = holdKey(port, channelId);
+  const held = holds.get(key);
+  if (held === undefined) return null;
+  const ms = held.until - port.now();
+  if (ms > 0) return { ms, ...held };
+  holds.delete(key);
+  return null;
+}
+
+/** A 429 of the send, its wait in the unit of its type. */
+function rateLimited(type: string | null, ms: number) {
+  const slow = type === "InSlowmode";
+  const body = slow
+    ? { type, retry_after: Math.ceil(ms / 1000) }
+    : { retry_after: Math.ceil(ms) };
+  return { status: 429, type: slow ? type : null, body };
+}
+
+const rateLimitedFailure = (
+  type: string | null,
+  ms: number,
+): TextFlowFailure => ({
+  source: "server",
+  ...rateLimited(type, ms),
+});
+
+// ---------------------------------------------------------------------------
 // Encrypt
 // ---------------------------------------------------------------------------
 
@@ -298,7 +363,7 @@ const REFRESH_AFTER = new Set([
 /**
  * `_encrypt`. `update_required` → `ops.ensureJoined`, which AWAITS the
  * manager's `_update` commit (D19; `refresh` only schedules it), then the
- * encrypt is retried ONCE.
+ * encrypt is retried ONCE. `check` throws once the send was aborted.
  */
 async function encrypt(
   ops: GroupOps,
@@ -307,6 +372,7 @@ async function encrypt(
   text: string,
   replies: string[],
   files: ProtectedSendFiles,
+  check: () => void,
 ): Promise<StoredSend> {
   const args = {
     channelId,
@@ -317,6 +383,7 @@ async function encrypt(
   };
   const { blobIds } = files;
   try {
+    check();
     try {
       const out = await port.invoke("e2ee_text_encrypt", args);
       return { ...checkEncrypted(out), blobIds: [...blobIds] };
@@ -324,6 +391,7 @@ async function encrypt(
       const err = nativeErrorOf(e);
       if (err?.type !== "update_required") throw e;
       await ops.ensureJoined(channelId);
+      check();
       const out = await port.invoke("e2ee_text_encrypt", args);
       return { ...checkEncrypted(out), blobIds: [...blobIds] };
     }
@@ -351,6 +419,39 @@ const FILES_REFUSED: TextFlowFailure = {
 };
 
 /**
+ * Where the files of a send stand after its automatic re-upload was refused,
+ * by local id, in send order; every file is in exactly one list. They are
+ * released and nothing was stored, so the next send repeats only this.
+ */
+export interface SendFilesLeft {
+  /** Uploaded again by the refused retry: usable as they are. */
+  uploaded: string[];
+  /** Encrypted and known: the SAME bytes are uploaded again. */
+  uploadAgain: string[];
+  /** Not known to the bridge any more: prepared again. */
+  prepareAgain: string[];
+}
+
+/** What `encryptAndSend` rejects with. */
+export type SendFailure = TextFlowFailure & { files?: SendFilesLeft };
+
+/** The `files` of a failed send (or its `ProtectedSendError`), or null. */
+export function filesLeftOf(error: unknown): SendFilesLeft | null {
+  if (!isRecord(error)) return null;
+  const failure = isRecord(error.failure) ? error.failure : error;
+  const files = failure.files;
+  if (
+    !isRecord(files) ||
+    ![files.uploaded, files.uploadAgain, files.prepareAgain].every(
+      (l) => Array.isArray(l) && l.every((id) => typeof id === "string"),
+    )
+  ) {
+    return null;
+  }
+  return files as unknown as SendFilesLeft;
+}
+
+/**
  * Before the encrypt of a send with no stored entry. Files that only a stored
  * entry could have sent (an empty `files`, or a dropped entry that named
  * some) refuse the send: the text never goes without its files.
@@ -361,12 +462,12 @@ function checkSend(
   lostFiles: boolean,
 ): ProtectedSendFiles {
   if (files === undefined) {
-    if (lostFiles) throw clientFailure("files_not_uploaded");
+    if (lostFiles) throw clientFailure("files_unknown");
     if (text.trim() === "") throw clientFailure("empty_message");
     return NO_FILES;
   }
   const { localIds, blobIds } = files;
-  if (localIds.length === 0) throw clientFailure("files_not_uploaded");
+  if (localIds.length === 0) throw clientFailure("files_unknown");
   if (
     localIds.length !== blobIds.length ||
     parseStoredBlobIds([...blobIds]) === null
@@ -406,16 +507,15 @@ async function releaseFiles(
 
 /**
  * Release a refused send's files, if any; true = it was delivered after all.
- * A refusal without a `type` (a proxy's, not the server's) proves nothing
- * about what was stored, so the files stay with the send.
+ * The policy refuses a send only on an answer that proves nothing was stored
+ * (never on one without a `type`), so there is nothing to decide here.
  */
 async function foundBound(
   port: ProtectedTextPort,
   channelId: string,
   e: StoredSend,
-  refusal: string | null,
 ): Promise<boolean> {
-  if (e.blobIds.length === 0 || refusal === null) return false;
+  if (e.blobIds.length === 0) return false;
   return (await releaseFiles(port, channelId, e.nonce)) === "bound";
 }
 
@@ -439,29 +539,81 @@ async function takeBackFiles(
 }
 
 /**
+ * `SendFilesLeft` after a refused re-upload. `before` are the files with the
+ * blob ids of the refused send: an id that is still the old one was not
+ * uploaded again. `unknown` are the ids the bridge named as not known; null =
+ * it named none, and each file without a blob id counts as not known.
+ */
+function filesLeft(
+  port: ProtectedTextPort,
+  channelId: string,
+  before: ProtectedSendFiles,
+  unknown: readonly string[] | null,
+): SendFilesLeft {
+  const left: SendFilesLeft = {
+    uploaded: [],
+    uploadAgain: [],
+    prepareAgain: [],
+  };
+  before.localIds.forEach((id, i) => {
+    let now: string | null = null;
+    try {
+      now = port.attachments?.blobIds(channelId, [id])?.[0] ?? null;
+    } catch {
+      // not readable: uploaded again
+    }
+    const lost = unknown === null ? now === null : unknown.includes(id);
+    const old = now === null || now === before.blobIds[i];
+    if (lost) left.prepareAgain.push(id);
+    else if (old) left.uploadAgain.push(id);
+    else left.uploaded.push(id);
+  });
+  return left;
+}
+
+/**
  * Upload the released files again: the server does not say which one it
  * misses. The same encrypted bytes, so nothing is encrypted twice. A refusal
- * of the upload is the send's (e.g. the channel's storage is full).
+ * of the upload is the send's (e.g. the channel's storage is full), and so is
+ * a file the bridge does not know; each failure says where the files stand.
  */
 async function uploadFilesAgain(
   port: ProtectedTextPort,
   channelId: string,
   files: ProtectedSendFiles,
+  signal: AbortSignal | undefined,
 ): Promise<ProtectedSendFiles> {
   const { localIds } = files;
+  const failure = (
+    flow: TextFlowFailure,
+    unknown: readonly string[] | null = [],
+  ): SendFailure => ({
+    ...flow,
+    files: filesLeft(port, channelId, files, unknown),
+  });
   let blobIds: string[] | undefined;
   try {
-    blobIds = await port.attachments?.reupload(channelId, localIds);
+    blobIds = await port.attachments?.reupload(channelId, localIds, signal);
   } catch (e) {
     const flow = isRecord(e) && isRecord(e.flow) ? e.flow : e;
-    throw isRecord(flow) && flow.source === "server" ? flow : FILES_REFUSED;
+    if (isRecord(flow) && flow.source === "server") {
+      throw failure(flow as unknown as TextFlowFailure);
+    }
+    if (isRecord(flow) && flow.reason === "files_unknown") {
+      const named = flow.localIds;
+      throw failure(
+        clientFailure("files_unknown"),
+        Array.isArray(named) ? (named as string[]) : null,
+      );
+    }
+    throw failure(FILES_REFUSED);
   }
   if (
     blobIds === undefined ||
     blobIds.length !== localIds.length ||
     parseStoredBlobIds(blobIds) === null
   ) {
-    throw FILES_REFUSED;
+    throw failure(FILES_REFUSED);
   }
   return { localIds, blobIds };
 }
@@ -521,6 +673,12 @@ async function confirmPage(
  * re-sent as stored, its blob ids included, whatever is passed; an empty
  * `files` says the message has files only a stored entry can still send. A
  * message may be files alone (`text` empty).
+ *
+ * `opts.signal` stops the send: nothing is encrypted, uploaded, released or
+ * posted after it fires. With nothing posted, or only posts known not stored,
+ * it rejects `send_stopped` and leaves no entry. An abort after a post whose
+ * outcome is unknown is too late: the send is confirmed by refetch and ends
+ * as it would without the abort, except that it is never posted again.
  */
 export async function encryptAndSend(
   ops: GroupOps,
@@ -531,17 +689,32 @@ export async function encryptAndSend(
   silent: boolean,
   key: string,
   files?: ProtectedSendFiles,
+  opts?: ProtectedSendOptions,
 ): Promise<ProtectedSendOutcome> {
   const k = sendStoreKey(port.selfUserId, channelId, key);
-  const signal = new AbortController().signal;
+  const never = new AbortController().signal;
+  const aborted = (): boolean => opts?.signal?.aborted === true;
+  const check = () => {
+    if (aborted()) throw SEND_STOPPED;
+  };
   const stored = readEntry(port, k);
   let entry = stored.entry;
   // A stored entry means an earlier attempt never resolved: unknown.
   let priorUnknown = entry !== null;
   let sent = files ?? NO_FILES;
   if (entry === null) {
+    check();
+    const held = rateLimitLeft(port, channelId);
+    if (held !== null && held.ms > RETRY_AFTER_MAX_MS) {
+      throw rateLimitedFailure(held.type, held.ms);
+    }
     sent = checkSend(text, files, stored.lostFiles);
-    entry = await encrypt(ops, port, channelId, text, replies, sent);
+    try {
+      entry = await encrypt(ops, port, channelId, text, replies, sent, check);
+      check();
+    } catch (e) {
+      throw aborted() ? SEND_STOPPED : e; // never stored, never posted
+    }
     saveEntry(port, k, entry);
   }
   let resecureRetried = false;
@@ -553,7 +726,56 @@ export async function encryptAndSend(
   let lastBody: unknown = null;
 
   const current = (): StoredSend => entry as StoredSend;
-  const post = async (): Promise<SendAnswer> => {
+  const notMember = () => {
+    if (isNotMember(lastBody)) {
+      (ops as Partial<SendOps>).sendNotMember?.(channelId);
+    }
+  };
+  /** Find a possibly delivered send; it is not posted again. */
+  const confirmNow = (): Promise<SendAnswer> => {
+    const after = confirmAfterId(current().nonce) as string;
+    return confirmPage(port, channelId, POSSIBLY_DELIVERED, after, null);
+  };
+  /** Aborted before a post: with one of unknown outcome, it is too late. */
+  const stop = async (): Promise<SendAnswer> => {
+    if (priorUnknown) return confirmNow();
+    deleteEntry(port, k);
+    notMember();
+    throw SEND_STOPPED;
+  };
+  const pause = async (ms: number, until: AbortSignal) => {
+    try {
+      await port.sleep(ms, until);
+    } catch {
+      if (until.aborted) return;
+      throw TRANSPORT; // disposed; the entry stays for the next attempt
+    }
+  };
+  /** POST the entry after `delayMs`, and not before a 429's wait is over. */
+  const post = async (delayMs = 0): Promise<SendAnswer> => {
+    let ms = delayMs;
+    let waited = 0;
+    for (;;) {
+      if (aborted()) return stop();
+      const held = rateLimitLeft(port, channelId);
+      if (held !== null && held.until > waited) {
+        if (held.ms > RETRY_AFTER_MAX_MS) {
+          if (priorUnknown) throw TRANSPORT; // not now; the entry stays
+          const { status, body } = rateLimited(held.type, held.ms);
+          lastBody = body;
+          posts++; // the budget bounds this answer too
+          return {
+            kind: "response",
+            response: { status, body, resetAfterMs: null },
+          };
+        }
+        waited = held.until;
+        ms = Math.max(ms, held.ms);
+      }
+      if (ms <= 0) break;
+      await pause(ms, opts?.signal ?? never);
+      ms = 0;
+    }
     posts++;
     try {
       const response: TextApiResponse = await port.api(
@@ -562,6 +784,7 @@ export async function encryptAndSend(
         sendBody(current(), silent),
       );
       lastBody = response.body;
+      noteRateLimit(port, channelId, response);
       if (!priorUnknown && bodyType(lastBody) === "ProtectedBlobInvalid") {
         claimMissed = true;
       }
@@ -570,26 +793,18 @@ export async function encryptAndSend(
       return { kind: "transport_error" };
     }
   };
-  const pause = async (ms: number) => {
-    try {
-      await port.sleep(ms, signal);
-    } catch {
-      throw TRANSPORT; // aborted; the entry stays for the next attempt
-    }
-  };
   /** Re-send the SAME bytes after `ms`, within this call's budget. */
   const resend = async (ms: number): Promise<SendAnswer> => {
     failures++;
+    if (aborted()) return stop();
     if (posts >= SEND_ATTEMPTS_PER_CALL) throw TRANSPORT;
-    await pause(ms);
-    return post();
+    return post(ms);
   };
   /** Native holds a message under this cid: find it, never send again. */
   const confirmBound = (): Promise<SendAnswer> => {
     priorUnknown = true;
     saveEntry(port, k, current()); // as long as it is not found
-    const after = confirmAfterId(current().nonce) as string;
-    return confirmPage(port, channelId, POSSIBLY_DELIVERED, after, null);
+    return confirmNow();
   };
   /** A new envelope replaces the entry; every answer so far was received. */
   const replaceEntry = (next: StoredSend): Promise<SendAnswer> => {
@@ -648,7 +863,7 @@ export async function encryptAndSend(
       case "confirm_later": {
         failures++;
         if (pages++ >= CONFIRM_PAGES_PER_CALL) throw TRANSPORT;
-        await pause(action.delayMs);
+        await pause(action.delayMs, never);
         const after = confirmAfterId(current().nonce) as string;
         answer = await confirmPage(
           port,
@@ -672,17 +887,28 @@ export async function encryptAndSend(
             lastBody,
           );
           const cid = current().nonce;
+          check();
           const back =
             current().blobIds.length === 0
               ? sent
               : await takeBackFiles(port, channelId, cid, sent, failed);
           if (back !== null) {
+            check();
             await ops.refresh(channelId, "resecuring");
-            next = await encrypt(ops, port, channelId, text, replies, back);
+            next = await encrypt(
+              ops,
+              port,
+              channelId,
+              text,
+              replies,
+              back,
+              check,
+            );
+            check();
           }
         } catch (e) {
           deleteEntry(port, k);
-          throw toFailure(e);
+          throw toFailure(aborted() ? SEND_STOPPED : e);
         }
         answer = await (next === null ? confirmBound() : replaceEntry(next));
         continue;
@@ -700,6 +926,7 @@ export async function encryptAndSend(
         let next: StoredSend | null = null;
         try {
           const cid = current().nonce;
+          check();
           const back = await takeBackFiles(
             port,
             channelId,
@@ -708,38 +935,58 @@ export async function encryptAndSend(
             FILES_REFUSED,
           );
           if (back !== null) {
-            sent = await uploadFilesAgain(port, channelId, back);
-            next = await encrypt(ops, port, channelId, text, replies, sent);
+            check();
+            sent = await uploadFilesAgain(port, channelId, back, opts?.signal);
+            next = await encrypt(
+              ops,
+              port,
+              channelId,
+              text,
+              replies,
+              sent,
+              check,
+            );
+            check();
           }
         } catch (e) {
           deleteEntry(port, k);
-          throw toFailure(e);
+          throw toFailure(aborted() ? SEND_STOPPED : e);
         }
         answer = await (next === null ? confirmBound() : replaceEntry(next));
         continue;
       }
+      case "rate_limited":
       case "refused": {
-        if (action.clientDefect) {
+        if (action.kind === "refused" && action.clientDefect) {
           port.log("error", "[protected] protected send field refused", {
             channelId,
             type: action.type,
           });
         }
         deleteEntry(port, k);
+        if (aborted()) {
+          answer = await stop();
+          continue;
+        }
         // Nothing was stored: its files may go into another send.
-        if (await foundBound(port, channelId, current(), action.type)) {
+        if (await foundBound(port, channelId, current())) {
           answer = await confirmBound();
           continue;
         }
-        throw serverFailure(action.status, action.type, lastBody);
+        throw action.kind === "rate_limited"
+          ? rateLimitedFailure(action.type, action.waitMs)
+          : serverFailure(action.status, action.type, lastBody);
       }
+      case "unresolved":
+        // Not the server's answer, and the row is not there: still unknown,
+        // so the entry and its files stay for a retry with the same key.
+        port.log("warn", "[protected] send unresolved", { channelId });
+        throw TRANSPORT;
       case "maybe_unsent":
         // Possibly delivered but not visible: never sent again here, and its
         // files stay with it (never released after a lost answer).
         deleteEntry(port, k);
-        if (isNotMember(lastBody)) {
-          (ops as Partial<SendOps>).sendNotMember?.(channelId);
-        }
+        notMember();
         throw clientFailure("maybe_unsent");
     }
   }
@@ -1601,6 +1848,7 @@ export function decryptRow(
 /** Test hook: forget in-memory state (never called by the app). */
 export function _resetMessageFlowsForTest(): void {
   memo.clear();
+  holds.clear();
   inflight.clear();
   walksInFlight = new WeakMap();
   protectedFileStates.clear();

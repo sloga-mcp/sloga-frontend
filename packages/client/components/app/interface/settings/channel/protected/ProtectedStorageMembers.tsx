@@ -18,6 +18,7 @@ import { styled } from "styled-system/jsx";
 import { useClient } from "@revolt/client";
 import type { ProtectedShieldState } from "@revolt/client/protectedShield";
 import {
+  StorageMemberLookups,
   storageMembersOf,
   storageMembersShown,
   storageMembersView,
@@ -116,20 +117,17 @@ export function ProtectedStorageMembers(props: Props) {
     };
   }
 
-  // Uploaders this client has never loaded: fetch each once.
-  const requested = new Set<string>();
+  // Uploaders this client has never loaded: each asked for once, a few at a
+  // time, and none of the rest once the list is closed.
+  const lookups = new StorageMemberLookups((id) => client().users.fetch(id));
   createEffect(() => {
     const rows = listed()?.rows ?? [];
     untrack(() => {
       const c = client();
-      for (const { userId } of rows) {
-        if (requested.has(userId) || c.users.get(userId)) continue;
-        requested.add(userId);
-        c.users.fetch(userId).catch(() => {
-          // the row reads "Unknown member"; nothing else depends on it
-        });
-      }
+      const ids = rows.map(({ userId }) => userId);
+      lookups.ask(ids.filter((id) => !c.users.get(id)));
     });
+    onCleanup(() => lookups.stop());
   });
 
   return (

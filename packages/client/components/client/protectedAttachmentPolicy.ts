@@ -220,10 +220,12 @@ export const PROTECTED_FILE_STATES = [
   "failed",
   // set by the caller
   "downloading",
-  "uploading",
-  "upload_stopped",
-  "checking_delivery",
-  "device_not_ready",
+  // native fetched it as often as one UTC day allows
+  "limited",
+  // this shell could neither show nor save a file of this type
+  "type_unsupported",
+  // the channel's shield or tank does not allow a download now
+  "not_ready",
   "downloads_frozen",
   "deleted",
 ] as const;

@@ -132,6 +132,13 @@ export type UnsentMessage = {
    * the bridge stored under this key, or is refused.
    */
   filesPosted?: true;
+
+  /**
+   * Protected channels: a reload lost the files and the bridge holds nothing
+   * under this key, so it can never be sent. Not kept across a reload: the
+   * bridge is asked again then.
+   */
+  filesLost?: true;
 } & DraftData;
 
 /**
@@ -219,6 +226,7 @@ function reachesComposer(error: unknown): boolean {
  */
 const UNDELIVERED_CLIENT_REASONS = new Set([
   "files_not_uploaded",
+  "files_unknown",
   "invalid_files",
   "not_implemented",
   "flag_stripped",
@@ -331,6 +339,13 @@ function protectedFilePlaneOf(e2ee: unknown): ProtectedFilePlane | null {
 }
 
 /**
+ * The bridge's way to stop a send, read structurally for the same reason
+ */
+interface ProtectedSendCanceller {
+  cancelProtectedSend?(channelId: string, idempotencyKey: string): void;
+}
+
+/**
  * What a failed protected send knows about its message's files
  */
 interface ProtectedFilesOutcome {
@@ -339,6 +354,8 @@ interface ProtectedFilesOutcome {
   filesPosted: boolean;
   /** An earlier one may have: refusing this one doesn't say it wasn't */
   wasPosted: boolean;
+  /** Nothing is left that could send them */
+  filesLost?: boolean;
 }
 
 /**
@@ -349,9 +366,30 @@ interface ProtectedFilesOutcome {
 const LOST_PROTECTED_FILE = "lost";
 
 /**
+ * The bridge's refusal of a send's file list, before it encrypts or posts
+ * anything: `files_not_uploaded`, it knows the files but not under which blob
+ * id the server has them; `files_unknown`, it does not know them.
+ * @param error Thrown value
+ * @returns Refusal, or null for anything else
+ */
+function filesRefusalOf(
+  error: unknown,
+): "files_not_uploaded" | "files_unknown" | null {
+  const { source, reason } = (protectedFailureOf(error) ?? {}) as {
+    source?: unknown;
+    reason?: unknown;
+  };
+  if (source !== "client") return null;
+  return reason === "files_not_uploaded" || reason === "files_unknown"
+    ? reason
+    : null;
+}
+
+/**
  * What a failed protected send says about its files, by their local ids:
  * `prepared`, native can't use them again; `uploaded`, the server can't. The
- * next send repeats only that step.
+ * next send repeats only that step. Anything else keeps both: a file is
+ * encrypted again only where its bytes are gone.
  * @param error Thrown value
  * @returns What to repeat, if anything
  */
@@ -361,21 +399,21 @@ function spentProtectedFiles(error: unknown): "prepared" | "uploaded" | null {
     failure?: { code?: unknown; type?: unknown } | null;
   };
   if (name === "ProtectedAttachmentError") {
-    return failure?.code === "wrong_state" ||
+    return failure?.code === "files_unknown" ||
+      failure?.code === "wrong_state" ||
       failure?.type === "attachment_scope_mismatch"
       ? "prepared"
       : null;
   }
 
+  const refusal = filesRefusalOf(error);
+  if (refusal) return refusal === "files_unknown" ? "prepared" : "uploaded";
+
   const cause = protectedFailureOf(error) as {
     source?: unknown;
-    reason?: unknown;
     type?: unknown;
     error?: { type?: unknown } | null;
   } | null;
-  if (cause?.source === "client" && cause.reason === "files_not_uploaded") {
-    return "prepared";
-  }
   if (
     cause?.source === "native" &&
     (cause.error?.type === "attachment_unavailable" ||
@@ -386,6 +424,36 @@ function spentProtectedFiles(error: unknown): "prepared" | "uploaded" | null {
   return cause?.source === "server" && cause.type === "ProtectedBlobInvalid"
     ? "uploaded"
     : null;
+}
+
+/**
+ * What the bridge's own second upload of a send's files left of them, by
+ * local id (`SendFilesLeft`, on the failure of a send it refused). It says it
+ * file by file, so it decides over `spentProtectedFiles`.
+ * @param error Thrown value
+ * @returns What to repeat for each file, or null where the failure has none
+ */
+function protectedFilesLeft(
+  error: unknown,
+): Map<unknown, "nothing" | "uploaded" | "prepared"> | null {
+  const left = (protectedFailureOf(error) as { files?: unknown } | null)?.files;
+  if (typeof left !== "object" || left === null) return null;
+  const { uploaded, uploadAgain, prepareAgain } = left as Record<
+    string,
+    unknown
+  >;
+  if (
+    !Array.isArray(uploaded) ||
+    !Array.isArray(uploadAgain) ||
+    !Array.isArray(prepareAgain)
+  ) {
+    return null;
+  }
+  return new Map([
+    ...uploaded.map((id) => [id, "nothing"] as const),
+    ...uploadAgain.map((id) => [id, "uploaded"] as const),
+    ...prepareAgain.map((id) => [id, "prepared"] as const),
+  ]);
 }
 
 /**
@@ -540,9 +608,17 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
   >;
 
   /**
-   * Stops the uploads of a protected send, by idempotency key
+   * Stops a protected send, its uploads included, by idempotency key
    */
-  private protectedUploads = new Map<string, AbortController>();
+  private protectedSends = new Map<string, AbortController>();
+
+  /**
+   * Keys of the protected sends whose files are being encrypted or uploaded
+   */
+  private uploadingSignal: [
+    Accessor<ReadonlySet<string>>,
+    Setter<ReadonlySet<string>>,
+  ];
 
   /**
    * Current text selection
@@ -560,6 +636,11 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
    * Tail of the queue that attaches files one at a time
    */
   private attachQueue: Promise<void> = Promise.resolve();
+
+  /**
+   * Files in that queue, by channel: on their way into its draft
+   */
+  private attaching = new Map<string, File[]>();
 
   /**
    * Mounted composers, oldest first. Each window renders its own composer, so
@@ -612,6 +693,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
   constructor(state: State) {
     super(state, "draft");
     this.fileCache = {};
+    this.uploadingSignal = createSignal<ReadonlySet<string>>(new Set());
     this.nodeReplacementsSignal = createSignal<NodeReplacementEntry[]>([]);
     this.composerFocusSignal = createSignal<Record<string, string[]>>({});
 
@@ -891,6 +973,23 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     }
 
     this.bindClient(client);
+
+    // A protected message that has files, should the channel ever stop
+    // reading as protected: after a reload the entry holds only its text,
+    // which never goes out alone or in the clear
+    const kept = existingDraft as Partial<UnsentMessage> | undefined;
+    if (kept?.hadFiles || kept?.filesPosted) {
+      const error = new StoatSdk.ProtectedFieldRefusedClient("protectedFiles");
+      const posted = kept.filesPosted === true;
+      if (retryOf) {
+        this.markProtectedFailed(channel.id, retryOf, error, true, {
+          hadFiles: true,
+          filesPosted: posted,
+          wasPosted: posted,
+        });
+      }
+      throw error;
+    }
 
     const draft = existingDraft ?? this.popDraft(channel.id);
 
@@ -1420,35 +1519,63 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
 
     // Everything up to here runs at once, so a second click finds an empty
     // draft and a second retry an entry that is sending
+    const stop = new AbortController();
+    this.protectedSends.set(idempotencyKey, stop);
+    const resend = retried?.filesPosted === true;
     let posted = false;
+    let lost = false;
     try {
       if (hadFiles) {
-        const protectedFiles = await this.protectedFileIds(
-          plane,
-          channel.id,
-          idempotencyKey,
-          { content, replies, files },
-          retried?.filesPosted === true,
-        );
-        // Deleted while its files were uploading
-        if (!this.isPending(channel.id, idempotencyKey)) {
-          files?.forEach((id) => this.deleteFile(id));
-          return;
-        }
+        for (let first = true; ; first = false) {
+          const protectedFiles = await this.protectedFileIds(
+            plane,
+            channel.id,
+            idempotencyKey,
+            { content, replies, files },
+            resend,
+            stop.signal,
+          );
+          // Deleted while its files were uploading
+          if (!this.isPending(channel.id, idempotencyKey)) {
+            files?.forEach((id) => this.deleteFile(id));
+            return;
+          }
 
-        posted = true;
-        await channel.sendMessage(
-          { content: content ?? "", replies, protectedFiles },
-          idempotencyKey,
-        );
+          lost = protectedFiles.includes(LOST_PROTECTED_FILE);
+          try {
+            posted = true;
+            await channel.sendMessage(
+              { content: content ?? "", replies, protectedFiles },
+              idempotencyKey,
+            );
+            break;
+          } catch (error) {
+            // Uploaded as far as this draft knew, not as the bridge does
+            // (it was refused part of an upload of its own). Refused before
+            // anything was encrypted or posted, so the same bytes are
+            // uploaded again here, once, and nobody sees it.
+            if (
+              !first ||
+              resend ||
+              lost ||
+              stop.signal.aborted ||
+              filesRefusalOf(error) !== "files_not_uploaded"
+            ) {
+              throw error;
+            }
+            posted = false;
+            this.resetProtectedFiles(files ?? [], error);
+          }
+        }
       } else {
         posted = true;
         await channel.sendMessage({ content, replies }, idempotencyKey);
       }
     } catch (error) {
-      // Deleted while its files were uploading: nobody waits for an answer
-      if (files && !posted && !this.isPending(channel.id, idempotencyKey)) {
-        files.forEach((id) => this.deleteFile(id));
+      // Deleted meanwhile: nobody waits for an answer, and the text and
+      // files do not come back
+      if (!this.isPending(channel.id, idempotencyKey)) {
+        files?.forEach((id) => this.deleteFile(id));
         return;
       }
 
@@ -1467,9 +1594,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
       // Whether the files may be on the server as a message; then they are
       // never prepared or uploaded again for it
       const filesPosted =
-        hadFiles &&
-        (retried?.filesPosted === true ||
-          (posted && !protectedSendUndelivered(error)));
+        hadFiles && (resend || (posted && !protectedSendUndelivered(error)));
       if (files && !filesPosted) this.resetProtectedFiles(files, error);
 
       // Exactly one copy of the text survives, and every rejection reaches
@@ -1495,10 +1620,18 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
           idempotencyKey,
           error,
           undelivered,
-          { hadFiles, filesPosted, wasPosted: retried?.filesPosted === true },
+          {
+            hadFiles,
+            filesPosted,
+            wasPosted: resend,
+            // Nothing stored under the key, and no files to start over with
+            filesLost: (lost || resend) && filesRefusalOf(error) !== null,
+          },
         );
       }
       throw error;
+    } finally {
+      this.protectedSends.delete(idempotencyKey);
     }
 
     this.set(
@@ -1523,6 +1656,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
    * @param idempotencyKey Outbox entry's key
    * @param draft Text, replies and file IDs
    * @param resend The files may be on the server already: only name them
+   * @param stop Aborted when the entry is deleted
    * @returns Local ids, in draft order
    */
   private async protectedFileIds(
@@ -1531,6 +1665,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     idempotencyKey: string,
     { content, replies, files = [] }: DraftData,
     resend: boolean,
+    stop: AbortSignal,
   ): Promise<string[]> {
     const entries = files.map((id) => this.fileCache[id]);
     if (!plane || resend || !entries.length || entries.some((e) => !e)) {
@@ -1540,8 +1675,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
         : [LOST_PROTECTED_FILE];
     }
 
-    const stop = new AbortController();
-    this.protectedUploads.set(idempotencyKey, stop);
+    this.setUploading(idempotencyKey, true);
     try {
       const localIds: string[] = [];
       for (const entry of entries) {
@@ -1554,7 +1688,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
           );
           entry.protectedFor = channelId;
           entry.protectedFile = { prepared, uploaded: false };
-          if (stop.signal.aborted) return [];
+          if (stop.aborted) return [];
         }
         localIds.push(entry.protectedFile.prepared.localId);
       }
@@ -1565,7 +1699,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
         content ?? "",
         (replies ?? []).map((reply) => reply.id),
       );
-      if (stop.signal.aborted) return [];
+      if (stop.aborted) return [];
 
       const failures: unknown[] = [];
       await Promise.all(
@@ -1578,7 +1712,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
           setProgress(0);
           try {
             await plane.uploadProtectedAttachment(channelId, file.prepared, {
-              signal: stop.signal,
+              signal: stop,
               onProgress: (fraction) => {
                 setProgress(fraction);
                 setProcessing(fraction >= 1);
@@ -1600,8 +1734,47 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
       if (failures.length) throw failures[0];
       return localIds;
     } finally {
-      this.protectedUploads.delete(idempotencyKey);
+      this.setUploading(idempotencyKey, false);
     }
+  }
+
+  /**
+   * Note that a protected send's files are, or are no longer, being encrypted
+   * or uploaded
+   * @param idempotencyKey Outbox entry's key
+   * @param uploading Whether they are
+   */
+  private setUploading(idempotencyKey: string, uploading: boolean) {
+    const [keys, setKeys] = this.uploadingSignal;
+    const next = new Set(keys());
+    if (uploading) next.add(idempotencyKey);
+    else next.delete(idempotencyKey);
+    setKeys(next);
+  }
+
+  /**
+   * Whether a protected send's files are being encrypted or uploaded: it can
+   * still be stopped with nothing sent
+   * @param idempotencyKey Outbox entry's key
+   */
+  isUploading(idempotencyKey: string): boolean {
+    return this.uploadingSignal[0]().has(idempotencyKey);
+  }
+
+  /**
+   * Files a retry of a protected entry would upload, for the file policy. None
+   * for an entry that may be on the server already: it is only asked after.
+   * @param channelId Channel ID
+   * @param idempotencyKey Outbox entry's key
+   * @returns File IDs
+   */
+  filesToUpload(channelId: string, idempotencyKey: string): string[] {
+    const entry = this.getPendingMessages(channelId).find(
+      (entry) => entry.idempotencyKey === idempotencyKey,
+    );
+    return entry?.hadFiles && !entry.filesPosted
+      ? (entry.files ?? []).filter((id) => this.fileCache[id])
+      : [];
   }
 
   /**
@@ -1610,13 +1783,18 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
    * @param error Thrown value
    */
   private resetProtectedFiles(files: string[], error: unknown) {
-    const spent = spentProtectedFiles(error);
-    if (!spent) return;
+    const left = protectedFilesLeft(error);
+    const all = spentProtectedFiles(error);
     for (const id of files) {
       const entry = this.fileCache[id];
       if (!entry?.protectedFile) continue;
-      if (spent === "uploaded") entry.protectedFile.uploaded = false;
-      else entry.protectedFile = undefined;
+      // A file the list does not name is uploaded again, never trusted
+      const spent = left
+        ? (left.get(entry.protectedFile.prepared.localId) ?? "uploaded")
+        : all;
+      if (spent === "nothing") entry.protectedFile.uploaded = true;
+      else if (spent === "uploaded") entry.protectedFile.uploaded = false;
+      else if (spent === "prepared") entry.protectedFile = undefined;
     }
   }
 
@@ -1664,6 +1842,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
               protectedNotice: notice,
               protectedNoticeMax: max,
               ...(files?.filesPosted && { filesPosted: true as const }),
+              ...(files?.filesLost && { filesLost: true as const }),
             }
           : entry,
       ),
@@ -1836,9 +2015,11 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
    * @param idempotencyKey Idempotency key
    */
   cancelSend(channel: Channel, idempotencyKey: string) {
-    // Uploads still running for it stop (protected sends only); what they
-    // left on the server is never claimed and expires there
-    this.protectedUploads.get(idempotencyKey)?.abort();
+    // Protected sends only: uploads still running for it stop (what they
+    // left on the server is never claimed and expires there), and so does
+    // the bridge's send, before it encrypts or posts again
+    const running = this.protectedSends.get(idempotencyKey);
+    running?.abort();
 
     this.set(
       "outbox",
@@ -1847,6 +2028,13 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
         (entry) => entry.idempotencyKey !== idempotencyKey,
       ),
     );
+
+    if (running) {
+      const e2ee = this.boundClient?.e2ee as unknown as
+        | ProtectedSendCanceller
+        | undefined;
+      e2ee?.cancelProtectedSend?.(channel.id, idempotencyKey);
+    }
   }
 
   /**
@@ -2100,34 +2288,52 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
       return Promise.resolve();
     }
 
+    this.attaching.set(channelId, [...this.attachingFiles(channelId), file]);
+
     // One attachment at a time: the picker hands over many files at once and
     // the composer doesn't await, so without this every snapshot would be
     // read into memory concurrently. It also keeps the files in pick order.
     const added = this.attachQueue.then(async () => {
-      // Files past the attachment limit are never sent from this draft, so
-      // they aren't worth holding in memory
-      const snapshot =
-        snapshotsAttachments() &&
-        (this.getDraft(channelId).files?.length ?? 0) <
-          CONFIGURATION.MAX_ATTACHMENTS;
+      try {
+        // Files past the attachment limit are never sent from this draft, so
+        // they aren't worth holding in memory
+        const snapshot =
+          snapshotsAttachments() &&
+          (this.getDraft(channelId).files?.length ?? 0) <
+            CONFIGURATION.MAX_ATTACHMENTS;
 
-      const id = await this.cacheFile(file, snapshot);
+        const id = await this.cacheFile(file, snapshot);
 
-      // The channel may have turned protected while the file was read
-      if (isProtectedForDraft(channelId) && !admitted) {
-        this.deleteFile(id);
-        console.warn("[protected] attachment refused", { channelId });
-        return;
+        // The channel may have turned protected while the file was read
+        if (isProtectedForDraft(channelId) && !admitted) {
+          this.deleteFile(id);
+          console.warn("[protected] attachment refused", { channelId });
+          return;
+        }
+        if (admitted) this.fileCache[id].protectedFor = channelId;
+
+        this.setDraft(channelId, (data) => ({
+          files: [...(data.files ?? []), id],
+        }));
+      } finally {
+        // With the draft's own write: counted once, never not at all
+        const files = this.attachingFiles(channelId);
+        files.splice(files.indexOf(file), 1);
+        this.attaching.set(channelId, files);
       }
-      if (admitted) this.fileCache[id].protectedFor = channelId;
-
-      this.setDraft(channelId, (data) => ({
-        files: [...(data.files ?? []), id],
-      }));
     });
 
     this.attachQueue = added.catch(() => {});
     return added;
+  }
+
+  /**
+   * Files on their way into a channel's draft: they count toward its limits
+   * @param channelId Channel ID
+   * @returns Files, in pick order
+   */
+  attachingFiles(channelId: string): File[] {
+    return [...(this.attaching.get(channelId) ?? [])];
   }
 
   /**

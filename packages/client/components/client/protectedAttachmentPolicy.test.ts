@@ -348,7 +348,16 @@ test("received files: native's states and reasons; anything unknown is failed", 
   for (const s of cases.map((c) => c[2])) {
     assert.ok(PROTECTED_FILE_STATES.includes(s), s);
   }
-  assert.equal(new Set(PROTECTED_FILE_STATES).size, 15);
+  // Received files only: a file being sent has the draft's own states.
+  assert.deepEqual(PROTECTED_FILE_STATES.slice(8), [
+    "downloading",
+    "limited",
+    "type_unsupported",
+    "not_ready",
+    "downloads_frozen",
+    "deleted",
+  ]);
+  assert.equal(new Set(PROTECTED_FILE_STATES).size, 14);
 });
 
 test("pure: no Solid, SDK, lingui or app import", () => {

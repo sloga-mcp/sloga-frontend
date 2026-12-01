@@ -20,6 +20,9 @@ import type { ProtectedShieldState } from "./protectedShield";
 /** How long the attach policy trusts a reading; older is unknown. */
 export const STORAGE_FRESH_MS = 60_000;
 
+/** A request that has no answer by then is given up (unknown, or Retry). */
+export const STORAGE_TIMEOUT_MS = 15_000;
+
 /** A meter opened again this soon shows the reading it has. */
 export const STORAGE_REOPEN_MS = 10_000;
 
@@ -214,10 +217,34 @@ export class ProtectedStorageReadings {
   }
 }
 
-/** The part of the SDK client a reading needs. */
-interface StorageClient {
-  api: { get(path: never): Promise<unknown> };
+/** The part of the SDK client a request needs. */
+export interface StorageClient {
+  api: {
+    config: { baseURL?: string; headers?: Record<string, string> };
+  };
   user?: { id: string } | null;
+}
+
+/**
+ * One GET with the session's own headers, given up after `timeoutMs`, the
+ * body included. Not `api.get`: that one can't be stopped, and its failures
+ * carry no status. The body of an answer that is not ok is not read.
+ */
+export async function storageRequest(
+  client: StorageClient,
+  path: string,
+  timeoutMs: number = STORAGE_TIMEOUT_MS,
+): Promise<{ status: number; body: unknown }> {
+  const { baseURL, headers } = client.api.config;
+  if (!baseURL) throw new Error("no API address");
+  const response = await fetch(baseURL + path, {
+    headers,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  return {
+    status: response.status,
+    body: response.ok ? ((await response.json()) as unknown) : null,
+  };
 }
 
 const byClient = new WeakMap<
@@ -232,8 +259,8 @@ export function storageReadingsOf(
   const userId = client.user?.id ?? null;
   const held = byClient.get(client);
   if (held && held.userId === userId) return held.readings;
-  const readings = new ProtectedStorageReadings((path) =>
-    client.api.get(path as never),
+  const readings = new ProtectedStorageReadings(
+    async (path) => (await storageRequest(client, path)).body,
   );
   byClient.set(client, { userId, readings });
   return readings;

@@ -13,8 +13,10 @@
  * Pure: no Solid, SDK or lingui imports, loadable by `node --test`.
  */
 import {
+  type StorageClient,
   STORAGE_REOPEN_MS,
   storageMeterShown,
+  storageRequest,
 } from "./protectedStorageMeter.ts";
 
 /** The server's cut; with this many rows there may be more. */
@@ -100,6 +102,63 @@ export function storageMembersView(i: {
     default: {
       const _exhaustive: never = answer;
       return { kind: "hidden" };
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------------
+
+/** User lookups in flight; the list has up to 100 rows. */
+export const STORAGE_LOOKUPS_IN_FLIGHT = 4;
+
+/**
+ * Asks for the users of a list, each once, a few at a time. A lookup that
+ * fails is not asked again: its row keeps "Unknown member".
+ */
+export class StorageMemberLookups {
+  readonly #fetch: (userId: string) => Promise<unknown>;
+  readonly #asked = new Set<string>();
+  #queue: string[] = [];
+  #running = 0;
+
+  constructor(fetch: (userId: string) => Promise<unknown>) {
+    this.#fetch = fetch;
+  }
+
+  ask(userIds: readonly string[]): void {
+    for (const id of userIds) {
+      if (this.#asked.has(id)) continue;
+      this.#asked.add(id);
+      this.#queue.push(id);
+    }
+    this.#next();
+  }
+
+  /** The list is gone: what was not started yet may be asked for again. */
+  stop(): void {
+    for (const id of this.#queue) this.#asked.delete(id);
+    this.#queue = [];
+  }
+
+  #next(): void {
+    while (this.#running < STORAGE_LOOKUPS_IN_FLIGHT) {
+      const id = this.#queue.shift();
+      if (id === undefined) return;
+      this.#running++;
+      void this.#one(id).finally(() => {
+        this.#running--;
+        this.#next();
+      });
+    }
+  }
+
+  async #one(id: string): Promise<void> {
+    try {
+      await this.#fetch(id);
+    } catch {
+      // the row reads "Unknown member"; nothing else depends on it
     }
   }
 }
@@ -209,14 +268,6 @@ export class ProtectedStorageMembers {
   }
 }
 
-/** The part of the SDK client a request needs. */
-interface MembersClient {
-  api: {
-    config: { baseURL?: string; headers?: Record<string, string> };
-  };
-  user?: { id: string } | null;
-}
-
 const byClient = new WeakMap<
   object,
   { userId: string | null; members: ProtectedStorageMembers }
@@ -224,21 +275,14 @@ const byClient = new WeakMap<
 
 /** This session's answers; another account never sees them. */
 export function storageMembersOf(
-  client: MembersClient,
+  client: StorageClient,
 ): ProtectedStorageMembers {
   const userId = client.user?.id ?? null;
   const held = byClient.get(client);
   if (held && held.userId === userId) return held.members;
-  const members = new ProtectedStorageMembers(async (path) => {
-    // not `api.get`: its failures carry no status, and a 404 is told apart
-    const { baseURL, headers } = client.api.config;
-    if (!baseURL) throw new Error("no API address");
-    const response = await fetch(baseURL + path, { headers });
-    return {
-      status: response.status,
-      body: response.ok ? await response.json() : null,
-    };
-  });
+  const members = new ProtectedStorageMembers((path) =>
+    storageRequest(client, path),
+  );
   byClient.set(client, { userId, members });
   return members;
 }

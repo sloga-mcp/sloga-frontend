@@ -4099,6 +4099,10 @@ msgid "Not downloaded yet."
 msgstr "Not downloaded yet."
 
 #: components/client/protectedCopy.ts
+msgid "This file isn't available right now."
+msgstr "This file isn't available right now."
+
+#: components/client/protectedCopy.ts
 msgid "Update Sloga to open this file."
 msgstr "Update Sloga to open this file."
 
@@ -4117,6 +4121,14 @@ msgstr "This file doesn't match the one first sent with this message, so it wasn
 #: components/client/protectedCopy.ts
 msgid "Downloading…"
 msgstr "Downloading…"
+
+#: components/client/protectedCopy.ts
+msgid "This file type can't be shown here."
+msgstr "This file type can't be shown here."
+
+#: components/client/protectedCopy.ts
+msgid "Files can't be downloaded in this channel right now."
+msgstr "Files can't be downloaded in this channel right now."
 
 #: components/modal/modals/TakedownQueue.tsx
 msgid "Nothing was removed. The copy count may have changed, or there was nothing left to remove. Reload the request and try again, or remove one target at a time."
@@ -13361,6 +13373,10 @@ msgid "Files can't be sent while this channel is frozen."
 msgstr "Files can't be sent while this channel is frozen."
 
 #: components/client/protectedCopy.ts
+msgid "Today's download limit for this file is reached. Try again tomorrow."
+msgstr "Today's download limit for this file is reached. Try again tomorrow."
+
+#: components/client/protectedCopy.ts
 msgid "Sloga's servers no longer have this file."
 msgstr "Sloga's servers no longer have this file."
 
@@ -14409,6 +14425,10 @@ msgstr "{name} was not uploaded"
 msgid "This message has files that can no longer be shown here."
 msgstr "This message has files that can no longer be shown here."
 
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "This message can't be sent. Its files are no longer on this device."
+msgstr "This message can't be sent. Its files are no longer on this device."
+
 #: components/modal/modals/ReportContent.tsx
 msgid "Unsolicited advertising or spam"
 msgstr "Unsolicited advertising or spam"
@@ -14456,10 +14476,6 @@ msgstr "Upload Sticker"
 #: src/interface/ServerEvents.tsx
 msgid "Uploading…"
 msgstr "Uploading…"
-
-#: components/client/protectedCopy.ts
-msgid "Checking whether this message was delivered…"
-msgstr "Checking whether this message was delivered…"
 
 #: components/client/protectedCopy.ts
 msgid "Files were deleted from Sloga's servers."
@@ -14688,6 +14704,18 @@ msgstr "View threads"
 #: components/app/interface/channels/text/PollMessage.tsx
 msgid "View votes"
 msgstr "View votes"
+
+#: components/app/interface/channels/text/ProtectedAttachment.tsx
+msgid "Try to download {file} again"
+msgstr "Try to download {file} again"
+
+#: components/app/interface/channels/text/ProtectedAttachment.tsx
+msgid "Download {file}"
+msgstr "Download {file}"
+
+#: components/app/interface/channels/text/ProtectedAttachment.tsx
+msgid "Save {file}"
+msgstr "Save {file}"
 
 #: components/ui/components/features/messaging/bars/JumpToBottom.tsx
 msgid "Viewing older messages"

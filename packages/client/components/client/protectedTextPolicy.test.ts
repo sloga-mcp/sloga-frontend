@@ -94,6 +94,7 @@ import {
   ROSTER_MISMATCH_GRACE_MS,
   signAllowed,
   SIGNER_LEAF_MISSING_BUDGET,
+  statedWaitMs,
   STORED_ADMIT_REASONS,
   storedJoinRequests,
   WELCOME_FETCH_AFTER_MS,
@@ -190,6 +191,18 @@ test("retryAfterMs: null for non-429 and for unusable hints; clamped", () => {
   assert.equal(retryAfterMs(res(429, null, -5)), null);
   assert.equal(retryAfterMs(res(429, null, 1e12)), RETRY_AFTER_MAX_MS);
   assert.ok(RETRY_AFTER_MAX_MS < 2 ** 31);
+});
+
+test("F1-FR L3a statedWaitMs: the wait as stated, never clamped to the ceiling", () => {
+  assert.equal(statedWaitMs(res(429, null, 1e12)), 1e12);
+  assert.equal(
+    statedWaitMs(res(429, { type: "InSlowmode", retry_after: 21_600 }, 900)),
+    21_600_000,
+  );
+  const huge = res(429, { type: "InSlowmode", retry_after: 1e308 });
+  assert.equal(statedWaitMs(huge), Number.MAX_SAFE_INTEGER);
+  assert.equal(statedWaitMs(res(429)), null);
+  assert.equal(statedWaitMs(res(503, null, 900)), null);
 });
 
 test("publishBackoffMs: 250 ms doubling to a 30 s cap, no attempt cap", () => {
@@ -1547,6 +1560,67 @@ test("D10: a 429 with the attempt known failed re-sends the same bytes", () => {
     kind: "retry_same",
     delayMs: 2000,
   });
+});
+
+test("control: F1-FR L3a: a 429 that waits longer than the ceiling is refused with its wait, never re-sent early", () => {
+  const max = RETRY_AFTER_MAX_MS;
+  assert.deepEqual(send(res(429, { retry_after: max })), {
+    kind: "retry_same",
+    delayMs: max,
+  });
+  for (const over of [{}, { blobIds: [BLOB_A] }]) {
+    assert.deepEqual(send(res(429, { retry_after: max + 1 }), over), {
+      kind: "rate_limited",
+      type: null,
+      waitMs: max + 1,
+    });
+    assert.deepEqual(
+      send(res(429, { type: "InSlowmode", retry_after: 3600 }, 900), over),
+      { kind: "rate_limited", type: "InSlowmode", waitMs: 3_600_000 },
+    );
+    // The header alone names it too.
+    assert.equal(send(res(429, null, max + 1), over).kind, "rate_limited");
+  }
+  // After a lost answer it is confirmed, as every refusal.
+  const r = res(429, { retry_after: max + 1 });
+  assert.equal(send(r, { priorUnknown: true }).kind, "confirm");
+});
+
+// F1-FR L1: an untyped 4xx used to be `refused`.
+test("control: F1-FR L1: a 4xx without a type, other than 429, is an unknown outcome: confirmed, absent is unresolved", () => {
+  const contexts: Partial<SendContext>[] = [
+    {},
+    { blobIds: [BLOB_A] },
+    { priorUnknown: true },
+    { blobIds: [BLOB_A], priorUnknown: true },
+    { blobIds: [BLOB_A], claimMissed: true },
+  ];
+  for (const over of contexts) {
+    for (const r of [
+      res(400),
+      res(404),
+      res(408),
+      res(413, "<html>"),
+      res(422, { error: { code: 422 } }),
+      res(403, { type: 5 }),
+    ]) {
+      const first = send(r, over);
+      if (first.kind !== "confirm") return assert.fail(JSON.stringify(first));
+      assert.equal(first.after, AFTER);
+      assert.deepEqual(confirm(first.trigger, res(200, []), over), {
+        kind: "unresolved",
+      });
+      const found = msg("01ROW", SELF.user_id, CID, { blob_ids: over.blobIds });
+      assert.equal(
+        confirm(first.trigger, res(200, [found]), over).kind,
+        "delivered",
+      );
+      assert.equal(
+        confirm(first.trigger, res(503), over).kind,
+        "confirm_later",
+      );
+    }
+  }
 });
 
 test("D10: an unparseable cid cannot be confirmed: maybe_unsent, never re-encrypt", () => {

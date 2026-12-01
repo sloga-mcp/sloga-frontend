@@ -246,20 +246,15 @@ export function useError() {
           return t`Files in protected channels are unavailable right now.`;
       }
       // S3 channel files (design 7.7.14), the msgids of `protectedCopy.ts`.
-      // A generic type's file meaning (`InSlowmode`, `NotFound`) needs the
-      // operation, which only the protected UI has.
+      // A generic type's file meaning (`InSlowmode`, `NotFound`, a
+      // `MissingPermission` of `UploadFiles`) needs the operation and the
+      // channel, which only the protected UI has.
       if (errType === "ProtectedBlobInvalid")
         return t`These files couldn't be sent. Try again.`;
       if (errType === "ProtectedStorageFull")
         return t`This channel's file storage is full.`;
       if (errType === "ProtectedStorageShareFull")
         return t`You've used your share of this channel's file storage.`;
-      // Any other permission keeps the general copy in the switch below.
-      if (
-        errType === "MissingPermission" &&
-        (err as { permission?: unknown }).permission === "UploadFiles"
-      )
-        return t`You don't have permission to send files in this channel.`;
       // S4 (design 9.2). `ProtectHistoryMoved`: the channel's history moved
       // while it was being protected, so the protect did not land (the
       // `protect_busy` msgid of `protectedCopy.ts`). `HistoryLinkExists` is

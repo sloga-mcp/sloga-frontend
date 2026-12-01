@@ -7,7 +7,9 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.net.URL
+import java.util.concurrent.ThreadPoolExecutor
 import kotlin.concurrent.thread
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -421,6 +423,208 @@ class E2eeGenericCallTest {
     }
 
     @Test
+    fun aTransferChecksItsRequestBeforeItDoesAnything() {
+        val opened =
+            listOf(
+                "fun protectedAttachmentUpload(call: PluginCall)" to "openAutumn(request.url)",
+                "fun protectedAttachmentFetch(call: PluginCall)" to "openAutumn(blobUrl)",
+            )
+        for ((signature, open) in opened) {
+            val method = code.substring(body(signature))
+            val check = method.indexOf("val request = transferRequest(call, channelId)")
+            assertTrue("$signature does not check its request", check >= 0)
+            assertTrue("$signature asks the core first", check < method.indexOf("engine()"))
+            assertTrue("$signature opens something else", method.indexOf(open) > check)
+            assertTrue(method.contains("setRequestProperty(request.authHeader, request.authValue)"))
+            assertEquals("$signature sets one header", 1, count(method, "setRequestProperty("))
+            for (key in listOf("url", "authHeader", "authValue")) {
+                assertFalse("$signature reads $key itself", method.contains("\"$key\""))
+            }
+        }
+        val fetch = code.substring(body("fun protectedAttachmentFetch(call: PluginCall)"))
+        assertTrue(Regex("val blobUrl =\\s+protectedBlobUrl\\(request\\.url, target\\)\\s+\\?: throw ").containsMatchIn(fetch))
+        val check = code.substring(body("private fun transferRequest(call: PluginCall, channelId: String): TransferRequest"))
+        for (rule in
+            listOf(
+                "!isProtectedBlobsUrl(url, channelId) -> \"url\"",
+                "!isProtectedAuthHeader(authHeader) -> \"authHeader\"",
+                "!isProtectedAuthValue(authValue) -> \"authValue\"",
+                "throw E2eeException.Failure(\"{\\\"type\\\":\\\"invalid_argument\\\"",
+            )) {
+            assertTrue("missing: $rule", check.contains(rule))
+        }
+        assertEquals("the request is built in one place", 1, count(check, "TransferRequest(url,"))
+        assertEquals(1, count(code, "TransferRequest(url,"))
+    }
+
+    @Test
+    fun blobsUrlsAreHttpsAndOfTheGivenChannelOnly() {
+        val channel = "01CHANNEL"
+        val ok =
+            listOf(
+                "https://app.example.org/media/protected/01CHANNEL/blobs",
+                "https://autumn.example.org/protected/01CHANNEL/blobs",
+                "https://example.org:8443/a/b-c_d.e/protected/01CHANNEL/blobs",
+                "HTTPS://example.org/protected/01CHANNEL/blobs",
+                "https://[2001:db8::1]:14704/protected/01CHANNEL/blobs",
+                "https://localhost/protected/01CHANNEL/blobs",
+            )
+        for (url in ok) assertTrue("refused: $url", isProtectedBlobsUrl(url, channel))
+        val host = "https://example.org"
+        val refused =
+            listOf(
+                "",
+                "http://example.org/protected/01CHANNEL/blobs",
+                "file:///protected/01CHANNEL/blobs",
+                "jar:https://example.org/protected/01CHANNEL/blobs",
+                "http\u017F://example.org/protected/01CHANNEL/blobs",
+                "//example.org/protected/01CHANNEL/blobs",
+                "https:///protected/01CHANNEL/blobs",
+                "https://user@example.org/protected/01CHANNEL/blobs",
+                "https://user:pw@example.org/protected/01CHANNEL/blobs",
+                "https://example.org\\@evil.example/protected/01CHANNEL/blobs",
+                "https://example.org:/protected/01CHANNEL/blobs",
+                "https://example.org:123456/protected/01CHANNEL/blobs",
+                "https://ex%61mple.org/protected/01CHANNEL/blobs",
+                "$host/protected/01OTHER/blobs", // another channel
+                "$host/protected/01CHANNEL2/blobs",
+                "$host/protected/01channel/blobs",
+                "$host/protected//blobs",
+                "$host/protected/01CHANNEL/blob",
+                "$host/protected/01CHANNEL/blobs/",
+                "$host/protected/01CHANNEL/blobs/01BLOB",
+                "$host/protected/01CHANNEL/blobs?x=1",
+                "$host/protected/01CHANNEL/blobs#x",
+                "$host/protected/01CHANNEL/blobs\n",
+                " $host/protected/01CHANNEL/blobs",
+                "$host/protected/01CHANNEL/blobs/../../../e2ee",
+                "$host/e2ee/01CHANNEL",
+                "$host/e2ee",
+                "$host/Protected/01CHANNEL/blobs",
+                "$host/xprotected/01CHANNEL/blobs",
+                "$host//protected/01CHANNEL/blobs",
+                "$host/./protected/01CHANNEL/blobs",
+                "$host/media/../protected/01CHANNEL/blobs",
+                "$host/media/%2e%2e/protected/01CHANNEL/blobs",
+                "$host/a?b=/protected/01CHANNEL/blobs",
+                "$host/a#/protected/01CHANNEL/blobs",
+                "$host/a\\b/protected/01CHANNEL/blobs",
+                "$host/" + "a".repeat(2048) + "/protected/01CHANNEL/blobs",
+            )
+        for (url in refused) assertFalse("accepted: $url", isProtectedBlobsUrl(url, channel))
+        // The id is part of the rule, whatever the caller gives as the channel.
+        for (id in listOf("", "..", "a/b", "a%2Fb", "a_b", "a".repeat(33))) {
+            assertFalse("accepted id: $id", isProtectedBlobsUrl("$host/protected/$id/blobs", id))
+        }
+    }
+
+    @Test
+    fun aBlobUrlAddsOnePlainId() {
+        val base = "https://example.org/media/protected/01CHANNEL/blobs"
+        assertEquals("$base/01BLOB", protectedBlobUrl(base, "01BLOB"))
+        for (id in listOf("", ".", "..", "a/b", "a?b", "a#b", "%2e", "a b", "a\n", "\u0661", "a".repeat(33))) {
+            assertNull("accepted: $id", protectedBlobUrl(base, id))
+        }
+    }
+
+    @Test
+    fun onlyTheTwoTokenHeadersCanBeSet() {
+        assertTrue(isProtectedAuthHeader("X-Session-Token"))
+        assertTrue(isProtectedAuthHeader("X-Bot-Token"))
+        val names =
+            listOf(
+                "", "Host", "Cookie", "Content-Length", "Transfer-Encoding", "x-blob-length", "Range",
+                "X-Session-Token ", "X-Session-Token\r\nHost", "X-Session-To\u212Aen",
+            )
+        for (name in names) assertFalse("accepted: $name", isProtectedAuthHeader(name))
+        assertTrue(isProtectedAuthValue("aZ0-_~!"))
+        assertTrue(isProtectedAuthValue("a".repeat(1024)))
+        val values = listOf("", "a b", "a\r\nHost: x", "a\n", "\u0000", "\u007f", "\u00e9", "a".repeat(1025))
+        for (value in values) assertFalse(isProtectedAuthValue(value))
+    }
+
+    @Test
+    fun anUploadAnswerAlwaysSettlesTheCall() {
+        // Also when the webview gave the upload up: its 429 must reach the gate there.
+        val method = code.substring(body("fun protectedAttachmentUpload(call: PluginCall)"))
+        val posted = method.indexOf("val answer = postProtectedBlob(connection, ciphertext)")
+        assertTrue("the upload does not run with its own limits", posted >= 0)
+        val after = method.substring(posted)
+        assertEquals("one answer, one resolve", 1, count(after, "resolveJson("))
+        assertFalse(Regex("\\breturn\\b|\\bthrow\\b|call\\.reject").containsMatchIn(after))
+        val settle = after.indexOf("resolveJson(")
+        val strings = masked.substring(body("fun protectedAttachmentUpload(call: PluginCall)")).substring(posted, posted + settle)
+        assertEquals("the resolve is inside no condition", count(strings, "{"), count(strings, "}"))
+        assertTrue(after.contains("val body = if (answer.status == 201) null else answer.body"))
+        assertTrue(after.contains("\"{\\\"status\\\":\" + answer.status"))
+    }
+
+    @Test
+    fun preparesWaitForOneThreadAndOnlyAFew() {
+        val run = code.substring(body("private fun run(call: PluginCall, body: () -> Unit)"))
+        assertTrue(run.contains("val held = call.data.opt(\"plaintextBase64\") as? HeldFileBody"))
+        assertTrue(run.contains("val prepares = held != null && held.base64.length <= MAX_PROTECTED_BASE64"))
+        assertTrue(run.contains("val pool = if (prepares) protectedPrepares else executor"))
+        assertTrue(run.contains("pool.execute {"))
+        assertFalse("run() has another way onto a thread", run.contains("executor.execute"))
+        val full = run.indexOf("} catch (error: RejectedExecutionException) {")
+        assertTrue("a full queue is not answered", full >= 0)
+        assertTrue(run.indexOf("call.reject(\"{\\\"type\\\":\\\"attachment_busy\\\"}\")") > full)
+        // Only a prepare's own body is ever held.
+        assertEquals(2, count(code, "HeldFileBody("))
+        assertTrue(
+            code.substring(body("private fun holdFileBody(call: PluginCall)")).contains("HeldFileBody(base64)"),
+        )
+        assertEquals(1, count(code, "holdFileBody(call)\n"))
+        assertEquals(1, count(code, "engine.textAttachmentPrepare("))
+    }
+
+    private fun pool(name: String): ThreadPoolExecutor {
+        val field = Class.forName("com.acutest.app.e2ee.E2eePluginKt").getDeclaredField(name)
+        field.isAccessible = true
+        return field.get(null) as ThreadPoolExecutor
+    }
+
+    @Test
+    fun thePoolsHoldWhatTheyAreMeantToHold() {
+        val prepares = pool("protectedPrepares")
+        assertEquals(1, prepares.corePoolSize)
+        assertEquals(1, prepares.maximumPoolSize)
+        assertEquals(4, prepares.queue.remainingCapacity())
+        for (name in listOf("protectedUploads", "protectedFetches")) {
+            assertEquals(2, pool(name).corePoolSize)
+            assertEquals(2, pool(name).maximumPoolSize)
+        }
+        // One per transfer that can run: a cut that blocks delays no other one.
+        assertEquals(4, pool("transferWatches").corePoolSize)
+    }
+
+    @Test
+    fun transferLimitsAreFarAboveASlowLink() {
+        // 20 MiB (with its framing) at 1 Mbit/s
+        val slow = MAX_PROTECTED_CIPHERTEXT * 8L / 1000
+        assertTrue(slow in 160_000L..180_000L)
+        for (total in listOf(PROTECTED_UPLOAD_TOTAL_MS, PROTECTED_FETCH_TOTAL_MS)) assertTrue(total >= 3 * slow)
+        val server = 10 * 60_000L
+        assertTrue("the server ends an upload first", PROTECTED_UPLOAD_TOTAL_MS > server)
+        val webviewFetch = 11 * 60_000L
+        assertTrue("the fetch ends before the webview's wait", PROTECTED_FETCH_TOTAL_MS + 5_000 < webviewFetch)
+        val webviewUpload = 22 * 60_000L
+        assertTrue(PROTECTED_UPLOAD_TOTAL_MS + 5_000 < webviewUpload)
+        assertEquals(120_000L, PROTECTED_WRITE_STALL_MS)
+        assertEquals(120_000, PROTECTED_ANSWER_WAIT_MS)
+        val limits = TransferLimits(PROTECTED_UPLOAD_TOTAL_MS)
+        assertEquals(PROTECTED_WRITE_STALL_MS, limits.stallMs)
+        assertEquals(5_000L, limits.tickMs)
+        assertEquals(1, count(code, "limits: TransferLimits = TransferLimits(PROTECTED_UPLOAD_TOTAL_MS)"))
+        assertEquals(1, count(code, "limits: TransferLimits = TransferLimits(PROTECTED_FETCH_TOTAL_MS)"))
+        assertTrue(
+            code.substring(body("fun protectedAttachmentUpload(call: PluginCall)"))
+                .contains("connection.readTimeout = PROTECTED_ANSWER_WAIT_MS"),
+        )
+    }
+
+    @Test
     fun anUploadIsAttachedOnlyOn201() {
         val method = code.substring(body("fun protectedAttachmentUpload(call: PluginCall)"))
         val gate = method.indexOf("if (answer.status == 201) {")
@@ -688,5 +892,183 @@ class E2eeGenericCallTest {
                 assertNull(answer.bytes)
             }
         }
+    }
+
+    // ---- Protected channel files: the time limits ----
+
+    /** Accepts one connection and gives it to [serve]; everything closes with it. */
+    private class Peer(serve: (Socket) -> Unit) : AutoCloseable {
+        private val socket = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+
+        @Volatile private var peer: Socket? = null
+
+        init {
+            thread(isDaemon = true) {
+                try {
+                    socket.accept().use {
+                        peer = it
+                        serve(it)
+                    }
+                } catch (error: java.io.IOException) {
+                    // the test judges what the client saw
+                }
+            }
+        }
+
+        /** The read timeout is far above what a test may take: only a cut ends it in time. */
+        fun connection(): HttpURLConnection =
+            (URL("http://127.0.0.1:" + socket.localPort + "/protected/c/blobs").openConnection() as HttpURLConnection)
+                .apply {
+                    connectTimeout = 5_000
+                    readTimeout = 30_000
+                }
+
+        override fun close() {
+            peer?.close()
+            socket.close()
+        }
+    }
+
+    /** Reads a request head and [body] bytes after it. */
+    private fun take(peer: Socket, body: Int) {
+        val input = peer.getInputStream()
+        var last = 0
+        while (last != 0x0D0A0D0A) last = (last shl 8) or input.read().also { if (it < 0) throw java.io.EOFException() }
+        var left = body
+        val buffer = ByteArray(8192)
+        while (left > 0) {
+            val read = input.read(buffer, 0, minOf(left, buffer.size))
+            if (read < 0) throw java.io.EOFException()
+            left -= read
+        }
+    }
+
+    /** One byte every 20 ms, for ever. */
+    private fun trickle(peer: Socket, head: String) {
+        val out = peer.getOutputStream()
+        out.write(head.toByteArray())
+        out.flush()
+        while (true) {
+            out.write('x'.code)
+            out.flush()
+            Thread.sleep(20)
+        }
+    }
+
+    /** Runs [work] and fails unless it is over in [ms]; a hang fails too. */
+    private fun within(ms: Long, work: () -> ProtectedAnswer): ProtectedAnswer {
+        var answer: ProtectedAnswer? = null
+        val worker = thread(isDaemon = true) { answer = work() }
+        worker.join(ms)
+        return answer ?: throw AssertionError("not over after $ms ms")
+    }
+
+    private val never = 600_000L
+
+    @Test
+    fun aTricklingFetchIsCutAtItsTotal() {
+        val heads =
+            listOf(
+                "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n",
+                // With no length a cut could look like the end of the body.
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n",
+            )
+        for (head in heads) {
+            Peer {
+                take(it, 0)
+                trickle(it, head)
+            }.use { server ->
+                val from = System.nanoTime()
+                val answer =
+                    within(5_000) {
+                        getProtectedBlob(server.connection(), 1_000_000, TransferLimits(400, never, 50))
+                    }
+                assertEquals("a cut body is never an answer", 0, answer.status)
+                assertNull(answer.bytes)
+                assertTrue("cut before its time", System.nanoTime() - from >= 390_000_000L)
+            }
+        }
+    }
+
+    @Test
+    fun aTricklingUploadAnswerIsCutAndA429Kept() {
+        val limits = TransferLimits(400, never, 50)
+        Peer {
+            take(it, 3)
+            trickle(it, "HTTP/1.1 ")
+        }.use { server ->
+            assertEquals(0, within(5_000) { postProtectedBlob(server.connection(), ByteArray(3), limits) }.status)
+        }
+        Peer {
+            take(it, 3)
+            trickle(it, "HTTP/1.1 201 Created\r\nContent-Length: 60000\r\n\r\n")
+        }.use { server ->
+            assertEquals(0, within(5_000) { postProtectedBlob(server.connection(), ByteArray(3), limits) }.status)
+        }
+        Peer {
+            take(it, 3)
+            trickle(it, "HTTP/1.1 429 Slow\r\nContent-Length: 60000\r\n\r\n")
+        }.use { server ->
+            val answer = within(5_000) { postProtectedBlob(server.connection(), ByteArray(3), limits) }
+            assertEquals("the webview's gate must still hear of it", 429, answer.status)
+            assertNull(answer.body)
+        }
+    }
+
+    @Test
+    fun anUploadNobodyReadsIsCut() {
+        val bytes = ByteArray(MAX_PROTECTED_CIPHERTEXT)
+        val reads: (Socket) -> Unit = { Thread.sleep(20_000) }
+        Peer(reads).use { server ->
+            val answer = within(5_000) { postProtectedBlob(server.connection(), bytes, TransferLimits(never, 400, 50)) }
+            assertEquals("the stall limit", 0, answer.status)
+        }
+        Peer(reads).use { server ->
+            val answer = within(5_000) { postProtectedBlob(server.connection(), bytes, TransferLimits(400, never, 50)) }
+            assertEquals("the total", 0, answer.status)
+        }
+    }
+
+    @Test
+    fun anUploadThatMovesIsNotStalled() {
+        val bytes = ByteArray(16 * 1024 * 1024)
+        val from = System.nanoTime()
+        Peer { peer ->
+            peer.receiveBufferSize = 64 * 1024
+            val input = peer.getInputStream()
+            val buffer = ByteArray(256 * 1024)
+            var total = 0
+            while (total < bytes.size) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                total += read
+                Thread.sleep(if (read < 64 * 1024) 1 else 20)
+            }
+            // The stall limit is over while the answer is waited for.
+            Thread.sleep(1_500)
+            peer.getOutputStream().write(http("201 Created", "{\"id\":\"abc\"}"))
+        }.use { server ->
+            val answer = within(30_000) { postProtectedBlob(server.connection(), bytes, TransferLimits(never, 1_000, 50)) }
+            assertEquals(201, answer.status)
+            assertEquals("{\"id\":\"abc\"}", answer.body)
+        }
+        assertTrue("it has to take longer than the stall limit", System.nanoTime() - from >= 1_500_000_000L)
+    }
+
+    @Test
+    fun aFinishedTransferLeavesNoWatchBehind() {
+        OneShot(http("200 OK", "0123456789")).use { server ->
+            assertEquals(200, getProtectedBlob(server.connection(), 10, TransferLimits(never, never, 50)).status)
+        }
+        val refused = OneShot(ByteArray(0))
+        refused.close()
+        assertEquals(0, getProtectedBlob(refused.connection(), 10, TransferLimits(never, never, 50)).status)
+        var left = 1
+        for (attempt in 1..50) {
+            left = pool("transferWatches").queue.size
+            if (left == 0) break
+            Thread.sleep(20)
+        }
+        assertEquals("a tick of a finished transfer is still queued", 0, left)
     }
 }

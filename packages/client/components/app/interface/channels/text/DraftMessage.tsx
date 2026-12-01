@@ -114,6 +114,19 @@ export function DraftMessage(props: Props) {
         {(id) => {
           const file = state.draft.getFile(id);
 
+          /**
+           * How far the upload is. A protected file's shell may not say (the
+           * Android one never does): no percentage then, rather than 0%.
+           */
+          const progressText = () => {
+            const progress = file.uploadProgress[0]();
+            return file.protectedFor && progress === 0
+              ? `Uploading file \`${file.file.name}\`...`
+              : `Uploading file \`${file.file.name}\`... ${(
+                  progress * 100
+                ).toFixed()}%`;
+          };
+
           /** A file for a protected channel: uploaded is not yet sent */
           const protectedText = () => {
             const name = file.file.name;
@@ -136,9 +149,7 @@ export function DraftMessage(props: Props) {
                       : `\`${file.file.name}\` was not uploaded`
                   : file.uploadProcessing[0]()
                     ? `Processing \`${file.file.name}\` on the server...`
-                    : `Uploading file \`${file.file.name}\`... ${(
-                        file.uploadProgress[0]() * 100
-                      ).toFixed()}%`}
+                    : progressText()}
               </Text>
               <Switch>
                 <Match when={file.dimensions}>
@@ -168,13 +179,17 @@ export function DraftMessage(props: Props) {
             is swapped for translated copy here. */}
         {(error) => <SendError>{sendErrorText(error())}</SendError>}
       </Show>
-      {/* A protected send stores a notice kind, never error text */}
+      {/* A protected send stores a notice kind, never error text. Where the
+          files are gone for good, "Try again" would be wrong; one that may
+          have been sent still says so. */}
       <Show
         when={props.draft.status === "failed" && props.draft.protectedNotice}
       >
         {(kind) => (
           <SendError>
-            {noticeCopy(kind(), props.draft.protectedNoticeMax ?? null)}
+            {props.draft.filesLost && kind() !== "maybe_unsent"
+              ? t`This message can't be sent. Its files are no longer on this device.`
+              : noticeCopy(kind(), props.draft.protectedNoticeMax ?? null)}
           </SendError>
         )}
       </Show>

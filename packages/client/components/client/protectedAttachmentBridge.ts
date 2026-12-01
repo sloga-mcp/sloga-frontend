@@ -10,11 +10,17 @@
  * - a 429 is never retried, and nothing is sent before its `retry_after`;
  * - a fetch buffers at most the signed file's ciphertext length; a longer
  *   answer, like a 404 or 410, is reported to native as unavailable;
- * - at most two fetches are in flight, one per file, one attempt per call.
+ * - at most two fetches are in flight, one per file, one attempt per call;
+ * - nothing is fetched, and no 404 is reported, while the channel's shield is
+ *   not `protected` or `grace`: an access miss would cost the file's daily
+ *   re-fetches (design 9.2);
+ * - nothing is encrypted or uploaded unless `canAttach` says yes here too;
+ * - every transfer has an idle limit and a total one.
  *
  * Nothing here holds a key, a file reference or a digest. Failures carry no
  * names, no content and no display copy.
  */
+import type { CanAttachResult } from "./protectedAttachmentPolicy.ts";
 import type { ShellTransportKind } from "./protectedPlatform.ts";
 import type {
   FileMeta,
@@ -42,10 +48,18 @@ export const PROTECTED_UPLOADS_IN_FLIGHT = 2;
 export const PROTECTED_INVALID_RESENDS = 1;
 /** Same-bytes re-sends after a lost answer, and the waits before them. */
 export const PROTECTED_NETWORK_RESENDS_MS: readonly number[] = [1_000, 4_000];
-/** Longer than the server's own 10 min deadline for one upload. */
+/** One upload attempt; longer than the server's own 10 min deadline. */
 export const PROTECTED_UPLOAD_TIMEOUT_MS = 11 * 60_000;
+/** An upload with bytes still to go that sends none for this long is lost. */
+export const PROTECTED_UPLOAD_IDLE_MS = 2 * 60_000;
+/** One upload with all its re-sends: two full attempts. */
+export const PROTECTED_UPLOAD_TOTAL_MS = 2 * PROTECTED_UPLOAD_TIMEOUT_MS;
 /** A fetch that gets no byte for this long is a network failure. */
 export const PROTECTED_FETCH_IDLE_MS = 60_000;
+/** One fetch, request to last byte; as long as the server gives an upload. */
+export const PROTECTED_FETCH_TOTAL_MS = 10 * 60_000;
+/** The same for a fetch the shell does (its own limit ends it first). */
+export const PROTECTED_NATIVE_FETCH_TOTAL_MS = 11 * 60_000;
 /** The most of an error answer that is read. */
 export const PROTECTED_ERROR_BODY_MAX = 64 * 1024;
 /** A 429 that does not say how long. */
@@ -67,6 +81,11 @@ export type ProtectedAttachmentFailure =
   | { code: "frozen" }
   /** No access, no channel, no blob (one answer, by design). */
   | { code: "not_found" }
+  /**
+   * The channel's shield is not `protected` or `grace`: nothing was asked of
+   * native or reported to it, nothing counted. Later is fine.
+   */
+  | { code: "not_ready" }
   /** Never sent again before `retryAfterMs`, whatever asks for it. */
   | { code: "rate_limited"; retryAfterMs: number }
   | { code: "feature_disabled"; feature: string | null }
@@ -139,16 +158,30 @@ export class ProtectedAttachmentError extends Error {
     this.failure = failure;
     this.flow = flow;
   }
+
+  /** The failure's code. */
+  get reason(): ProtectedAttachmentFailureCode {
+    return this.failure.code;
+  }
 }
 
-/** Why `prepareProtectedAttachments` took nothing. */
+/** Why a prepare or an upload took nothing. */
 export type ProtectedAttachmentRefusedReason =
   /** Not a protected channel: these files never go through this path. */
   | "not_protected"
   /** Pinned as protected here, but the server says otherwise now. */
   | "flag_stripped"
   | "not_available"
-  | "too_many";
+  | "too_many"
+  // `canAttach`'s own refusals
+  | "unverified"
+  | "flag_off"
+  | "frozen"
+  | "not_seated"
+  | "capacity"
+  | "resecuring"
+  /** No `UploadFiles` permission here. */
+  | "not_permitted";
 
 /** Refused before any byte was read. Never a reason to send in plaintext. */
 export class ProtectedAttachmentRefused extends Error {
@@ -209,6 +242,70 @@ function nativeFailure(
       return { code: "wrong_state", state: str(e.state) };
     default:
       return { code: "native", type, field: str(e.field) };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Gates (design 9.2)
+// ---------------------------------------------------------------------------
+
+/** The shield states a file may be fetched in; anything else is not ready. */
+export function fetchAllowedIn(state: string | null | undefined): boolean {
+  return state === "protected" || state === "grace";
+}
+
+/** What the attach gate asks, at the moment it is asked. */
+export interface AttachGate {
+  /** `canAttach` over this channel's shield, strip state and advert. */
+  decide(): CanAttachResult;
+  /** The user's `UploadFiles` permission in the channel. */
+  permitted(): boolean;
+}
+
+/**
+ * The limits files may be prepared and uploaded under, or throws
+ * `ProtectedAttachmentRefused`. The composer asks `canAttach` first; this is
+ * the same question asked where the bytes move, so a retry, a draft kept from
+ * before or any other caller cannot get around it.
+ */
+export function requireAttach(gate: AttachGate): {
+  maxSize: number;
+  maxCount: number;
+} {
+  const d = gate.decide();
+  if (!d.ok) throw new ProtectedAttachmentRefused(refusedReason(d.reason));
+  if (gate.permitted() !== true) {
+    throw new ProtectedAttachmentRefused("not_permitted");
+  }
+  return { maxSize: d.maxSize, maxCount: d.maxCount };
+}
+
+function refusedReason(
+  reason: Extract<CanAttachResult, { ok: false }>["reason"],
+): ProtectedAttachmentRefusedReason {
+  switch (reason) {
+    case "flag_stripped":
+    case "unverified":
+    case "flag_off":
+    case "frozen":
+    case "not_seated":
+    case "capacity":
+    case "resecuring":
+    case "not_available":
+    case "too_many":
+      return reason;
+    // The device's own answer, or about files this gate does not pass.
+    case "capability_missing":
+    case "capability_unknown":
+    case "empty":
+    case "too_big":
+    case "storage_full":
+    case "share_full":
+      return "not_available";
+    default: {
+      const _exhaustive: never = reason;
+      return "not_available";
+    }
   }
 }
 
@@ -517,6 +614,34 @@ export function anySignal(...signals: (AbortSignal | undefined)[]): {
   };
 }
 
+/**
+ * `work` under a signal that also fires after `ms`. Past it the work is a
+ * network failure, also where it does not listen to its signal.
+ */
+export async function withDeadline<T>(
+  ms: number,
+  signal: AbortSignal | undefined,
+  work: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), ms);
+  const any = anySignal(signal, deadline.signal);
+  try {
+    return await orAborted(work(any.signal), any.signal);
+  } catch (error) {
+    if (deadline.signal.aborted && signal?.aborted !== true) {
+      const own = error instanceof ProtectedAttachmentError;
+      if (!own || error.failure.code === "aborted") {
+        throw fail({ code: "network" });
+      }
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    any.stop();
+  }
+}
+
 function wait(ms: number, signal?: AbortSignal): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const slept = new Promise<void>((resolve) => {
@@ -529,15 +654,26 @@ function wait(ms: number, signal?: AbortSignal): Promise<void> {
 // In-flight limiter
 // ---------------------------------------------------------------------------
 
+interface LimiterJob {
+  promise: Promise<unknown>;
+  /** Callers that still want it. */
+  waiting: number;
+  start(): void;
+  drop(): void;
+}
+
 /**
  * At most `limit` jobs at once, first come first served, and one job per
  * key: a second call for a key in flight (or queued) gets the same promise.
  * `clear()` aborts the running jobs and refuses the queued ones.
+ *
+ * A caller's `signal` stops that caller's wait; a job still queued that no
+ * caller waits for any more is dropped. A running job goes on to its end.
  */
 export class TransferLimiter {
   readonly #limit: number;
-  readonly #jobs = new Map<string, Promise<unknown>>();
-  #queue: { start(): void; drop(): void }[] = [];
+  readonly #jobs = new Map<string, LimiterJob>();
+  #queue: LimiterJob[] = [];
   #running = 0;
   #life = new AbortController();
 
@@ -549,12 +685,32 @@ export class TransferLimiter {
     return this.#running;
   }
 
-  run<T>(key: string, job: (life: AbortSignal) => Promise<T>): Promise<T> {
-    const held = this.#jobs.get(key);
-    if (held) return held as Promise<T>;
+  run<T>(
+    key: string,
+    job: (life: AbortSignal) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    if (signal?.aborted) return Promise.reject(aborted());
+    const held = this.#jobs.get(key) ?? this.#add(key, job);
+    const promise = held.promise as Promise<T>;
+    held.waiting++;
+    this.#next();
+    if (!signal) return promise;
+    const left = () => {
+      if (--held.waiting === 0) this.#dropQueued(key, held);
+    };
+    signal.addEventListener("abort", left, { once: true });
+    const done = () => signal.removeEventListener("abort", left);
+    promise.then(done, done);
+    return orAborted(promise, signal);
+  }
+
+  #add<T>(key: string, job: (life: AbortSignal) => Promise<T>): LimiterJob {
     const life = this.#life.signal;
+    let start = () => undefined as void;
+    let drop = () => undefined as void;
     const promise: Promise<T> = new Promise<T>((resolve, reject) => {
-      const start = () => {
+      start = () => {
         this.#running++;
         // `job` may throw before its first await
         Promise.resolve()
@@ -565,13 +721,22 @@ export class TransferLimiter {
             this.#next();
           });
       };
-      this.#queue.push({ start, drop: () => reject(aborted()) });
+      drop = () => reject(aborted());
     }).finally(() => {
-      if (this.#jobs.get(key) === promise) this.#jobs.delete(key);
+      if (this.#jobs.get(key) === added) this.#jobs.delete(key);
     });
-    this.#jobs.set(key, promise);
-    this.#next();
-    return promise;
+    const added: LimiterJob = { promise, waiting: 0, start, drop };
+    this.#queue.push(added);
+    this.#jobs.set(key, added);
+    return added;
+  }
+
+  #dropQueued(key: string, job: LimiterJob): void {
+    const at = this.#queue.indexOf(job);
+    if (at < 0) return;
+    this.#queue.splice(at, 1);
+    if (this.#jobs.get(key) === job) this.#jobs.delete(key);
+    job.drop();
   }
 
   /** Let the next call for `key` start its own job (this one goes on). */
@@ -669,8 +834,12 @@ export async function uploadSameBytes(p: {
   for (;;) {
     throwIfAborted(p.signal);
     p.gate.check("upload", p.channelId);
-    const answer = await orAborted(p.post(), p.signal);
-    p.gate.note("upload", p.channelId, answer);
+    // Noted when it lands, also after an abort nobody waits behind.
+    const posted = p.post().then((answer) => {
+      p.gate.note("upload", p.channelId, answer);
+      return answer;
+    });
+    const answer = await orAborted(posted, p.signal);
     const verdict = classifyUpload(answer);
     if (verdict.kind === "uploaded") return verdict.blobId;
     if (verdict.kind === "failed") {
@@ -714,6 +883,8 @@ export interface UploadXhr {
   };
   readonly status: number;
   readonly responseText: string;
+  /** Where the answer came from, after any redirect. */
+  readonly responseURL?: string;
   timeout: number;
   addEventListener(type: "loadend", listener: () => void): void;
   open(method: string, url: string, async: boolean): void;
@@ -726,6 +897,12 @@ export interface UploadXhr {
  * One multipart POST of `bytes`: field `file`, file name `blob`, an opaque
  * type (nothing about the file leaves the envelope). Never rejects; no
  * answer at all is status 0. XHR because fetch reports no upload progress.
+ *
+ * XHR cannot refuse a redirect, only notice one: an answer from another URL
+ * is not the file service's and never counts (status 308, not re-sent).
+ *
+ * Idle: while bytes are still to go, `idleMs` without one sent ends it. Once
+ * all are sent only the attempt's own limit is left, for the server's answer.
  */
 export function postBlob(p: {
   url: string;
@@ -735,6 +912,7 @@ export function postBlob(p: {
   signal?: AbortSignal;
   onProgress?: (fraction: number) => void;
   xhr?: () => UploadXhr;
+  idleMs?: number;
 }): Promise<BlobAnswer> {
   if (p.signal?.aborted) return Promise.resolve({ status: 0, body: null });
   const body = new FormData();
@@ -746,14 +924,30 @@ export function postBlob(p: {
   return new Promise<BlobAnswer>((resolve) => {
     const xhr = p.xhr?.() ?? (new XMLHttpRequest() as unknown as UploadXhr);
     const onAbort = () => xhr.abort();
+    let idle: ReturnType<typeof setTimeout> | undefined;
+    const restart = () => {
+      clearTimeout(idle);
+      idle = setTimeout(onAbort, p.idleMs ?? PROTECTED_UPLOAD_IDLE_MS);
+    };
+    let sent = 0;
     xhr.upload.addEventListener("progress", (event) => {
+      if (event.loaded > sent) {
+        sent = event.loaded;
+        restart();
+      }
       if (event.lengthComputable && event.total > 0) {
+        if (event.loaded >= event.total) clearTimeout(idle);
         p.onProgress?.(event.loaded / event.total);
       }
     });
     xhr.addEventListener("loadend", () => {
+      clearTimeout(idle);
       p.signal?.removeEventListener("abort", onAbort);
       const status = xhr.status;
+      if (status !== 0 && wasRedirected(p.url, xhr.responseURL)) {
+        resolve({ status: 308, body: null });
+        return;
+      }
       resolve({
         status,
         body: status === 0 ? null : parseBody(xhr.responseText),
@@ -770,8 +964,19 @@ export function postBlob(p: {
       xhr.setRequestHeader(name, value);
     }
     p.signal?.addEventListener("abort", onAbort, { once: true });
+    restart();
     xhr.send(body);
   });
+}
+
+/** Whether the answer came from another URL than the one asked. */
+function wasRedirected(asked: string, answered: string | undefined): boolean {
+  if (!answered) return false;
+  try {
+    return new URL(asked).href !== new URL(answered).href;
+  } catch {
+    return true;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -793,7 +998,7 @@ export type BoundedRead =
 /**
  * Read at most `max` bytes. A longer body is cancelled at the first chunk
  * that would pass `max`, and that chunk is not kept. A body that breaks, or
- * sends nothing for `idleMs`, rejects `network`.
+ * sends nothing for `idleMs` (an empty chunk is nothing), rejects `network`.
  */
 export async function readBounded(
   response: Pick<BlobResponse, "headers" | "body">,
@@ -812,16 +1017,22 @@ export async function readBounded(
   const out = new Uint8Array(max);
   let length = 0;
   let idle: ReturnType<typeof setTimeout> | undefined;
+  let stall = (_error: unknown) => undefined as void;
+  const stalled = new Promise<never>((_resolve, reject) => {
+    stall = reject;
+  });
+  stalled.catch(() => undefined);
+  const restart = () => {
+    clearTimeout(idle);
+    idle = setTimeout(() => stall(fail({ code: "network" })), idleMs);
+  };
+  restart();
   try {
     for (;;) {
-      const stalled = new Promise<never>((_resolve, reject) => {
-        idle = setTimeout(() => reject(fail({ code: "network" })), idleMs);
-      });
       const chunk = await orAborted(
         Promise.race([reader.read(), stalled]),
         opts.signal,
       );
-      clearTimeout(idle);
       if (chunk.done) {
         return {
           kind: "ok",
@@ -832,8 +1043,10 @@ export async function readBounded(
         reader.cancel().catch(() => undefined);
         return { kind: "over" };
       }
+      if (chunk.value.byteLength === 0) continue;
       out.set(chunk.value, length);
       length += chunk.value.byteLength;
+      restart();
     }
   } catch (error) {
     reader.cancel().catch(() => undefined);
@@ -865,7 +1078,13 @@ export function fetchLimit(expected: unknown): number {
  * - 200 within the length -> `store`;
  * - longer than the length, 404 or 410 -> `unavailable` (native counts it
  *   against the day's limit, or a lying server is asked without end);
+ * - a 404 or 410 while the channel is not ready -> `not_ready`, nothing
+ *   counted: any access miss answers 404, so it says nothing of the file;
  * - anything else rejects and the file stays pending.
+ *
+ * `ready` is the channel's shield; not ready asks native and the server for
+ * nothing. The request and its body have `totalMs`; native's own work has no
+ * limit here.
  */
 export async function fetchToNative(p: {
   target(): Promise<string>;
@@ -873,12 +1092,15 @@ export async function fetchToNative(p: {
   get(blobId: string, signal?: AbortSignal): Promise<BlobResponse>;
   store(bytes: Uint8Array<ArrayBuffer>): Promise<FileMeta>;
   unavailable(): Promise<FileMeta>;
+  ready(): boolean;
   gate: RetryAfterGate;
   channelId: string;
   signal?: AbortSignal;
   idleMs?: number;
+  totalMs?: number;
 }): Promise<FileMeta> {
   throwIfAborted(p.signal);
+  requireReady(p.ready);
   p.gate.check("fetch", p.channelId);
   const blobId = await p.target();
   if (!isPlainId(blobId)) {
@@ -886,30 +1108,69 @@ export async function fetchToNative(p: {
   }
   const max = fetchLimit(await p.expectedLen());
   throwIfAborted(p.signal);
-  let response: BlobResponse;
-  try {
-    response = await orAborted(p.get(blobId, p.signal), p.signal);
-  } catch (error) {
-    throw error instanceof ProtectedAttachmentError
-      ? error
-      : fail({ code: p.signal?.aborted ? "aborted" : "network" });
-  }
-  const opts = { signal: p.signal, idleMs: p.idleMs };
-  if (response.status === 200) {
-    const read = await readBounded(response, max, opts);
-    throwIfAborted(p.signal);
-    return read.kind === "over" ? p.unavailable() : p.store(read.bytes);
-  }
-  if (response.status === 404 || response.status === 410) {
-    response.body?.cancel().catch(() => undefined);
+  requireReady(p.ready);
+  const got = await withDeadline(
+    p.totalMs ?? PROTECTED_FETCH_TOTAL_MS,
+    p.signal,
+    (signal) => getBounded(p.get, blobId, max, { signal, idleMs: p.idleMs }),
+  );
+  throwIfAborted(p.signal);
+  if (got.kind === "ok") return p.store(got.bytes);
+  if (got.kind === "over") return p.unavailable();
+  const { answer } = got;
+  if (answer.status === 404 || answer.status === 410) {
+    requireReady(p.ready);
     return p.unavailable();
   }
-  const answer: BlobAnswer = {
-    status: response.status,
-    body: await readErrorBody(response, opts),
-  };
   p.gate.note("fetch", p.channelId, answer);
   throw refusal(answer);
+}
+
+/** Throws `not_ready` while the channel's shield does not allow a fetch. */
+export function requireReady(ready: () => boolean): void {
+  if (ready() !== true) throw fail({ code: "not_ready" });
+}
+
+/** The request of one fetch: its bytes, or any other answer. */
+async function getBounded(
+  get: (blobId: string, signal?: AbortSignal) => Promise<BlobResponse>,
+  blobId: string,
+  max: number,
+  opts: { signal: AbortSignal; idleMs?: number },
+): Promise<BoundedRead | { kind: "answer"; answer: BlobAnswer }> {
+  // No head within the idle time is no byte either; also ends the request.
+  const head = new AbortController();
+  const any = anySignal(opts.signal, head.signal);
+  const idle = setTimeout(
+    () => head.abort(),
+    opts.idleMs ?? PROTECTED_FETCH_IDLE_MS,
+  );
+  let response: BlobResponse;
+  try {
+    response = await orAborted(get(blobId, any.signal), any.signal);
+  } catch (error) {
+    any.stop();
+    if (opts.signal.aborted) throw aborted();
+    if (head.signal.aborted) throw fail({ code: "network" });
+    throw error instanceof ProtectedAttachmentError
+      ? error
+      : fail({ code: "network" });
+  } finally {
+    clearTimeout(idle);
+  }
+  // `any` stays hooked to the caller's signal until the body is read.
+  try {
+    const { status } = response;
+    if (status === 200) return await readBounded(response, max, opts);
+    if (status === 404 || status === 410) {
+      response.body?.cancel().catch(() => undefined);
+      return { kind: "answer", answer: { status, body: null } };
+    }
+    const body = await readErrorBody(response, opts);
+    return { kind: "answer", answer: { status, body } };
+  } finally {
+    any.stop();
+  }
 }
 
 /** An error answer's JSON, at most `PROTECTED_ERROR_BODY_MAX` of it. */
@@ -1009,19 +1270,29 @@ export function checkPrepared(
   return { localId: v.localId, size: plain, ciphertextSize, name, mime };
 }
 
-/** Refuse a file by its size before one byte of it is read. */
-export function checkPlaintextSize(bytes: number): void {
+/**
+ * Refuse a file by its size before one byte of it is read. `max` is the
+ * advert's limit; nothing raises it past native's own.
+ */
+export function checkPlaintextSize(
+  bytes: number,
+  max: number = PROTECTED_MAX_PLAINTEXT,
+): void {
+  const limit = Math.min(max, PROTECTED_MAX_PLAINTEXT);
   if (!(bytes > 0)) throw fail({ code: "too_small" });
-  if (bytes > PROTECTED_MAX_PLAINTEXT) {
-    throw fail({ code: "too_large", max: PROTECTED_MAX_PLAINTEXT });
-  }
+  if (!(bytes <= limit)) throw fail({ code: "too_large", max: limit });
 }
 
 /** Why a send's `protectedFiles` cannot go. */
 export type SendFilesRefusal =
   /** Not an array of distinct, non-empty strings, or more than 5. */
   | "invalid_files"
-  /** A file that is not uploaded and attached for this channel here. */
+  /** A file this session did not prepare for this channel: prepare it again. */
+  | "files_unknown"
+  /**
+   * A file that is prepared here but not uploaded, or being uploaded again:
+   * the same bytes can be uploaded.
+   */
   | "files_not_uploaded";
 
 export type SendFiles =
@@ -1137,6 +1408,9 @@ export class ProtectedFileTracker {
     }
     const localIds = value as string[];
     if (localIds.length === 0) return { ok: true, files: null };
+    if (localIds.some((id) => this.get(channelId, id) === null)) {
+      return { ok: false, reason: "files_unknown" };
+    }
     const blobIds = this.blobIds(channelId, localIds);
     return blobIds === null
       ? { ok: false, reason: "files_not_uploaded" }

@@ -11,6 +11,7 @@ import {
   on,
   onCleanup,
   onMount,
+  untrack,
   useContext,
 } from "solid-js";
 
@@ -422,14 +423,16 @@ export function MessageComposition(props: Props) {
     null,
   );
 
+  // The last answer stays until a new one is there: it is about this shell,
+  // and the shield alone already refuses while the device can't use the
+  // channel. Asked untracked: the call reads the bridge's status, and every
+  // tick of that would take the attach control, and its focus, away.
   createEffect(() => {
-    const ask = protectedCapable();
-    setAttachCapability(null);
-    if (!ask || !e2ee) return;
+    if (!protectedCapable() || !e2ee) return;
 
     let current = true;
     onCleanup(() => (current = false));
-    e2ee.protectedAttachmentsAvailable().then(
+    untrack(() => e2ee.protectedAttachmentsAvailable()).then(
       (available) => current && setAttachCapability(available === true),
       () => current && setAttachCapability(false),
     );
@@ -2072,14 +2075,18 @@ export function MessageComposition(props: Props) {
     sound.playSound("messageSent");
     props.onMessageSend?.();
 
-    const channelId = props.channel.id;
+    // Taken now: by the time it fails, the composer may show another channel
+    const channel = props.channel;
+    const notice = protectedNotice();
     try {
-      await state.draft.sendDraft(client(), props.channel);
+      await state.draft.sendDraft(client(), channel);
     } catch (error) {
-      storageCalledFull(channelId, error);
+      storageCalledFull(channel.id, error);
       openModal({
         type: "error2",
-        error: new Error(protectedSendErrorText(error, files.length > 0)),
+        error: new Error(
+          protectedSendErrorText(error, notice, files.length > 0),
+        ),
       });
     }
   }
@@ -2092,13 +2099,18 @@ export function MessageComposition(props: Props) {
    * `ProtectedFieldRefusedClient("attachments")` (lane C5). A cause with no
    * copy (`none`) still fails loudly.
    * @param error Rejection from sendDraft
+   * @param notice The shield's notice of the channel it was sent in
    * @param files Whether the message had files
    */
-  function protectedSendErrorText(error: unknown, files: boolean): string {
+  function protectedSendErrorText(
+    error: unknown,
+    notice: ProtectedNoticeKind,
+    files: boolean,
+  ): string {
     const cause = isProtectedSendError(error) ? error.failure : error;
     if (isFilesRefusal(cause)) return composerCopy.filesRefused();
     return (
-      errorUiCopy(protectedSendErrorUi(cause, protectedNotice(), files)) ??
+      errorUiCopy(protectedSendErrorUi(cause, notice, files)) ??
       noticeCopy("send_refused")
     );
   }
@@ -2254,7 +2266,8 @@ export function MessageComposition(props: Props) {
 
   /**
    * Ask the file policy for files bound for a protected channel (S3): the
-   * draft's files and these together, all or none of them. The state is the
+   * draft's files, those still being read into it and these together, all or
+   * none of them. The state is the
    * channel's now, or, for a channel no longer on screen, the one it had at
    * the gesture (none = refused); sending asks again.
    * @param channelId Channel they go to
@@ -2283,7 +2296,11 @@ export function MessageComposition(props: Props) {
       capability: read?.capability,
       flag: e2ee?.protectedFlag(),
       flagStripped: client().isProtectedFlagStripped(channelId),
-      files: [...heldFiles(channelId), ...files],
+      files: [
+        ...heldFiles(channelId),
+        ...state.draft.attachingFiles(channelId),
+        ...files,
+      ],
       allowance: storageAllowance(channelId),
     });
     if (decision.ok) {
@@ -3680,6 +3697,10 @@ function ProtectedReplyPreview(props: {
   const { t } = useLingui();
   const view = useProtectedMessage(() => props.messageId);
 
+  /** What the message list's own replies say; never empty */
+  const filesLine = (count: number) =>
+    count > 1 ? t`Sent multiple attachments` : t`Sent an attachment`;
+
   const text = () => {
     const v = view();
     if (!v || v.status === "pending") return messageCopy.pending();
@@ -3691,6 +3712,8 @@ function ProtectedReplyPreview(props: {
     if (v.status === "plain") return "";
     // An unknown status fails closed to the pending line.
     if (v.status !== "ok") return messageCopy.pending();
+    // A message that is files alone: the line any reply to files has
+    if (!v.text.trim()) return filesLine(v.files?.length ?? 0);
     const flat = v.text.replace(/\n/g, " ");
     return flat.length > 128 ? flat.slice(0, 128) + "..." : flat;
   };

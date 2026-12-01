@@ -187,6 +187,7 @@ import type {
   ProtectedMessageView,
   ProtectedSeatsResponse,
   ProtectedSendFiles,
+  ProtectedSendOptions,
   ProtectedSendOutcome,
   ProtectedTextGroupResponse,
   ProtectedTextManagerApi,
@@ -2217,7 +2218,11 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     );
   }
 
-  /** S3: `send` encrypts `files` into the envelope and posts their ids. */
+  /**
+   * S3: `send` encrypts `files` into the envelope and posts their ids.
+   * `opts.signal` stops it (`encryptAndSend`): nothing is encrypted or posted
+   * after it fires; after a post of unknown outcome the send is confirmed.
+   */
   readonly sendsFiles = true as const;
 
   async send(
@@ -2227,9 +2232,13 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     silent: boolean,
     key: string,
     files?: ProtectedSendFiles,
+    opts?: ProtectedSendOptions,
   ): Promise<ProtectedSendOutcome> {
     const rec = await this.#register(channelId);
     if (rec.stripped) throw clientFailure("flag_stripped");
+    let rest: [ProtectedSendFiles?, ProtectedSendOptions?] = [];
+    if (opts !== undefined) rest = [files, opts];
+    else if (files !== undefined) rest = [files];
     let out: ProtectedSendOutcome;
     try {
       out = await this.#deps.messages.encryptAndSend(
@@ -2240,7 +2249,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         replies,
         silent,
         key,
-        ...(files === undefined ? [] : ([files] as const)),
+        ...rest,
       );
     } catch (err) {
       // W4d X#5: the DS holds no leaf of this device: wipe and rejoin.

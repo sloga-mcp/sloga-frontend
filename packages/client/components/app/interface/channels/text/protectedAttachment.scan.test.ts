@@ -4,7 +4,10 @@
 // which has its own spec. This pins how the component is wired:
 //
 //  A1  lazy: one fetch call, reached from the on-screen effect and the
-//      button only; nothing makes a file visible but the observer;
+//      button only; nothing makes a file visible but the observer; no fetch
+//      unless the bridge says the channel may, asked again at the call; a
+//      row that leaves gives its fetch up; the session's attempts decide,
+//      never a mount's;
 //  A2  bytes never enter JS: no fetch, buffer, blob, object URL or canvas,
 //      and no clipboard copy;
 //  A3  never the red marker: no error colors, red glyph or message marker,
@@ -16,7 +19,8 @@
 //  A6  a preview that fails to load becomes the file row, for all three
 //      players, and asks for a re-check at most once;
 //  A7  files are keyed by their own index and capped by the pure module;
-//  A8  names are text: the stripped name everywhere, isolated;
+//  A8  names are text: the stripped name everywhere, isolated; the buttons
+//      name the file; a row is a live region only after a press on it;
 //  A9  no `styled()` over an imported component, `use:floating` on native
 //      elements only, no barrel of this folder's own package.
 //
@@ -74,27 +78,100 @@ const squash = (s: string) => s.replace(/\s+/g, " ").trim();
 
 test("A1: a file is fetched on screen once, or when asked, and no other way", () => {
   assert.equal(count("fetchProtectedAttachment("), 1);
-  const download = between(CODE, "async function download() {", "\n  }\n");
-  assert.ok(download.includes("bridge.fetchProtectedAttachment("));
-  assert.match(
-    download,
-    /if \(!bridge \|\| held\(\) \|\| !canFetch\(\)\) return;/,
+  const download = between(
+    CODE,
+    "async function download(pressed: boolean) {",
+    "\n  }\n",
   );
-  assert.match(download, /setTried\(true\);\s+setWork\(\{ kind: "busy" \}\);/);
+  assert.equal(
+    squash(download),
+    "async function download(pressed: boolean) { " +
+      "const bridge = props.e2ee; " +
+      "if (!bridge || held() || !canFetch()) return; " +
+      "const channelId = props.channelId; " +
+      "if (!protectedFetchAllowed(bridge, channelId)) return; " +
+      "const messageId = props.messageId; const meta = props.meta; " +
+      "const tries = attempts(); const id = key(); " +
+      "const { signal } = leaving; " +
+      'const unavailable = protectedFileState(file()) === "unavailable"; ' +
+      "if (pressed) setAsked(true); tries.started(id, pressed); " +
+      "try { const got = await bridge.fetchProtectedAttachment( " +
+      "channelId, messageId, meta.idx, { signal }, ); " +
+      "const after = afterFetch(meta, got); setBroken(false); " +
+      "if (after.file) { " +
+      "protectedFileStates.fetched(channelId, messageId, after.file); } " +
+      "tries.resolved(id, after, Date.now()); } catch (error) { " +
+      "tries.rejected(id, error, pressed, unavailable, Date.now()); " +
+      "if (recheckAfter(error)) recheck(); } }",
+  );
+  // One answer of the channel for all its files, and it reaches both gates.
+  assert.equal(count("protectedFetchAllowed("), 2, "the memo and the call");
+  assert.ok(
+    squash(CODE).includes(
+      "const allowed = createMemo(() => " +
+        "protectedFetchAllowed(props.e2ee, props.channelId), ); " +
+        "const hold = createMemo(() => " +
+        "fileHold({ allowed: allowed(), shield: shield() }), );",
+    ),
+  );
+  assert.equal(count("allowed={channel.allowed()}"), 1);
+  assert.equal(count("hold={channel.hold()}"), 1);
+  assert.ok(
+    squash(CODE).includes(
+      "const canFetch = () => fetchOffered({ state: state(), " +
+        "available: props.available, allowed: props.allowed, " +
+        "refusal: refusal(), attempt: attempt(), now: now(), });",
+    ),
+  );
+  // A file waiting for the channel goes once per change of its answer.
+  assert.equal(count(".ready("), 1);
+  assert.ok(
+    squash(CODE).includes(
+      "createEffect( on( () => props.allowed, (allowed, before) => { " +
+        "if (allowed && before !== true) attempts().ready(key()); }, ), );",
+    ),
+  );
+  // The session's attempts, by the bridge; no state of its own about them.
+  assert.equal(count("fileAttemptsOf("), 1);
+  assert.equal(count("const attempts = () => fileAttemptsOf(props.e2ee);"), 1);
+  assert.equal(count("new ProtectedFileAttempts"), 0);
+  assert.deepEqual(
+    [...CODE.matchAll(/const \[(\w+), \w+\] = createSignal/g)].map((m) => m[1]),
+    [
+      "available",
+      "host",
+      "visible",
+      "now",
+      "asked",
+      "broken",
+      "changed",
+      "attempted",
+    ],
+  );
+  // Given up when the row leaves or shows another file.
+  assert.ok(
+    squash(CODE).includes(
+      "createEffect(() => { key(); const mine = new AbortController(); " +
+        "leaving = mine; onCleanup(() => mine.abort()); });",
+    ),
+  );
+  assert.equal(count("new AbortController()"), 2);
 
   // Its callers: the effect and the button; the other two are the icon.
-  assert.equal((CODE.match(/\bdownload\b(?!")/g) ?? []).length, 5);
-  assert.equal(count("void untrack(download)"), 1);
-  assert.equal(count("onClick={() => void download()}"), 1);
-  assert.equal(count("async function download()"), 1);
+  assert.equal((CODE.match(/\bdownload\(/g) ?? []).length, 3);
+  assert.equal(count("void untrack(() => download(false))"), 1);
+  assert.equal(count("onClick={() => void download(true)}"), 1);
   assert.equal(count("<Symbol>download</Symbol>"), 2);
 
   const effect = between(CODE, "const wanted = autoFetchWanted({", "});");
   assert.equal(
     squash(effect),
-    "const wanted = autoFetchWanted({ state: state(), available: props.available, visible: visible(), tried: tried(), });",
+    "const wanted = autoFetchWanted({ state: state(), available: props.available, allowed: props.allowed, visible: visible(), attempt: attempt(), });",
   );
-  assert.match(CODE, /if \(wanted\) void untrack\(download\);/);
+  assert.match(
+    CODE,
+    /if \(wanted\) void untrack\(\(\) => download\(false\)\);/,
+  );
 
   // Visible only from an observer entry that intersects.
   assert.match(CODE, /const \[visible, setVisible\] = createSignal\(false\);/);
@@ -158,8 +235,15 @@ test("A3: a failed file is never the red marker", () => {
   const hint = between(CODE, "const hint = () => {", "\n  };\n");
   assert.equal(
     squash(hint),
-    'const hint = () => { const refused = refusal(); if (refused && (refused.retryAt === null || held())) { return noticeCopy(refused.notice, refused.max); } if (broken() && state() === "ready" && !canSave()) { return fileStateCopy("failed"); } return fileStateCopy(state()); };',
+    'const hint = () => { const refused = refusal(); if (refused && held()) { const left = refused.max === null ? null : Math.ceil(heldMs() / 1000); return noticeCopy(refused.notice, left); } if (refused && refused.retryAt === null) { return noticeCopy(refused.notice, refused.max); } if (broken() && state() === "ready" && !canSave()) { return fileStateCopy("type_unsupported"); } return fileStateCopy(state()); };',
   );
+  // The wait shown is what is left of it.
+  assert.match(
+    squash(CODE),
+    /const wait = nextWakeMs\(\{ heldMs: heldMs\(\), day: attempt\(\)\.day, now: now\(\), \}\); if \(wait === null\) return; const timer = setTimeout\(\(\) => setNow\(Date\.now\(\)\), wait\); onCleanup\(\(\) => clearTimeout\(timer\)\);/,
+  );
+  assert.equal(count("setTimeout("), 1);
+  assert.doesNotMatch(CODE, /setInterval/);
 });
 
 test("A4: Save shows behind canSave only", () => {
@@ -185,7 +269,8 @@ test("A4: Save shows behind canSave only", () => {
   ]);
   assert.equal(count("<MediaSaveButton"), 2);
   assert.equal(count("<CardAction"), 3, "two saves and the download");
-  assert.equal(count("aria-label={t`Save`}"), 2);
+  assert.equal(count("aria-label={saveLabel()}"), 2);
+  assert.equal(count(" label={saveLabel()}"), 2);
   // `void save()`: those four, the viewer's and the menu's.
   assert.equal(count("void save()"), 6);
   // F1m: the viewer opens on every shell, with a save only with a save.
@@ -236,7 +321,7 @@ test("A5: fed from the decrypted view and the file state store only", () => {
   assert.equal(count("protectedFileStates.recheck("), 1);
   assert.match(
     squash(CODE),
-    /const state = createMemo\(\(\) => shownState\(\{ file: file\(\), work: work\(\), mobileShell \}\), \);/,
+    /const state = createMemo\(\(\) => shownState\(\{ file: file\(\), attempt: attempt\(\), mobileShell, hold: props\.hold, now: now\(\), \}\), \);/,
   );
   assert.match(
     CODE,
@@ -302,7 +387,36 @@ test("A8: names are text, stripped and isolated", () => {
     /const name = \(\) => protectedFileName\(props\.meta\.name\);/,
   );
   assert.equal(count('<FileName dir="auto">{name()}</FileName>'), 2);
-  assert.equal(count("name()"), 4, "two rows, the alt text, the viewer");
+  assert.equal(
+    count("name()"),
+    6,
+    "two rows, the alt text, the viewer, the two labels",
+  );
+  assert.ok(
+    squash(CODE).includes(
+      "const downloadLabel = () => { const file = name(); " +
+        "return retries() ? t`Try to download ${file} again` : t`Download ${file}`; }; " +
+        "const saveLabel = () => { const file = name(); return t`Save ${file}`; };",
+    ),
+  );
+  assert.deepEqual(
+    [...CODE.matchAll(/aria-label=\{([^}]*)\}/g)].map((m) => m[1]),
+    ["downloadLabel()", "saveLabel()", "saveLabel()"],
+  );
+  assert.deepEqual(
+    [...CODE.matchAll(/\btitle=\{([^}]*)\}/g)].map((m) => m[1]),
+    ["downloadLabel()", "saveLabel()", "saveLabel()"],
+  );
+  // a live region only after a press, and not while a wait counts down
+  assert.equal(count('"status"'), 1);
+  assert.equal(count("role="), 1);
+  assert.ok(CODE.includes("<Hint role={hintRole()}>"));
+  assert.ok(
+    squash(CODE).includes(
+      'const hintRole = () => (asked() && !held() ? "status" : undefined);',
+    ),
+  );
+  assert.equal(count("setAsked("), 1);
   assert.match(CODE, /unicodeBidi: "isolate"/);
   assert.doesNotMatch(CODE, /innerHTML|Markdown|href=/);
 });

@@ -195,14 +195,21 @@ function bodyRetryAfterMs(body: unknown): number | null {
  * `left_until_reset`). On an `InSlowmode` 429 the header still describes the
  * request BUCKET, not the slowmode, so the longer of the two is the honest
  * wait; taking the maximum is that rule and is equal to "header first" on
- * every rate-limiter 429. Clamped to `RETRY_AFTER_MAX_MS`.
+ * every rate-limiter 429. Not clamped: a send whose wait is above the
+ * ceiling is refused, never posted early (`SendAction` `rate_limited`).
  */
-export function retryAfterMs(response: TextApiResponse): number | null {
+export function statedWaitMs(response: TextApiResponse): number | null {
   if (response.status !== 429) return null;
   const header = nonNegative(response.resetAfterMs);
   const body = bodyRetryAfterMs(response.body);
   if (header === null && body === null) return null;
-  return Math.min(Math.max(header ?? 0, body ?? 0), RETRY_AFTER_MAX_MS);
+  return Math.min(Math.max(header ?? 0, body ?? 0), Number.MAX_SAFE_INTEGER);
+}
+
+/** `statedWaitMs`, clamped to `RETRY_AFTER_MAX_MS`. */
+export function retryAfterMs(response: TextApiResponse): number | null {
+  const ms = statedWaitMs(response);
+  return ms === null ? null : Math.min(ms, RETRY_AFTER_MAX_MS);
 }
 
 /**
@@ -1256,7 +1263,7 @@ export interface SendTrigger {
   status: number;
   type: string | null;
   reason: string | null;
-  /** The 429 wait (null when none was named or not a 429). */
+  /** The 429 wait, unclamped (null when none was named or not a 429). */
   retryAfterMs: number | null;
 }
 
@@ -1312,6 +1319,9 @@ export type SendAnswer =
  *   the SAME stored bytes after `delayMs`. Never re-encrypt.
  * - `retry_same`: a 429 (nothing was processed): re-send the SAME stored
  *   bytes after `delayMs`.
+ * - `rate_limited`: a 429 (nothing was processed) that names a wait above
+ *   `RETRY_AFTER_MAX_MS`: refused, with the wait; nothing is posted before
+ *   it is over.
  * - `confirm`: `GET /channels/:id/messages?after=<after>&sort=Latest`
  *   (`&before=<before>` for the next page), then classify the page with
  *   `{kind: "confirm", trigger}`.
@@ -1325,7 +1335,11 @@ export type SendAnswer =
  *   missed, which this client never does.
  * - `refused`: the attempt is known not stored: delete the stored entry,
  *   restore the draft, notice. `clientDefect` (ProtectedFieldRefused):
- *   Sentry, never retried.
+ *   Sentry, never retried. Only ever for an answer that proves nothing was
+ *   stored; a 4xx without a `type` (not the server's own) never is.
+ * - `unresolved`: answered by a 4xx without a `type`, and the refetch does
+ *   not show the row: still unknown. The stored entry stays, nothing is sent
+ *   again here; a user's retry re-sends the SAME bytes.
  * - `maybe_unsent`: possibly delivered, the row is not visible (a
  *   DuplicateNonce, or any refusal after a lost answer): never sent again
  *   under this cid or another; notice "A message may not have been sent."
@@ -1334,6 +1348,7 @@ export type SendAction =
   | { kind: "delivered"; raw: unknown; confirmed: boolean }
   | { kind: "unknown"; delayMs: number }
   | { kind: "retry_same"; delayMs: number }
+  | { kind: "rate_limited"; type: string | null; waitMs: number }
   | {
       kind: "confirm";
       trigger: SendTrigger;
@@ -1349,6 +1364,7 @@ export type SendAction =
       type: string | null;
       clientDefect: boolean;
     }
+  | { kind: "unresolved" }
   | { kind: "maybe_unsent" };
 
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -1449,22 +1465,38 @@ function triggerOf(response: TextApiResponse): SendTrigger {
     status: response.status,
     type: errorTypeOf(response.body),
     reason: reasonOf(response.body),
-    retryAfterMs: retryAfterMs(response),
+    retryAfterMs: statedWaitMs(response),
   };
 }
 
 /**
- * A non-2xx 4xx whose attempt is KNOWN not to have landed: its answer was
- * received and no earlier answer under this cid was lost. (DuplicateNonce
- * alone says "possibly delivered" and is confirmed first.)
+ * A 4xx without a `type`, other than a 429: a proxy's answer, not the
+ * server's, so it says nothing about what was stored. The limiter's own 429
+ * has no type either, and it answers before anything is processed.
+ */
+function isUntypedRefusal(trigger: SendTrigger): boolean {
+  return (
+    trigger.type === null && is4xx(trigger.status) && trigger.status !== 429
+  );
+}
+
+/**
+ * A non-2xx 4xx with no earlier answer under this cid lost. Its attempt is
+ * KNOWN not to have landed, except for a DuplicateNonce ("possibly
+ * delivered") and an untyped refusal (unknown): those are confirmed first.
  */
 function afterKnownFailure(trigger: SendTrigger, ctx: SendContext): SendAction {
   if (trigger.status === 429) {
+    const waitMs = trigger.retryAfterMs;
+    if (waitMs !== null && waitMs > RETRY_AFTER_MAX_MS) {
+      return { kind: "rate_limited", type: trigger.type, waitMs };
+    }
     return {
       kind: "retry_same",
-      delayMs: trigger.retryAfterMs ?? publishBackoffMs(ctx.failures),
+      delayMs: waitMs ?? publishBackoffMs(ctx.failures),
     };
   }
+  if (isUntypedRefusal(trigger)) return startConfirm(trigger, ctx);
   // Design 9.2, `DuplicateNonce` after a claim miss: "NOT possibly delivered
   // ...: the claim miss used the cid up and stored nothing (3.10). Handled
   // as the row before this one (a NEW cid)"; a client defect.
@@ -1580,7 +1612,9 @@ export function classifySendAnswer(
         }
       }
       // Absent is not "failed": never act on the answer that led here.
-      return { kind: "maybe_unsent" };
+      return {
+        kind: isUntypedRefusal(trigger) ? "unresolved" : "maybe_unsent",
+      };
     }
   }
 }

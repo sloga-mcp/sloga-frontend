@@ -2,14 +2,22 @@
 // Node's built-in runner:
 //   node --test --conditions=browser components/client/protectedAttachmentBridge.test.ts
 // Every answer of design 7.7.14, the same-bytes retry counts, the 429 gate,
-// the bounded reader, the fetch, the in-flight limiter, the send-file check,
-// the headers and the render URL per shell. Nothing here reaches a network.
+// the fetch and attach gates, the idle and total limits, the bounded reader,
+// the fetch, the in-flight limiter, the send-file check, the headers and the
+// render URL per shell. Nothing here reaches a network.
 // `PROTECTED_ATTACHMENT_BRIDGE=<path>` points it at another copy (controls).
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
+import {
+  type CanAttachInput,
+  type ProtectedAttachRefusal,
+  canAttach,
+  PROTECTED_ATTACH_REFUSALS,
+} from "./protectedAttachmentPolicy.ts";
+import { PROTECTED_SHIELD_STATES } from "./protectedShield.ts";
 import type { FileMeta } from "./protectedTextTypes.ts";
 
 const MODULE_URL = process.env.PROTECTED_ATTACHMENT_BRIDGE
@@ -32,6 +40,7 @@ const {
   checkPrepared,
   classifyRefusal,
   classifyUpload,
+  fetchAllowedIn,
   fetchLimit,
   fetchToNative,
   filesManagerOf,
@@ -48,6 +57,7 @@ const {
   ProtectedFileTracker,
   protectedFileUrl,
   readBounded,
+  requireAttach,
   RetryAfterGate,
   retryAfterMs,
   SerialCalls,
@@ -57,6 +67,7 @@ const {
   TransferLimiter,
   uploadHeaders,
   uploadSameBytes,
+  withDeadline,
 } = mod;
 
 const CH = "01CHANNEL0000000000000000A";
@@ -79,6 +90,8 @@ async function failureOf(work: () => unknown): Promise<Failure> {
 }
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+const pause = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 // ---- limits -----------------------------------------------------------------
 
@@ -89,6 +102,126 @@ test("limits: S3a caps, two fetches, one invalid re-send, bounded network re-sen
   assert.equal(mod.PROTECTED_FETCHES_IN_FLIGHT, 2);
   assert.equal(mod.PROTECTED_INVALID_RESENDS, 1);
   assert.deepEqual([...mod.PROTECTED_NETWORK_RESENDS_MS], [1_000, 4_000]);
+});
+
+test("limits: every transfer has an idle and a total limit", () => {
+  const min = 60_000;
+  assert.equal(mod.PROTECTED_FETCH_IDLE_MS, min);
+  assert.equal(mod.PROTECTED_FETCH_TOTAL_MS, 10 * min);
+  assert.equal(mod.PROTECTED_NATIVE_FETCH_TOTAL_MS, 11 * min);
+  assert.equal(mod.PROTECTED_UPLOAD_IDLE_MS, 2 * min);
+  assert.equal(mod.PROTECTED_UPLOAD_TIMEOUT_MS, 11 * min, "server: 10 min");
+  assert.equal(mod.PROTECTED_UPLOAD_TOTAL_MS, 22 * min);
+});
+
+// ---- gates ------------------------------------------------------------------
+
+test("fetch gate: only protected and grace allow a fetch; anything else, or nothing, does not", () => {
+  const states = [...PROTECTED_SHIELD_STATES, "later_state", null, undefined];
+  assert.deepEqual(
+    states.filter((s) => fetchAllowedIn(s)),
+    ["protected", "grace"],
+  );
+});
+
+test("attach gate: every canAttach refusal refuses with its reason; then the permission; then the limits", () => {
+  const limits = { maxSize: 7, maxCount: 3 };
+  const of = (
+    reason: ProtectedAttachRefusal | null,
+    permitted: unknown = true,
+  ) => {
+    try {
+      return requireAttach({
+        decide: () =>
+          reason === null
+            ? { ok: true, ...limits }
+            : { ok: false, reason, ...limits },
+        permitted: () => permitted as boolean,
+      });
+    } catch (error) {
+      assert.ok(error instanceof ProtectedAttachmentRefused);
+      return error.reason;
+    }
+  };
+  assert.deepEqual(of(null), limits);
+  for (const no of [false, null, 1, "true"]) {
+    assert.equal(of(null, no), "not_permitted");
+  }
+  const own = [
+    "flag_stripped",
+    "unverified",
+    "flag_off",
+    "frozen",
+    "not_seated",
+    "capacity",
+    "not_available",
+    "resecuring",
+    "too_many",
+  ];
+  for (const reason of PROTECTED_ATTACH_REFUSALS) {
+    assert.equal(
+      of(reason, false),
+      own.includes(reason) ? reason : "not_available",
+      reason,
+    );
+  }
+  // Through the real decision: each missing input alone refuses.
+  const real = (over: Partial<CanAttachInput>) =>
+    requireAttach({
+      decide: () =>
+        canAttach({
+          channelState: "protected",
+          capability: true,
+          flag: { attachments: true },
+          ...over,
+        }),
+      permitted: () => true,
+    });
+  assert.equal(real({}).maxCount, 5);
+  for (const over of [
+    { channelState: "resecuring" },
+    { channelState: "unverified" },
+    { channelState: null },
+    { flag: null },
+    { flag: { attachments: "true" } },
+    { capability: false },
+    { flagStripped: true },
+  ] as Partial<CanAttachInput>[]) {
+    assert.throws(
+      () => real(over),
+      ProtectedAttachmentRefused,
+      JSON.stringify(over),
+    );
+  }
+});
+
+test("deadline: past it is a network failure; the caller's abort stays an abort; other failures pass", async () => {
+  const seen: boolean[] = [];
+  assert.deepEqual(
+    await failureOf(() =>
+      withDeadline(10, undefined, (signal) => {
+        signal.addEventListener("abort", () => seen.push(true));
+        return new Promise(() => undefined);
+      }),
+    ),
+    { code: "network" },
+  );
+  assert.deepEqual(seen, [true], "the work's signal fired too");
+  const stop = new AbortController();
+  const stopped = failureOf(() =>
+    withDeadline(60_000, stop.signal, () => new Promise(() => undefined)),
+  );
+  stop.abort();
+  assert.deepEqual(await stopped, { code: "aborted" });
+  assert.deepEqual(
+    await failureOf(() =>
+      withDeadline(60_000, undefined, async () => {
+        throw new ProtectedAttachmentError({ code: "frozen" });
+      }),
+    ),
+    { code: "frozen" },
+  );
+  assert.equal(await withDeadline(60_000, undefined, async () => 7), 7);
 });
 
 // ---- answers (7.7.14) -------------------------------------------------------
@@ -511,6 +644,33 @@ test("upload: an abort stops before the next post, also during a wait", async ()
   assert.equal(posts, 2, "no second post");
 });
 
+test("upload: an aborted upload's late 429 still closes the gate", async () => {
+  let now = 0;
+  const gate = new RetryAfterGate(() => now);
+  const stop = new AbortController();
+  let answer: (a: BlobAnswer) => void = () => undefined;
+  const run = failureOf(() =>
+    uploadSameBytes({
+      post: () => new Promise<BlobAnswer>((resolve) => (answer = resolve)),
+      gate,
+      channelId: CH,
+      signal: stop.signal,
+    }),
+  );
+  await tick();
+  stop.abort();
+  assert.deepEqual(await run, { code: "aborted" });
+  gate.check("upload", CH);
+  answer({ status: 429, body: { retry_after: 500 } });
+  await tick();
+  assert.deepEqual(await failureOf(() => gate.check("upload", CH)), {
+    code: "rate_limited",
+    retryAfterMs: 500,
+  });
+  now = 500;
+  gate.check("upload", CH);
+});
+
 test("429 gate: nothing is posted before retry_after; the units differ", async () => {
   let now = 1_000;
   const gate = new RetryAfterGate(() => now);
@@ -546,7 +706,10 @@ test("429 gate: nothing is posted before retry_after; the units differ", async (
 });
 
 /** A fake XHR; `answer` is applied on send. */
-function fakeXhr(answer: { status: number; text: string } | "hang") {
+function fakeXhr(
+  answer: { status: number; text: string } | "hang",
+  responseURL?: string,
+) {
   const log = {
     method: "",
     url: "",
@@ -564,6 +727,7 @@ function fakeXhr(answer: { status: number; text: string } | "hang") {
     upload: { addEventListener: (_t, l) => void (progress = l) },
     status: 0,
     responseText: "",
+    responseURL,
     timeout: 0,
     addEventListener: (_t, l) => void (end = l),
     open: (m, u) => void ((log.method = m), (log.url = u)),
@@ -582,7 +746,9 @@ function fakeXhr(answer: { status: number; text: string } | "hang") {
       end();
     },
   };
-  return { xhr, log };
+  const sent = (loaded: number, total = 10) =>
+    progress({ lengthComputable: true, loaded, total });
+  return { xhr, log, sent };
 }
 
 test("postBlob: x-blob-length is the exact byte length; one opaque `file` field", async () => {
@@ -648,6 +814,71 @@ test("postBlob: no answer is status 0; a non-JSON answer is a null body; abort s
     LOST,
   );
   assert.equal(never.log.url, "");
+});
+
+test("postBlob: an answer from another URL never counts and is not re-sent", async () => {
+  const url = "https://autumn/protected/C/blobs";
+  const p = {
+    url,
+    authHeader: "a",
+    authValue: "b",
+    bytes: new ArrayBuffer(1),
+  };
+  const ok = { status: 201, text: `{"id":"${BLOB}"}` };
+  for (const [from, want] of [
+    [url, { kind: "uploaded", blobId: BLOB }],
+    ["HTTPS://AUTUMN/protected/C/blobs", { kind: "uploaded", blobId: BLOB }],
+    [undefined, { kind: "uploaded", blobId: BLOB }],
+    ["https://evil/protected/C/blobs", null],
+    ["https://autumn/protected/D/blobs", null],
+    [":", null],
+  ] as const) {
+    const got = classifyUpload(
+      await postBlob({ ...p, xhr: () => fakeXhr(ok, from).xhr }),
+    );
+    const refused = {
+      kind: "failed",
+      failure: { code: "refused", status: 308, type: null },
+    };
+    assert.deepEqual(got, want ?? refused, String(from));
+  }
+});
+
+test("postBlob: an upload that sends nothing is lost; one whose bytes are all out waits for its answer", async () => {
+  const p = {
+    url: "u",
+    authHeader: "a",
+    authValue: "b",
+    bytes: new ArrayBuffer(1),
+    idleMs: 200,
+  };
+  const stuck = fakeXhr("hang");
+  assert.deepEqual(await postBlob({ ...p, xhr: () => stuck.xhr }), LOST);
+  assert.equal(stuck.log.aborted, 1);
+
+  // A repeated event with no new byte is not progress.
+  const same = fakeXhr("hang");
+  const repeat = setInterval(() => same.sent(2), 5);
+  assert.deepEqual(await postBlob({ ...p, xhr: () => same.xhr }), LOST);
+  clearInterval(repeat);
+
+  // Moving, for longer than the idle time, then done sending.
+  const moving = fakeXhr("hang");
+  let ended = false;
+  const stop = new AbortController();
+  const done = postBlob({
+    ...p,
+    signal: stop.signal,
+    xhr: () => moving.xhr,
+  }).then(() => (ended = true));
+  for (let i = 3; i <= 10; i++) {
+    await pause(50);
+    moving.sent(i);
+  }
+  await pause(300);
+  assert.equal(ended, false, "waits for the server's answer");
+  stop.abort();
+  await done;
 });
 
 test("checkCiphertext: only native's ArrayBuffer of the prepared length", async () => {
@@ -769,6 +1000,47 @@ test("readBounded: a broken, missing or stalled body is network; an abort is abo
   assert.equal(hung.seen.cancelled, 1);
 });
 
+test("readBounded: empty chunks do not reset the idle limit; bytes do", async () => {
+  const every = (ms: number, chunk: () => Uint8Array | null) => {
+    let timer: ReturnType<typeof setInterval>;
+    const seen = { cancelled: 0 };
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        timer = setInterval(() => {
+          const next = chunk();
+          if (next) return c.enqueue(next);
+          clearInterval(timer);
+          c.close();
+        }, ms);
+      },
+      cancel() {
+        clearInterval(timer);
+        seen.cancelled++;
+      },
+    });
+    return { stream, seen };
+  };
+  let empties = 0;
+  const empty = every(3, () =>
+    ++empties > 200 ? null : new Uint8Array(new ArrayBuffer(0)),
+  );
+  assert.deepEqual(
+    await failureOf(() =>
+      readBounded(response(200, empty.stream), 10, { idleMs: 40 }),
+    ),
+    { code: "network" },
+  );
+  assert.equal(empty.seen.cancelled, 1);
+  assert.ok(empties < 100, `ended by the idle limit, after ${empties}`);
+
+  let n = 0;
+  const slow = every(60, () => (n++ < 8 ? new Uint8Array(1) : null));
+  const read = await readBounded(response(200, slow.stream), 10, {
+    idleMs: 300,
+  });
+  assert.ok(read.kind === "ok" && read.bytes.byteLength === 8);
+});
+
 test("fetchLimit: native's length only when it is one S3a can hold", async () => {
   assert.equal(fetchLimit(1), 1);
   assert.equal(fetchLimit(20_971_852), 20_971_852);
@@ -808,6 +1080,7 @@ function fetchRun(
         return META("ready");
       },
       unavailable: async () => (calls.push("unavailable"), META("pending")),
+      ready: () => true,
       gate: new RetryAfterGate(),
       channelId: CH,
       ...over,
@@ -835,6 +1108,87 @@ test("fetch: 404, 410 and an over-length answer go to unavailable, never store, 
     assert.deepEqual(await f.run(), META("pending"));
     assert.deepEqual(f.calls, [...GOT, "unavailable"]);
   }
+});
+
+test("fetch: while the channel is not ready nothing is asked of native or the server", async () => {
+  const f = fetchRun(async () => response(200, body([10]).stream), {
+    ready: () => false,
+  });
+  assert.deepEqual(await failureOf(f.run), { code: "not_ready" });
+  assert.deepEqual(f.calls, []);
+  // Not ready any more once native answered: no request.
+  let ready = true;
+  const later = fetchRun(async () => response(200, body([10]).stream), {
+    expectedLen: async () => ((ready = false), 10),
+    ready: () => ready,
+  });
+  assert.deepEqual(await failureOf(later.run), { code: "not_ready" });
+  assert.ok(!later.calls.some((c) => c.startsWith("get")));
+});
+
+test("fetch: a 404 or 410 while the channel is not ready is never reported, so nothing counts", async () => {
+  for (const status of [404, 410]) {
+    let ready = true;
+    const f = fetchRun(async () => ((ready = false), response(status, null)), {
+      ready: () => ready,
+    });
+    assert.deepEqual(await failureOf(f.run), { code: "not_ready" });
+    assert.deepEqual(f.calls, GOT, "unavailable not called");
+    ready = true;
+    const again = fetchRun(async () => response(status, null), {
+      ready: () => ready,
+    });
+    await again.run();
+    assert.deepEqual(again.calls, [...GOT, "unavailable"]);
+  }
+  // Bytes that came are no access miss: judged whatever the shield says.
+  let ready = true;
+  const over = fetchRun(
+    async () => ((ready = false), response(200, body([6, 6]).stream)),
+    { ready: () => ready },
+  );
+  await over.run();
+  assert.deepEqual(over.calls, [...GOT, "unavailable"]);
+});
+
+test("fetch: a body that trickles is ended by the total limit, an answer that never starts by the idle one", async () => {
+  let timer: ReturnType<typeof setInterval>;
+  let cancelled = 0;
+  let sent = 0;
+  const trickle = new ReadableStream<Uint8Array>({
+    start(c) {
+      timer = setInterval(() => {
+        if (++sent <= 200) return c.enqueue(new Uint8Array(1));
+        clearInterval(timer);
+        c.close();
+      }, 4);
+    },
+    cancel() {
+      clearInterval(timer);
+      cancelled++;
+    },
+  });
+  const slow = fetchRun(async () => response(200, trickle), {
+    expectedLen: async () => 10_000,
+    idleMs: 30_000,
+    totalMs: 60,
+  });
+  assert.deepEqual(await failureOf(slow.run), { code: "network" });
+  assert.equal(cancelled, 1);
+  assert.ok(
+    !slow.calls.includes("store") && !slow.calls.includes("unavailable"),
+  );
+
+  let aborted = 0;
+  const head = fetchRun(() => new Promise(() => undefined), {
+    idleMs: 20,
+    get: (_id, signal) => {
+      signal?.addEventListener("abort", () => aborted++);
+      return new Promise(() => undefined);
+    },
+  });
+  assert.deepEqual(await failureOf(head.run), { code: "network" });
+  assert.equal(aborted, 1, "the request itself is ended");
 });
 
 test("fetch: a short body still goes to native (it judges and counts it)", async () => {
@@ -1087,6 +1441,55 @@ test("limiter: clear aborts what runs, refuses what waits, and stays usable", as
   assert.equal(await limiter.run("a", async (life) => life.aborted), false);
 });
 
+test("limiter: a queued job nobody waits for any more is dropped; a wanted or running one goes on", async () => {
+  const limiter = new TransferLimiter(1);
+  let end = () => undefined as void;
+  const ran: string[] = [];
+  const stopA = new AbortController();
+  const a = failureOf(() =>
+    limiter.run(
+      "a",
+      () =>
+        new Promise<void>((resolve) => {
+          ran.push("a");
+          end = () => (ran.push("a ended"), resolve());
+        }),
+      stopA.signal,
+    ),
+  );
+  const job = (name: string) => async () => void ran.push(name);
+  const stopB = new AbortController();
+  const b = failureOf(() => limiter.run("b", job("b"), stopB.signal));
+  const stopC = new AbortController();
+  const c1 = failureOf(() => limiter.run("c", job("c"), stopC.signal));
+  const c2 = limiter.run("c", job("never"));
+  const stopD = [new AbortController(), new AbortController()];
+  const d = stopD.map((s) =>
+    failureOf(() => limiter.run("d", job("d"), s.signal)),
+  );
+  await tick();
+  stopA.abort();
+  stopB.abort();
+  stopC.abort();
+  for (const s of stopD) s.abort();
+  for (const work of [a, b, c1, ...d]) {
+    assert.deepEqual(await work, { code: "aborted" });
+  }
+  // `b` is wanted again: a job of its own, not the dropped one.
+  const again = limiter.run("b", job("b again"));
+  end();
+  await c2;
+  await again;
+  assert.deepEqual(ran, ["a", "a ended", "c", "b again"]);
+  assert.equal(limiter.running, 0);
+  // Already aborted: nothing is queued at all.
+  assert.deepEqual(
+    await failureOf(() => limiter.run("e", job("e"), stopA.signal)),
+    { code: "aborted" },
+  );
+  assert.ok(!ran.includes("e"));
+});
+
 test("anySignal: fires with either, and unhooks", () => {
   const a = new AbortController();
   const b = new AbortController();
@@ -1198,6 +1601,18 @@ test("checkPlaintextSize / checkPrepared: refused before a byte is read; native'
     checkPrepared({ localId: "L", size: 5, ciphertextSize: 337 }, "n", "m"),
     { localId: "L", size: 5, ciphertextSize: 337, name: "n", mime: "m" },
   );
+  // The advert's limit is the one that counts, never above native's own.
+  checkPlaintextSize(10, 10);
+  assert.deepEqual(await failureOf(() => checkPlaintextSize(11, 10)), {
+    code: "too_large",
+    max: 10,
+  });
+  for (const max of [1e12, Number.NaN]) {
+    assert.equal(
+      (await failureOf(() => checkPlaintextSize(20_971_521, max))).code,
+      "too_large",
+    );
+  }
   for (const bad of [
     null,
     {},
@@ -1244,8 +1659,18 @@ test("sendFiles: all uploaded and attached for THIS channel, in the given order"
     ok: true,
     files: { localIds: ["b", "a"], blobIds: ["BB", "BA"] },
   });
-  assert.deepEqual(t.sendFiles(CH, ["a", "x"]), not, "another channel's file");
-  assert.deepEqual(t.sendFiles(CH, ["unknown"]), not);
+  // Unknown is not "not uploaded": it needs a new prepare, the other the
+  // same bytes again.
+  const unknown = { ok: false, reason: "files_unknown" };
+  assert.deepEqual(
+    t.sendFiles(CH, ["a", "x"]),
+    unknown,
+    "another channel's file",
+  );
+  assert.deepEqual(t.sendFiles(CH, ["unknown"]), unknown);
+  t.prepared(CH, FILE("c"));
+  assert.deepEqual(t.sendFiles(CH, ["a", "c"]), not);
+  assert.deepEqual(t.sendFiles(CH, ["c", "unknown"]), unknown);
   assert.equal(t.get("OTHER", "a"), null);
   assert.equal(t.get(CH, "a")?.localId, "a");
   up(CH, "a", "BA2");
@@ -1270,9 +1695,9 @@ test("sendFiles: all uploaded and attached for THIS channel, in the given order"
     });
   }
   t.forget(["a"]);
-  assert.deepEqual(t.sendFiles(CH, ["a"]), not);
+  assert.deepEqual(t.sendFiles(CH, ["a"]), unknown);
   t.clear();
-  assert.deepEqual(t.sendFiles(CH, ["b"]), not);
+  assert.deepEqual(t.sendFiles(CH, ["b"]), unknown);
 });
 
 test("tracker: a blob id is unknown from the start of an upload until that upload, still the newest, ends", () => {

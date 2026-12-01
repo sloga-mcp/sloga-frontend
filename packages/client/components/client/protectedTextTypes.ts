@@ -941,7 +941,7 @@ export type _TextAttachmentArgsAlwaysSent = Assert<
  * The files of one protected send, both lists in `protectedFiles` order.
  * Both empty: the message has files this session does not know, so only the
  * send's stored entry may carry it; without one the send is refused
- * (`files_not_uploaded`), never the text alone. No files at all is no
+ * (`files_unknown`), never the text alone. No files at all is no
  * `ProtectedSendFiles`.
  */
 export interface ProtectedSendFiles {
@@ -949,6 +949,15 @@ export interface ProtectedSendFiles {
   localIds: string[];
   /** The POST's `blob_ids`; stored with the send, re-sent with its bytes. */
   blobIds: string[];
+}
+
+/** How a protected send may be stopped. */
+export interface ProtectedSendOptions {
+  /**
+   * Stops the flow before its next encrypt, upload or POST; never after a
+   * POST whose answer proves delivery.
+   */
+  signal?: AbortSignal;
 }
 
 /** What the send flow may ask the bridge about its files. */
@@ -966,9 +975,15 @@ export interface ProtectedAttachmentPort {
   release(channelId: string, cid: string): Promise<number>;
   /**
    * Upload these files again, the SAME encrypted bytes (new blob ids, in
-   * order). After `release`.
+   * order). After `release`. Rejects `{ source: "client", reason:
+   * "files_unknown", localIds }` before any upload when this session does
+   * not know one; `signal` stops between two files and the one running.
    */
-  reupload(channelId: string, localIds: readonly string[]): Promise<string[]>;
+  reupload(
+    channelId: string,
+    localIds: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<string[]>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1941,6 +1956,7 @@ export interface MessageFlows {
     silent: boolean,
     key: string,
     files?: ProtectedSendFiles,
+    opts?: ProtectedSendOptions,
   ): Promise<ProtectedSendOutcome>;
   /**
    * S4: `ops` may also carry the history lookups and the walk
@@ -2058,6 +2074,7 @@ export interface ProtectedTextManagerApi {
     silent: boolean,
     key: string,
     files?: ProtectedSendFiles,
+    opts?: ProtectedSendOptions,
   ): Promise<ProtectedSendOutcome>;
   /**
    * S3: literal `true` only on a manager whose `send` encrypts `files` into

@@ -28,6 +28,7 @@ import {
   decidePlainRow,
   decryptRow,
   encryptAndSend,
+  filesLeftOf,
   markerForError,
   newWalkBatch,
   okViewNotes,
@@ -42,7 +43,7 @@ import {
   viewAskedAt,
   withFiles,
 } from "./protectedTextMessages.ts";
-import { confirmAfterId } from "./protectedTextPolicy.ts";
+import { confirmAfterId, RETRY_AFTER_MAX_MS } from "./protectedTextPolicy.ts";
 import type {
   FileMeta,
   GroupOps,
@@ -52,6 +53,7 @@ import type {
   ProtectedTextPort,
   TextApiResponse,
   TextChannelState,
+  TextFlowFailure,
 } from "./protectedTextTypes.ts";
 
 // Compile-time: the exports are exactly what B5 wires as `deps.messages`.
@@ -1852,12 +1854,16 @@ const sendFiles = (
     text?: string;
     files?: ProtectedSendFiles | null;
     silent?: boolean;
+    signal?: AbortSignal;
+    key?: string;
   } = {},
 ) => {
   const files = o.files === null ? undefined : (o.files ?? FILES);
   const text = o.text ?? SECRET;
   const silent = o.silent === true;
-  return encryptAndSend(h.ops, h.port, CH, text, [], silent, KEY, files);
+  const opts = o.signal && { signal: o.signal };
+  const key = o.key ?? KEY;
+  return encryptAndSend(h.ops, h.port, CH, text, [], silent, key, files, opts);
 };
 
 const filed = (id: string, cid: string, blob_ids: unknown = FILES.blobIds) => ({
@@ -1936,7 +1942,9 @@ test("S3 send: files alone are a message; nothing at all is not", async () => {
 
 test("S3 send: malformed files are refused before the encrypt", async () => {
   const bad: [ProtectedSendFiles, string][] = [
-    [{ localIds: [], blobIds: [] }, "files_not_uploaded"],
+    // F1-FR: no local ids = files the bridge does not know (pinned reason;
+    // was files_not_uploaded, which now says "known, not uploaded").
+    [{ localIds: [], blobIds: [] }, "files_unknown"],
     [{ localIds: ["L1"], blobIds: [] }, "invalid_files"],
     [{ localIds: ["L1"], blobIds: ["a", "b"] }, "invalid_files"],
     [{ localIds: ["L1", "L2"], blobIds: ["a", "a"] }, "invalid_files"],
@@ -1994,9 +2002,10 @@ test("S3 stored entry: without `blobIds` it has no files; a malformed list drops
     _resetMessageFlowsForTest();
     const h2 = harness({ post: [res(200, row("01MSG1", CID1))] });
     h2.store.set(STORE_KEY, raw);
+    // F1-FR: files the bridge does not know (was files_not_uploaded).
     await assert.rejects(send(h2), {
       source: "client",
-      reason: "files_not_uploaded",
+      reason: "files_unknown",
     });
     assert.deepEqual(work(h2), [0, 0]);
     assert.equal(h2.store.size, 0, "dropped, as any corrupt entry");
@@ -2181,13 +2190,64 @@ test("S3: any other refusal of a first answer releases the files for the user's 
     assert.deepEqual(h.releases, [CID1]);
     assert.deepEqual(work(h), [1, 1]);
   }
-  // An untyped refusal (a proxy's) proves nothing: never released.
-  for (const answer of [res(408), res(413, "<html>"), res(404)]) {
-    _resetMessageFlowsForTest();
-    const h = harness({ release: released, post: [answer] });
-    await assert.rejects(sendFiles(h), { source: "server" });
-    assert.deepEqual(h.releases, []);
+});
+
+// F1-FR L1: this used to be a server refusal that deleted the entry, for text
+// and files, although such an answer (a proxy's) proves nothing; the files
+// stayed bound to a cid nobody could re-send.
+test("control: an untyped 4xx other than 429 is unknown: confirmed, the entry and the files stay, never released or re-posted", async () => {
+  for (const files of [FILES, null]) {
+    for (const answer of [res(408), res(413, "<html>"), res(404)]) {
+      const run = (post: Reply[], get: Reply[]) => {
+        _resetMessageFlowsForTest();
+        return harness({ release: released, post, get });
+      };
+      // Found: delivered.
+      const blobs = files === null ? [] : files.blobIds;
+      const h = run([answer], [res(200, [filed("01MSG1", CID1, blobs)])]);
+      assert.equal((await sendFiles(h, { files })).messageId, "01MSG1");
+      assert.deepEqual(work(h), [1, 1]);
+      assert.equal(h.store.size, 0);
+
+      // Absent, or the refetch fails: unknown, with the stored bytes kept.
+      for (const get of [[res(200, [])], ["transport" as const]]) {
+        const h2 = run([answer], get);
+        await assert.rejects(sendFiles(h2, { files }), { source: "transport" });
+        assert.deepEqual(work(h2), [1, 1]);
+        assert.equal(JSON.parse(h2.store.get(STORE_KEY)!).nonce, CID1);
+        assert.deepEqual(h2.releases, []);
+
+        // The user's retry re-sends those bytes.
+        const stored = h2.store.get(STORE_KEY)!;
+        const h3 = run([res(200, filed("01MSG1", CID1, blobs))], []);
+        h3.store.set(STORE_KEY, stored);
+        assert.equal((await sendFiles(h3, { files })).messageId, "01MSG1");
+        assert.deepEqual(work(h3), [0, 1]);
+        assert.deepEqual(bodies(h3)[0], bodies(h2)[0]);
+      }
+    }
   }
+});
+
+test("L1: a retry answered untyped again stays unresolved; a typed refusal then is maybe_unsent", async () => {
+  const h = harness({
+    release: released,
+    post: [res(413)],
+    get: [res(200, [])],
+  });
+  h.store.set(STORE_KEY, STORED);
+  await assert.rejects(sendFiles(h), { source: "transport" });
+  assert.equal(h.store.get(STORE_KEY), STORED);
+  _resetMessageFlowsForTest();
+  const h2 = harness({
+    release: released,
+    post: [res(403, { type: "NotSeated" })],
+    get: [res(200, [])],
+  });
+  h2.store.set(STORE_KEY, STORED);
+  await assert.rejects(sendFiles(h2), { reason: "maybe_unsent" });
+  assert.equal(h2.store.size, 0);
+  assert.deepEqual([...h.releases, ...h2.releases], []);
 });
 
 test("control: after a lost answer every refusal is confirmed only: no release, no upload, no repost", async () => {
@@ -2258,6 +2318,580 @@ test("S3: a 429 on the first answer keeps the bytes and the blob ids, and its de
   assert.deepEqual(h.sleeps, [700]);
   assert.deepEqual(bodies(h)[0], bodies(h)[1]);
   assert.deepEqual(work(h), [1, 2]);
+});
+
+// ---------------------------------------------------------------------------
+// F1-FR: 429, the partial re-upload, abort
+// ---------------------------------------------------------------------------
+
+const HOUR_MS = 3_600_000;
+const SLOWMODE_1H = res(429, { type: "InSlowmode", retry_after: 3600 });
+const CID3 = "01JA0000000000000000002MSG";
+const STOPPED = { source: "client", reason: "send_stopped" };
+
+/** A clock the sleeps move. */
+function withClock(h: H): { now: number } {
+  const clock = { now: 1_000_000 };
+  h.port.now = () => clock.now;
+  const sleep = h.port.sleep;
+  h.port.sleep = async (ms, signal) => {
+    await sleep(ms, signal);
+    clock.now += ms;
+  };
+  return clock;
+}
+
+test("control: L3a: a 429 longer than 15 min is refused with its wait; nothing is posted before it is over, by any send of the channel", async () => {
+  for (const files of [FILES, null]) {
+    _resetMessageFlowsForTest();
+    const blobs = files === null ? [] : files.blobIds;
+    const h = harness({
+      release: released,
+      cids: [CID1, CID2, CID3],
+      post: [SLOWMODE_1H, res(200, filed("01MSG2", CID2, blobs))],
+    });
+    const clock = withClock(h);
+    await assert.rejects(sendFiles(h, { files }), {
+      source: "server",
+      status: 429,
+      type: "InSlowmode",
+      body: { type: "InSlowmode", retry_after: 3600 },
+    });
+    assert.deepEqual(h.sleeps, []);
+    assert.deepEqual(h.releases, files === null ? [] : [CID1]);
+    assert.equal(h.store.size, 0, "known not stored");
+
+    // The user's own retry: refused before the encrypt, with what is left.
+    clock.now += HOUR_MS / 2;
+    await assert.rejects(sendFiles(h, { files, key: "K2" }), {
+      status: 429,
+      type: "InSlowmode",
+      body: { type: "InSlowmode", retry_after: 1800 },
+    });
+    assert.deepEqual(work(h), [1, 1]);
+
+    // 10 min left: waited for, then posted.
+    clock.now += 20 * 60_000;
+    await sendFiles(h, { files, key: "K2" });
+    assert.deepEqual(h.sleeps, [10 * 60_000]);
+    assert.deepEqual(work(h), [2, 2]);
+  }
+});
+
+test("L3a: the limiter's own 429 (no type, ms) is refused the same way; its body keeps its unit", async () => {
+  const wait = RETRY_AFTER_MAX_MS + 1;
+  for (const answer of [
+    res(429, { retry_after: wait }),
+    res(429, null, wait),
+    res(429, { type: "SomethingNew" }, wait),
+  ]) {
+    _resetMessageFlowsForTest();
+    const h = harness({ release: released, post: [answer] });
+    await assert.rejects(sendFiles(h), (e: TextFlowFailure) => {
+      assert.deepEqual(e, {
+        source: "server",
+        status: 429,
+        type: null,
+        body: { retry_after: wait },
+      });
+      return true;
+    });
+    assert.deepEqual(h.releases, [CID1]);
+    assert.deepEqual(work(h), [1, 1]);
+  }
+});
+
+test("L3a: a wait another send was told holds this one's next post: kept when its outcome is unknown, refused when known not stored", async () => {
+  // Unknown outcome, then another send's slowmode: not re-sent, kept.
+  const h = harness({ release: released, post: ["transport", SLOWMODE_1H] });
+  withClock(h);
+  const sleep = h.port.sleep;
+  h.port.sleep = async (ms, signal) => {
+    await sleep(ms, signal);
+    h.port.sleep = sleep;
+    await assert.rejects(sendFiles(h, { files: null, key: "K2" }), {
+      status: 429,
+    });
+  };
+  await assert.rejects(sendFiles(h), { source: "transport" });
+  assert.equal(posts(h).length, 2, "one each");
+  assert.equal(h.store.get(STORE_KEY), STORED);
+  assert.deepEqual(h.releases, []);
+  // Its retry under the same hold: not posted, kept.
+  await assert.rejects(sendFiles(h), { source: "transport" });
+  assert.equal(posts(h).length, 2);
+  assert.equal(h.store.get(STORE_KEY), STORED);
+
+  // Waiting out its own short 429 meanwhile: refused, released.
+  _resetMessageFlowsForTest();
+  const h2 = harness({
+    release: released,
+    post: [res(429, { retry_after: 700 }), SLOWMODE_1H],
+  });
+  withClock(h2);
+  const sleep2 = h2.port.sleep;
+  h2.port.sleep = async (ms, signal) => {
+    h2.port.sleep = sleep2;
+    await sleep2(ms, signal);
+    await assert.rejects(sendFiles(h2, { files: null, key: "K2" }), {
+      status: 429,
+    });
+  };
+  await assert.rejects(sendFiles(h2), { status: 429, type: "InSlowmode" });
+  assert.equal(posts(h2).length, 2);
+  assert.deepEqual(h2.releases, [CID1]);
+  assert.equal(h2.store.size, 0);
+});
+
+test("L3a: another channel is not held", async () => {
+  const h = harness({ post: [SLOWMODE_1H, "transport"] });
+  await assert.rejects(send(h), { status: 429 });
+  const other = "01CHANNEL0000000000000000B";
+  await assert.rejects(
+    encryptAndSend(h.ops, h.port, other, "x", [], false, "K2"),
+    { source: "transport" },
+  );
+  assert.ok(posts(h).length > 1);
+});
+
+/** A bridge with a tracker: `reupload` takes the ids one by one, in order. */
+function tracked(h: H, uploads: Record<string, unknown>) {
+  const ids = new Map<string, string | null>(
+    FILES.localIds.map((id, i) => [id, FILES.blobIds[i]]),
+  );
+  const signals: (AbortSignal | undefined)[] = [];
+  const bridge = h.port.attachments!;
+  bridge.blobIds = (ch, locals) => {
+    assert.equal(ch, CH);
+    const out = locals.map((id) => ids.get(id) ?? null);
+    return out.some((b) => b === null) ? null : (out as string[]);
+  };
+  bridge.reupload = async (
+    _ch: string,
+    locals: readonly string[],
+    signal?: AbortSignal,
+  ) => {
+    signals.push(signal);
+    const out: string[] = [];
+    for (const id of locals) {
+      ids.set(id, null);
+      h.events.push(`upload ${id}`);
+      const next = uploads[id];
+      if (typeof next !== "string") throw next;
+      ids.set(id, next);
+      out.push(next);
+    }
+    return out;
+  };
+  return { ids, signals };
+}
+
+const STORAGE_FULL = {
+  source: "server",
+  status: 409,
+  type: "ProtectedStorageFull",
+  body: { type: "ProtectedStorageFull", used: 1, allowance: 1 },
+};
+
+test("control: M1: a re-upload refused mid-way says which files are uploaded and which only known; they are sent without a second encrypt", async () => {
+  const unknown = { source: "client", reason: "files_unknown" };
+  const cases: {
+    uploads: Record<string, unknown>;
+    failure: Record<string, unknown>;
+    left: Record<string, string[]>;
+  }[] = [
+    {
+      uploads: { L2: NEW_BLOBS[0], L1: { flow: STORAGE_FULL } },
+      failure: STORAGE_FULL,
+      left: { uploaded: ["L2"], uploadAgain: ["L1"], prepareAgain: [] },
+    },
+    {
+      // The first is refused: the second still has its OLD blob id.
+      uploads: { L2: { flow: STORAGE_FULL }, L1: NEW_BLOBS[1] },
+      failure: STORAGE_FULL,
+      left: { uploaded: [], uploadAgain: ["L2", "L1"], prepareAgain: [] },
+    },
+    {
+      uploads: { L2: NEW_BLOBS[0], L1: { flow: { source: "transport" } } },
+      failure: FILES_REFUSED,
+      left: { uploaded: ["L2"], uploadAgain: ["L1"], prepareAgain: [] },
+    },
+    {
+      uploads: { L2: NEW_BLOBS[0], L1: { ...unknown, localIds: ["L1"] } },
+      failure: unknown,
+      left: { uploaded: ["L2"], uploadAgain: [], prepareAgain: ["L1"] },
+    },
+    {
+      // The bridge names none: a file with a blob id is known all the same.
+      uploads: { L2: unknown },
+      failure: unknown,
+      left: { uploaded: [], uploadAgain: ["L1"], prepareAgain: ["L2"] },
+    },
+    {
+      uploads: {
+        L2: NEW_BLOBS[0],
+        L1: { source: "client", reason: "files_not_uploaded" },
+      },
+      failure: FILES_REFUSED,
+      left: { uploaded: ["L2"], uploadAgain: ["L1"], prepareAgain: [] },
+    },
+  ];
+  for (const c of cases) {
+    _resetMessageFlowsForTest();
+    const h = harness({ release: released, post: [BLOB_INVALID] });
+    const { ids } = tracked(h, c.uploads);
+    const error = await sendFiles(h).then(
+      () => assert.fail("sent"),
+      (e: unknown) => e as Record<string, unknown>,
+    );
+    const { files: left, ...failure } = error;
+    assert.deepEqual(left, c.left);
+    assert.deepEqual(filesLeftOf(error), c.left);
+    for (const [k, v] of Object.entries(c.failure)) {
+      assert.deepEqual(failure[k], v);
+    }
+    assert.deepEqual(work(h), [1, 1]);
+    assert.deepEqual(h.releases, [CID1]);
+    assert.equal(h.store.size, 0);
+
+    // What the Draft does with it: upload what is to be uploaded, send.
+    if (c.left.prepareAgain.length > 0) continue;
+    for (const id of c.left.uploadAgain) {
+      ids.set(id, NEW_BLOBS[FILES.localIds.indexOf(id)]);
+    }
+    const blobIds = h.port.attachments!.blobIds(CH, FILES.localIds)!;
+    assert.deepEqual(blobIds, NEW_BLOBS);
+    const h2 = harness({
+      cids: [CID2],
+      post: [res(200, filed("01MSG2", CID2, NEW_BLOBS))],
+    });
+    const files = { localIds: FILES.localIds, blobIds };
+    await sendFiles(h2, { files, key: "K2" });
+    assert.deepEqual(h2.encrypts[0].attachments, FILES.localIds);
+  }
+});
+
+test("M1: filesLeftOf reads a ProtectedSendError too and nothing malformed; a failure without files is null", () => {
+  const files = { uploaded: ["a"], uploadAgain: [], prepareAgain: ["b"] };
+  const failure = { ...STORAGE_FULL, files };
+  assert.deepEqual(filesLeftOf(failure), files);
+  const error = Object.assign(new Error("ProtectedSendError"), { failure });
+  assert.deepEqual(filesLeftOf(error), files);
+  for (const bad of [
+    null,
+    "x",
+    STORAGE_FULL,
+    { files: null },
+    { files: { uploaded: [], uploadAgain: [] } },
+    { files: { uploaded: [1], uploadAgain: [], prepareAgain: [] } },
+  ]) {
+    assert.equal(filesLeftOf(bad), null);
+  }
+});
+
+/** Runs `then` once the `nth` event of `h` starting with `name` is there. */
+function atEvent(h: H, name: string, then: () => void, nth = 1) {
+  const push = h.events.push.bind(h.events);
+  let seen = 0;
+  h.events.push = (...items: string[]) => {
+    const n = push(...items);
+    for (const e of items) if (e.startsWith(name) && ++seen === nth) then();
+    return n;
+  };
+}
+
+test("control: L4: an abort before the first post: nothing posted, nothing kept, at every step", async () => {
+  // Before the call.
+  const h = harness({ post: [res(200, row("01MSG1", CID1))] });
+  await assert.rejects(sendFiles(h, { signal: AbortSignal.abort() }), STOPPED);
+  assert.deepEqual(h.events, []);
+
+  // While encrypting, also when the encrypt then fails.
+  for (const encrypt of [
+    undefined,
+    () => {
+      throw { type: "not_seated" };
+    },
+  ]) {
+    _resetMessageFlowsForTest();
+    const c = new AbortController();
+    const h2 = harness({ encrypt, post: [res(200, row("01MSG1", CID1))] });
+    atEvent(h2, "encrypt", () => c.abort());
+    await assert.rejects(sendFiles(h2, { signal: c.signal }), STOPPED);
+    assert.deepEqual(work(h2), [1, 0]);
+    assert.equal(h2.store.size, 0);
+    assert.ok(!h2.events.includes("store"));
+  }
+  // Before the encrypt is asked a second time.
+  _resetMessageFlowsForTest();
+  const c3 = new AbortController();
+  const h3 = harness({ updateRequired: true, post: [res(200)] });
+  atEvent(h3, "ensureJoined", () => c3.abort());
+  await assert.rejects(sendFiles(h3, { signal: c3.signal }), STOPPED);
+  assert.deepEqual(work(h3), [1, 0]);
+
+  // Waiting for a 429 another send was told, before the first post.
+  _resetMessageFlowsForTest();
+  const c4 = new AbortController();
+  const h4 = harness({
+    release: released,
+    cids: [CID2, CID1],
+    post: [res(429, { retry_after: 700 })],
+  });
+  await assert.rejects(sendFiles(h4, { files: null, key: "K2" }), {
+    source: "transport",
+  });
+  const before = posts(h4).length;
+  h4.port.sleep = async () => {
+    assert.ok(h4.store.get(STORE_KEY), "stored before the post");
+    c4.abort();
+    throw new Error("aborted");
+  };
+  await assert.rejects(sendFiles(h4, { signal: c4.signal }), STOPPED);
+  assert.equal(posts(h4).length, before);
+  assert.equal(h4.store.get(STORE_KEY), undefined);
+  assert.deepEqual(h4.releases, []);
+});
+
+test("control: L4: an abort while a post runs is judged by its answer: delivered, nothing stored, or confirmed only", async () => {
+  const run = (post: Reply[], get: Reply[], stored = false) => {
+    _resetMessageFlowsForTest();
+    const c = new AbortController();
+    const h = harness({ release: released, post, get });
+    if (stored) h.store.set(STORE_KEY, STORED);
+    atEvent(h, "POST", () => c.abort());
+    return { h, sent: sendFiles(h, { signal: c.signal }) };
+  };
+  // Delivered: too late.
+  const ok = run([res(200, filed("01MSG1", CID1))], []);
+  assert.equal((await ok.sent).messageId, "01MSG1");
+  assert.equal(ok.h.store.size, 0);
+
+  // Nothing stored: stopped, no release, no retry, no entry.
+  for (const answer of [
+    res(403, { type: "MissingPermission", permission: "UploadFiles" }),
+    BLOB_INVALID,
+    RESECURING,
+    res(429, { retry_after: 700 }),
+    SLOWMODE_1H,
+  ]) {
+    const { h, sent } = run([answer, res(200, filed("01M", CID1))], []);
+    await assert.rejects(sent, STOPPED);
+    assert.deepEqual(flowOrder(h), ["encrypt", `POST ${MSG_PATH}`]);
+    assert.equal(h.store.size, 0);
+  }
+
+  // Unknown: no re-send, the normal confirm.
+  for (const stored of [false, true]) {
+    for (const answer of [
+      "transport" as const,
+      res(502),
+      res(200, "garbage"),
+      DUPLICATE,
+      res(413),
+    ]) {
+      const found = run([answer], [res(200, [filed("01MSG1", CID1)])], stored);
+      assert.equal((await found.sent).messageId, "01MSG1");
+      assert.deepEqual(work(found.h), [stored ? 0 : 1, 1]);
+      assert.equal(found.h.store.size, 0);
+
+      const absent = run([answer], [res(200, [])], stored);
+      const untyped = typeof answer === "object" && answer.status === 413;
+      await assert.rejects(
+        absent.sent,
+        untyped ? { source: "transport" } : { reason: "maybe_unsent" },
+      );
+      assert.equal(absent.h.store.size, untyped ? 1 : 0);
+
+      const failed = run([answer], ["transport"], stored);
+      await assert.rejects(failed.sent, { source: "transport" });
+      assert.equal(failed.h.store.get(STORE_KEY), STORED);
+      for (const { h } of [found, absent, failed]) {
+        assert.equal(posts(h).length, 1, "never posted again");
+        assert.deepEqual(h.releases, []);
+      }
+    }
+  }
+});
+
+test("L4: an abort answered not_member still tells the manager", async () => {
+  const told: string[] = [];
+  const c = new AbortController();
+  const h = harness({
+    post: [
+      res(409, { type: "ProtectedChannelResecuring", reason: "not_member" }),
+    ],
+  });
+  Object.assign(h.ops, { sendNotMember: (ch: string) => told.push(ch) });
+  atEvent(h, "POST", () => c.abort());
+  await assert.rejects(sendFiles(h, { signal: c.signal }), STOPPED);
+  assert.deepEqual(told, [CH]);
+});
+
+test("L4: an abort while waiting to re-send: stopped after a 429, confirmed after a lost answer", async () => {
+  for (const first of [res(429, { retry_after: 700 }), "transport" as const]) {
+    _resetMessageFlowsForTest();
+    const c = new AbortController();
+    const h = harness({
+      release: released,
+      post: [first, res(200, filed("01MSG1", CID1))],
+      get: [res(200, [filed("01MSG1", CID1)])],
+    });
+    let signalled = false;
+    h.port.sleep = async (_ms, signal) => {
+      signalled = signal === c.signal;
+      c.abort();
+      throw new Error("aborted");
+    };
+    const sent = sendFiles(h, { signal: c.signal });
+    if (first === "transport") {
+      assert.equal((await sent).messageId, "01MSG1");
+    } else {
+      await assert.rejects(sent, STOPPED);
+    }
+    assert.ok(signalled, "the wait ends with the abort");
+    assert.equal(posts(h).length, 1);
+    assert.equal(h.store.size, 0);
+    assert.deepEqual(h.releases, []);
+  }
+});
+
+test("L4: a wait that ends because the manager is gone is not an abort: the entry stays", async () => {
+  const c = new AbortController();
+  const h = harness({ post: ["transport"] });
+  h.port.sleep = async () => {
+    throw new Error("disposed");
+  };
+  await assert.rejects(sendFiles(h, { signal: c.signal }), {
+    source: "transport",
+  });
+  assert.equal(h.store.get(STORE_KEY), STORED);
+  assert.equal(posts(h).length, 1);
+});
+
+test("L4: a stored send aborted before its re-send is too late: confirmed, never posted", async () => {
+  const run = (get: Reply[]) => {
+    _resetMessageFlowsForTest();
+    const h = harness({ release: released, get });
+    h.store.set(STORE_KEY, STORED);
+    return { h, sent: sendFiles(h, { signal: AbortSignal.abort() }) };
+  };
+  const found = run([res(200, [filed("01MSG1", CID1)])]);
+  assert.equal((await found.sent).messageId, "01MSG1");
+  assert.equal(found.h.store.size, 0);
+  const absent = run([res(200, [])]);
+  await assert.rejects(absent.sent, { reason: "maybe_unsent" });
+  assert.equal(absent.h.store.size, 0);
+  const failed = run(["transport"]);
+  await assert.rejects(failed.sent, { source: "transport" });
+  assert.equal(failed.h.store.get(STORE_KEY), STORED);
+  for (const { h } of [found, absent, failed]) {
+    assert.deepEqual(work(h), [0, 0]);
+  }
+});
+
+test("L4: an abort while confirming changes nothing: the confirm runs on, its waits included", async () => {
+  const c = new AbortController();
+  const h = harness({
+    post: [DUPLICATE],
+    get: [res(503), res(200, [filed("01MSG1", CID1)])],
+  });
+  atEvent(h, "GET", () => c.abort());
+  h.port.sleep = async (ms, signal) => {
+    assert.equal(signal.aborted, false);
+    h.sleeps.push(ms);
+  };
+  const out = await sendFiles(h, { signal: c.signal });
+  assert.equal(out.messageId, "01MSG1");
+  assert.equal(h.sleeps.length, 1);
+  assert.equal(posts(h).length, 1);
+});
+
+test("control: L4: an abort during files_retry stops it at every step: no later encrypt or post, no entry", async () => {
+  const E = "encrypt";
+  const P = `POST ${MSG_PATH}`;
+  const R = `release ${CID1}`;
+  const phases: [string, number, string[]][] = [
+    [R, 1, [E, P, R]],
+    ["upload L2", 1, [E, P, R, "upload L2", "upload L1"]],
+    ["upload L1", 1, [E, P, R, "upload L2", "upload L1"]],
+    [E, 2, [E, P, R, "upload L2", "upload L1", E]],
+  ];
+  for (const [name, nth, order] of phases) {
+    _resetMessageFlowsForTest();
+    const c = new AbortController();
+    const h = harness({
+      release: released,
+      post: [BLOB_INVALID, res(200, filed("01MSG2", CID2, NEW_BLOBS))],
+    });
+    const { signals } = tracked(h, { L2: NEW_BLOBS[0], L1: NEW_BLOBS[1] });
+    atEvent(h, name, () => c.abort(), nth);
+    await assert.rejects(sendFiles(h, { signal: c.signal }), STOPPED);
+    assert.deepEqual(flowOrder(h), order, name);
+    assert.equal(h.store.size, 0);
+    // The bridge gets the signal, so it can stop between two files.
+    for (const s of signals) assert.equal(s, c.signal);
+  }
+  // The upload is refused after the abort (the bridge heard it).
+  _resetMessageFlowsForTest();
+  const c = new AbortController();
+  const h = harness({ release: released, post: [BLOB_INVALID] });
+  tracked(h, { L2: { flow: STORAGE_FULL } });
+  atEvent(h, "upload L2", () => c.abort());
+  await assert.rejects(sendFiles(h, { signal: c.signal }), STOPPED);
+  assert.deepEqual(work(h), [1, 1]);
+
+  // Once the new envelope is posted it is judged as any post.
+  _resetMessageFlowsForTest();
+  const c2 = new AbortController();
+  const h2 = harness({
+    release: released,
+    post: [BLOB_INVALID, "transport"],
+    get: [res(200, [filed("01MSG2", CID2, NEW_BLOBS)])],
+  });
+  atEvent(h2, "POST", () => c2.abort(), 2);
+  const out = await sendFiles(h2, { signal: c2.signal });
+  assert.equal(out.messageId, "01MSG2");
+  assert.deepEqual(work(h2), [2, 2]);
+
+  // Bound natively: delivered after all, so the abort is too late.
+  _resetMessageFlowsForTest();
+  const c3 = new AbortController();
+  const h3 = harness({
+    release: () => {
+      c3.abort();
+      bound();
+    },
+    post: [BLOB_INVALID],
+    get: [res(200, [filed("01MSG1", CID1)])],
+  });
+  const late = await sendFiles(h3, { signal: c3.signal });
+  assert.equal(late.messageId, "01MSG1");
+  assert.deepEqual(work(h3), [1, 1]);
+});
+
+test("L4: an abort during the Resecuring retry stops it: no refresh, encrypt or post after it", async () => {
+  const E = "encrypt";
+  const P = `POST ${MSG_PATH}`;
+  const R = `release ${CID1}`;
+  const F = "refresh resecuring";
+  const phases: [string, number, string[]][] = [
+    [R, 1, [E, P, R]],
+    [F, 1, [E, P, R, F]],
+    [E, 2, [E, P, R, F, E]],
+  ];
+  for (const [name, nth, order] of phases) {
+    _resetMessageFlowsForTest();
+    const c = new AbortController();
+    const h = harness({
+      release: released,
+      post: [RESECURING, res(200, filed("01MSG2", CID2))],
+    });
+    atEvent(h, name, () => c.abort(), nth);
+    await assert.rejects(sendFiles(h, { signal: c.signal }), STOPPED);
+    assert.deepEqual(flowOrder(h), order, name);
+    assert.equal(h.store.size, 0);
+  }
 });
 
 // ---------------------------------------------------------------------------

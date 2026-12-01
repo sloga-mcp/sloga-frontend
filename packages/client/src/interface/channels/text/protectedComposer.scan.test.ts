@@ -24,6 +24,9 @@
 //      type-stripped and RUN against the real `canAttach`.
 //  F1m (S3) the storage reading behind that policy: when it is asked for, that
 //      it refuses, that no failure of it does; the carousel's divider.
+//  FR-C (S3 fix round): the capability effect is RUN over the real solid-js;
+//      the failed row's menu (Retry asks the file policy first; Cancel while
+//      the files upload) is cut out and RUN the same way as the composer.
 //  F4  (W4d) the D10 `maybeUnsent` view flag renders a dismissible notice,
 //      in every shield state, dismissed per channel for the session.
 //  U4  (S2 W4-3) the composer rule in Composition.tsx's
@@ -39,7 +42,7 @@
 // Run: node --test --conditions=browser \
 //   src/interface/channels/text/protectedComposer.scan.test.ts
 // `PROTECTED_COMPOSER_TSX=<path>` / `PROTECTED_MESSAGEBOX_TSX=<path>` /
-// `PROTECTED_CAROUSEL_TSX=<path>` scan
+// `PROTECTED_CAROUSEL_TSX=<path>` / `PROTECTED_MENU_TSX=<path>` scan
 // another copy (named controls C-C4a/b/c, W4d C-F4, S2 W4-3 ctl/U4).
 
 import assert from "node:assert/strict";
@@ -49,6 +52,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
+
+import {
+  createEffect,
+  createRoot,
+  createSignal,
+  onCleanup,
+  untrack,
+} from "solid-js";
 
 import { canAttach } from "../../../../components/client/protectedAttachmentPolicy.ts";
 import {
@@ -88,6 +99,15 @@ const CAROUSEL = readFileSync(
   process.env.PROTECTED_CAROUSEL_TSX ||
     new URL(
       "../../../../components/ui/components/features/messaging/composition/FileCarousel.tsx",
+      import.meta.url,
+    ),
+  "utf8",
+);
+
+const MENU = readFileSync(
+  process.env.PROTECTED_MENU_TSX ||
+    new URL(
+      "../../../../components/app/menus/DraftMessageContextMenu.tsx",
       import.meta.url,
     ),
   "utf8",
@@ -207,7 +227,7 @@ const SEND_PROTECTED = functionBody(
 );
 const ERROR_TEXT = functionBody(
   COMPOSITION,
-  "function protectedSendErrorText(error: unknown, files: boolean): string {",
+  "function protectedSendErrorText(",
 );
 const ERROR_UI = functionBody(COMPOSITION, "function protectedSendErrorUi(");
 
@@ -253,7 +273,11 @@ test("P2 the protected path sends the draft only, through sendDraft", () => {
     "sendProtectedMessage must first require the enabled composer",
   );
   assert.ok(
-    body.includes("await state.draft.sendDraft(client(), props.channel)"),
+    body.includes(
+      "const channel = props.channel; const notice = protectedNotice(); " +
+        "try { await state.draft.sendDraft(client(), channel); }",
+    ),
+    "FE-L7: the channel and its notice are taken before the send",
   );
   for (const forbidden of [
     "sendRoll(",
@@ -286,7 +310,16 @@ test("P2 refusals go through protectedNoticeForError, never .message", () => {
   const send = code(SEND_PROTECTED);
   assert.match(
     send,
-    /catch \(error\) \{ storageCalledFull\(channelId, error\); openModal\(\{ type: "error2", error: new Error\(protectedSendErrorText\(error, files\.length > 0\)\), \}\); \}/,
+    /catch \(error\) \{ storageCalledFull\(channel\.id, error\); openModal\(\{ type: "error2", error: new Error\( protectedSendErrorText\(error, notice, files\.length > 0\), \), \}\); \}/,
+  );
+  assert.equal(
+    (send.match(/protectedNotice\(\)/g) ?? []).length,
+    1,
+    "FE-L7: never read again after the send",
+  );
+  assert.ok(
+    !code(ERROR_TEXT).includes("protectedNotice()"),
+    "nor for its copy",
   );
   const text = code(ERROR_TEXT);
   assert.ok(
@@ -303,7 +336,9 @@ test("P2 refusals go through protectedNoticeForError, never .message", () => {
     assert.ok(files.includes(`field === "${field}"`), field);
   }
   assert.ok(!/\.message\b/.test(files), "isFilesRefusal reads .message");
-  assert.ok(text.includes("errorUiCopy(protectedSendErrorUi(cause"));
+  assert.ok(
+    text.includes("errorUiCopy(protectedSendErrorUi(cause, notice, files))"),
+  );
   const ui = code(ERROR_UI);
   assert.ok(ui.includes("ProtectedChannelUnavailable"));
   assert.ok(ui.includes("ProtectedFieldRefusedClient"));
@@ -530,9 +565,16 @@ test("P6 MessageBox: protected tone in both records, exhaustive", () => {
 // ---- P7 (follow-up) ---------------------------------------------------------
 
 test("P7 protected reply preview shows the decrypted view, never server text", () => {
-  const body = code(
+  // FR-C (FE-M3): the one line for a message that is files alone, dropped
+  // before the scan below looks for the row's own attachments
+  const filesLine =
+    "const filesLine = (count: number) => " +
+    "count > 1 ? t`Sent multiple attachments` : t`Sent an attachment`;";
+  const whole = code(
     functionBody(COMPOSITION, "function ProtectedReplyPreview("),
   );
+  assert.equal(whole.split(filesLine).length, 2);
+  const body = whole.replace(filesLine, "");
   assert.ok(body.includes("useProtectedMessage(() => props.messageId)"));
   assert.ok(body.includes("<ProtectedReplyText>{text()}</ProtectedReplyText>"));
   assert.ok(
@@ -563,6 +605,39 @@ test("P7 protected reply preview shows the decrypted view, never server text", (
     forEach,
     /<Show when=\{protectedChannel\(\)\} fallback=\{ <MessageReplyPreview [^]*?\/> \} > <ProtectedReplyPreview messageId=\{reply\.id\}/,
   );
+});
+
+test("FE-M3 a reply to files alone has a line, a hostile blank one too", () => {
+  const fn = COMPOSITION.slice(
+    COMPOSITION.indexOf("const filesLine = (count: number) =>"),
+    COMPOSITION.indexOf("return (\n    <ProtectedReplyBase"),
+  );
+  const run = (view: unknown) =>
+    new Function(
+      "view",
+      "messageCopy",
+      "markerCopy",
+      "rowStateCopy",
+      "t",
+      `${stripTypeScriptTypes(fn)}; return text();`,
+    )(
+      () => view,
+      { pending: () => "<pending>" },
+      String,
+      String,
+      (parts: TemplateStringsArray) => parts.join(""),
+    ) as string;
+  const ok = (text: string, count?: number) => ({
+    status: "ok",
+    text,
+    ...(count !== undefined && { files: Array(count).fill({}) }),
+  });
+  assert.equal(run(ok("", 1)), "Sent an attachment");
+  assert.equal(run(ok(" \n ", 3)), "Sent multiple attachments");
+  assert.equal(run(ok("")), "Sent an attachment");
+  assert.equal(run(ok("hi", 2)), "hi");
+  assert.equal(run({ status: "plain" }), "");
+  assert.equal(run(null), "<pending>");
 });
 
 // ---- P8 (follow-up) ---------------------------------------------------------
@@ -617,12 +692,12 @@ function constSource(name: string): string {
 }
 
 /** Source of `function <header>...`, header to closing brace. */
-function functionSource(header: string): string {
-  const at = COMPOSITION.indexOf(header);
+function functionSource(header: string, src = COMPOSITION): string {
+  const at = src.indexOf(header);
   assert.ok(at >= 0, `missing ${header}`);
-  const body = functionBody(COMPOSITION, header);
-  const end = COMPOSITION.indexOf(body, at) + body.length + 1;
-  return COMPOSITION.slice(at, end);
+  const body = functionBody(src, header);
+  const end = src.indexOf(body, at) + body.length + 1;
+  return src.slice(at, end);
 }
 
 interface Policy {
@@ -652,6 +727,8 @@ function policyOver(env: {
     flag: env.flag ?? { attachments: true },
     stripped: env.stripped ?? false,
     held: [] as number[],
+    /** Still being read into P's draft. */
+    attaching: [] as number[],
     /** Whether the draft's files were prepared by an earlier try. */
     prepared: false,
     /** What the storage route answers; undefined = 404. */
@@ -690,7 +767,7 @@ function policyOver(env: {
         "function heldFiles(",
         "function admitProtectedFiles(",
         "function refuseProtectedFiles(",
-      ].map(functionSource),
+      ].map((header) => functionSource(header)),
     ].join("\n"),
     { mode: "strip" },
   );
@@ -741,6 +818,8 @@ function policyOver(env: {
           file: { size: world.held[Number(id)] },
           protectedFile: world.prepared ? {} : undefined,
         }),
+        attachingFiles: (id: string) =>
+          id === "P" ? world.attaching.map((size) => ({ size })) : [],
         addFile: (channelId: string, file: File, admitted: unknown) =>
           added.push({ channelId, name: file.name, admitted }),
       },
@@ -828,6 +907,16 @@ test("F1g adding asks for the whole list: all of it or none", () => {
   assert.deepEqual(added, []);
   policy.onFiles([fileOf("ok")]);
   assert.deepEqual(added, [{ channelId: "P", name: "ok", admitted: true }]);
+  // FE-L9: files still being read count, for the count and for the sizes
+  added.length = 0;
+  world.held = [1, 1];
+  world.attaching = [1, 1];
+  policy.onFiles([fileOf("a"), fileOf("b")]);
+  assert.deepEqual(modals.at(-1), "refused:too_many");
+  assert.deepEqual(added, []);
+  policy.onFiles([fileOf("c")]);
+  assert.equal(added.length, 1);
+  world.attaching = [];
   // over the limit: the existing text, and it is not added
   world.held = [];
   policy.onFiles([fileOf("big", DEFAULT_MAX + 1)]);
@@ -887,16 +976,19 @@ test("F1g sending asks for the whole list first; the capability is asked once th
   const all = code(COMPOSITION);
   assert.ok(
     all.includes(
-      "createEffect(() => { const ask = protectedCapable(); " +
-        "setAttachCapability(null); if (!ask || !e2ee) return; " +
+      "createEffect(() => { if (!protectedCapable() || !e2ee) return; " +
         "let current = true; onCleanup(() => (current = false)); " +
-        "e2ee.protectedAttachmentsAvailable().then( " +
+        "untrack(() => e2ee.protectedAttachmentsAvailable()).then( " +
         "(available) => current && setAttachCapability(available === true), " +
         "() => current && setAttachCapability(false), ); });",
     ),
     "any error, and any answer but true, is no capability",
   );
-  assert.equal((all.match(/\bsetAttachCapability\(/g) ?? []).length, 3);
+  assert.equal(
+    (all.match(/\bsetAttachCapability\(/g) ?? []).length,
+    2,
+    "FE-L2: an answer is only ever replaced by another",
+  );
   assert.ok(
     all.includes(
       "const protectedCapable = createMemo( () => protectedChannel() && " +
@@ -920,6 +1012,63 @@ test("F1g sending asks for the whole list first; the capability is asked once th
   ]) {
     assert.ok(!all.includes(call), call);
   }
+});
+
+test("FE-L2 the capability answer outlives status ticks; it is asked untracked and once per channel use", async () => {
+  // The effect itself, over the real reactive core
+  const at = COMPOSITION.indexOf(
+    "const [attachCapability, setAttachCapability]",
+  );
+  const open = COMPOSITION.indexOf("createEffect(", at) + "createEffect".length;
+  const effect = COMPOSITION.slice(at, matchPair(COMPOSITION, open, "(", ")"));
+  const js = stripTypeScriptTypes(`${effect};`);
+  const [status, setStatus] = createSignal(0);
+  const [capable, setCapable] = createSignal(false);
+  const asked: ((answer: unknown) => void)[] = [];
+  const e2ee = {
+    protectedAttachmentsAvailable: () => {
+      status(); // the bridge reads its status
+      return new Promise((resolve) => asked.push(resolve));
+    },
+  };
+  const seen: unknown[] = [];
+  await createRoot(async (dispose) => {
+    const capability = new Function(
+      "createSignal",
+      "createEffect",
+      "onCleanup",
+      "untrack",
+      "protectedCapable",
+      "e2ee",
+      `${js}\nreturn attachCapability;`,
+    )(createSignal, createEffect, onCleanup, untrack, capable, e2ee);
+    createEffect(() => seen.push(capability()));
+    await answered();
+    assert.equal(asked.length, 0, "not asked before the channel is usable");
+    setCapable(true);
+    assert.equal(asked.length, 1);
+    asked[0](true);
+    await answered();
+    for (let i = 0; i < 3; i++) setStatus((n) => n + 1);
+    await answered();
+    assert.equal(asked.length, 1, "a status tick asks nothing");
+    // the shield blinks: the answer stays, and is read again
+    setCapable(false);
+    setCapable(true);
+    await answered();
+    assert.equal(asked.length, 2);
+    assert.deepEqual(seen, [null, true], "never null again");
+    // a new answer replaces it; one from before the blink does not
+    setCapable(false);
+    asked[1](false);
+    await answered();
+    assert.deepEqual(seen, [null, true]);
+    setCapable(true);
+    asked[2](1);
+    await answered();
+    assert.deepEqual(seen, [null, true, false], "only true is yes");
+    dispose();
+  });
 });
 
 /** Let the stand-in storage route answer. */
@@ -1029,9 +1178,9 @@ test("F1m storage: read again after the server called it full, and only then", a
   const send = code(SEND_PROTECTED);
   assert.ok(
     send.includes(
-      "const channelId = props.channel.id; " +
-        "try { await state.draft.sendDraft(client(), props.channel); } " +
-        "catch (error) { storageCalledFull(channelId, error);",
+      "const channel = props.channel; const notice = protectedNotice(); " +
+        "try { await state.draft.sendDraft(client(), channel); } " +
+        "catch (error) { storageCalledFull(channel.id, error);",
     ),
   );
   const all = code(COMPOSITION);
@@ -1066,6 +1215,171 @@ test("F1m the carousel's divider is the advert's count on a protected channel", 
     carousel.includes("<Show when={index() === limit()}> <Divider /> </Show>"),
   );
   assert.ok(carousel.includes("<Entry ignored={index() >= limit()}>"));
+});
+
+// ---- FR-C: the menu of a failed or uploading message ------------------------
+
+/** The menu's own functions over stand-ins, with the real policy. */
+function menuOver(env: {
+  state?: ProtectedShieldState | null;
+  capability?: boolean | Error;
+  bridge?: false;
+  flag?: object;
+  stripped?: boolean;
+  permitted?: boolean;
+  sizes?: number[];
+  prepared?: boolean;
+  storage?: object | null;
+  status?: string;
+  uploading?: boolean;
+}) {
+  const log: string[] = [];
+  const modals: string[] = [];
+  const js = stripTypeScriptTypes(
+    [
+      functionSource("async function uploadRefusal(", MENU),
+      functionSource("function retrySend(", MENU),
+      functionSource("function sendAgain(", MENU),
+      functionSource("function deleteMessage(", MENU),
+      MENU.slice(
+        MENU.indexOf("const uploading = () =>"),
+        MENU.indexOf("\n\n  return ("),
+      ),
+    ].join("\n"),
+    { mode: "strip" },
+  );
+  const sizes = env.sizes ?? [1];
+  const deps: Record<string, unknown> = {
+    canAttach,
+    attachRefusalCopy: (r: { reason: string }) => `refused:${r.reason}`,
+    noticeCopy: (kind: string) => `notice:${kind}`,
+    storageReadingsOf: () => ({ fresh: () => env.storage ?? null }),
+    protectedShield: () =>
+      env.state === null ? null : { state: env.state ?? "protected" },
+    client: () => ({ isProtectedFlagStripped: () => env.stripped ?? false }),
+    e2ee:
+      env.bridge === false
+        ? undefined
+        : {
+            protectedFlag: () => env.flag ?? { attachments: true },
+            protectedAttachmentsAvailable: async () => {
+              log.push("capability");
+              if (env.capability instanceof Error) throw env.capability;
+              return env.capability ?? true;
+            },
+          },
+    openModal: (m: { error: Error }) => modals.push(m.error.message),
+    E2EESendError: class {},
+    props: {
+      draft: { idempotencyKey: "k", status: env.status ?? "failed" },
+      channel: { id: "P", havePermission: () => env.permitted ?? true },
+    },
+    state: {
+      draft: {
+        filesToUpload: (id: string, key: string) =>
+          id === "P" && key === "k" ? sizes.map((_, i) => String(i)) : [],
+        getFile: (id: string) => ({
+          file: { size: sizes[Number(id)] },
+          protectedFile: env.prepared ? {} : undefined,
+        }),
+        isUploading: () => env.uploading ?? false,
+        retrySend: (...args: unknown[]) => log.push(`retry ${args[2]}`),
+        cancelSend: (_channel: unknown, key: string) =>
+          log.push(`cancel ${key}`),
+      },
+    },
+  };
+  const menu = new Function(
+    ...Object.keys(deps),
+    `${js}\nreturn { retrySend, deleteMessage, uploading };`,
+  )(...Object.values(deps)) as {
+    retrySend(): void;
+    deleteMessage(): void;
+    uploading(): boolean;
+  };
+  return { menu, log, modals };
+}
+
+test("FE-M2 Retry asks the file policy before anything is uploaded, in the composer's words", async () => {
+  const open = menuOver({});
+  open.menu.retrySend();
+  await answered();
+  assert.deepEqual(open.log, ["capability", "retry k"]);
+  assert.deepEqual(open.modals, []);
+
+  const refused: [Parameters<typeof menuOver>[0], string][] = [
+    [{ state: "frozen" }, "refused:frozen"],
+    [{ state: "unverified" }, "refused:unverified"],
+    [{ state: "not_seated" }, "refused:not_seated"],
+    [{ state: null }, "refused:resecuring"],
+    [{ flag: {} }, "refused:flag_off"],
+    [{ stripped: true }, "refused:flag_stripped"],
+    [{ capability: false }, "refused:capability_missing"],
+    [{ capability: new Error("x") }, "refused:capability_missing"],
+    [{ bridge: false }, "refused:flag_off"],
+    [{ permitted: false }, "notice:files_not_permitted"],
+    [{ sizes: [1, 1, 1, 1, 1, 1] }, "refused:too_many"],
+    [{ sizes: [DEFAULT_MAX + 1] }, "refused:too_big"],
+    [
+      { storage: { used: 9, reserved: 0, allowance: 9 } },
+      "refused:storage_full",
+    ],
+  ];
+  for (const [env, copy] of refused) {
+    const { menu, log, modals } = menuOver(env);
+    menu.retrySend();
+    await answered();
+    assert.deepEqual(modals, [copy]);
+    assert.ok(!log.includes("retry k"), copy);
+  }
+
+  // An earlier try may hold the space: the server's to judge
+  const tried = menuOver({
+    prepared: true,
+    storage: { used: 9, reserved: 0, allowance: 9 },
+  });
+  tried.menu.retrySend();
+  await answered();
+  assert.deepEqual(tried.log, ["capability", "retry k"]);
+
+  // Nothing it would upload (text, plain channels, a message that may be on
+  // the server already): no question, at once
+  const text = menuOver({ sizes: [], state: "frozen" });
+  text.menu.retrySend();
+  assert.deepEqual(text.log, ["retry k"]);
+  assert.equal(
+    (code(MENU).match(/state\.draft\.retrySend\(/g) ?? []).length,
+    1,
+    "no other way to retry",
+  );
+});
+
+test("FE-L6 Cancel while its files upload, wired to cancelSend; no Retry where nothing is left to send", () => {
+  for (const [status, uploading, offered] of [
+    ["sending", true, true],
+    ["sending", false, false],
+    ["failed", true, false],
+  ] as const) {
+    const { menu } = menuOver({ status, uploading });
+    assert.equal(menu.uploading(), offered);
+  }
+  const { menu, log } = menuOver({ status: "sending", uploading: true });
+  menu.deleteMessage();
+  assert.deepEqual(log, ["cancel k"]);
+  const all = code(MENU);
+  assert.ok(
+    all.includes(
+      '<Show when={props.draft.status !== "sending" || uploading()}> ' +
+        "<ContextMenu> <Show when={uploading()}> " +
+        "<ContextMenuButton icon={MdClose} onClick={deleteMessage} destructive> " +
+        "<Trans>Cancel message</Trans> </ContextMenuButton> </Show>",
+    ),
+    all,
+  );
+  assert.deepEqual(
+    enclosingConditions(MENU, MENU.indexOf("onClick={retrySend}")).slice(0, 2),
+    ['resend() === "retry"', "!props.draft.filesLost"],
+  );
 });
 
 // ---- F4 (W4d final audit) ---------------------------------------------------

@@ -474,6 +474,18 @@ test("P4: reply previews come from the decrypted view only", () => {
   // The target's own `username` folds in its masquerade / webhook name.
   assert.doesNotMatch(preview, /message\(\)\??\.username\b/);
   assert.doesNotMatch(preview, /<MessageReply\s+message=/);
+  // A files-only target is a fixed line: how many at most, nothing of them.
+  assert.ok(
+    code(preview)
+      .replace(/\s+/g, " ")
+      .includes(
+        "const v = b.view; if (!v.text.trim() && filesNoteShown(v)) { " +
+          "return (v.files?.length ?? 0) > 1 " +
+          "? t`Sent multiple attachments` : t`Sent an attachment`; } " +
+          "const line = v.text",
+      ),
+  );
+  assert.equal(count(preview, ".files"), 1);
 
   const ids = Array.from({ length: 8 }, (_, i) => ULID(i));
   assert.deepEqual(H.protectedReplyTargets(ids, ULID(99)), ids.slice(0, 5));

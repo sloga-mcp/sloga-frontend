@@ -9,8 +9,11 @@
 //  B4  a 404 hides the section; every other failure is the retry line;
 //  B5  one request per opening, one per retry, none by itself;
 //  B6  another channel and another account never show;
-//  B7  the request: the pinned path, the session's own headers, a status;
+//  B7  the request: the pinned path, the session's own headers, a status,
+//      given up after 15 s (then the retry line);
 //  B8  the component: asks only from the heading and "Retry"; no timer;
+//  B10 the names: each user asked for once, four at a time, none of the rest
+//      once the list is closed;
 //  B9  one mount, on the owner's page, under the meter, and nothing logged.
 //
 // Run: node --conditions=browser --test \
@@ -27,12 +30,15 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { PROTECTED_SHIELD_STATES } from "./protectedShield.ts";
 import {
   STORAGE_REOPEN_MS,
+  STORAGE_TIMEOUT_MS,
   storageMeterShown,
 } from "./protectedStorageMeter.ts";
 
 const {
   ProtectedStorageMembers,
+  STORAGE_LOOKUPS_IN_FLIGHT,
   STORAGE_MEMBERS_MAX,
+  StorageMemberLookups,
   parseStorageMembers,
   storageMembersOf,
   storageMembersShown,
@@ -325,12 +331,12 @@ test("B7 the request: pinned path, the session's headers, a status", async (t) =
   const m = storageMembersOf(client);
   assert.equal(calls.length, 0);
   await m.load("C");
-  assert.deepEqual(calls, [
-    [
-      "https://x.test/api/channels/C/protected_storage/members",
-      { headers: { "X-Session-Token": "s" } },
-    ],
-  ]);
+  const [[url, init]] = calls as [string, RequestInit][];
+  assert.equal(calls.length, 1);
+  assert.equal(url, "https://x.test/api/channels/C/protected_storage/members");
+  assert.deepEqual(Object.keys(init).sort(), ["headers", "signal"]);
+  assert.deepEqual(init.headers, { "X-Session-Token": "s" });
+  assert.ok(init.signal instanceof AbortSignal);
   assert.deepEqual(m.current("C"), { kind: "rows", rows: ROWS });
   for (const [body, status, kind] of [
     ['{"type":"NotFound"}', 404, "absent"],
@@ -358,6 +364,95 @@ test("B7 the request: pinned path, the session's headers, a status", async (t) =
   await nowhere.load("C");
   assert.equal(nowhere.current("C")?.kind, "failed");
   assert.equal(calls.length, asked);
+});
+
+test("B7 a request nobody answers is the retry line, and retrying asks again", async (t) => {
+  const limits: number[] = [];
+  let asked = 0;
+  t.mock.method(globalThis, "fetch", (_: string, init: RequestInit) => {
+    asked++;
+    return new Promise((_ok, no) => {
+      const signal = init.signal as AbortSignal;
+      signal.addEventListener("abort", () => no(signal.reason));
+    });
+  });
+  const real = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    limits.push(ms);
+    return real(20);
+  });
+  const alive = setTimeout(() => undefined, 5_000);
+  const m = storageMembersOf({
+    user: { id: "U1" },
+    api: { config: { baseURL: "https://x.test/api" } },
+  });
+  const view = () =>
+    storageMembersView({ answer: m.current("C"), loading: m.loading("C") });
+  const opening = m.load("C");
+  assert.deepEqual(view(), { kind: "loading" });
+  await opening;
+  assert.deepEqual(view(), { kind: "failed" });
+  await m.load("C", 0);
+  assert.equal(asked, 2);
+  assert.deepEqual(limits, [STORAGE_TIMEOUT_MS, STORAGE_TIMEOUT_MS]);
+  clearTimeout(alive);
+});
+
+test("B10 names: each user once, four at a time, none of the rest when closed", async () => {
+  assert.equal(STORAGE_LOOKUPS_IN_FLIGHT, 4);
+  const ids = Array.from({ length: 100 }, (_, i) => id(i));
+  const started: string[] = [];
+  const open: (() => void)[] = [];
+  let running = 0;
+  let most = 0;
+  const lookups = new StorageMemberLookups((userId) => {
+    started.push(userId);
+    most = Math.max(most, ++running);
+    return new Promise((ok, no) =>
+      open.push(() => {
+        running--;
+        // every third fails, like a deleted account
+        if (open.length % 3 === 0) no(new Error("404"));
+        else ok(null);
+      }),
+    );
+  });
+  const tick = () => new Promise((ok) => setImmediate(ok));
+  lookups.ask(ids);
+  lookups.ask(ids);
+  assert.equal(started.length, 4);
+  for (let i = 0; i < 10; i++) {
+    open.shift()!();
+    await tick();
+  }
+  assert.equal(started.length, 14);
+  assert.equal(most, 4);
+  // closed: the four running end, nothing else starts
+  lookups.stop();
+  while (open.length > 0) {
+    open.shift()!();
+    await tick();
+  }
+  assert.equal(started.length, 14);
+  // opened again: what was not asked for, never the ones that were
+  lookups.ask(ids);
+  while (open.length > 0) {
+    open.shift()!();
+    await tick();
+  }
+  assert.equal(most, 4);
+  assert.deepEqual([...started].sort(), [...ids].sort());
+  // a lookup that throws at once does not stop the rest
+  const thrown: string[] = [];
+  const bad = new StorageMemberLookups((userId) => {
+    thrown.push(userId);
+    throw new Error("sync");
+  });
+  bad.ask(ids.slice(0, 9));
+  await tick();
+  await tick();
+  for (let i = 0; i < 20; i++) await tick();
+  assert.equal(thrown.length, 9);
 });
 
 test("B8 the component asks only from the heading and Retry; no timer", () => {
@@ -456,6 +551,20 @@ test("B8 the component asks only from the heading and Retry; no timer", () => {
   assert.equal((code.match(/[>{]\s*\{?row\.userId/g) ?? []).length, 0);
   // names are fetched for the rows shown, so never before it is opened
   assert.ok(code.includes("const rows = listed()?.rows ?? []; untrack("));
+  // a few at a time, and none of the rest once the list is gone
+  assert.ok(
+    code.includes(
+      "const lookups = new StorageMemberLookups((id) => client().users.fetch(id));",
+    ),
+  );
+  assert.equal((code.match(/users\.fetch\(/g) ?? []).length, 1);
+  assert.ok(
+    code.includes(
+      "const ids = rows.map(({ userId }) => userId); " +
+        "lookups.ask(ids.filter((id) => !c.users.get(id))); }); " +
+        "onCleanup(() => lookups.stop()); });",
+    ),
+  );
   // blank-page traps
   for (const m of code.matchAll(/\bstyled\( ?([^,) ]+)/g)) {
     assert.match(m[1], /^"[a-z]+"$/);

@@ -3953,9 +3953,25 @@ test("S3 a send: UploadFiles names files, other permissions and a send without f
   for (const op of ["owner", "action", "channel", "transfer"] as const) {
     assert.equal(brief(fileUi(upload, op)), "unverified", op);
   }
-  // `files` means nothing off a send, and a plain send never reads the rules
+  // `files` means nothing off a send. A send of text that must wait says so
+  // too (the flow hands a 429 up only when the wait is too long to sit out);
+  // it reads no other file rule.
   const slow = server("InSlowmode", { retry_after: 5 }, 429);
-  assert.equal(brief(fileUi(slow, "send", false)), "unverified");
+  for (const err of [slow, server(null, { retry_after: 5_000 }, 429)]) {
+    assert.deepEqual(
+      (({ kind, ...rest }) => [kind, rest.tag])(fileUi(err, "send", false)),
+      ["notice", err === slow ? "InSlowmode" : "429"],
+    );
+    assert.equal(brief(fileUi(err, "send", false)), "files_retry_later");
+  }
+  for (const err of [
+    server("InSlowmode", { retry_after: 5 }, 400),
+    server("Later", { retry_after: 5 }, 429),
+    { type: "InSlowmode", retry_after: 5 },
+    server("NotFound", {}, 404),
+  ]) {
+    assert.equal(brief(fileUi(err, "send", false)), "unverified");
+  }
   assert.equal(brief(fileUi(slow, "action", true)), "unverified");
   assert.equal(brief(fileUi(slow, "owner", true)), "resecured_too_often");
   assert.equal(brief(fileUi(slow, "send", true)), "files_retry_later");
@@ -4027,7 +4043,7 @@ test("S3 native attachment errors: file copy on a file op, fail closed off one",
     attachment_budget_exceeded: ["files_too_long", "file_load_failed"],
     attachment_scope_mismatch: ["files_send_failed", "file_load_failed"],
     attachment_busy: ["files_send_failed", "file_load_failed"],
-    attachment_refetch_limit: ["files_send_failed", "file_unavailable"],
+    attachment_refetch_limit: ["files_send_failed", "file_limit_today"],
     attachment_unavailable: ["files_send_failed", "file_load_failed"],
     attachment_digest_mismatch: ["files_send_failed", "file_load_failed"],
   };
@@ -4095,10 +4111,11 @@ test("S3 the bridge's ProtectedAttachmentError: every code, per direction, by na
     not_available: ["files_not_on_device", "files_not_on_device"],
     budget_exceeded: ["files_too_long", "file_load_failed"],
     busy: ["files_send_failed", "file_load_failed"],
-    refetch_limit: ["files_send_failed", "file_unavailable"],
+    refetch_limit: ["files_send_failed", "file_limit_today"],
     digest_mismatch: ["files_send_failed", "file_load_failed"],
     wrong_state: ["files_send_failed", "file_load_failed"],
     native: ["files_send_failed", "file_load_failed"],
+    not_ready: ["resecuring", "resecuring"],
   };
   const error = (failure: unknown) =>
     Object.assign(new Error("ProtectedAttachmentError"), {
@@ -4158,6 +4175,13 @@ test("S3 the bridge's ProtectedAttachmentRefused and its client refusals", () =>
     flag_stripped: "flag_stripped",
     not_available: "files_not_on_device",
     too_many: "files_too_many",
+    unverified: "unverified",
+    flag_off: "files_unavailable",
+    frozen: "uploads_frozen",
+    not_seated: "not_seated",
+    capacity: "capacity_device_cap",
+    resecuring: "resecuring",
+    not_permitted: "files_not_permitted",
   };
   const refused = (reason: unknown) =>
     Object.assign(new Error("ProtectedAttachmentRefused"), {
@@ -4172,11 +4196,22 @@ test("S3 the bridge's ProtectedAttachmentRefused and its client refusals", () =>
   for (const bad of ["later", "toString", 7, undefined]) {
     assert.equal(brief(fileUi(refused(bad), "upload")), "files_send_failed");
   }
-  for (const reason of ["invalid_files", "files_not_uploaded"]) {
+  for (const reason of [
+    "invalid_files",
+    "files_not_uploaded",
+    "files_unknown",
+  ]) {
     const err = { source: "client", reason };
     assert.equal(brief(fileUi(err, "send", false)), "files_send_failed");
     assert.equal(brief(fileUi(err, "owner")), "unverified");
   }
+  // a send the user stopped reports nothing; off a send it means nothing
+  const stopped = { source: "client", reason: "send_stopped" };
+  for (const files of [true, false]) {
+    assert.equal(brief(fileUi(stopped, "send", files)), "none");
+  }
+  assert.equal(brief(fileUi(stopped, "owner")), "unverified");
+  assert.equal(brief(fileUi(stopped, "upload")), "files_send_failed");
   // the name alone is not enough for another error class
   assert.equal(
     brief(

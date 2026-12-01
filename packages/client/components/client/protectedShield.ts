@@ -733,6 +733,7 @@ export const PROTECTED_NOTICE_KINDS = [
   "uploads_frozen",
   "downloads_frozen",
   "file_unavailable",
+  "file_limit_today",
   "file_load_failed",
 ] as const;
 
@@ -1166,7 +1167,7 @@ function nativeFileRule(
   if (c.op === "download") {
     return notice(
       tag === "attachment_refetch_limit"
-        ? "file_unavailable"
+        ? "file_limit_today"
         : "file_load_failed",
       tag,
     );
@@ -1274,10 +1275,14 @@ const FILE_FAILURE_RULES: Record<
   not_available: ["files_not_on_device", "files_not_on_device"],
   budget_exceeded: ["files_too_long", "file_load_failed"],
   busy: FAILED,
-  refetch_limit: ["files_send_failed", "file_unavailable"],
+  // The day's count, not an answer about the file: never "no longer there".
+  refetch_limit: ["files_send_failed", "file_limit_today"],
   digest_mismatch: FAILED,
   wrong_state: FAILED,
   native: FAILED,
+  // Nothing was asked of native or the server. A row shows the file state
+  // `not_ready` instead of this line.
+  not_ready: ["resecuring", "resecuring"],
 };
 
 /** `ProtectedAttachmentRefused`: nothing was read and nothing was sent. */
@@ -1289,6 +1294,13 @@ const FILE_REFUSED_NOTICES: Record<
   flag_stripped: "flag_stripped",
   not_available: "files_not_on_device",
   too_many: "files_too_many",
+  unverified: "unverified",
+  flag_off: "files_unavailable",
+  frozen: "uploads_frozen",
+  not_seated: "not_seated",
+  capacity: "capacity_device_cap",
+  resecuring: "resecuring",
+  not_permitted: "files_not_permitted",
 };
 
 /**
@@ -1322,6 +1334,7 @@ function bridgeFileRule(
 const FILE_CLIENT_REASONS: readonly unknown[] = [
   "invalid_files",
   "files_not_uploaded",
+  "files_unknown",
 ];
 
 /** The file rules over any accepted error shape; null = the general rules. */
@@ -1339,6 +1352,14 @@ function fileRule(
   ) {
     return notice("files_send_failed", "client");
   }
+  // The user stopped it and nothing was sent: there is nothing to report.
+  if (
+    ctx.op === "send" &&
+    err.source === "client" &&
+    err.reason === "send_stopped"
+  ) {
+    return none("client");
+  }
   const server = err.source === "server" || err.source === undefined;
   if (server) {
     const body =
@@ -1352,6 +1373,15 @@ function fileRule(
       (ctx.op === "send" || ctx.op === "upload")
     ) {
       return notice("files_not_permitted", type);
+    }
+    // A send that must wait says how long, with files or without: the flow
+    // hands a 429 up only when the wait is too long to sit out.
+    if (
+      ctx.op === "send" &&
+      err.status === 429 &&
+      (type === "InSlowmode" || type === null || type === undefined)
+    ) {
+      return retryNotice(err, typeof type === "string" ? type : "429");
     }
     if (!isFileOp(ctx)) return null;
     const ui = serverFileRule(type, body, err, ctx);

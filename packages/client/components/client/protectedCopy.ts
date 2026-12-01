@@ -122,7 +122,7 @@ function filesRefusedCopy(): string {
   return t`Files can't be sent in protected channels yet.`;
 }
 
-/** Grey: refusal `capability_missing`, file state `device_not_ready`. */
+/** Grey: refusal `capability_missing`, notice `files_not_on_device`. */
 function filesNotOnDeviceCopy(): string {
   return t`Files aren't available on this device yet.`;
 }
@@ -158,11 +158,6 @@ function storageShareFullCopy(): string {
   return t`You've used your share of this channel's file storage.`;
 }
 
-/** Notice and file state `upload_stopped`. */
-function uploadStoppedCopy(): string {
-  return t`Upload stopped.`;
-}
-
 /** Notice and file state `downloads_frozen` (7.7.8). */
 function downloadsFrozenCopy(): string {
   return t`Downloads are paused while this channel is frozen.`;
@@ -173,9 +168,9 @@ function uploadsFrozenCopy(): string {
   return t`Files can't be sent while this channel is frozen.`;
 }
 
-/** Notice `file_unavailable`, file state `unavailable`. */
-function fileUnavailableCopy(): string {
-  return t`Sloga's servers no longer have this file.`;
+/** Notice `file_limit_today`, file state `limited`. */
+function fileLimitCopy(): string {
+  return t`Today's download limit for this file is reached. Try again tomorrow.`;
 }
 
 /** Notice `file_load_failed`, file state `failed`. */
@@ -438,13 +433,16 @@ export function noticeCopy(
     case "file_empty":
       return fileEmptyCopy();
     case "upload_stopped":
-      return uploadStoppedCopy();
+      return t`Upload stopped.`;
     case "uploads_frozen":
       return uploadsFrozenCopy();
     case "downloads_frozen":
       return downloadsFrozenCopy();
     case "file_unavailable":
-      return fileUnavailableCopy();
+      // The server's own 404 to a fetch that was allowed to ask.
+      return t`Sloga's servers no longer have this file.`;
+    case "file_limit_today":
+      return fileLimitCopy();
     case "file_load_failed":
       return fileLoadFailedCopy();
     default: {
@@ -1354,7 +1352,9 @@ export function fileStateCopy(state: ProtectedFileState): string | null {
     case "pending":
       return t`Not downloaded yet.`;
     case "unavailable":
-      return fileUnavailableCopy();
+      // Native's verdict does not say why (a file id the row lacks, or the
+      // day's limit), so this never says the server deleted it.
+      return t`This file isn't available right now.`;
     case "unsupported":
       return t`Update Sloga to open this file.`;
     case "too_large":
@@ -1367,14 +1367,12 @@ export function fileStateCopy(state: ProtectedFileState): string | null {
       return fileLoadFailedCopy();
     case "downloading":
       return t`Downloading…`;
-    case "uploading":
-      return t`Uploading…`;
-    case "upload_stopped":
-      return uploadStoppedCopy();
-    case "checking_delivery":
-      return t`Checking whether this message was delivered…`;
-    case "device_not_ready":
-      return filesNotOnDeviceCopy();
+    case "limited":
+      return fileLimitCopy();
+    case "type_unsupported":
+      return t`This file type can't be shown here.`;
+    case "not_ready":
+      return t`Files can't be downloaded in this channel right now.`;
     case "downloads_frozen":
       return downloadsFrozenCopy();
     case "deleted":

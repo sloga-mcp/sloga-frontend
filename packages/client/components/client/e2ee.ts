@@ -179,6 +179,7 @@ import {
 } from "./mlsResumeKeep";
 import { IS_OVERLAY_WINDOW, IS_POPOUT_WINDOW } from "./popout";
 import {
+  type BlobAnswer,
   type NativeFetchAnswer,
   type NativeUploadAnswer,
   type PreparedProtectedFile,
@@ -187,6 +188,7 @@ import {
   checkCiphertext,
   checkPlaintextSize,
   checkPrepared,
+  fetchAllowedIn,
   fetchToNative,
   filesManagerOf,
   nativeFetchResult,
@@ -197,12 +199,16 @@ import {
   prepareHeaders,
   PROTECTED_FETCHES_IN_FLIGHT,
   PROTECTED_MAX_FILES,
+  PROTECTED_NATIVE_FETCH_TOTAL_MS,
+  PROTECTED_UPLOAD_TOTAL_MS,
   PROTECTED_UPLOADS_IN_FLIGHT,
   ProtectedAttachmentError,
   ProtectedAttachmentRefused,
   protectedBlobsUrl,
   ProtectedFileTracker,
   protectedFileUrl,
+  requireAttach,
+  requireReady,
   RetryAfterGate,
   SerialCalls,
   storeArgsOf,
@@ -211,8 +217,13 @@ import {
   toAttachmentError,
   TransferLimiter,
   uploadSameBytes,
+  withDeadline,
 } from "./protectedAttachmentBridge.ts";
-import { fetchProtectedChannelsFlag } from "./protectedChannelsFlag";
+import { canAttach } from "./protectedAttachmentPolicy";
+import {
+  fetchProtectedChannelsFlag,
+  FlagRereadGate,
+} from "./protectedChannelsFlag";
 import { type OwnListingRequest, OwnListingCache } from "./protectedOwnListing";
 import {
   type AndroidProbe,
@@ -235,6 +246,11 @@ import {
   textSinkEnvelope,
 } from "./protectedRouter";
 import { toProtectedSendError } from "./protectedSendError";
+import {
+  type ProtectedShieldState,
+  computeShieldState,
+  shieldInputsFromView,
+} from "./protectedShield";
 import {
   type ProtectedTextHistoryDeps,
   type ProtectedTextManagerExtraCallbacks,
@@ -3033,7 +3049,7 @@ export class E2EEBridge implements E2EEAdapter {
       // Protected channels (W4 B5): on EVERY path, the unprovisioned early
       // return and a failed startup included. Seeds the routing index and
       // marks it ready (structural), then builds the manager if capable.
-      void this.#protectedOnReady();
+      void this.#protectedOnReady().then(() => this.#protectedRereadFlag());
     }
   }
 
@@ -9800,6 +9816,8 @@ export class E2EEBridge implements E2EEAdapter {
   /** F4: probes that got no response (retried on later boots, bounded). */
   #ptFlagProbeFailures = 0;
   readonly #ptFlagProbeMaxFailures = 5;
+  /** FE-M1: the bound on flag reads while a manager exists. */
+  readonly #ptFlagReread = new FlagRereadGate();
   /** Channels the UI holds open (survives a manager rebuild). */
   readonly #ptOpen = new Set<string>();
   /** Draft outbox keys (set by the Draft lane); unset = unknown. */
@@ -9822,6 +9840,8 @@ export class E2EEBridge implements E2EEAdapter {
   #ptFilesAsked: Promise<boolean> | null = null;
   /** S3: that answer, once known (the render URL is synchronous). */
   #ptFilesOk = false;
+  /** S3: the running sends, `<channel>/<idempotency key>`. */
+  readonly #ptSends = new Map<string, AbortController>();
   /** S3: prepared files of this session and their blob ids. */
   readonly #ptFiles = new ProtectedFileTracker();
   readonly #ptFetches = new TransferLimiter(PROTECTED_FETCHES_IN_FLIGHT);
@@ -10089,27 +10109,30 @@ export class E2EEBridge implements E2EEAdapter {
 
   /**
    * `GET /` for the advert, telling a failed request (`fetch_failed`) from
-   * an answer: `protectedChannelsFlag.ts` reads a failure as off, which is
-   * NOT this input (D9). A malformed answer still parses as off. `flag` is
-   * the parsed advert as W4 reads it (off on a failure).
+   * an answer. A malformed answer still parses as off. `flag` is the parsed
+   * advert as W4 reads it; on a failure the last good one, read once the
+   * request has failed, or off (FE-M1).
    */
   async #protectedFlagFetch(): Promise<{
     event: FlagEvent;
     flag: ProtectedChannelsFlag;
   }> {
     let failed = false;
-    const flag = await fetchProtectedChannelsFlag({
-      api: {
-        get: async (path) => {
-          try {
-            return await this.#client.api.get(path);
-          } catch (error) {
-            failed = true;
-            throw error;
-          }
+    const flag = await fetchProtectedChannelsFlag(
+      {
+        api: {
+          get: async (path) => {
+            try {
+              return await this.#client.api.get(path);
+            } catch (error) {
+              failed = true;
+              throw error;
+            }
+          },
         },
       },
-    });
+      () => this.#ptFlagState.get("state"),
+    );
     return {
       event: failed
         ? { kind: "fetch_failed" }
@@ -10626,6 +10649,7 @@ export class E2EEBridge implements E2EEAdapter {
     );
     // Channels the UI opened before this manager existed.
     for (const channelId of this.#ptOpen) void this.#protectedOpen(channelId);
+    this.#ptFlagReread.note();
     void this.#protectedRefreshFlag();
   }
 
@@ -11032,10 +11056,64 @@ export class E2EEBridge implements E2EEAdapter {
     this.#ptFiles.clear();
   }
 
+  /** Design 9.1 as the bridge holds it; null without a shield. Tracked. */
+  #protectedShieldState(channelId: string): ProtectedShieldState | null {
+    const info = this.#protectedChannelInfo(channelId);
+    if (!info) return null;
+    const now = Date.now();
+    return computeShieldState(
+      shieldInputsFromView(
+        this.protectedChannels.get(channelId),
+        {
+          serverProtected:
+            info.serverProtected &&
+            !this.#client.isProtectedFlagStripped(channelId),
+          locallyPinned: info.locallyPinned,
+          capable: this.protectedTextCapable(),
+          tankStage: this.#client.protTanks.get(channelId)?.stage ?? null,
+        },
+        now,
+      ),
+    );
+  }
+
+  /**
+   * Whether files of the channel may be fetched now: shield `protected` or
+   * `grace`. Reactive. While false, `fetchProtectedAttachment` refuses with
+   * `not_ready` and asks native and the server for nothing.
+   */
+  protectedFetchAllowed(channelId: string): boolean {
+    return fetchAllowedIn(this.#protectedShieldState(channelId));
+  }
+
+  /**
+   * The composer's own decision (`canAttach`), asked again where bytes move;
+   * throws `ProtectedAttachmentRefused`. After `#protectedRequireFiles`,
+   * which is the capability.
+   */
+  #protectedRequireAttach(channelId: string): {
+    maxSize: number;
+    maxCount: number;
+  } {
+    return requireAttach({
+      decide: () =>
+        canAttach({
+          channelState: this.#protectedShieldState(channelId),
+          capability: this.#ptFilesOk,
+          flag: this.protectedFlag(),
+          flagStripped: this.#client.isProtectedFlagStripped(channelId),
+        }),
+      permitted: () =>
+        this.#client.channels.get(channelId)?.havePermission("UploadFiles") ===
+        true,
+    });
+  }
+
   /**
    * Encrypt files for one message of a PROTECTED channel, natively, each
    * once. Throws `ProtectedAttachmentRefused` before any byte is read for
-   * anything else, so a file can never fall through to plain storage.
+   * anything else, so a file can never fall through to plain storage, and
+   * while `canAttach` or the user's permission says no.
    */
   async prepareProtectedAttachments(
     channelId: string,
@@ -11056,13 +11134,19 @@ export class E2EEBridge implements E2EEAdapter {
     } catch {
       throw new ProtectedAttachmentRefused("not_available");
     }
-    for (const file of files) checkPlaintextSize(file.size);
+    const { maxSize, maxCount } = this.#protectedRequireAttach(channelId);
+    if (files.length > maxCount) {
+      throw new ProtectedAttachmentRefused("too_many");
+    }
+    for (const file of files) checkPlaintextSize(file.size, maxSize);
     const prepared: PreparedProtectedFile[] = [];
     try {
       for (const file of files) {
         const name = file.name || "attachment";
         const mime = file.type || "application/octet-stream";
         const body = new Uint8Array(await file.arrayBuffer());
+        // the read may have taken a while
+        this.#protectedRequireAttach(channelId);
         const answer = await this.#protectedAttachmentInvoke(
           "e2ee_text_attachment_prepare",
           { channelId, name, mime, body },
@@ -11072,6 +11156,7 @@ export class E2EEBridge implements E2EEAdapter {
         prepared.push(one);
       }
     } catch (error) {
+      if (error instanceof ProtectedAttachmentRefused) throw error;
       throw toAttachmentError(error);
     }
     return prepared;
@@ -11080,7 +11165,8 @@ export class E2EEBridge implements E2EEAdapter {
   /**
    * Upload one prepared file and attach its blob id natively. The bytes are
    * native's one ciphertext of the file; every retry sends those bytes again.
-   * Rejects with `ProtectedAttachmentError`, never with another route.
+   * Rejects with `ProtectedAttachmentError`, or `ProtectedAttachmentRefused`
+   * (as in prepare) before a byte is sent; never with another route.
    *
    * Aborted: rejects at once and the file's blob id is unknown, so a send of
    * it is refused until it is uploaded again. On Android the native POST may
@@ -11099,6 +11185,7 @@ export class E2EEBridge implements E2EEAdapter {
       throwIfAborted(opts?.signal);
       await this.#protectedRequireFiles();
       throwIfAborted(opts?.signal);
+      this.#protectedRequireAttach(channelId);
       opts?.signal?.addEventListener("abort", onAbort, { once: true });
       const job = (life: AbortSignal) =>
         this.#protectedUpload(channelId, prepared, life, opts);
@@ -11109,6 +11196,7 @@ export class E2EEBridge implements E2EEAdapter {
       opts?.onProgress?.(1);
       return blobId;
     } catch (error) {
+      if (error instanceof ProtectedAttachmentRefused) throw error;
       throw toAttachmentError(error);
     } finally {
       opts?.signal?.removeEventListener("abort", onAbort);
@@ -11127,6 +11215,8 @@ export class E2EEBridge implements E2EEAdapter {
     const key = `${channelId}/${localId}`;
     try {
       throwIfAborted(signal);
+      // it may have waited for a slot
+      this.#protectedRequireAttach(channelId);
       const upload = this.#ptFiles.uploading(channelId, localId);
       if (upload === null) {
         // Not prepared here: no send could name it.
@@ -11137,14 +11227,29 @@ export class E2EEBridge implements E2EEAdapter {
       }
       // Every native call that attaches: after the file's earlier ones
       // settled, and only for its newest upload.
-      const attaching = <T>(call: () => Promise<T>): Promise<T> =>
+      const attaching = <T>(
+        call: () => Promise<T>,
+        until: AbortSignal = signal,
+      ): Promise<T> =>
         this.#ptAttaches.run(key, async () => {
-          throwIfAborted(signal);
+          throwIfAborted(until);
           if (!this.#ptFiles.isCurrent(channelId, localId, upload)) {
             throw new ProtectedAttachmentError({ code: "aborted" });
           }
           return call();
         });
+      const send = (post: (until: AbortSignal) => Promise<BlobAnswer>) =>
+        withDeadline(PROTECTED_UPLOAD_TOTAL_MS, signal, (until) =>
+          uploadSameBytes({
+            post: () => {
+              this.#protectedRequireAttach(channelId);
+              return post(until);
+            },
+            gate,
+            channelId,
+            signal: until,
+          }),
+        );
       const url = this.#protectedBlobsUrl(channelId);
       const [authHeader, authValue] = this.#client.authenticationHeader;
       const native = this.#transport.protectedAttachmentUpload;
@@ -11152,11 +11257,15 @@ export class E2EEBridge implements E2EEAdapter {
       if (this.#transport.nativeBlobTransfer && native) {
         // Android: read, sent and attached natively; one attempt per call.
         const request = { channelId, localId, url, authHeader, authValue };
-        const post = () =>
-          attaching(async () =>
-            nativeUploadAnswer(await native.call(this.#transport, request)),
-          );
-        blobId = await uploadSameBytes({ post, gate, channelId, signal });
+        const post = (until: AbortSignal) =>
+          attaching(async () => {
+            // after the wait: an earlier call's 429 counts here too
+            gate.check("upload", channelId);
+            return nativeUploadAnswer(
+              await native.call(this.#transport, request),
+            );
+          }, until);
+        blobId = await send(post);
       } else {
         const bytes = checkCiphertext(
           await this.#protectedAttachmentInvoke(
@@ -11166,9 +11275,16 @@ export class E2EEBridge implements E2EEAdapter {
           prepared.ciphertextSize,
         );
         const onProgress = opts?.onProgress;
-        const post = () =>
-          postBlob({ url, authHeader, authValue, bytes, signal, onProgress });
-        const id = await uploadSameBytes({ post, gate, channelId, signal });
+        const post = (until: AbortSignal) =>
+          postBlob({
+            url,
+            authHeader,
+            authValue,
+            bytes,
+            signal: until,
+            onProgress,
+          });
+        const id = await send(post);
         await attaching(() =>
           this.#protectedAttachmentInvoke("e2ee_text_attachment_attach", {
             channelId,
@@ -11236,21 +11352,38 @@ export class E2EEBridge implements E2EEAdapter {
    * Fetch one pending file of a received message, now, once. Resolves with
    * native's view of it afterwards (`ready`, still `pending`, or `failed`).
    * Two at a time; a second call for the same file joins the first.
+   *
+   * Refused `not_ready` while `protectedFetchAllowed` says no, with no native
+   * call: the server answers an access miss with a 404, and a counted 404
+   * costs the file one of its re-fetches of the day.
+   *
+   * `signal`: this caller does not want it any more (its channel closed, its
+   * row left). Rejects `aborted`; a fetch still queued that nobody else wants
+   * is dropped, a running one goes on.
    */
   async fetchProtectedAttachment(
     channelId: string,
     messageId: string,
     idx: number,
+    opts?: { signal?: AbortSignal },
   ): Promise<FileMeta> {
     try {
+      throwIfAborted(opts?.signal);
+      requireReady(() => this.protectedFetchAllowed(channelId));
       await this.#protectedRequireFiles();
-      const file = await this.#ptFetches.run(
-        `${channelId}/${messageId}/${idx}`,
-        (life) => this.#protectedFetch(channelId, messageId, idx, life),
-      );
-      // Shared with every view of the message; idempotent.
-      protectedFileStates.fetched(channelId, messageId, file);
-      return file;
+      const key = `${channelId}/${messageId}/${idx}`;
+      const job = async (life: AbortSignal) => {
+        const file = await this.#protectedFetch(
+          channelId,
+          messageId,
+          idx,
+          life,
+        );
+        // Shared with every view of the message, whoever still waits.
+        protectedFileStates.fetched(channelId, messageId, file);
+        return file;
+      };
+      return await this.#ptFetches.run(key, job, opts?.signal);
     } catch (error) {
       throw toAttachmentError(error);
     }
@@ -11264,18 +11397,23 @@ export class E2EEBridge implements E2EEAdapter {
   ): Promise<FileMeta> {
     const slot = { channelId, messageId, idx };
     const gate = this.#ptFileGate;
+    const ready = () => this.protectedFetchAllowed(channelId);
     const url = this.#protectedBlobsUrl(channelId);
     const [authHeader, authValue] = this.#client.authenticationHeader;
     const native = this.#transport.protectedAttachmentFetch;
     if (this.#transport.nativeBlobTransfer && native) {
       throwIfAborted(signal);
+      requireReady(ready);
       gate.check("fetch", channelId);
       const request = { ...slot, url, authHeader, authValue };
-      const answer = await orAborted(
-        native.call(this.#transport, request),
-        signal,
+      // Judged when it lands, so a 429 counts also after an abort.
+      return withDeadline(PROTECTED_NATIVE_FETCH_TOTAL_MS, signal, async () =>
+        nativeFetchResult(
+          await native.call(this.#transport, request),
+          gate,
+          channelId,
+        ),
       );
-      return nativeFetchResult(answer, gate, channelId);
     }
     return fetchToNative({
       target: () =>
@@ -11305,6 +11443,7 @@ export class E2EEBridge implements E2EEAdapter {
           "e2ee_text_attachment_unavailable",
           slot,
         ),
+      ready,
       gate,
       channelId,
       signal,
@@ -11532,18 +11671,33 @@ export class E2EEBridge implements E2EEAdapter {
           this.#ptFiles.blobIds(channelId, localIds),
         release: (channelId, cid) =>
           this.releaseProtectedAttachments(channelId, cid),
-        reupload: async (channelId, localIds) => {
-          const blobIds: string[] = [];
-          for (const localId of localIds) {
-            const file = this.#ptFiles.get(channelId, localId);
-            if (!file) throw { source: "client", reason: "files_not_uploaded" };
-            blobIds.push(
-              await this.uploadProtectedAttachment(channelId, file, {
-                signal: life,
-              }),
-            );
+        reupload: async (channelId, localIds, signal) => {
+          const unknown = localIds.filter(
+            (id) => this.#ptFiles.get(channelId, id) === null,
+          );
+          const refusal = {
+            source: "client",
+            reason: "files_unknown",
+            localIds: unknown,
+          };
+          if (unknown.length > 0) throw refusal;
+          const any = anySignal(life, signal);
+          try {
+            const blobIds: string[] = [];
+            for (const localId of localIds) {
+              const file = this.#ptFiles.get(channelId, localId);
+              // forgotten meanwhile (a dispose)
+              if (!file) throw { ...refusal, localIds: [localId] };
+              blobIds.push(
+                await this.uploadProtectedAttachment(channelId, file, {
+                  signal: any.signal,
+                }),
+              );
+            }
+            return blobIds;
+          } finally {
+            any.stop();
           }
-          return blobIds;
         },
       },
     };
@@ -11613,12 +11767,26 @@ export class E2EEBridge implements E2EEAdapter {
 
   /** D13: fetch the flag; when enabled, run the D12 ready-time replenish. */
   async #protectedRefreshFlag(): Promise<void> {
-    // `flag` reads a failure as off, as before; `event` tells the two apart
-    // for the S7 platform flag (audit fix 3), where a failure is sticky.
+    // `flag` keeps the last good answer over a failure (FE-M1); `event` tells
+    // the two apart for the S7 platform flag, where a failure is sticky.
     const { event, flag } = await this.#protectedFlagFetch();
     this.#ptFlagState.set("state", flag);
     this.#protectedFlagEvent(event);
     if (flag.enabled) await this.#protectedReplenish();
+  }
+
+  /**
+   * FE-M1: read the flag again on a reconnect and when a protected channel
+   * opens, so one failed or outdated read does not last the session. Only
+   * for a manager (the boot probe does it without one), at most once per
+   * `PROTECTED_FLAG_REREAD_MS`; a read that hangs holds up no later one.
+   * Never throws.
+   */
+  #protectedRereadFlag(): void {
+    if (!this.#ptManager || !this.#ptFlagReread.take()) return;
+    this.#protectedRefreshFlag().catch((error: unknown) => {
+      console.warn("[protected] flag read failed", errorName(error));
+    });
   }
 
   /** D12 gate: the flag is advertised AND this window is capable. */
@@ -11733,23 +11901,22 @@ export class E2EEBridge implements E2EEAdapter {
         }
         replies.push(r.id);
       }
-      const out =
-        files === null
-          ? await manager.send(
-              channel.id,
-              text,
-              replies,
-              flags === 1,
-              idempotencyKey,
-            )
-          : await this.#protectedFilesManager(manager).send(
-              channel.id,
-              text,
-              replies,
-              flags === 1,
-              idempotencyKey,
-              files,
-            );
+      const sender =
+        files === null ? manager : this.#protectedFilesManager(manager);
+      const out = await this.#protectedSending(
+        channel.id,
+        idempotencyKey,
+        (signal) =>
+          sender.send(
+            channel.id,
+            text,
+            replies,
+            flags === 1,
+            idempotencyKey,
+            files ?? undefined,
+            { signal },
+          ),
+      );
       if (files !== null) this.#ptFiles.forget(files.localIds);
       const message = this.#client.messages.getOrCreate(
         out.messageId,
@@ -11761,6 +11928,32 @@ export class E2EEBridge implements E2EEAdapter {
     } catch (error) {
       throw toProtectedSendError(error);
     }
+  }
+
+  /** Run one send under a signal `cancelProtectedSend` can fire. */
+  async #protectedSending<T>(
+    channelId: string,
+    idempotencyKey: string,
+    send: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    const key = `${channelId}/${idempotencyKey}`;
+    const stop = new AbortController();
+    this.#ptSends.set(key, stop);
+    try {
+      return await send(stop.signal);
+    } finally {
+      // a newer send under the same key keeps its own
+      if (this.#ptSends.get(key) === stop) this.#ptSends.delete(key);
+    }
+  }
+
+  /**
+   * Stop the running send of `idempotencyKey` before its next encrypt, upload
+   * or POST (the flow decides what that leaves). Never throws; nothing
+   * happens when none runs.
+   */
+  cancelProtectedSend(channelId: string, idempotencyKey: string): void {
+    this.#ptSends.get(`${channelId}/${idempotencyKey}`)?.abort();
   }
 
   /** S3: whether a send is stored under `key` (an earlier, unsettled try). */
@@ -11791,7 +11984,7 @@ export class E2EEBridge implements E2EEAdapter {
   ): ProtectedSendFiles | null {
     const result = this.#ptFiles.sendFiles(channelId, protectedFiles);
     if (result.ok) return result.files;
-    if (stored && result.reason === "files_not_uploaded") {
+    if (stored && result.reason !== "invalid_files") {
       return { localIds: [], blobIds: [] };
     }
     throw { source: "client", reason: result.reason };
@@ -11964,6 +12157,7 @@ export class E2EEBridge implements E2EEAdapter {
     this.#ptOpen.add(channelId);
     this.#protectedEnsureManager();
     void this.#protectedOpen(channelId);
+    this.#protectedRereadFlag();
   }
 
   async #protectedOpen(channelId: string): Promise<void> {

@@ -17,12 +17,16 @@
  * not read here; `attachments` (S3) is effective too, i.e. false unless E2EE
  * is on, and its two limits are sent only while it is true.)
  *
+ * A request that failed says nothing: the caller's last good answer is kept
+ * (`last`). Re-read on a reconnect and when a protected channel opens, at
+ * most once per `PROTECTED_FLAG_REREAD_MS` (`FlagRereadGate`).
+ *
  * Fetched raw through `client.api.get("/")`. **Never read it from
  * `client.configuration`:** the controller pre-assigns a local stub there, so
  * the SDK never fetches `GET /` and the key would be absent for good (plan
  * F13).
  *
- * Parsing fails closed: an absent, malformed or failed advert is
+ * Parsing fails closed: an absent or malformed advert, or no answer ever, is
  * `{ enabled: false, defaultDeviceCap: null, formatsV2: false,
  * historySetting: false, attachments: false }` with the default limits.
  * Unknown extra keys are tolerated (additive server changes). The flag gates
@@ -64,6 +68,38 @@ export const PROTECTED_ATTACHMENT_SIZE_CEILING = 20_971_520;
 
 /** Most files of one message: the envelope's and the server's own cap. */
 export const PROTECTED_ATTACHMENTS_PER_MESSAGE_MAX = 5;
+
+/** The flag is re-read at most this often. */
+export const PROTECTED_FLAG_REREAD_MS = 30_000;
+
+/** The bound on flag reads; a clock that went backwards reads as due. */
+export class FlagRereadGate {
+  readonly #everyMs: number;
+  readonly #now: () => number;
+  #at: number | null = null;
+
+  constructor(
+    everyMs: number = PROTECTED_FLAG_REREAD_MS,
+    now: () => number = () => Date.now(),
+  ) {
+    this.#everyMs = everyMs;
+    this.#now = now;
+  }
+
+  /** A read starts now, whoever started it. */
+  note(): void {
+    this.#at = this.#now();
+  }
+
+  /** Whether a read may start now; if so it counts as started. */
+  take(): boolean {
+    const now = this.#now();
+    const at = this.#at;
+    if (at !== null && now >= at && now - at < this.#everyMs) return false;
+    this.#at = now;
+    return true;
+  }
+}
 
 /** The S3 part of the advert (design 7.1 "S3"). */
 export interface ProtectedAttachmentsFlag {
@@ -203,19 +239,25 @@ export function parseProtectedChannelsFeature(
 }
 
 /**
- * Fetch `GET /` and parse the protected channels advert. Never rejects: a
- * failed request, a non-object body or a missing key is the "off" flag.
+ * Fetch `GET /` and parse the protected channels advert. Never rejects. An
+ * answer that is not an object or has no key is the "off" flag; a failed
+ * request is the last good answer, unchanged, or "off" without one.
  * @param client Anything with the SDK's `api.get("/")`
+ * @param last The last good answer, asked when the request has failed (a
+ * newer answer may have landed meanwhile)
  * @returns The parsed flag
  */
-export async function fetchProtectedChannelsFlag(
+export async function fetchProtectedChannelsFlag<
+  L extends ProtectedChannelsFlag = never,
+>(
   client: ProtectedFlagClient,
-): Promise<ProtectedChannelsAdvert> {
+  last?: () => L | undefined,
+): Promise<ProtectedChannelsAdvert | L> {
   let body: unknown;
   try {
     body = await client.api.get("/");
   } catch {
-    return flagOff();
+    return last?.() ?? flagOff();
   }
 
   if (!isRecord(body)) return flagOff();

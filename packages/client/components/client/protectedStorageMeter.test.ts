@@ -10,6 +10,8 @@
 //  M6  a late answer, another account or another channel never shows;
 //  M7  which failures are a storage refusal;
 //  M8  the component: hidden without a reading, no error path, no timer;
+//  M10 a request is given up after 15 s, its body included, and a meter
+//      without an answer stays hidden;
 //  M9  the two mounts pass the shield, never a constant.
 //
 // Run: node --conditions=browser --test \
@@ -38,7 +40,9 @@ const {
   parseStorageReading,
   storageMeterModel,
   storageMeterShown,
+  STORAGE_TIMEOUT_MS,
   storageReadingsOf,
+  storageRequest,
 } = (await import(
   process.env.STORAGE_METER_TS
     ? pathToFileURL(resolve(process.env.STORAGE_METER_TS)).href
@@ -216,7 +220,7 @@ test("M5 one read per ask; a recent answer is not asked again", async () => {
   assert.equal(r.fresh("C"), null);
 });
 
-test("M6 a late answer, another channel and another account never show", async () => {
+test("M6 a late answer, another channel and another account never show", async (t) => {
   const waiting: ((body: unknown) => void)[] = [];
   const { r } = readings(() => new Promise((ok) => waiting.push(ok)));
   const first = r.load("C");
@@ -238,14 +242,80 @@ test("M6 a late answer, another channel and another account never show", async (
 
   const client = {
     user: { id: "U1" } as { id: string } | null,
-    api: { get: async () => BODY },
+    api: {
+      config: { baseURL: "https://x.test/api", headers: { "X-Token": "s" } },
+    },
   };
+  const calls: [string, RequestInit][] = [];
+  t.mock.method(globalThis, "fetch", async (...args: unknown[]) => {
+    calls.push(args as [string, RequestInit]);
+    return new Response(JSON.stringify(BODY));
+  });
   const mine = storageReadingsOf(client);
   await mine.load("C");
+  assert.deepEqual(mine.current("C"), BODY);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], "https://x.test/api/channels/C/protected_storage");
+  assert.deepEqual(calls[0][1].headers, { "X-Token": "s" });
+  assert.ok(calls[0][1].signal instanceof AbortSignal);
   assert.equal(storageReadingsOf(client), mine);
   client.user = { id: "U2" };
   assert.equal(storageReadingsOf(client).current("C"), null);
   assert.equal(storageReadingsOf({ ...client }).current("C"), null);
+});
+
+test("M10 a request is given up, its body included; the meter stays hidden", async (t) => {
+  assert.equal(STORAGE_TIMEOUT_MS, 15_000);
+  const client = {
+    user: { id: "U1" },
+    api: { config: { baseURL: "https://x.test/api" } },
+  };
+  const never = (signal: AbortSignal) =>
+    new Promise<never>((_, no) =>
+      signal.addEventListener("abort", () => no(signal.reason)),
+    );
+  // a server that takes the request and never answers
+  let hang: (signal: AbortSignal) => Promise<unknown> = never;
+  const limits: number[] = [];
+  t.mock.method(globalThis, "fetch", (_: string, init: RequestInit) =>
+    hang(init.signal as AbortSignal),
+  );
+  const real = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    limits.push(ms);
+    return real(20);
+  });
+  // keeps the loop alive: the signal's own timer does not
+  const alive = setTimeout(() => undefined, 5_000);
+  const r = storageReadingsOf(client);
+  let told = 0;
+  r.subscribe("C", () => told++);
+  await r.load("C");
+  assert.equal(r.current("C"), null);
+  assert.equal(told, 1, "answered: unknown, not asking any more");
+  // one that answers and never ends its body
+  hang = async (signal) => ({
+    ok: true,
+    status: 200,
+    json: () => never(signal),
+  });
+  await r.refresh("C");
+  assert.equal(r.current("C"), null);
+  assert.equal(told, 2);
+  assert.deepEqual(limits, [15_000, 15_000]);
+  // a refusal's body is not read, and its status is told
+  hang = async () => ({
+    ok: false,
+    status: 404,
+    json: () => assert.fail("read"),
+  });
+  assert.deepEqual(await storageRequest(client, "/x"), {
+    status: 404,
+    body: null,
+  });
+  await r.refresh("C");
+  assert.equal(r.current("C"), null);
+  clearTimeout(alive);
 });
 
 test("M7 storage refusals: the server's two, however they are wrapped", () => {

@@ -3,23 +3,39 @@
 //
 // Run: node --conditions=browser --test \
 //   components/app/interface/channels/text/protectedAttachmentView.test.ts
+// `PROTECTED_ATTACHMENT_VIEW_TS=<path>` runs another copy (named controls).
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 
 import { ProtectedAttachmentError } from "../../../../client/protectedAttachmentBridge.ts";
 import { PROTECTED_FILE_STATES } from "../../../../client/protectedAttachmentPolicy.ts";
+import { PROTECTED_SHIELD_STATES } from "../../../../client/protectedShield.ts";
 import type { FileMeta } from "../../../../client/protectedTextTypes.ts";
-import {
-  type FileRefusal,
-  type FileWork,
+import type {
+  FileAttempt,
+  FileHold,
+  FileRefusal,
+  FileWork,
+} from "./protectedAttachmentView.ts";
+
+const {
+  AUTO_FETCHES_MAX,
+  ProtectedFileAttempts,
   afterFetch,
   afterFetchError,
   autoFetchWanted,
   fetchHeldMs,
+  fetchIsRetry,
   fetchOffered,
+  fileAttemptKey,
+  fileAttemptsOf,
+  fileHold,
   fileTone,
   fileUsable,
+  nextWakeMs,
+  protectedFetchAllowed,
   protectedFileName,
   protectedFileRows,
   protectedFilesMode,
@@ -29,7 +45,11 @@ import {
   saveOffered,
   shownRefusal,
   shownState,
-} from "./protectedAttachmentView.ts";
+} = (await import(
+  process.env.PROTECTED_ATTACHMENT_VIEW_TS
+    ? pathToFileURL(process.env.PROTECTED_ATTACHMENT_VIEW_TS).href
+    : new URL("./protectedAttachmentView.ts", import.meta.url).href
+)) as typeof import("./protectedAttachmentView.ts");
 
 const meta = (over: Partial<FileMeta> = {}): FileMeta => ({
   idx: 0,
@@ -41,8 +61,35 @@ const meta = (over: Partial<FileMeta> = {}): FileMeta => ({
 });
 const UNSUPPORTED = { state: "failed", fail_reason: "unsupported" };
 const IDLE: FileWork = { kind: "idle" };
-const show = (file: FileMeta, work: FileWork = IDLE, mobileShell = false) =>
-  shownState({ file, work, mobileShell });
+const FRESH: FileAttempt = {
+  work: IDLE,
+  autos: 0,
+  answered: false,
+  limited: false,
+  day: null,
+};
+const DAY = 86_400_000;
+/** Noon of UTC day 100. */
+const NOON = 100.5 * DAY;
+const show = (
+  file: FileMeta,
+  work: FileWork = IDLE,
+  mobileShell = false,
+  hold: FileHold | null = null,
+  over: Partial<FileAttempt> = {},
+  now = NOON,
+) =>
+  shownState({
+    file,
+    attempt: { ...FRESH, work, ...over },
+    mobileShell,
+    hold,
+    now,
+  });
+const unavailable = () => meta({ state: "failed", fail_reason: "unavailable" });
+const bridgeError = (
+  failure: ConstructorParameters<typeof ProtectedAttachmentError>[0],
+) => new ProtectedAttachmentError(failure);
 
 /** A refused fetch, as the component holds it. */
 function refusalOf(error: unknown, now = 1000): FileRefusal {
@@ -155,16 +202,27 @@ test("state: native's, with unknown states and reasons failed", () => {
   assert.equal(show(meta({ state: "teleported" })), "failed");
 });
 
-test("state: a file Android could neither show nor save is not fetched", () => {
+test("state: a file Android could neither show nor save says so, and is not fetched", () => {
   const zip = { mime: "application/zip" };
   assert.equal(fileUsable("application/zip", true), false);
   assert.equal(fileUsable("application/zip", false), true);
   assert.equal(fileUsable("image/png", true), true);
+  // known undecodable there, whatever the case or the parameters
+  for (const mime of ["image/heic", "IMAGE/HEIC", "image/tiff; a=b"]) {
+    assert.equal(fileUsable(mime, true), false, mime);
+    assert.equal(fileUsable(mime, false), true, mime);
+  }
+  // played by sniffing, so not known
+  assert.equal(fileUsable("video/quicktime", true), true);
   for (const state of ["pending", "ready"]) {
     assert.equal(
       show(meta({ ...zip, state }), IDLE, true),
-      "device_not_ready",
+      "type_unsupported",
       state,
+    );
+    assert.equal(
+      show(meta({ mime: "image/heic", state }), IDLE, true, "not_ready"),
+      "type_unsupported",
     );
     assert.equal(show(meta({ ...zip, state }), IDLE, false), state);
   }
@@ -178,18 +236,24 @@ test("state: a file Android could neither show nor save is not fetched", () => {
   );
 });
 
-test("lazy: only a pending file, on screen, with the file plane, once", () => {
+test("lazy: only a pending file, on screen, with the file plane, in a channel that may fetch", () => {
   const yes = {
     state: "pending",
     available: true,
+    allowed: true,
     visible: true,
-    tried: false,
+    attempt: FRESH,
   } as const;
   assert.equal(autoFetchWanted(yes), true);
   assert.equal(autoFetchWanted({ ...yes, visible: false }), false);
-  assert.equal(autoFetchWanted({ ...yes, tried: true }), false);
   assert.equal(autoFetchWanted({ ...yes, available: null }), false);
   assert.equal(autoFetchWanted({ ...yes, available: false }), false);
+  for (const allowed of [false, undefined, null, 1]) {
+    assert.equal(
+      autoFetchWanted({ ...yes, allowed: allowed as boolean }),
+      false,
+    );
+  }
   for (const state of PROTECTED_FILE_STATES) {
     assert.equal(
       autoFetchWanted({ ...yes, state }),
@@ -197,6 +261,360 @@ test("lazy: only a pending file, on screen, with the file plane, once", () => {
       state,
     );
   }
+  // answered once in this session, or started often enough
+  assert.equal(
+    autoFetchWanted({ ...yes, attempt: { ...FRESH, answered: true } }),
+    false,
+  );
+  for (const [autos, want] of [
+    [0, true],
+    [AUTO_FETCHES_MAX - 1, true],
+    [AUTO_FETCHES_MAX, false],
+  ] as const) {
+    assert.equal(
+      autoFetchWanted({ ...yes, attempt: { ...FRESH, autos } }),
+      want,
+    );
+  }
+});
+
+test("H1: the channel's answer is the bridge's literal true; without one nothing may fetch", () => {
+  const asked: string[] = [];
+  const bridge = (answer: unknown) => ({
+    yes: answer,
+    // reads `this`, as the bridge does
+    protectedFetchAllowed(id: string) {
+      asked.push(id);
+      return this.yes;
+    },
+  });
+  assert.equal(protectedFetchAllowed(bridge(true), "C"), true);
+  assert.deepEqual(asked, ["C"]);
+  for (const answer of [false, undefined, null, 1, "true", {}]) {
+    assert.equal(protectedFetchAllowed(bridge(answer), "C"), false);
+  }
+  for (const none of [undefined, null, {}, { protectedFetchAllowed: true }]) {
+    assert.equal(protectedFetchAllowed(none, "C"), false);
+  }
+});
+
+test("H1: not allowed is one calm line; a stopped tank has its own; nothing is offered", () => {
+  const shield = (state: string, notice: string | null = null) =>
+    ({ state, notice }) as never;
+  const hold = (allowed: boolean, s: never | null = null) =>
+    fileHold({ allowed, shield: s });
+  assert.equal(hold(true), null);
+  assert.equal(hold(true, shield("protected")), null);
+  assert.equal(hold(false), "not_ready");
+  for (const state of PROTECTED_SHIELD_STATES) {
+    const want = state === "frozen" ? "downloads_frozen" : "not_ready";
+    assert.equal(hold(false, shield(state, state)), want, state);
+  }
+  const frozen = shield("frozen", "tank_frozen");
+  const deleted = shield("frozen", "tank_deleted");
+  for (const allowed of [true, false]) {
+    assert.equal(hold(allowed, frozen), "downloads_frozen");
+    assert.equal(hold(allowed, deleted), "deleted");
+  }
+
+  for (const h of ["not_ready", "downloads_frozen", "deleted"] as const) {
+    assert.equal(show(meta(), IDLE, false, h), h);
+    assert.equal(fileTone(h), "quiet");
+    // what is on the device already still opens (D-8)
+    assert.equal(show(meta({ state: "ready" }), IDLE, false, h), "ready");
+    assert.equal(
+      show(meta({ state: "failed", fail_reason: "conflict" }), IDLE, false, h),
+      "conflict",
+    );
+    for (const allowed of [true, false]) {
+      assert.equal(
+        fetchOffered({
+          state: h,
+          available: true,
+          allowed,
+          refusal: null,
+          attempt: FRESH,
+          now: NOON,
+        }),
+        false,
+        h,
+      );
+    }
+  }
+  // purged files say so, whatever native last said of them
+  assert.equal(show(unavailable(), IDLE, false, "deleted"), "deleted");
+  assert.equal(show(unavailable(), IDLE, false, "not_ready"), "unavailable");
+  // a refusal from before is not the line then
+  assert.equal(shownRefusal("not_ready", refusalOf({})), null);
+});
+
+test("H1: the bridge's own not_ready asks nothing, uses nothing up, and never loops", () => {
+  const tries = new ProtectedFileAttempts();
+  const notReady = bridgeError({ code: "not_ready" } as never);
+  tries.started("k", false);
+  assert.equal(tries.get("k").autos, 1);
+  tries.rejected("k", notReady, false, false, NOON);
+  assert.deepEqual(tries.get("k"), { ...FRESH, work: { kind: "waiting" } });
+  // shown as waiting; no auto fetch while it is, a press still may
+  assert.equal(show(meta(), { kind: "waiting" }), "not_ready");
+  const at = {
+    state: "not_ready",
+    available: true,
+    allowed: true,
+    attempt: tries.get("k"),
+  } as const;
+  assert.equal(autoFetchWanted({ ...at, visible: true }), false);
+  assert.equal(fetchOffered({ ...at, refusal: null, now: NOON }), true);
+  assert.equal(
+    fetchOffered({ ...at, allowed: false, refusal: null, now: NOON }),
+    false,
+  );
+  // the channel is ready again
+  tries.ready("k");
+  assert.deepEqual(tries.get("k"), FRESH);
+  // a pressed one gives back nothing it did not take
+  tries.started("k", false);
+  tries.rejected("k", bridgeError({ code: "aborted" }), false, false, NOON);
+  tries.started("k", true);
+  tries.rejected("k", notReady, true, false, NOON);
+  assert.equal(tries.get("k").autos, 1);
+  // ready() leaves any other work alone
+  tries.rejected("k", bridgeError({ code: "network" }), true, false, NOON);
+  const before = tries.get("k");
+  tries.ready("k");
+  assert.equal(tries.get("k"), before);
+});
+
+test("H1: the day's limit is its own state that day, and a press the next", () => {
+  for (const reach of [
+    (t: InstanceType<typeof ProtectedFileAttempts>) =>
+      t.resolved("k", afterFetch(meta(), unavailable()), NOON),
+    (t: InstanceType<typeof ProtectedFileAttempts>) =>
+      t.rejected("k", bridgeError({ code: "refetch_limit" }), true, true, NOON),
+  ]) {
+    const tries = new ProtectedFileAttempts();
+    tries.started("k", true);
+    reach(tries);
+    const attempt = tries.get("k");
+    assert.equal(attempt.limited, true);
+    assert.equal(attempt.day, 100);
+    const at = (now: number, hold: FileHold | null = null) =>
+      shownState({
+        file: unavailable(),
+        attempt,
+        mobileShell: false,
+        hold,
+        now,
+      });
+    const offered = (now: number, allowed = true) =>
+      fetchOffered({
+        state: at(now),
+        available: true,
+        allowed,
+        refusal: shownRefusal(at(now), attempt.work),
+        attempt,
+        now,
+      });
+    for (const now of [NOON, 101 * DAY - 1, 50 * DAY]) {
+      assert.equal(at(now), "limited", String(now));
+      assert.equal(offered(now), false, String(now));
+    }
+    // a store still holding it as pending does not start it over
+    assert.equal(show(meta(), IDLE, false, null, attempt), "limited");
+    for (const now of [101 * DAY, 130 * DAY]) {
+      assert.equal(at(now), "pending");
+      assert.equal(offered(now), true);
+      assert.equal(offered(now, false), false, "never unless allowed");
+      assert.equal(at(now, "not_ready"), "not_ready");
+      // only a press: never on its own
+      assert.equal(
+        autoFetchWanted({
+          state: at(now),
+          available: true,
+          allowed: true,
+          visible: true,
+          attempt,
+        }),
+        false,
+      );
+      assert.equal(fetchIsRetry(null, attempt), true);
+    }
+    // native had not reopened it: nothing more today, and no red line
+    tries.started("k", true);
+    tries.rejected(
+      "k",
+      bridgeError({ code: "wrong_state", state: "failed" }),
+      true,
+      true,
+      101 * DAY,
+    );
+    assert.deepEqual(tries.get("k").work, IDLE);
+    assert.equal(tries.get("k").day, 101);
+    assert.equal(
+      show(unavailable(), IDLE, false, null, tries.get("k"), 101.5 * DAY),
+      "limited",
+    );
+    // it was: the file is here
+    tries.started("k", true);
+    assert.equal(
+      show(unavailable(), IDLE, false, null, tries.get("k"), 103 * DAY),
+      "downloading",
+    );
+    tries.resolved(
+      "k",
+      afterFetch(meta(), meta({ state: "ready" })),
+      103 * DAY,
+    );
+    assert.equal(tries.get("k").limited, false);
+    assert.equal(tries.get("k").day, null);
+  }
+});
+
+test("H1: a file native calls unavailable keeps that line, and may be asked for on a later day", () => {
+  const tries = new ProtectedFileAttempts();
+  tries.sawUnavailable("k", NOON);
+  tries.sawUnavailable("k", NOON + 5 * DAY);
+  const attempt = tries.get("k");
+  assert.equal(attempt.day, 100, "the first day it was seen on");
+  const offered = (now: number) =>
+    fetchOffered({
+      state: "unavailable",
+      available: true,
+      allowed: true,
+      refusal: null,
+      attempt,
+      now,
+    });
+  for (const now of [NOON, 101 * DAY, 130 * DAY]) {
+    assert.equal(
+      show(unavailable(), IDLE, false, null, attempt, now),
+      "unavailable",
+    );
+    assert.equal(offered(now), now >= 101 * DAY);
+  }
+  // outer-list failure: native refuses without the server; asked again later
+  tries.started("k", true);
+  tries.rejected(
+    "k",
+    bridgeError({ code: "wrong_state", state: "failed" }),
+    true,
+    true,
+    102 * DAY,
+  );
+  assert.equal(tries.get("k").day, 102);
+  assert.equal(tries.get("k").limited, false);
+  // a pending file that moved under the call is an ordinary failure
+  tries.rejected(
+    "m",
+    bridgeError({ code: "wrong_state", state: "ready" }),
+    true,
+    false,
+    NOON,
+  );
+  assert.equal(tries.get("m").work.kind, "refused");
+});
+
+test("H1: no limit copy and no limit notice ever says the server lost the file", () => {
+  const limited = refusalOf(bridgeError({ code: "refetch_limit" }));
+  assert.equal(limited.notice, "file_limit_today");
+  assert.equal(limited.retry, false);
+  assert.equal(refusalTone("file_limit_today"), "quiet");
+  assert.equal(fileTone("limited"), "quiet");
+});
+
+test("L4: attempts outlive the row, per file and per session", () => {
+  const session = {};
+  const first = fileAttemptsOf(session);
+  const key = fileAttemptKey("C", "M", 0);
+  first.started(key, false);
+  first.resolved(key, afterFetch(meta(), meta()), NOON);
+  // a second mount of the same row, in this window or another
+  const again = fileAttemptsOf(session).get(key);
+  assert.equal(again.answered, true);
+  assert.equal(
+    autoFetchWanted({
+      state: "pending",
+      available: true,
+      allowed: true,
+      visible: true,
+      attempt: again,
+    }),
+    false,
+  );
+  assert.equal(shownRefusal("pending", again.work)?.notice, "file_unavailable");
+  // a file that arrived and was evicted later may be fetched again, no more
+  // often on its own than any other
+  const gone = fileAttemptKey("C", "E", 0);
+  for (let i = 1; i <= AUTO_FETCHES_MAX; i++) {
+    first.started(gone, false);
+    first.resolved(gone, afterFetch(meta(), meta({ state: "ready" })), NOON);
+    assert.equal(
+      autoFetchWanted({
+        state: "pending",
+        available: true,
+        allowed: true,
+        visible: true,
+        attempt: first.get(gone),
+      }),
+      i < AUTO_FETCHES_MAX,
+    );
+  }
+  // another file, another session
+  for (const other of [
+    fileAttemptKey("C", "M", 1),
+    fileAttemptKey("C", "N", 0),
+    fileAttemptKey("D", "M", 0),
+  ]) {
+    assert.deepEqual(fileAttemptsOf(session).get(other), FRESH, other);
+  }
+  assert.deepEqual(fileAttemptsOf({}).get(key), FRESH);
+  assert.deepEqual(fileAttemptsOf(undefined).get(key), FRESH);
+  // told on each change, not after leaving
+  let told = 0;
+  const off = first.subscribe(key, () => told++);
+  first.started(key, true);
+  assert.equal(told, 1);
+  assert.equal(first.get(key).work.kind, "busy");
+  off();
+  first.rejected(key, bridgeError({ code: "network" }), true, false, NOON);
+  assert.equal(told, 1);
+});
+
+test("L14: leaving is not an answer, but not a way to fetch without end either", () => {
+  const tries = new ProtectedFileAttempts();
+  const aborted = bridgeError({ code: "aborted" });
+  const wanted = () =>
+    autoFetchWanted({
+      state: "pending",
+      available: true,
+      allowed: true,
+      visible: true,
+      attempt: tries.get("k"),
+    });
+  let fetches = 0;
+  while (wanted() && fetches < 10) {
+    fetches++;
+    tries.started("k", false);
+    assert.equal(wanted() && tries.get("k").work.kind === "idle", false);
+    tries.rejected("k", aborted, false, false, NOON);
+    assert.deepEqual(tries.get("k").work, IDLE);
+    assert.equal(tries.get("k").answered, false);
+  }
+  assert.equal(fetches, AUTO_FETCHES_MAX);
+});
+
+test("the next change of a row's clock: a short wait's second, a long one's minute, midnight", () => {
+  const wake = (heldMs: number, day: number | null = null, now = NOON) =>
+    nextWakeMs({ heldMs, day, now });
+  assert.equal(wake(0), null);
+  assert.equal(wake(400), 400);
+  assert.equal(wake(45_000), 1_000);
+  assert.equal(wake(3_600_000), 60_000);
+  assert.equal(wake(0, 100), DAY / 2);
+  assert.equal(wake(5_000, 100), 1_000);
+  assert.equal(wake(0, 99), null, "that day is over");
+  // a clock set back never asks for more than a timer can hold
+  assert.equal(wake(0, 500), 2_147_483_647);
 });
 
 test("fetch answer: a verdict for this file goes to the store, nothing else", () => {
@@ -204,12 +622,13 @@ test("fetch answer: a verdict for this file goes to the store, nothing else", ()
   assert.deepEqual(afterFetch(meta(), ready), { file: ready, work: IDLE });
   const gone = meta({ state: "failed", fail_reason: "unavailable" });
   assert.deepEqual(afterFetch(meta(), gone), { file: gone, work: IDLE });
-  // Still pending (a 404 under the day's limit): told, and pressable again.
+  // Still pending (a 404 under the day's limit): its own line, not a load
+  // failure, and pressable again.
   const still = afterFetch(meta(), meta());
   assert.deepEqual(still.file, meta());
   assert.deepEqual(still.work, {
     kind: "refused",
-    notice: "file_load_failed",
+    notice: "file_unavailable",
     max: null,
     retry: true,
     retryAt: null,
@@ -223,13 +642,12 @@ test("fetch answer: a verdict for this file goes to the store, nothing else", ()
 });
 
 test("fetch refusals: the notice, whether to offer it again, and a 429's wait", () => {
-  const err = (
-    failure: ConstructorParameters<typeof ProtectedAttachmentError>[0],
-  ) => new ProtectedAttachmentError(failure);
+  const err = bridgeError;
 
-  const limited = refusalOf(err({ code: "refetch_limit" }));
-  assert.equal(limited.notice, "file_unavailable");
-  assert.equal(limited.retry, false);
+  const missing = refusalOf(err({ code: "not_found" }));
+  assert.equal(missing.notice, "file_unavailable");
+  assert.equal(missing.retry, true);
+  assert.equal(refusalTone(missing.notice), "quiet");
 
   const slow = refusalOf(err({ code: "rate_limited", retryAfterMs: 5000 }));
   assert.equal(slow.notice, "files_retry_later");
@@ -282,7 +700,18 @@ test("a moved row is re-checked by a decrypt; nothing else is", () => {
 test("buttons: download while pending and not refused for good; save on ready desktop only", () => {
   const refusal = refusalOf({});
   const offered = (over: object) =>
-    fetchOffered({ state: "pending", available: true, refusal: null, ...over });
+    fetchOffered({
+      state: "pending",
+      available: true,
+      allowed: true,
+      refusal: null,
+      attempt: FRESH,
+      now: NOON,
+      ...over,
+    });
+  for (const allowed of [false, undefined, null, 1]) {
+    assert.equal(offered({ allowed }), false);
+  }
   assert.equal(offered({}), true);
   assert.equal(offered({ refusal }), true);
   assert.equal(offered({ refusal: { ...refusal, retry: false } }), false);
@@ -297,7 +726,7 @@ test("buttons: download while pending and not refused for good; save on ready de
     assert.equal(saveOffered({ ...save, state, available: null }), false);
     assert.equal(
       shownRefusal(state, refusal),
-      state === "pending" ? refusal : null,
+      state === "pending" || state === "unavailable" ? refusal : null,
       state,
     );
   }
@@ -318,10 +747,9 @@ test("tone: grey for a file that is not here, a plain card for a failed one, no 
     conflict: "problem",
     failed: "problem",
     downloading: "card",
-    uploading: "card",
-    upload_stopped: "quiet",
-    checking_delivery: "card",
-    device_not_ready: "quiet",
+    limited: "quiet",
+    type_unsupported: "quiet",
+    not_ready: "quiet",
     downloads_frozen: "quiet",
     deleted: "quiet",
   });
@@ -329,6 +757,7 @@ test("tone: grey for a file that is not here, a plain card for a failed one, no 
   assert.equal(refusalTone("file_load_failed"), "problem");
   for (const n of [
     "file_unavailable",
+    "file_limit_today",
     "files_not_on_device",
     "downloads_frozen",
     "files_retry_later",

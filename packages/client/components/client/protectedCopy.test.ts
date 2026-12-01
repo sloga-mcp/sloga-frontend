@@ -1612,6 +1612,8 @@ const FILE_NOTICES = {
   uploads_frozen: "Files can't be sent while this channel is frozen.",
   downloads_frozen: "Downloads are paused while this channel is frozen.",
   file_unavailable: "Sloga's servers no longer have this file.",
+  file_limit_today:
+    "Today's download limit for this file is reached. Try again tomorrow.",
   file_load_failed: "This file couldn't be loaded.",
 } as const;
 
@@ -1641,7 +1643,7 @@ const REFUSALS: Record<ProtectedAttachRefusal, string> = {
 const FILE_STATES: Record<ProtectedFileState, string | null> = {
   ready: null,
   pending: "Not downloaded yet.",
-  unavailable: FILE_NOTICES.file_unavailable,
+  unavailable: "This file isn't available right now.",
   unsupported: "Update Sloga to open this file.",
   too_large: "This file is too large for this version of Sloga.",
   malformed: "This file is damaged and can't be opened.",
@@ -1649,10 +1651,9 @@ const FILE_STATES: Record<ProtectedFileState, string | null> = {
     "This file doesn't match the one first sent with this message, so it wasn't opened.",
   failed: FILE_NOTICES.file_load_failed,
   downloading: "Downloading\u2026",
-  uploading: "Uploading\u2026",
-  upload_stopped: FILE_NOTICES.upload_stopped,
-  checking_delivery: "Checking whether this message was delivered\u2026",
-  device_not_ready: "Files aren't available on this device yet.",
+  limited: FILE_NOTICES.file_limit_today,
+  type_unsupported: "This file type can't be shown here.",
+  not_ready: "Files can't be downloaded in this channel right now.",
   downloads_frozen: FILE_NOTICES.downloads_frozen,
   deleted: "Files were deleted from Sloga's servers.",
 };
@@ -1698,6 +1699,13 @@ test("S3 file states: every state has its line; only a ready file has none", () 
   const texts = Object.values(FILE_STATES);
   assert.equal(new Set(texts).size, texts.length);
   assert.equal(texts.filter((x) => x === null).length, 1);
+  // Only the server's own 404 says it lost a file, only a deleted tank that
+  // it deleted one: never a limit, a verdict without a cause, or a wait.
+  for (const [state, text] of Object.entries(FILE_STATES)) {
+    if (state === "deleted") continue;
+    assert.doesNotMatch(text ?? "", /server|delet|no longer/i, state);
+  }
+  assert.doesNotMatch(FILE_NOTICES.file_limit_today, /server|delet|no longer/i);
 });
 
 test("S3 429: the wait is named, rounded up, and never without a number it has", () => {

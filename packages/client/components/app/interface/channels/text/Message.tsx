@@ -76,6 +76,7 @@ import { ProtectedAttachments } from "./ProtectedAttachment";
 import {
   ProtectedFilesNote,
   ProtectedMessageMarker,
+  filesNoteShown,
 } from "./ProtectedMessageMarker";
 import { SoftResMessage, isSoftResMessage } from "./SoftResMessage";
 import { TimelockMessage, isTimelockMessage } from "./TimelockMessage";
@@ -875,6 +876,7 @@ export function Message(props: Props) {
  * loaded" until its page arrives with the normal history.
  */
 function ProtectedReplyPreview(props: { id: string; channelId: string }) {
+  const { t } = useLingui();
   const client = useClient();
 
   const target = () => {
@@ -896,6 +898,12 @@ function ProtectedReplyPreview(props: { id: string; channelId: string }) {
     const b = body();
     if (b.kind !== "ok") return "";
     const v = b.view;
+    // Only files: a fixed line, nothing of the files themselves.
+    if (!v.text.trim() && filesNoteShown(v)) {
+      return (v.files?.length ?? 0) > 1
+        ? t`Sent multiple attachments`
+        : t`Sent an attachment`;
+    }
     const line = v.text.length > 128 ? v.text.slice(0, 128) + "..." : v.text;
     return line.replace(/\n/g, " ");
   };
