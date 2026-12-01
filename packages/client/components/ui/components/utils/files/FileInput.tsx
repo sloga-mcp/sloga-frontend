@@ -1,3 +1,4 @@
+import { useLingui } from "@lingui-solid/solid/macro";
 import { Match, Show, Switch, splitProps } from "solid-js";
 
 import { css } from "styled-system/css";
@@ -51,6 +52,7 @@ interface Props {
  */
 export function FileInput(props: Props) {
   const [local, remote] = splitProps(props, ["file", "onFiles", "multiple"]);
+  const { t } = useLingui();
   let inputRef: HTMLInputElement | undefined;
 
   /**
@@ -73,6 +75,13 @@ export function FileInput(props: Props) {
   function onClear() {
     inputRef!.value = null!;
     local.onFiles(null);
+  }
+
+  /**
+   * Name of the selected file, for the plain (non-image) picker
+   */
+  function fileName() {
+    return Array.isArray(local.file) ? local.file[0]?.name : undefined;
   }
 
   function imageSrc() {
@@ -120,17 +129,46 @@ export function FileInput(props: Props) {
     <Switch
       fallback={
         <>
-          <input ref={inputRef} type="file" onChange={onChange} {...remote} />
-          <Show when={local.file?.length || 0 > 0}>
+          {/* The native control is hidden: it cannot be styled and reads as
+              plain text ("Choose file No file chosen") in the dark theme. */}
+          <input
+            ref={inputRef}
+            type="file"
+            class={css({
+              display: "none",
+            })}
+            onChange={onChange}
+            {...remote}
+          />
+          <Row align gap="md">
             <Button
-              size="icon"
-              variant="text"
-              onPress={onClear}
-              isDisabled={!props.file}
+              variant="tonal"
+              onPress={() => inputRef!.click()}
+              isDisabled={props.disabled}
             >
-              X
+              {t`Add files`}
             </Button>
-          </Show>
+            <span
+              class={css({
+                minWidth: 0,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              })}
+            >
+              {fileName() ?? t`No files`}
+            </span>
+            <Show when={local.file?.length || 0 > 0}>
+              <Button
+                size="icon"
+                variant="text"
+                onPress={onClear}
+                isDisabled={!props.file}
+              >
+                X
+              </Button>
+            </Show>
+          </Row>
         </>
       }
     >

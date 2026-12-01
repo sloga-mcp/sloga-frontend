@@ -178,10 +178,23 @@ export function ContextMenuSubMenu(
     return show() === true || show() === "show";
   }
 
+  // No hover means a touch screen is the main input (phones, tablets)
+  const touchPrimary =
+    typeof matchMedia === "function" && matchMedia("(hover: none)").matches;
+
   const position = useFloating(anchor, ref, {
     placement: "right-start",
     whileElementsMounted: autoUpdate,
-    middleware: [offset(5), shift()],
+    // Touch screens: with no room beside the parent menu (a phone), slide the
+    // submenu back into the window over the parent. Without it the submenu
+    // kept its left edge and was squeezed into whatever width was left.
+    // Pointer devices keep the old placement: the hover logic below assumes
+    // the submenu sits beside its anchor, and one that opens under the
+    // cursor takes the click meant for the row.
+    middleware: [
+      offset(5),
+      touchPrimary ? shift({ crossAxis: true, padding: 8 }) : shift(),
+    ],
   });
 
   return (
@@ -198,7 +211,11 @@ export function ContextMenuSubMenu(
             local.onClick();
           } else {
             e.stopImmediatePropagation();
-            setShow(isShowing() ? false : "show");
+            // A tap raises mouseenter before click, so the submenu is
+            // already open (`true`) by the time this runs. Closing it here
+            // made a touch screen need two taps; pin it open instead, and
+            // only a second press on a pinned submenu closes it.
+            setShow((show) => (show === "show" ? false : "show"));
           }
         }}
         onMouseEnter={() => setShow((show) => (show === "hide" ? show : true))}
@@ -215,6 +232,14 @@ export function ContextMenuSubMenu(
                 position: position.strategy,
                 top: `${position.y ?? 0}px`,
                 left: `${position.x ?? 0}px`,
+                // Touch: size to the items, not to the space right of the
+                // anchor (the cross-axis shift above brings it into view)
+                ...(touchPrimary
+                  ? {
+                      width: "max-content",
+                      "max-width": "calc(100vw - 16px)",
+                    }
+                  : {}),
                 "z-index": 1000,
               }}
               initial={{ opacity: 0, x: -24 }}
