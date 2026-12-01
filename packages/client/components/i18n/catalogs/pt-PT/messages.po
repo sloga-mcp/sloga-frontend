@@ -120,12 +120,12 @@ msgstr "{0} está a controlar o ecrã de {1}"
 #. placeholder {0}: activeAnnotator().username
 #: components/ui/components/features/voice/callCard/ParticipantTile.tsx
 msgid "{0} is drawing on your screen"
-msgstr "{0} está a desenhar no teu ecrã"
+msgstr "{0} está a desenhar na sua tela"
 
 #. placeholder {0}: name()
 #: components/ui/components/features/voice/callCard/RemoteControlOverlays.tsx
 msgid "{0} is giving you control of their screen"
-msgstr "{0} está a dar-te controlo do ecrã dessa pessoa"
+msgstr "{0} está a dar-te controlo da tela dessa pessoa"
 
 #. placeholder {0}: user.displayName ?? user.username
 #. placeholder {1}: nowLive.platform
