@@ -181,7 +181,7 @@ dependencies {
     implementation fileTree(include: ['*.jar'], dir: 'libs')
     // JNA: FFI runtime for the uniffi-generated E2EE bindings
     // (loads libacutest_e2ee.so from jniLibs)
-    implementation 'net.java.dev.jna:jna:5.15.0@aar'
+    implementation 'net.java.dev.jna:jna:5.17.0@aar'
     // Native screen-leg publisher (screen-leg plan §4.1). Pinned where the
     // raw-byte FrameCryptorKeyProvider surface is reachable (probe (a)).
     // Transitively pulls its own libwebrtc (livekit.org.webrtc — never
