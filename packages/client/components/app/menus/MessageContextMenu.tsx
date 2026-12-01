@@ -1,4 +1,4 @@
-import { Accessor, For, Match, Show, Switch } from "solid-js";
+import { Accessor, For, Match, Show, Switch, untrack } from "solid-js";
 
 import { Trans, useLingui } from "@lingui-solid/solid/macro";
 import { File, Message } from "stoat.js";
@@ -46,6 +46,7 @@ import {
   ContextMenuDivider,
   ContextMenuSubMenu,
 } from "./ContextMenu";
+import { selectedTextInMessage } from "./messageSelection";
 
 /**
  * One-click reactions shown across the top of the menu. These are the exact
@@ -297,6 +298,22 @@ export function MessageContextMenu(props: {
   }
 
   /**
+   * The highlighted text, when the highlight touches this message. Read
+   * once: this component is created as the menu opens, and the menu offers
+   * what was selected at that moment.
+   */
+  const selectedText = untrack(() =>
+    props.message ? selectedTextInMessage(props.message.id) : "",
+  );
+
+  /**
+   * Copy the highlighted text to clipboard
+   */
+  function copySelectedText() {
+    navigator.clipboard.writeText(selectedText);
+  }
+
+  /**
    * Report the message
    */
   function report() {
@@ -509,6 +526,11 @@ export function MessageContextMenu(props: {
         <Show when={copyableText() !== null}>
           <ContextMenuButton icon={MdContentCopy} onClick={copyText}>
             <Trans>Copy text</Trans>
+          </ContextMenuButton>
+        </Show>
+        <Show when={selectedText}>
+          <ContextMenuButton icon={MdContentCopy} onClick={copySelectedText}>
+            <Trans>Copy selected text</Trans>
           </ContextMenuButton>
         </Show>
 
