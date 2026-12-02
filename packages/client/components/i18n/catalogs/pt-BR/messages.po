@@ -686,7 +686,7 @@ msgstr "Um moderador ensurdeceu você neste servidor. Você não vai ouvir esta 
 
 #: components/rtc/state.tsx
 msgid "A moderator muted you in this server. Your microphone and camera stay off for everyone until they lift it."
-msgstr "Um moderador silenciou-se neste servidor. Seu microfone e sua câmera permanecem desconectados para todos até o levantarem."
+msgstr "Um moderador silenciou você neste servidor. Seu microfone e sua câmera ficam desligados para todos até o silenciamento ser removido."
 
 
 #: components/ui/components/features/voice/callCard/VoiceCallDowngradeBanner.tsx
