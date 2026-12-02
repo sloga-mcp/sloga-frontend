@@ -9,6 +9,44 @@ import type { ChangelogResponse } from "./Changelog";
  */
 export const CHANGELOGS: ChangelogResponse[] = [
   // ==========================================================================
+  // v0.74.0 (written 2026-12-02 by the merge steward from the v0.74 notes,
+  // ~/.claude/plans/v074-notes-final.md, every bullet checked against the landed
+  // code). Same copy constraints as below: no Cipher, purchase or pricing lines;
+  // no "Steam"; features that ship switched off are not announced. The App
+  // Store build drops the Android bullet (changelogStore.ts).
+  {
+    id: "sloga-2026-12-02",
+    title: "Patch Notes",
+    published_at: "2026-12-02T12:00:00.000Z",
+    web_version: "0.74.0",
+    markdown_content: `## v0.74.0: Translate on Your Computer, Member Search, and File Countdowns
+
+### 🌐 Translation (beta)
+- **Translate messages on your computer (desktop apps):** turn on **Translate messages** in Settings → Language and download a Spanish or Portuguese language pack. Encrypted messages are only ever translated on your computer and are never sent to Google. Choose **On this device (beta)** to translate every message that way. Translations can be rough, and it uses extra memory while it runs.
+- **Private captions:** call captions are no longer sent to Google to be translated unless the call is clearly unencrypted.
+
+### 👥 Servers
+- **Search server members:** a search box at the top of the member list finds people by nickname, display name or username, and ignores case and accents.
+
+### 💬 Chat
+- **See when big files will be deleted:** files over 20 MB are removed automatically after a while. They now show how long is left under them, like "Deletes in 3 h 12 min".
+- **Copy selected text:** highlight part of a message, right-click it, and choose **Copy selected text** to copy just that part.
+
+### 🔑 Passkeys
+- Settings now tells you when you have no passkeys, and confirms when one is saved.
+- The note about passkeys on the desktop sign-in page now also points to app.sloga.gg.
+
+### 🛠️ Fixes
+- **Linking a streaming channel** from the app now finishes even when your browser was signed out, and the app tells you to finish in your browser.
+- **Phones:** submenus in the message menu open with one tap.
+- **Android:** pressing and holding a message no longer leaves a word selected.
+- **Permissions:** if saving channel, role or server permissions fails, you now see why (for example, when the role ranks at or above yours) instead of Save seeming to do nothing.
+- **Soundboard:** the file picker now matches the rest of the app.
+- **Linux app:** the tray icon no longer has a black square behind it.
+- Pinning a message, clearing its reactions, publishing it or starting a thread from it no longer makes it look edited.
+`,
+  },
+  // ==========================================================================
   // v0.73.0 (written 2026-11-29 by the merge steward from the v0.73 inbox,
   // ~/.claude/plans/v073-release-inbox.md, shown to the owner the same day;
   // bullets checked against the landed code and the en msgids). Same copy
