@@ -65,6 +65,8 @@
 //     button), "cancel", "close" (the secondary button), "copy".
 //   - `RecoverySheet.enterCodeForTesting(_:)` (main thread): sets the
 //     restore field's text.
+//   - `RecoverySheet.copyOptionsForTesting` (main thread): the options the
+//     last Copy passed to the pasteboard (local only, expiry); never the code.
 import AcutestE2eeBindings
 import Foundation
 import UIKit
@@ -181,6 +183,10 @@ enum RecoverySheet {
     @MainActor static func enterCodeForTesting(_ code: String) {
         registry.active()?.enterCodeForTesting(code)
     }
+
+    /// Main thread only. TEST HOOK: the options of the last Copy's pasteboard
+    /// write (never its items); nil until a Copy.
+    @MainActor static var copyOptionsForTesting: [UIPasteboard.OptionsKey: Any]? = nil
 
     private static func currentEngine() throws -> E2eeEngine {
         dispatchPrecondition(condition: .notOnQueue(.main))
@@ -1139,12 +1145,18 @@ private final class RecoverySheetController: UIViewController, UITextFieldDelega
             return
         }
         // Local only (no Universal Clipboard to other devices) and gone
-        // after two minutes.
+        // after 60 seconds.
+        let options: [UIPasteboard.OptionsKey: Any] = [
+            .localOnly: true,
+            .expirationDate: Date().addingTimeInterval(60),
+        ]
         UIPasteboard.general.setItems(
             [[UTType.utf8PlainText.identifier: secret.string]],
-            options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)]
+            options: options
         )
-        setStatus("Copied. It clears from the clipboard in 2 minutes.", error: false)
+        // The options only (a flag and a date), never the items.
+        RecoverySheet.copyOptionsForTesting = options
+        setStatus("Copied. It clears from the clipboard in 60 seconds.", error: false)
         render()
     }
 

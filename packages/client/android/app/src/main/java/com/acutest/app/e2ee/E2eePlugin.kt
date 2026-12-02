@@ -2009,6 +2009,8 @@ class E2eePlugin : Plugin() {
         // one, whose dismiss answers Declined to the worker waiting on it.
         textDialogs.destroyed = true
         textDialogs.dismissAll()
+        // The pending recovery-code clipboard clear goes with the activity.
+        cancelRecoveryClipClear()
         super.handleOnDestroy()
     }
 
@@ -2306,10 +2308,18 @@ class E2eePlugin : Plugin() {
 
     /**
      * Copy the recovery code to the OS clipboard at the user's explicit
-     * request. Flagged sensitive (`IS_SENSITIVE`, honored on Android 13+) so
-     * the system suppresses the clipboard-content toast/preview; the same
-     * exposure Signal accepts and documents (design §7.2). Older platforms
-     * ignore the extra harmlessly.
+     * request. Flagged sensitive (`ClipDescription.EXTRA_IS_SENSITIVE` on
+     * Android 13+, the same key as a literal before that) so the system
+     * suppresses the clipboard-content toast/preview; the same exposure
+     * Signal accepts and documents (design §7.2). Releases that do not know
+     * the extra ignore it.
+     *
+     * Cleared after [RECOVERY_CLIP_CLEAR_MS] if the clipboard still holds
+     * this clip (label, and the system's timestamp where there is one). A
+     * read that gives nothing (the app is in the background) leaves it.
+     * Closing the dialog does not cancel the clear: copy and then "I've
+     * saved it" is the normal path. Activity teardown does
+     * ([handleOnDestroy]).
      *
      * The clipboard is shared with the remote (`app.sloga.gg`) WebView, but
      * Android WebView denies JS clipboard-READ by default and the app installs
@@ -2320,15 +2330,45 @@ class E2eePlugin : Plugin() {
      */
     private fun copyCodeToClipboard(code: String) {
         val clipboard =
-            activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val clip = ClipData.newPlainText("Sloga recovery code", code)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            clip.description.extras =
-                PersistableBundle().apply {
-                    putBoolean("android.content.extra.IS_SENSITIVE", true)
-                }
-        }
+            activity.applicationContext.getSystemService(Context.CLIPBOARD_SERVICE)
+                as ClipboardManager
+        val clip = ClipData.newPlainText(RECOVERY_CLIP_LABEL, code)
+        clip.description.extras =
+            PersistableBundle().apply {
+                putBoolean(recoveryClipSensitiveKey(Build.VERSION.SDK_INT), true)
+            }
         clipboard.setPrimaryClip(clip)
+        // The system stamps the clip when it is set, so the stamp is read back
+        // from the description (never the content). The app is in front here.
+        val ourTimestamp =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    clipboard.primaryClipDescription?.timestamp
+                } catch (error: Exception) {
+                    null
+                }
+            } else {
+                null
+            }
+        scheduleRecoveryClipClear(recoveryClipClearTask(clipboard, ourTimestamp))
+    }
+
+    /** Main-looper handler for the recovery-code clipboard clear. */
+    private val recoveryClipHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /** The pending clear, if any. Touched on the main thread only. */
+    private var recoveryClipClear: Runnable? = null
+
+    /** Replace any pending clear (a second Copy restarts the 60 s). */
+    private fun scheduleRecoveryClipClear(task: Runnable) {
+        cancelRecoveryClipClear()
+        recoveryClipClear = task
+        recoveryClipHandler.postDelayed(task, RECOVERY_CLIP_CLEAR_MS)
+    }
+
+    private fun cancelRecoveryClipClear() {
+        recoveryClipClear?.let { recoveryClipHandler.removeCallbacks(it) }
+        recoveryClipClear = null
     }
 
     /**

@@ -2,7 +2,8 @@
 // plan D5 "Recovery sheets") and the Stage 5 fixes M1 (navigation teardown,
 // rollback of a minted code nobody saw) and m1 (no sheet over a consent
 // alert), and the W4 audit fix M2 (a kept bundle goes only to the user
-// whose flow minted it, and the page is told with an empty event).
+// whose flow minted it, and the page is told with an empty event), and
+// the Copy button's pasteboard options (local only, cleared after 60 s).
 //
 // setUp swaps the app's bundle-waiting hook out (tearDown puts it back), so
 // no test tells the app's real page about a bundle it kept.
@@ -279,6 +280,12 @@ private struct StatusFields: Equatable {
 private struct ShownCode: Sendable {
     let code: String
     let lines: Int
+}
+
+/// The options the sheet's Copy passed to the pasteboard, as plain values.
+private struct CopyOptions: Sendable {
+    let localOnly: Bool?
+    let expires: Date?
 }
 
 /// The code as the sheet's label shows it (three lines of four groups),
@@ -1602,5 +1609,56 @@ final class RecoverySheetTests: XCTestCase {
             XCTFail("the control consent call did not answer")
         }
         waitOnMain("the control alert is gone") { ui { root.presentedViewController == nil } }
+    }
+
+    // MARK: 9. Copy: local only, cleared after 60 s
+
+    /// Fails if: Copy does not write the pasteboard; writes it without
+    /// `.localOnly: true` (Universal Clipboard would carry the code to the
+    /// user's other devices); sets no expiry or one that is not about 60 s
+    /// after the tap (the old 120 s included); or the status names another
+    /// time.
+    func testCopyIsLocalOnlyAndClearedAfterSixtySeconds() {
+        guard let holder = makeEngine(provision: true) else {
+            return
+        }
+        use(holder)
+        guard let flow = runToCode() else {
+            return
+        }
+        // Never leave the code on the simulator's pasteboard.
+        defer { ui { () -> Void in UIPasteboard.general.items = [] } }
+        ui { () -> Void in RecoverySheet.copyOptionsForTesting = nil }
+        let countBefore = ui { UIPasteboard.general.changeCount }
+        let tappedAt = Date()
+        tap("copy")
+        let returnedAt = Date()
+
+        let written = ui { UIPasteboard.general.changeCount } != countBefore
+        XCTAssertTrue(subject(written, bad: false), "Copy wrote the pasteboard")
+        let recorded = ui { () -> CopyOptions? in
+            guard let options = RecoverySheet.copyOptionsForTesting else {
+                return nil
+            }
+            return CopyOptions(localOnly: options[.localOnly] as? Bool,
+                               expires: options[.expirationDate] as? Date)
+        }
+        let options = subject(recorded, bad: CopyOptions(localOnly: true, expires: tappedAt.addingTimeInterval(120)))
+        XCTAssertNotNil(options, "Copy passed its options to the pasteboard")
+        XCTAssertEqual(options?.localOnly, true, "the copy is local only (no Universal Clipboard)")
+        if let expires = options?.expires {
+            XCTAssertGreaterThanOrEqual(expires.timeIntervalSince(tappedAt), 59, "the copy expires about 60 s after the tap")
+            XCTAssertLessThanOrEqual(expires.timeIntervalSince(returnedAt), 61, "the copy expires about 60 s after the tap")
+        } else {
+            XCTFail("the copy has no expiry date")
+        }
+        let texts = subject(visibleTexts(), bad: ["Copied. It clears from the clipboard in 2 minutes."])
+        XCTAssertTrue(texts.contains("Copied. It clears from the clipboard in 60 seconds."),
+                      "the status names the 60 s expiry")
+        XCTAssertEqual(stage, "code", "Copy leaves the code on screen")
+
+        tap("saved")
+        assertBundle(result(of: flow), "I saved it after Copy")
+        waitOnMain("the sheet is gone") { stage == nil && !sheetOnScreen }
     }
 }
