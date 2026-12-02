@@ -292,6 +292,60 @@ const CORPUS: Record<string, string[]> = {
   hi: ["आज आप क्या कर रहे हैं"],
 };
 
+// Short lines on a theme where Portuguese and its neighbours share most of
+// their words. Each must come back as its own language or as null.
+const NEAR_COGNATES: Record<string, string[]> = {
+  pt: [
+    "o que eu faço",
+    "meu namorado terminou comigo",
+    "ele me traiu com a minha amiga",
+    "ela não gosta de mim",
+    "nossa que ruim",
+    "tô sozinha em casa",
+    "não acredito nisso",
+    "cadê vocês",
+    "beijos pra vc",
+    "tchau gente",
+    "ele mentiu pra mim",
+    "esqueci meu celular",
+  ],
+  es: [
+    "mi novia me engañó",
+    "mi novia me engaño",
+    "mi novio me dejó",
+    "me engañó con otro",
+    "no lo puedo creer",
+    "estoy sola en casa",
+    "besos para ti",
+  ],
+  gl: [
+    "a miña moza enganoume",
+    "a miña namorada enganoume",
+    "o meu namorado deixoume",
+    "estou soa na casa",
+    "ela non me quere",
+    "bicos para ti",
+  ],
+  it: ["la mia ragazza mi ha tradito", "sono sola a casa", "lei non mi vuole"],
+  ca: [
+    "la meva xicota m'ha enganyat",
+    "la meva parella m'ha traït",
+    "no em pots trair així",
+    "estic sola a casa",
+  ],
+  fr: ["ma copine m'a trompé", "je suis seule à la maison", "elle m'aime pas"],
+  // Further away, but written with words that also look Portuguese.
+  sv: ["dessa e sega", "ta dessa da", "dessa e trasiga"],
+  nl: ["ruim die rommel op", "ruim de keuken op"],
+};
+
+function assertOwnOrNull(lang: string): void {
+  for (const text of NEAR_COGNATES[lang]) {
+    const got = detectLanguage(text).lang;
+    assert.ok(got === lang || got === null, `${lang}->${got}: ${text}`);
+  }
+}
+
 const isTarget = (code: string | null): boolean =>
   code !== null && (TARGETS as readonly string[]).includes(code);
 
@@ -425,6 +479,11 @@ test("other languages are not forced into English, Spanish or Portuguese", () =>
 test("Spanish and Portuguese are never mistaken for each other", () => {
   assert.equal(RESULT.matrix.get("es")?.get("pt") ?? 0, 0);
   assert.equal(RESULT.matrix.get("pt")?.get("es") ?? 0, 0);
+
+  // Four words, two of them Portuguese only: this once came back null.
+  assert.equal(detectLanguage("minha namorada me traiu").lang, "pt");
+  assertOwnOrNull("pt");
+  assertOwnOrNull("es");
 });
 
 test("the open set is real: neighbours mostly come back as themselves", () => {
@@ -437,6 +496,11 @@ test("the open set is real: neighbours mostly come back as themselves", () => {
       `${lang}: ${right}/${CORPUS[lang].length} identified`,
     );
   }
+  // Neighbours of Portuguese, near and far, must not be pulled into it.
+  for (const lang of ["gl", "it", "ca", "fr", "sv", "nl"]) {
+    assertOwnOrNull(lang);
+  }
+  assert.equal(detectLanguage("ruim die rommel op").lang, "nl");
 });
 
 test("other scripts answer with their own language", () => {

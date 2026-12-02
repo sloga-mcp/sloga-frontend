@@ -150,7 +150,10 @@ const LATIN_LANGUAGES: readonly LanguageSpec[] = [
       demais quase perto longe dentro fora logo cedo quanto certeza seguro
       acabei acabou acaba forte manda liga ligar parece fica ficar fico ficou
       poderia deveria devia fazendo estavam tava fiz veio fomos esteve gostei
-      gosta gostam atrás hora horas ir`,
+      gosta gostam atrás hora horas ir mim ruim namorado namorada namorados
+      namoradas namorar namoro trair traiu traindo traição traicao sozinha
+      nenhuma disso nisso nessa nesse pessoal beijo beijos bjs tchau vlw
+      cadê`,
   },
   {
     code: "fr",
@@ -251,7 +254,7 @@ const LATIN_LANGUAGES: readonly LanguageSpec[] = [
       primer primera cada mateix mateixa sol bastant gairebé prop lluny dins
       fora aviat tard quant segur acabo acaba fort truca trucar sembla queda
       quedar podria hauria fent estava estaven vam hora hores altra vegada he
-      has hem heu han`,
+      has hem heu han trair`,
   },
   {
     code: "gl",
@@ -280,7 +283,8 @@ const LATIN_LANGUAGES: readonly LanguageSpec[] = [
       última primeiro primeira cada mesma bastante demasiado case preto lonxe
       dentro fóra logo cedo canto seguro acabo acaba forte manda chama chamar
       parece queda quedar podería debería facendo estaban tiven fixen veu
-      fomos estivo gusta gustan hora horas ir coma`,
+      fomos estivo gusta gustan hora horas ir coma namorado namorada
+      namorados namoradas namorar namoro`,
   },
   {
     code: "nl",
@@ -296,7 +300,7 @@ const LATIN_LANGUAGES: readonly LanguageSpec[] = [
       hoi dank bedankt alsjeblieft doei dag avond nacht al weer misschien
       natuurlijk graag maken maak maakt gaan ga gaat komen kom komt zeggen
       zegt zien huis tijd jaar uur deze dit worden werd meer wel echt even
-      gewoon lekker leuk mooi net erg`,
+      gewoon lekker leuk mooi net erg ruim`,
   },
   {
     code: "ro",
