@@ -961,7 +961,7 @@ msgstr "Lançado em #{name}. Protege o canal nas configurações dele parconclui
 #: components/modal/modals/ProtServerGoals.tsx
 #: components/modal/modals/ProtectedTank.tsx
 msgid "Funded, waiting to launch"
-msgstr "Financiado, asalvendo lançamento"
+msgstr "Financiado, aguardando lançamento"
 
 
 #: components/modal/modals/ProtServerGoals.tsx
@@ -1075,7 +1075,7 @@ msgstr "Adicionar resposta"
 
 #: components/app/interface/settings/channel/ForumSettings.tsx
 msgid "Add at least one tag, or turn this off — a forum that requires a tag it does not have cannot accept any posts."
-msgstr "Adicione pelo menos uma etiqueta ou desativa isto — um fórum que exige uma etiqueta que não tem não pode aceitar publicações."
+msgstr "Adicione pelo menos uma tag ou desative esta opção — um fórum que exige uma tag que não possui não pode aceitar publicações."
 
 
 #: src/interface/ServerEvents.tsx
@@ -1137,7 +1137,7 @@ msgstr "Adicione seus IDs de jogador para que os amigos te encontrem no jogo. Ap
 
 #: components/app/interface/settings/server/apps/AppsList.tsx
 msgid "Added ✓"
-msgstr "Adicionedo ✓"
+msgstr "Adicionado ✓"
 
 
 #: components/app/interface/settings/channel/permissions/ChannelPermissionsEditor.tsx
@@ -1246,7 +1246,7 @@ msgstr "Permitir o acesso ao microfone para listar dispositivos"
 
 #: components/i18n/errors.ts
 msgid "Already friends with this user."
-msgstr "Já você é amigo deste usuário."
+msgstr "Vocês já são amigos."
 
 
 #: components/modal/modals/E2EEEnable.tsx
@@ -1343,7 +1343,7 @@ msgstr "Respostas"
 
 #: components/ui/components/features/voice/callCard/VoiceGiveControlButton.tsx
 msgid "Anyone you give control to can use your mouse and keyboard, run commands and open your files. Nobody from support will ever ask you for control."
-msgstr "Qualquer pessoa a quem dês controle pode usar seu mouse e teclado, executar comandos e abrir seus arquivos. Ninguém do suporte te vá solicitar controle."
+msgstr "Qualquer pessoa a quem você der controle pode usar seu mouse e teclado, executar comandos e abrir seus arquivos. Ninguém do suporte vai pedir controle a você."
 
 
 #: components/app/interface/settings/UserSettings.tsx
@@ -1444,7 +1444,7 @@ msgstr "Solicitar que este servidor seja mostrado no diretório público. O nome
 
 #: components/ui/components/features/voice/callCard/VoiceGiveControlButton.tsx
 msgid "Ask them to move their mouse. Their pointer should move on the screen you are sharing. Keys and clicks are still blocked until you confirm."
-msgstr "Peça-lhes para moverem o mouse. O ponteiro deles deve mover-se na tela que você está compartilhando. As teclas e os cliques continuam bloqueados até confirmeres."
+msgstr "Peça para moverem o mouse. O ponteiro deve se mover na tela que você está compartilhando. Teclas e cliques continuam bloqueados até você confirmar."
 
 
 #: components/ui/components/features/voice/callCard/ParticipantTile.tsx
@@ -1517,7 +1517,7 @@ msgstr "Saída de áudio"
 #: components/modal/modals/MFAFlow.tsx
 #: components/app/interface/settings/user/Account.tsx
 msgid "Authenticator App"
-msgstr "Aplicativo autenticadora"
+msgstr "Aplicativo autenticador"
 
 
 #: components/app/interface/settings/user/voice/CameraOptions.tsx
