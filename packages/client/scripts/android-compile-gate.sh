@@ -108,7 +108,7 @@ GATE_TESTS=(
 GATE_E2EE_TEST_PKG=com.acutest.app.e2ee
 GATE_E2EE_TESTS=(
   E2eeGenericCallTest:15
-  RecoveryClipboardTest:15
+  RecoveryClipboardTest:24
 )
 # The JVM unit tests in the app's own package, same row format:
 # android/app/src/test/java/com/acutest/app/<class>.java (PasskeyJsonTest is

@@ -2009,8 +2009,6 @@ class E2eePlugin : Plugin() {
         // one, whose dismiss answers Declined to the worker waiting on it.
         textDialogs.destroyed = true
         textDialogs.dismissAll()
-        // The pending recovery-code clipboard clear goes with the activity.
-        cancelRecoveryClipClear()
         super.handleOnDestroy()
     }
 
@@ -2314,12 +2312,13 @@ class E2eePlugin : Plugin() {
      * Signal accepts and documents (design §7.2). Releases that do not know
      * the extra ignore it.
      *
-     * Cleared after [RECOVERY_CLIP_CLEAR_MS] if the clipboard still holds
-     * this clip (label, and the system's timestamp where there is one). A
-     * read that gives nothing (the app is in the background) leaves it.
-     * Closing the dialog does not cancel the clear: copy and then "I've
-     * saved it" is the normal path. Activity teardown does
-     * ([handleOnDestroy]).
+     * Cleared after 60 seconds, or the next time Sloga is in front if it was
+     * in the background then, and only if the clipboard still holds this
+     * clip (label, and the system's timestamp where there is one). Android
+     * 10+ refuses clipboard reads from the background, so the deadline is
+     * kept ([RecoveryClipDeadline], process-wide) until a read succeeds;
+     * closing the dialog or the activity does not cancel it. A newer clip
+     * (ours or anyone's) drops it. If the process dies first, the code stays.
      *
      * The clipboard is shared with the remote (`app.sloga.gg`) WebView, but
      * Android WebView denies JS clipboard-READ by default and the app installs
@@ -2350,25 +2349,44 @@ class E2eePlugin : Plugin() {
             } else {
                 null
             }
-        scheduleRecoveryClipClear(recoveryClipClearTask(clipboard, ourTimestamp))
+        RecoveryClipDeadline.start(clipboard, ourTimestamp)
     }
 
-    /** Main-looper handler for the recovery-code clipboard clear. */
-    private val recoveryClipHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    /** The focus wait [handleOnResume] registered, if any (one at a time). */
+    private var recoveryClipFocusWait: android.view.ViewTreeObserver.OnWindowFocusChangeListener? =
+        null
 
-    /** The pending clear, if any. Touched on the main thread only. */
-    private var recoveryClipClear: Runnable? = null
-
-    /** Replace any pending clear (a second Copy restarts the 60 s). */
-    private fun scheduleRecoveryClipClear(task: Runnable) {
-        cancelRecoveryClipClear()
-        recoveryClipClear = task
-        recoveryClipHandler.postDelayed(task, RECOVERY_CLIP_CLEAR_MS)
-    }
-
-    private fun cancelRecoveryClipClear() {
-        recoveryClipClear?.let { recoveryClipHandler.removeCallbacks(it) }
-        recoveryClipClear = null
+    /**
+     * Back in front: check a pending recovery-code clear. Android 10+ allows
+     * the clipboard read only once the app has window focus, which arrives
+     * after onResume, so the check waits for the activity window's focus.
+     * With the recovery dialog still open the dialog has focus, and the check
+     * runs when it closes. [RecoveryClipDeadline.attempt] does nothing before
+     * the deadline and decides at most once.
+     */
+    override fun handleOnResume() {
+        super.handleOnResume()
+        if (!RecoveryClipDeadline.isPending() || recoveryClipFocusWait != null) return
+        val clipboard =
+            activity.applicationContext.getSystemService(Context.CLIPBOARD_SERVICE)
+                as ClipboardManager
+        val decor = activity.window?.decorView ?: return
+        if (decor.hasWindowFocus()) {
+            RecoveryClipDeadline.attempt(clipboard)
+            return
+        }
+        val wait =
+            object : android.view.ViewTreeObserver.OnWindowFocusChangeListener {
+                override fun onWindowFocusChanged(hasFocus: Boolean) {
+                    if (!hasFocus) return
+                    val observer = decor.viewTreeObserver
+                    if (observer.isAlive) observer.removeOnWindowFocusChangeListener(this)
+                    recoveryClipFocusWait = null
+                    RecoveryClipDeadline.attempt(clipboard)
+                }
+            }
+        recoveryClipFocusWait = wait
+        decor.viewTreeObserver.addOnWindowFocusChangeListener(wait)
     }
 
     /**

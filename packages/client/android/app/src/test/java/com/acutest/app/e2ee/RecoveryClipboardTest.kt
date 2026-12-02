@@ -75,25 +75,32 @@ class RecoveryClipboardTest {
         val pluginSource: String by lazy { read("E2eePlugin.kt") }
         val plugin: String by lazy { lex(pluginSource, blankStrings = false) }
         val pluginMasked: String by lazy { lex(pluginSource, blankStrings = true) }
-        val helper: String by lazy { lex(read("RecoveryClipboard.kt"), blankStrings = false) }
+        val helperSource: String by lazy { read("RecoveryClipboard.kt") }
+        val helper: String by lazy { lex(helperSource, blankStrings = false) }
+        val helperMasked: String by lazy { lex(helperSource, blankStrings = true) }
 
         /** The `{...}` body of the plugin function declared by [signature]. */
-        fun body(signature: String): String {
-            val at = plugin.indexOf(signature)
-            assertTrue("declaration '$signature' not found in E2eePlugin.kt", at >= 0)
+        fun body(signature: String): String = bodyIn(plugin, pluginMasked, signature)
+
+        /** The `{...}` body of the helper-file declaration [signature]. */
+        fun helperBody(signature: String): String = bodyIn(helper, helperMasked, signature)
+
+        fun bodyIn(code: String, masked: String, signature: String): String {
+            val at = code.indexOf(signature)
+            assertTrue("declaration '$signature' not found", at >= 0)
             assertEquals(
                 "'$signature' is declared more than once",
                 -1,
-                plugin.indexOf(signature, at + signature.length),
+                code.indexOf(signature, at + signature.length),
             )
-            val open = pluginMasked.indexOf('{', at)
+            val open = masked.indexOf('{', at)
             var depth = 0
-            for (i in open until pluginMasked.length) {
-                when (pluginMasked[i]) {
+            for (i in open until masked.length) {
+                when (masked[i]) {
                     '{' -> depth++
                     '}' -> {
                         depth--
-                        if (depth == 0) return plugin.substring(open, i + 1)
+                        if (depth == 0) return code.substring(open, i + 1)
                     }
                 }
             }
@@ -179,59 +186,150 @@ class RecoveryClipboardTest {
         assertTrue(recoveryClipStillOurs(StringBuilder(RECOVERY_CLIP_LABEL), 5L, 5L))
     }
 
+    // ---- The deadline: due, and still ours ----
+
+    private val due = newRecoveryClipPending(ourTimestamp = 5L, nowMs = 1_000L)
+
+    /** Fails if: the deadline moves off 60 s after the copy, or loses our label or stamp. */
+    @Test
+    fun deadlineIsSixtySecondsAfterTheCopy() {
+        assertEquals(RecoveryClipPending(RECOVERY_CLIP_LABEL, 5L, 61_000L), due)
+        assertEquals(RecoveryClipPending(RECOVERY_CLIP_LABEL, null, 60_000L), newRecoveryClipPending(null, 0L))
+    }
+
+    /** Fails if: our clip is cleared before the deadline. */
+    @Test
+    fun beforeTheDeadlineItWaits() {
+        assertEquals(RecoveryClipStep.WAIT, recoveryClipStep(due, 1_000L, true, RECOVERY_CLIP_LABEL, 5L))
+        assertEquals(RecoveryClipStep.WAIT, recoveryClipStep(due, 60_999L, true, RECOVERY_CLIP_LABEL, 5L))
+        assertEquals(RecoveryClipStep.WAIT, recoveryClipStep(due, 60_999L, true, "Copied text", 9L))
+    }
+
+    /**
+     * Fails if: a read that gave nothing (the app in the background at the deadline) drops the
+     * deadline or clears; it must wait for the next time the app is in front.
+     */
+    @Test
+    fun aReadThatGaveNothingKeepsTheDeadline() {
+        assertEquals(RecoveryClipStep.WAIT, recoveryClipStep(due, 61_000L, false, null, null))
+        assertEquals(RecoveryClipStep.WAIT, recoveryClipStep(due, 10_000_000L, false, null, null))
+    }
+
+    /** Fails if: our clip, still there at or after the deadline, is not cleared. */
+    @Test
+    fun dueAndStillOursClears() {
+        assertEquals(RecoveryClipStep.CLEAR, recoveryClipStep(due, 61_000L, true, RECOVERY_CLIP_LABEL, 5L))
+        assertEquals(
+            RecoveryClipStep.CLEAR,
+            recoveryClipStep(due, 10_000_000L, true, StringBuilder(RECOVERY_CLIP_LABEL), 5L),
+        )
+    }
+
+    /** Fails if: a clip that replaced ours (another stamp, another label, no label) is cleared or kept waiting. */
+    @Test
+    fun aNewerClipDropsTheDeadline() {
+        assertEquals(RecoveryClipStep.DROP, recoveryClipStep(due, 61_000L, true, RECOVERY_CLIP_LABEL, 6L))
+        assertEquals(RecoveryClipStep.DROP, recoveryClipStep(due, 61_000L, true, RECOVERY_CLIP_LABEL, null))
+        assertEquals(RecoveryClipStep.DROP, recoveryClipStep(due, 61_000L, true, "Copied text", 5L))
+        assertEquals(RecoveryClipStep.DROP, recoveryClipStep(due, 61_000L, true, null, 5L))
+    }
+
+    /** Fails if: without a stamp of ours the label stops deciding at the deadline. */
+    @Test
+    fun withoutOurStampTheLabelDecidesAtTheDeadline() {
+        val noStamp = newRecoveryClipPending(null, 0L)
+        assertEquals(RecoveryClipStep.CLEAR, recoveryClipStep(noStamp, 60_000L, true, RECOVERY_CLIP_LABEL, 7L))
+        assertEquals(RecoveryClipStep.DROP, recoveryClipStep(noStamp, 60_000L, true, "Copied text", null))
+    }
+
+    /** Fails if: the deadline's own label stops being the one compared. */
+    @Test
+    fun theDeadlinesLabelIsTheOneCompared() {
+        val other = RecoveryClipPending("Other label", null, 0L)
+        assertEquals(RecoveryClipStep.CLEAR, recoveryClipStep(other, 0L, true, "Other label", null))
+        assertEquals(RecoveryClipStep.DROP, recoveryClipStep(other, 0L, true, RECOVERY_CLIP_LABEL, null))
+    }
+
     // ---- Wiring (source) ----
 
-    /** Fails if: the copy stops using our label, stops flagging the clip, or stops scheduling the clear. */
+    /** Fails if: the copy stops using our label, stops flagging the clip, or stops starting the deadline. */
     @Test
-    fun copyFlagsTheClipAndSchedulesTheClear() {
+    fun copyFlagsTheClipAndStartsTheDeadline() {
         val copy = body("private fun copyCodeToClipboard(code: String)")
         assertTrue(copy.contains("ClipData.newPlainText(RECOVERY_CLIP_LABEL, code)"))
         assertTrue(copy.contains("putBoolean(recoveryClipSensitiveKey(Build.VERSION.SDK_INT), true)"))
         val set = copy.indexOf("clipboard.setPrimaryClip(clip)")
-        val schedule = copy.indexOf("scheduleRecoveryClipClear(recoveryClipClearTask(clipboard, ")
+        val start = copy.indexOf("RecoveryClipDeadline.start(clipboard, ourTimestamp)")
         assertTrue("the copy never sets the clip", set >= 0)
-        assertTrue("the copy never schedules the clear", schedule >= 0)
-        assertTrue("the clear must be scheduled after the clip is set", set < schedule)
+        assertTrue("the copy never starts the deadline", start >= 0)
+        assertTrue("the deadline must start after the clip is set", set < start)
         assertTrue(
-            "the clipboard must come from the application context, so the task holds no activity",
+            "the clipboard must come from the application context, so the timer holds no activity",
             copy.contains("activity.applicationContext.getSystemService(Context.CLIPBOARD_SERVICE)"),
         )
     }
 
-    /** Fails if: the clear leaves the main looper or the 60 s delay. */
+    /** Fails if: the timer leaves the main looper or the 60 s delay, or a new copy keeps the old timer. */
     @Test
-    fun clearIsPostedOnTheMainLooper() {
-        assertTrue(plugin.contains("android.os.Handler(android.os.Looper.getMainLooper())"))
-        val schedule = body("private fun scheduleRecoveryClipClear(task: Runnable)")
-        val cancel = schedule.indexOf("cancelRecoveryClipClear()")
-        val post = schedule.indexOf("recoveryClipHandler.postDelayed(task, RECOVERY_CLIP_CLEAR_MS)")
-        assertTrue("a new copy must drop the pending clear first", cancel >= 0)
+    fun timerIsPostedOnTheMainLooper() {
+        assertTrue(helper.contains("private val handler = Handler(Looper.getMainLooper())"))
+        val start = helperBody("fun start(clipboard: ClipboardManager, ourTimestamp: Long?)")
+        val drop = start.indexOf("drop()")
+        val post = start.indexOf("handler.postDelayed(task, RECOVERY_CLIP_CLEAR_MS)")
+        assertTrue("a new copy must drop the older deadline first", drop >= 0)
         assertTrue(post >= 0)
-        assertTrue(cancel < post)
+        assertTrue(drop < post)
+        assertTrue(helperBody("private fun drop()").contains("handler.removeCallbacks("))
     }
 
-    /** Fails if: activity teardown leaves the clear pending. */
+    /** Fails if: a decision (clear or drop) leaves the deadline in place, so it could run twice. */
     @Test
-    fun activityTeardownCancelsTheClear() {
+    fun everyDecisionForgetsTheDeadline() {
+        val attempt = helperBody("fun attempt(clipboard: ClipboardManager)")
+        assertTrue(attempt.contains("RecoveryClipStep.WAIT -> return"))
+        assertTrue(attempt.contains("RecoveryClipStep.DROP -> drop()"))
+        val clear = attempt.indexOf("RecoveryClipStep.CLEAR -> {")
+        assertTrue(clear >= 0)
+        val dropAt = attempt.indexOf("drop()", clear)
+        val clearAt = attempt.indexOf("clear(clipboard)", clear)
+        assertTrue("CLEAR must forget the deadline before clearing", dropAt in clear until clearAt)
+    }
+
+    /** Fails if: activity teardown cancels the pending clear again. */
+    @Test
+    fun activityTeardownKeepsTheDeadline() {
         val destroy = body("override fun handleOnDestroy()")
-        val cancel = destroy.indexOf("cancelRecoveryClipClear()")
-        val sup = destroy.indexOf("super.handleOnDestroy()")
-        assertTrue("handleOnDestroy does not cancel the clear", cancel >= 0)
-        assertTrue(cancel < sup)
-        val remove = body("private fun cancelRecoveryClipClear()")
-        assertTrue(remove.contains("recoveryClipHandler.removeCallbacks("))
+        assertFalse("handleOnDestroy touches the recovery clip deadline", destroy.contains("RecoveryClip"))
     }
 
-    /** Fails if: the clear task can capture the code, the plugin or the activity. */
+    /** Fails if: coming back to the app stops checking the deadline once the window has focus. */
     @Test
-    fun clearTaskTakesOnlyTheClipboardAndTheStamp() {
-        assertTrue(
-            helper.contains(
-                "internal fun recoveryClipClearTask(clipboard: ClipboardManager, ourTimestamp: Long?): Runnable",
-            ),
-        )
-        assertFalse("the helper file must hold no class", Regex("\\bclass\\b").containsMatchIn(helper))
-        assertFalse(Regex("\\bactivity\\b").containsMatchIn(helper))
+    fun resumeChecksTheDeadlineOnceFocused() {
+        val resume = body("override fun handleOnResume()")
+        assertTrue(resume.contains("super.handleOnResume()"))
+        assertTrue(resume.contains("RecoveryClipDeadline.isPending()"))
+        val focused = resume.indexOf("if (decor.hasWindowFocus()) {")
+        assertTrue(focused >= 0)
+        assertTrue(resume.indexOf("RecoveryClipDeadline.attempt(clipboard)", focused) > focused)
+        val listener = resume.indexOf("override fun onWindowFocusChanged(hasFocus: Boolean)")
+        assertTrue("no window-focus wait", listener >= 0)
+        val gate = resume.indexOf("if (!hasFocus) return", listener)
+        val remove = resume.indexOf("removeOnWindowFocusChangeListener(this)", listener)
+        val attempt = resume.indexOf("RecoveryClipDeadline.attempt(clipboard)", listener)
+        assertTrue(gate in listener until remove)
+        assertTrue("the wait must remove itself before it checks", remove in gate until attempt)
+        assertTrue(resume.contains("addOnWindowFocusChangeListener(wait)"))
+    }
+
+    /** Fails if: the process-wide deadline can hold the code, an activity, a view or a dialog. */
+    @Test
+    fun deadlineHoldsNoCodeAndNoActivity() {
+        assertTrue(helper.contains("internal object RecoveryClipDeadline {"))
+        assertTrue(helper.contains("fun start(clipboard: ClipboardManager, ourTimestamp: Long?)"))
+        val inObject = helper.substring(helper.indexOf("internal object RecoveryClipDeadline {"))
+        for (word in listOf("activity", "Activity", "Context", "View", "Dialog", "String")) {
+            assertFalse("the deadline object names $word", Regex("\\b$word\\b").containsMatchIn(inObject))
+        }
     }
 
     /** Fails if: anything reads the clipboard's content back (the code would return to memory). */
