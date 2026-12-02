@@ -3,6 +3,7 @@ import { type JSX, createSignal, Show } from "solid-js";
 import { Trans, useLingui } from "@lingui-solid/solid/macro";
 import { styled } from "styled-system/jsx";
 
+import { distributionChannel } from "@revolt/client/distribution";
 import { useModals } from "@revolt/modal";
 import { fetchAllChangelogs } from "@revolt/modal/modals/Changelog";
 import { iconSize } from "@revolt/ui";
@@ -33,7 +34,15 @@ const HIGHLIGHTS: { icon: () => JSX.Element; text: () => JSX.Element }[] = [
   },
   {
     icon: () => <MdLock {...iconSize(18)} />,
-    text: () => <Trans>Lock the app on Android and iPhone</Trans>,
+    // App Review 2.3.10: the App Store build may not name Android
+    text: () => (
+      <Show
+        when={distributionChannel() !== "appstore"}
+        fallback={<Trans>App lock</Trans>}
+      >
+        <Trans>Lock the app on Android and iPhone</Trans>
+      </Show>
+    ),
   },
   {
     icon: () => <MdDownload {...iconSize(18)} />,
