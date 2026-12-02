@@ -710,7 +710,7 @@ msgstr "Um simples clique continua apenas abrindo o canal, como sempre aconteceu
 
 #: components/app/interface/settings/user/voice/EntranceSoundOptions.tsx
 msgid "A soundboard sound that plays for everyone when you join a voice channel. It uses the soundboard, so it only plays where you are allowed to use it."
-msgstr "Um som do painel de sons que toque para todos quando aderes a um canal de voz. Use o painel de sons, por isso só toque onde você tem permissão para o usar."
+msgstr "Um som do soundboard que toca para todos quando você entra em um canal de voz. Como usa o soundboard, só toca onde você tem permissão para usá-lo."
 
 
 #: src/interface/channels/forum/ForumChannel.tsx
