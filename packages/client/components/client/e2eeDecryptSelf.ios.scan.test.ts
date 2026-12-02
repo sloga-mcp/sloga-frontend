@@ -26,6 +26,14 @@
 //       `case "e2ee_decrypt":` (alone, first on its line) of the switch that
 //       sits directly in the body of `runGeneric`, which is defined once:
 //       one arm, no command held in a variable, no second arm.
+//       One mention more is allowed, and only this one: a plain string item
+//       of a `case` label (string literals only, first on its line) of the
+//       `switch name` that sits directly in the body of `removedRows`,
+//       defined at most once. That function only reads a generic result for
+//       the `[conversation, id]` rows it reports removed (the command gate's
+//       G8b-event and G8b-return rules pin it); here it must also call no
+//       `engine.decrypt(` and name no self id. Any other mention inside
+//       removedRows, or a second one, counts against the one arm.
 //   I2. That arm, up to the next `case` / `default` label at its depth,
 //       calls `engine.decrypt(` exactly once, with exactly two arguments:
 //       `envelopeJson: <an expression naming no self id>` and
@@ -226,6 +234,10 @@ const SELF_ARG = 'selfUserId:args.optionalString("selfUserId")';
 const RUN_GENERIC_DEF = /\bfunc\s+runGeneric\s*(?:<[^()]*>)?\s*\(/g;
 const RUN_GENERIC_CALL = /(?<!\bfunc\s+)\brunGeneric\s*\(/g;
 const ARGS_PARAM = /(?:^|,)\s*(?:\w+\s+)?args\s*:\s*E2eeCallArgs\s*(?:,|$)/;
+const REMOVED_ROWS_DEF = /\bfunc\s+removedRows\s*\(/g;
+/** A `case` label of plain string literals only, first on its line. */
+const LITERAL_LABEL =
+  /[ \t]*case[ \t]+"[^"\\\n]*"(?:[ \t]*,[ \t]*"[^"\\\n]*")*[ \t]*:/y;
 /** A new binding of, or an assignment to, `args`. */
 const ARGS_REBOUND = [
   /\b(?:let|var)\s+[^=\n;{}]*\bargs\b/g,
@@ -249,6 +261,28 @@ function armEnd(code: string, colon: number): number {
   return code.length;
 }
 
+/**
+ * Whether the mention at `at` is the quoted item `"e2ee_decrypt"` of a plain
+ * string-literal `case` label, first on its line, of a `switch name` that
+ * sits directly in the block opened at `bodyOpen`.
+ */
+function isNameSwitchLabel(m: Masked, at: number, bodyOpen: number): boolean {
+  const lineStart = m.text.lastIndexOf("\n", at - 1) + 1;
+  LITERAL_LABEL.lastIndex = lineStart;
+  const label = LITERAL_LABEL.exec(m.text);
+  if (!label || at >= lineStart + label[0].length) return false;
+  if (m.text[at - 1] !== '"' || m.text[at + COMMAND.length] !== '"') {
+    return false;
+  }
+  const brace = enclosingBrace(m.code, at);
+  if (brace < 0) return false;
+  const braceLine = m.code.lastIndexOf("\n", brace - 1) + 1;
+  if (squash(m.code.slice(braceLine, brace + 1)) !== "switchname{") {
+    return false;
+  }
+  return enclosingBrace(m.code, skipWs(m.code, braceLine)) === bodyOpen;
+}
+
 function pluginViolations(src: string): string[] {
   const m = maskSwift(src);
   const out: string[] = [];
@@ -268,8 +302,53 @@ function pluginViolations(src: string): string[] {
     if (bodyOpen >= 0) body = [bodyOpen, matchClose(m.code, bodyOpen)];
   }
 
+  // I1's one exception: removedRows (defined at most once) may name the
+  // command once, as a label item of the `switch name` directly in its body.
+  const allHits = [...m.text.matchAll(COMMAND_WORD)];
+  const rrDefs = [...m.code.matchAll(REMOVED_ROWS_DEF)];
+  let exempt = -1;
+  if (rrDefs.length > 1) {
+    out.push(
+      `I1 removedRows is defined ${rrDefs.length} times, want at most 1`,
+    );
+  } else if (rrDefs.length === 1) {
+    const open = rrDefs[0].index! + rrDefs[0][0].length - 1;
+    const bodyOpen = m.code.indexOf("{", matchClose(m.code, open));
+    const rr: [number, number] =
+      bodyOpen < 0 ? [0, 0] : [bodyOpen, matchClose(m.code, bodyOpen)];
+    const inside = allHits.filter((h) => h.index! > rr[0] && h.index! < rr[1]);
+    if (inside.length > 1) {
+      out.push(
+        `I1 ${COMMAND} appears ${inside.length} times inside removedRows` +
+          ` (lines ${inside.map((h) => lineOf(src, h.index!)).join(", ")}),` +
+          " want at most 1",
+      );
+    } else if (inside.length === 1) {
+      const at = inside[0].index!;
+      if (isNameSwitchLabel(m, at, rr[0])) exempt = at;
+      else {
+        out.push(
+          `I1 line ${lineOf(src, at)}: ${COMMAND} in removedRows is not an` +
+            " item of a plain `case` label of its `switch name`",
+        );
+      }
+    }
+    for (const call of m.code.slice(rr[0], rr[1]).matchAll(DECRYPT_CALL)) {
+      out.push(
+        `I1 line ${lineOf(src, rr[0] + call.index!)}: removedRows calls` +
+          " engine.decrypt(",
+      );
+    }
+    for (const hit of m.text.slice(rr[0], rr[1]).matchAll(SELF_ID)) {
+      out.push(
+        `I1 line ${lineOf(src, rr[0] + hit.index!)}: removedRows names a` +
+          ` self id (\`${hit[0]}\`)`,
+      );
+    }
+  }
+
   // I1: the one `case "e2ee_decrypt":` label, in runGeneric's switch.
-  const hits = [...m.text.matchAll(COMMAND_WORD)];
+  const hits = allHits.filter((h) => h.index !== exempt);
   if (hits.length !== 1) {
     out.push(
       `I1 ${COMMAND} appears ${hits.length} times outside comments` +
@@ -546,6 +625,34 @@ ${DECRYPT_ARM}        case "e2ee_history":
 }
 `;
 
+/** removedRows as in the real plugin: it names the command in one label. */
+const REMOVED_ROWS = `    static func removedRows(_ name: String, _ json: String, _ args: E2eeCallArgs) -> [[String]] {
+        let parsed = try? JSONSerialization.jsonObject(with: Data(json.utf8), options: [.fragmentsAllowed])
+        switch name {
+        case "e2ee_decrypt", "e2ee_delete_for_everyone", "e2ee_sweep":
+            guard let rows = (parsed as? [String: Any])?["removed"] as? [Any] else {
+                return []
+            }
+            return rows.compactMap { $0 as? [String] }
+        case "e2ee_delete_messages":
+            guard let ids = parsed as? [String], let conversation = try? args.string("conversation") else {
+                return []
+            }
+            return ids.map { [conversation, $0] }
+        default:
+            return []
+        }
+    }
+
+`;
+
+const EXTENSION_HEAD = "private extension E2eePlugin {\n";
+
+/** The conforming plugin with removedRows ahead of runGeneric (real order). */
+const SWIFT_FIXTURE_RR = swapped(SWIFT_FIXTURE, [
+  [EXTENSION_HEAD, EXTENSION_HEAD + REMOVED_ROWS],
+]);
+
 /** A conforming command table. */
 const COMMANDS_FIXTURE = `
 enum E2eeCommands {
@@ -586,6 +693,16 @@ test("fixture: comment and string decoys inside the arm pass", () => {
     ],
   ]);
   assert.deepEqual(pluginViolations(decoyed), []);
+});
+
+test("fixture: the conforming plugin with removedRows passes", () => {
+  assert.deepEqual(pluginViolations(SWIFT_FIXTURE_RR), []);
+});
+
+test("fixture: removedRows after runGeneric passes too", () => {
+  const after =
+    SWIFT_FIXTURE.trimEnd().slice(0, -1) + "\n" + REMOVED_ROWS + "}\n";
+  assert.deepEqual(pluginViolations(after), []);
 });
 
 test("fixture: the conforming command table passes", () => {
@@ -772,7 +889,7 @@ const SWIFT_MUTATIONS: {
   },
   {
     label: "runGeneric's args are not E2eeCallArgs",
-    swaps: [["_ args: E2eeCallArgs)", "_ args: EnvelopeArgs)"]],
+    swaps: [["_ args: E2eeCallArgs) throws", "_ args: EnvelopeArgs) throws"]],
     rules: ["I2"],
     expected: /declare no `args: E2eeCallArgs`/,
   },
@@ -836,11 +953,157 @@ const SWIFT_MUTATIONS: {
   },
 ];
 
-for (const { label, swaps, rules, expected } of SWIFT_MUTATIONS) {
-  test(`fixture mutation (E2eePlugin.swift): ${label}`, () => {
+// Every mutation also runs with removedRows present: its one exempt label
+// must not weaken any rule.
+for (const [where, fixture] of [
+  ["", SWIFT_FIXTURE],
+  [" with removedRows", SWIFT_FIXTURE_RR],
+] as const) {
+  for (const { label, swaps, rules, expected } of SWIFT_MUTATIONS) {
+    test(`fixture mutation (E2eePlugin.swift${where}): ${label}`, () => {
+      assertOnly(
+        label,
+        pluginViolations(swapped(fixture, swaps)),
+        rules,
+        expected,
+      );
+    });
+  }
+}
+
+const RR_LABEL =
+  '        case "e2ee_decrypt", "e2ee_delete_for_everyone", "e2ee_sweep":\n';
+const RR_SWITCH =
+  "        let parsed = try? JSONSerialization.jsonObject(with: Data(json.utf8), options: [.fragmentsAllowed])\n" +
+  "        switch name {\n";
+const RR_ROWS = "            return rows.compactMap { $0 as? [String] }\n";
+const RR_DEFAULT = "        default:\n            return []\n";
+
+/** Mutations of SWIFT_FIXTURE_RR: the exemption is exactly one label. */
+const REMOVED_ROWS_MUTATIONS: typeof SWIFT_MUTATIONS = [
+  {
+    label: "a second real decrypt arm beside the removedRows label",
+    swaps: [
+      [
+        "        default:\n            throw",
+        '        case "e2ee_decrypt":\n            return "null"\n' +
+          "        default:\n            throw",
+      ],
+    ],
+    rules: ["I1"],
+    expected: /appears 2 times outside comments/,
+  },
+  {
+    label: "a real decrypt call in the dispatcher beside the removedRows label",
+    swaps: [
+      [
+        "        switch E2eeCommands.route(for: name) {\n",
+        '        if name == "e2ee_decrypt" {\n' +
+          '            _ = try? E2eeRuntime.shared.engine().decrypt(envelopeJson: "{}", selfUserId: nil)\n' +
+          "        }\n" +
+          "        switch E2eeCommands.route(for: name) {\n",
+      ],
+    ],
+    rules: ["I1"],
+    expected: /appears 2 times outside comments/,
+  },
+  {
+    label: "only the removedRows label is left",
+    swaps: [[DECRYPT_ARM, ""]],
+    rules: ["I1"],
+    expected: /appears 0 times outside comments/,
+  },
+  {
+    label: "removedRows calls engine.decrypt",
+    swaps: [
+      [
+        RR_ROWS,
+        "            _ = try? E2eeRuntime.shared.engine().decrypt(envelopeJson: json, selfUserId: nil)\n" +
+          RR_ROWS,
+      ],
+    ],
+    rules: ["I1"],
+    expected: /removedRows calls engine\.decrypt\(/,
+  },
+  {
+    label: "removedRows reads a self id",
+    swaps: [
+      [
+        RR_ROWS,
+        '            _ = try? args.optionalString("selfUserId")\n' + RR_ROWS,
+      ],
+    ],
+    rules: ["I1"],
+    expected: /removedRows names a self id/,
+  },
+  {
+    label: "removedRows names the command a second time",
+    swaps: [
+      [
+        RR_ROWS,
+        '            if name == "e2ee_decrypt" { return [] }\n' + RR_ROWS,
+      ],
+    ],
+    rules: ["I1"],
+    expected: /appears 2 times inside removedRows/,
+  },
+  {
+    label: "the command held in a variable in removedRows",
+    swaps: [[RR_SWITCH, '        let cmd = "e2ee_decrypt"\n' + RR_SWITCH]],
+    rules: ["I1"],
+    expected: /appears 2 times inside removedRows/,
+  },
+  {
+    label: "the removedRows mention is a comparison, not a label item",
+    swaps: [[RR_LABEL, '        case let n where n == "e2ee_decrypt":\n']],
+    rules: ["I1"],
+    expected: /in removedRows is not an item of a plain `case` label/,
+  },
+  {
+    label: "a non-literal item in the removedRows label",
+    swaps: [
+      [RR_LABEL, '        case "e2ee_sweep", Self.extra, "e2ee_decrypt":\n'],
+    ],
+    rules: ["I1"],
+    expected: /in removedRows is not an item of a plain `case` label/,
+  },
+  {
+    label: "removedRows switches on something other than name",
+    swaps: [[RR_SWITCH, RR_SWITCH.replace("switch name {", "switch json {")]],
+    rules: ["I1"],
+    expected: /in removedRows is not an item of a plain `case` label/,
+  },
+  {
+    label: "the removedRows label in a nested switch",
+    swaps: [
+      [RR_LABEL, '        case "e2ee_delete_for_everyone", "e2ee_sweep":\n'],
+      [
+        RR_DEFAULT,
+        "        default:\n" +
+          "            switch name {\n" +
+          '            case "e2ee_decrypt":\n' +
+          "                return []\n" +
+          "            default:\n" +
+          "                return []\n" +
+          "            }\n",
+      ],
+    ],
+    rules: ["I1"],
+    expected: /in removedRows is not an item of a plain `case` label/,
+  },
+  {
+    label: "a second removedRows",
+    swaps: [[EXTENSION_HEAD, EXTENSION_HEAD + REMOVED_ROWS]],
+    rules: ["I1"],
+    expected: /removedRows is defined 2 times, want at most 1/,
+  },
+];
+
+for (const { label, swaps, rules, expected } of REMOVED_ROWS_MUTATIONS) {
+  test(`fixture mutation (E2eePlugin.swift removedRows): ${label}`, () => {
     assertOnly(
       label,
-      pluginViolations(swapped(SWIFT_FIXTURE, swaps)),
+      pluginViolations(swapped(SWIFT_FIXTURE_RR, swaps)),
       rules,
       expected,
     );

@@ -6,6 +6,7 @@ import { styled } from "styled-system/jsx";
 import { MessageContextMenu, useMessage } from "@revolt/app";
 import { serverActionsBlocked } from "@revolt/app/interface/channels/text/e2eeTranscriptTrust";
 import { useClient, useE2EE, useUser } from "@revolt/client";
+import { encryptedDeleteChoices } from "@revolt/client/e2eeDeleteMenu";
 import { protectedActionsBlocked } from "@revolt/client/protectedShield";
 import { useModals } from "@revolt/modal";
 import { useState } from "@revolt/state";
@@ -69,6 +70,31 @@ export function MessageToolbar() {
     }
   }
 
+  /**
+   * An encrypted 1:1 DM row has no server copy, so the delete above never
+   * applies to it. The toolbar offers "Delete for me", always behind its
+   * confirm; "Delete for everyone" is in the message menu.
+   */
+  const deleteForMeOffered = () =>
+    !!message &&
+    encryptedDeleteChoices({
+      encrypted: encrypted(),
+      directMessage: message.channel?.type === "DirectMessage",
+      own: !!message.author?.self,
+      system: !!message.systemMessage,
+      marker: !!e2ee?.rowMarker(message.id),
+      canDeleteForMe: !!e2ee?.canDeleteForMe(message),
+      canDeleteForEveryone: !!e2ee?.canDeleteForEveryone(message),
+    }).forMe;
+
+  /**
+   * Ask before deleting this device's copy; there is no shift-click skip
+   */
+  function deleteForMe() {
+    if (!message || !deleteForMeOffered()) return;
+    openModal({ type: "delete_message", message, scope: "me" });
+  }
+
   return (
     <Base class="Toolbar">
       <Show when={message?.channel?.havePermission("SendMessage")}>
@@ -117,6 +143,12 @@ export function MessageToolbar() {
         }
       >
         <div class={tool()} onClick={deleteMessage}>
+          <Ripple />
+          <MdDelete {...iconSize(20)} />
+        </div>
+      </Show>
+      <Show when={deleteForMeOffered()}>
+        <div class={tool()} onClick={deleteForMe}>
           <Ripple />
           <MdDelete {...iconSize(20)} />
         </div>

@@ -91,6 +91,19 @@ private const val DOWNGRADE_CONFIRM_DELAY_MS: Long = GROWTH_CONFIRM_DELAY_MS
  */
 internal val GENERIC_CALL_REFUSED: Set<String> = setOf("e2ee_split_begin")
 
+/**
+ * The page event for message rows the core removed (Slice 1, plan F6), the
+ * desktop event of the same name: `{removed: [[conversation, id], ...]}`, ids
+ * only, never content, and nothing when no row was removed. The webview takes
+ * it as a cache hint (it re-reads each id and never makes a network call
+ * from it). Emitted only from the four `call()` arms whose results report
+ * removed rows: `e2ee_decrypt`, `e2ee_delete_for_everyone` and `e2ee_sweep`
+ * (the result's top-level `removed`) and `e2ee_delete_messages` (the bare ids
+ * it returns, paired with its `conversation` argument). `removed` in any
+ * other result lists devices or user ids and is never read for this.
+ */
+internal const val MESSAGES_REMOVED_EVENT = "e2ee-messages-removed"
+
 /** Whether the generic `call()` refuses [name] outright (see [GENERIC_CALL_REFUSED]). */
 internal fun genericCallRefuses(name: String): Boolean = name in GENERIC_CALL_REFUSED
 
@@ -278,14 +291,17 @@ class E2eePlugin : Plugin() {
                 // Native records it trust-on-first-use as the store's owner.
                 // Absent (an older frontend) passes null, and native then holds
                 // own copies until the owner is known.
-                "e2ee_decrypt" ->
-                    resolveJson(
-                        call,
+                // Its result reports the rows the core removed meanwhile (the
+                // queue it drains); they are emitted before the resolve.
+                "e2ee_decrypt" -> {
+                    val json =
                         engine.decrypt(
                             objectJson(call, "envelope"),
                             call.getString("selfUserId"),
-                        ),
-                    )
+                        )
+                    emitMessagesRemoved(removedRowsIn(json))
+                    resolveJson(call, json)
+                }
                 "e2ee_history" ->
                     resolveJson(
                         call,
@@ -334,6 +350,69 @@ class E2eePlugin : Plugin() {
                     )
                     resolveJson(call, "null")
                 }
+                // ---- Timed messages and encrypted delete (Slice 1, plan F8) ----
+                // The two sends take a REQUIRED `options` object, read only
+                // through objectJson: absent, null or not an object is
+                // invalid_argument{options}, never a default and never the
+                // plain encrypt (a timed message must not leave as an ordinary
+                // one). The core parses the object strictly. `attachments`,
+                // when present, is a strict string list. None of the six
+                // provisions a store: the Rust crate refuses, or answers
+                // empty, on an unprovisioned one.
+                "e2ee_encrypt_with" ->
+                    resolveJson(
+                        call,
+                        engine.encryptWith(
+                            requireString(call, "peerUserId"),
+                            requireString(call, "selfUserId"),
+                            call.getObject("peerBundle")?.toString(),
+                            call.getObject("selfBundle")?.toString(),
+                            requireString(call, "content"),
+                            optionalStringList(call, "attachments"),
+                            objectJson(call, "options"),
+                        ),
+                    )
+                "e2ee_encrypt_group_with" ->
+                    resolveJson(
+                        call,
+                        engine.encryptGroupWith(
+                            requireString(call, "conversationId"),
+                            requireString(call, "selfUserId"),
+                            call.getArray("bundles")?.toString(),
+                            requireString(call, "content"),
+                            optionalStringList(call, "attachments"),
+                            objectJson(call, "options"),
+                        ),
+                    )
+                // Resolves the bare array of ids removed; each is paired with
+                // `conversation` for the event.
+                "e2ee_delete_messages" -> {
+                    val conversation = requireString(call, "conversation")
+                    val json = engine.deleteMessages(conversation, requireStringList(call, "ids"))
+                    emitMessagesRemoved(removedIdsIn(conversation, json))
+                    resolveJson(call, json)
+                }
+                // `ids` and `mids` are both required ([] when unused).
+                "e2ee_delete_for_everyone" -> {
+                    val json =
+                        engine.deleteForEveryone(
+                            requireString(call, "conversation"),
+                            requireString(call, "selfUserId"),
+                            call.getObject("peerBundle")?.toString(),
+                            call.getObject("selfBundle")?.toString(),
+                            requireStringList(call, "ids"),
+                            requireStringList(call, "mids"),
+                        )
+                    emitMessagesRemoved(removedRowsIn(json))
+                    resolveJson(call, json)
+                }
+                "e2ee_sweep" -> {
+                    val json = engine.sweep()
+                    emitMessagesRemoved(removedRowsIn(json))
+                    resolveJson(call, json)
+                }
+                "e2ee_newest_message" ->
+                    resolveJson(call, engine.newestMessage(requireString(call, "conversation")))
                 "e2ee_attachment_prepare" ->
                     resolveJson(
                         call,
@@ -779,6 +858,71 @@ class E2eePlugin : Plugin() {
         notifyListeners("callKeysChanged", payload)
     }
 
+    /**
+     * Emit [MESSAGES_REMOVED_EVENT] with [rows] as `{removed: [[conversation,
+     * id], ...]}`; nothing when [rows] is empty. Called by the four arms
+     * named at the constant, before their resolve: their result drained the
+     * core's queue of removed rows and is the only report of them, so the
+     * event goes out whatever the webview then does with the call. Same
+     * carrier as [emitKeysChanged].
+     */
+    private fun emitMessagesRemoved(rows: List<Pair<String, String>>) {
+        if (rows.isEmpty()) return
+        val removed = org.json.JSONArray()
+        for ((conversation, id) in rows) {
+            removed.put(org.json.JSONArray().put(conversation).put(id))
+        }
+        val payload = JSObject()
+        payload.put("removed", removed)
+        notifyListeners(MESSAGES_REMOVED_EVENT, payload)
+    }
+
+    /**
+     * The top-level `removed` rows of an `e2ee_decrypt`,
+     * `e2ee_delete_for_everyone` or `e2ee_sweep` result: `[[conversation,
+     * id], ...]`. Absent is none; a malformed entry is dropped, never guessed
+     * at; JSON that does not parse is none (the webview, which transports the
+     * same text, would fail on it as well).
+     */
+    private fun removedRowsIn(json: String): List<Pair<String, String>> {
+        val parsed: org.json.JSONArray? =
+            try {
+                org.json.JSONObject(json).optJSONArray("removed")
+            } catch (error: Exception) {
+                null
+            }
+        val removed = parsed ?: return emptyList()
+        val rows = ArrayList<Pair<String, String>>(removed.length())
+        for (i in 0 until removed.length()) {
+            val pair = removed.optJSONArray(i) ?: continue
+            if (pair.length() != 2) continue
+            val conversation = pair.opt(0) as? String ?: continue
+            val id = pair.opt(1) as? String ?: continue
+            rows.add(conversation to id)
+        }
+        return rows
+    }
+
+    /**
+     * The ids an `e2ee_delete_messages` result names (a bare JSON array of
+     * strings), each paired with the [conversation] the call named. A
+     * non-string entry is dropped; JSON that does not parse is none.
+     */
+    private fun removedIdsIn(conversation: String, json: String): List<Pair<String, String>> {
+        val ids =
+            try {
+                org.json.JSONArray(json)
+            } catch (error: Exception) {
+                return emptyList()
+            }
+        val rows = ArrayList<Pair<String, String>>(ids.length())
+        for (i in 0 until ids.length()) {
+            val id = ids.opt(i) as? String ?: continue
+            rows.add(conversation to id)
+        }
+        return rows
+    }
+
     /** `group_id` from a resolve JSON, or null if absent/malformed. */
     private fun parseGroupId(json: String): String? =
         try {
@@ -865,6 +1009,16 @@ class E2eePlugin : Plugin() {
             ?: throw E2eeException.Failure(
                 "{\"type\":\"invalid_argument\",\"field\":\"$key\"}",
             )
+
+    /**
+     * An OPTIONAL string array: absent or JSON null is empty; present, it
+     * goes through [requireStringList], so anything but an array is
+     * invalid_argument rather than silently no list (the plain sends'
+     * `getArray(...) ?: emptyList()` would send the message without its
+     * attachments).
+     */
+    private fun optionalStringList(call: PluginCall, key: String): List<String> =
+        if (call.data.isNull(key)) emptyList() else requireStringList(call, key)
 
     /**
      * Destroy ALL local E2EE state — behind a BLOCKING NATIVE dialog.

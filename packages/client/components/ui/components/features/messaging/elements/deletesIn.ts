@@ -59,3 +59,62 @@ export function deletesIn(expiresAt: Date | undefined, now: number): DeletesIn {
     hours: Math.floor((remaining % DAY) / HOUR),
   };
 }
+
+/**
+ * The seconds tier: time left on a short timer (a disappearing message,
+ * 5 s to 1 h), for a caption that counts seconds.
+ *
+ * A sibling of `deletesIn` rather than a flag on it, so `DeletesIn` and every
+ * caller of it keep exactly the output they had.
+ */
+export type DeletesInShort =
+  | { kind: "none" }
+  | { kind: "soon" }
+  | { kind: "seconds"; seconds: number }
+  | { kind: "minutes"; minutes: number; seconds: number }
+  | { kind: "hours"; hours: number; minutes: number };
+
+const SECOND = 1_000;
+
+/**
+ * Same rules as `deletesIn` (floored, never overstated), one unit finer.
+ *
+ * There is no days tier: a short timer is an hour at most, and a deadline
+ * further off than a day (a clock that was set back) still reads truthfully
+ * as a large number of hours.
+ *
+ * @param expiresAt When it disappears, epoch milliseconds; undefined when it does not
+ * @param now Current time in epoch milliseconds
+ * @returns `none` when there is no usable deadline (undefined, or a
+ * non-finite value on either side), `soon` under one full second left (zero
+ * and overdue included), otherwise the two largest whole units
+ */
+export function deletesInShort(
+  expiresAt: number | undefined,
+  now: number,
+): DeletesInShort {
+  if (expiresAt === undefined) return { kind: "none" };
+
+  const remaining = expiresAt - now;
+  if (!Number.isFinite(remaining)) return { kind: "none" };
+
+  if (remaining < SECOND) return { kind: "soon" };
+
+  if (remaining < MINUTE) {
+    return { kind: "seconds", seconds: Math.floor(remaining / SECOND) };
+  }
+
+  if (remaining < HOUR) {
+    return {
+      kind: "minutes",
+      minutes: Math.floor(remaining / MINUTE),
+      seconds: Math.floor((remaining % MINUTE) / SECOND),
+    };
+  }
+
+  return {
+    kind: "hours",
+    hours: Math.floor(remaining / HOUR),
+    minutes: Math.floor((remaining % HOUR) / MINUTE),
+  };
+}

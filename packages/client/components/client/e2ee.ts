@@ -72,6 +72,35 @@ import {
   writeWasShared,
 } from "./e2eeDeviceShared.ts";
 import {
+  type E2EEMessageMeta,
+  type E2EERowMarker,
+  type E2EESendOptions,
+  type EphemeralShell,
+  type SendRefusal,
+  type SweepAnswer,
+  type TimedSendAvailability,
+  activeDevicesIn,
+  cursorAt,
+  ExpiryScheduler,
+  isTypedError,
+  isUnknownCommand,
+  messageMetaOf,
+  nativeSendOptions,
+  newMid,
+  parseRemoved,
+  pastPointer,
+  peerSupport,
+  readE2EESendOptions,
+  rowMarkerOf,
+  sameMeta,
+  sendRefusalOf,
+  silentAction,
+  stringList,
+  SWEEP_AFTER,
+  timedSendDecision,
+  unreadAfterRemoval,
+} from "./e2eeEphemeral.ts";
+import {
   type GroupGrowthOutcome,
   groupEnableNamedIds,
   groupEnableRoster,
@@ -127,6 +156,14 @@ import {
   MLS_REQUEST_DEADLINE_MS,
   settleCallRosterReconcile,
 } from "./e2eeRatelimitPolicy";
+import {
+  type DeleteForEveryoneResult,
+  type RetractNotice,
+  deleteBlob,
+  OwnBlobs,
+  PendingRetracts,
+  Retractor,
+} from "./e2eeRetract.ts";
 import { isNoteToSelfConversation, resolveDmConversation } from "./e2eeSelfDm";
 import { errorName, settleDelivered } from "./e2eeSendSettle";
 import { parseSplitCapability } from "./e2eeSplitCapability.ts";
@@ -403,6 +440,29 @@ export {
   groupGrowthOutcomeOf,
 } from "./e2eeGroupGrowth.ts";
 
+// Timed and deletable messages: the helpers the composer, draft and message
+// lanes use, beside the bridge's own methods
+export {
+  type E2EEMessageMeta,
+  type E2EERowMarker,
+  type E2EESendOptions,
+  type SendRefusal,
+  type TimedSendAvailability,
+  attachE2EESendOptions,
+  E2EE_REFUSED_SEND_ERROR_PREFIX,
+  isMid,
+  isTtl,
+  newMid,
+  oneDeviceLacks,
+  refusedReasonOf,
+  refusedSendError,
+  timedSendAvailableOn,
+} from "./e2eeEphemeral.ts";
+export {
+  type DeleteForEveryoneResult,
+  type RetractNotice,
+} from "./e2eeRetract.ts";
+
 /** Native `SafetyNumber` (digits + verification flags — never key bytes) */
 export type SafetyNumber = {
   digits: string;
@@ -668,6 +728,14 @@ type HistoryRow = {
   } | null;
   created_at: number;
   attachments?: E2EEAttachmentMeta[];
+  /** Sender-made message id; unique per (conversation, sender) */
+  client_mid?: string | null;
+  /** Sender's clock at send time, Unix MILLISECONDS */
+  sender_ts?: number | null;
+  /** A timed row, or a contentless "deleted" / "expired" line */
+  eph?: boolean;
+  /** When a timed row disappears, Unix ms */
+  expires_at?: number | null;
 };
 
 type DecryptOutcome =
@@ -684,7 +752,15 @@ type DecryptOutcome =
       control: string | null;
       control_detail: { user_id?: string; roster?: string[] } | null;
     }
-  | { kind: "duplicate"; id: string }
+  | {
+      kind: "duplicate";
+      id: string;
+      /** Handled, and nothing to show (`silentAction`) */
+      silent?: string;
+      /** `silent: "expired"` only: the chat, and its one "expired" line */
+      conversation?: string;
+      row_id?: string;
+    }
   | {
       kind: "undecryptable";
       id: string;
@@ -705,6 +781,11 @@ type EncryptResult = {
     envelopes: unknown[];
   };
   revoked_devices: string[];
+  /** Present on a message sent with options */
+  mid?: string;
+  sender_ts?: number;
+  /** Present exactly when the message was sent as a timed one (Unix ms) */
+  expires_at?: number;
 };
 
 /** User-facing error for encrypt-mode failures (never falls back) */
@@ -729,10 +810,47 @@ export class E2EESendError extends Error {
        *  (`E2EEPeerChangedError`). */
       | "peer_changed"
       /** Files for a chat that a text message has to encrypt first. */
-      | "first_file",
+      | "first_file"
+      /** Refused as asked (`E2EESendRefusedError`). */
+      | "refused",
   ) {
     super(message);
     this.name = "E2EESendError";
+  }
+}
+
+/**
+ * A send refused because what was asked of it cannot be honored: a timer the
+ * other person's app, or this one, does not know, or a message id the core
+ * will not send again. Nothing was sent, and nothing was sent without the
+ * timer. `permanent`: the same entry will be refused again as it stands.
+ */
+export class E2EESendRefusedError extends E2EESendError {
+  readonly reason: SendRefusal;
+  readonly permanent: boolean;
+  /** `peer_lacks` only: the devices that cannot honor it. */
+  readonly deviceIds: string[];
+
+  constructor(reason: SendRefusal, deviceIds: string[] = []) {
+    super(
+      reason === "peer_lacks"
+        ? "This person's app can't receive disappearing messages yet. Nothing was sent."
+        : reason === "shell_lacks"
+          ? "Update Sloga to send disappearing messages in encrypted chats. Nothing was sent."
+          : "The message could not be encrypted as asked. Nothing was sent.",
+      "refused",
+    );
+    this.reason = reason;
+    this.permanent = reason !== "shell_unknown";
+    this.deviceIds = deviceIds;
+  }
+}
+
+/** A delete of encrypted messages on this device that could not be done. */
+export class E2EEDeleteError extends Error {
+  constructor(readonly reason: "unsupported" | "not_allowed" | "failed") {
+    super("The messages could not be deleted.");
+    this.name = "E2EEDeleteError";
   }
 }
 
@@ -1400,6 +1518,15 @@ interface NativeTransport {
     callback: (mode: string) => void,
   ): Promise<() => void>;
   /**
+   * Subscribe to `e2ee-messages-removed`: rows the core removed, as
+   * `{ removed: [[conversation, id], ...] }`. A cache hint and nothing more
+   * (on Tauri any window may emit it, and it says the same for every cause).
+   * Rejects on a shell that does not have the event.
+   */
+  subscribeMessagesRemoved(
+    callback: (payload: unknown) => void,
+  ): Promise<() => void>;
+  /**
    * iOS only (`capacitorCouriersOrphanedRecovery`): the native recovery
    * sheet kept a minted backup bundle because the page that opened it was
    * reloaded under it, and it waits for the next `e2ee_backup_refresh_if_due`
@@ -1455,6 +1582,15 @@ class TauriTransport implements NativeTransport {
   ): Promise<() => void> {
     if (!this.#tauri.event) return () => {};
     return this.#tauri.event.listen<string>("e2ee:recovery-complete", (event) =>
+      callback(event.payload),
+    );
+  }
+
+  async subscribeMessagesRemoved(
+    callback: (payload: unknown) => void,
+  ): Promise<() => void> {
+    if (!this.#tauri.event) throw { type: "unavailable" };
+    return this.#tauri.event.listen<unknown>("e2ee-messages-removed", (event) =>
       callback(event.payload),
     );
   }
@@ -1572,6 +1708,12 @@ class ElectronTransport implements NativeTransport {
       callback(String(payload)),
     );
   }
+
+  async subscribeMessagesRemoved(
+    callback: (payload: unknown) => void,
+  ): Promise<() => void> {
+    return this.#e2ee.on("e2ee-messages-removed", callback);
+  }
 }
 
 /**
@@ -1680,6 +1822,11 @@ type E2eeCapacitorPlugin = {
   addListener(
     eventName: "backupBundleWaiting",
     listenerFunc: () => void,
+  ): Promise<{ remove: () => Promise<void> }>;
+  /** Rows the core removed (see `subscribeMessagesRemoved`). */
+  addListener(
+    eventName: "e2ee-messages-removed",
+    listenerFunc: (payload: unknown) => void,
   ): Promise<{ remove: () => Promise<void> }>;
 };
 
@@ -2006,6 +2153,18 @@ class CapacitorTransport implements NativeTransport {
     };
   }
 
+  async subscribeMessagesRemoved(
+    callback: (payload: unknown) => void,
+  ): Promise<() => void> {
+    const handle = await this.#plugin.addListener(
+      "e2ee-messages-removed",
+      callback,
+    );
+    return () => {
+      void handle.remove();
+    };
+  }
+
   /**
    * Protected channels (S7 D9): the Android text-plane probe, asked once per
    * bridge. Android only; the bridge never asks on iOS.
@@ -2185,6 +2344,18 @@ export class E2EEBridge implements E2EEAdapter {
    * shape what renders inside an encrypted conversation.
    */
   readonly attachmentMeta = new ReactiveMap<string, E2EEAttachmentMeta[]>();
+
+  /**
+   * What is known of an encrypted message besides its text (reactive, from
+   * the native store only): timer, message id, marker. See `E2EEMessageMeta`.
+   */
+  readonly messageMeta = new ReactiveMap<string, E2EEMessageMeta>();
+
+  /**
+   * Deletes for everyone that ended without reaching the other person, by
+   * notice key. The app tells the user and calls `dismissRetractNotice`.
+   */
+  readonly retractNotices = new ReactiveMap<string, RetractNotice>();
 
   /** Attachment fetches currently in flight (dedupe across syncs) */
   #fetchingAttachments = new Set<string>();
@@ -2419,6 +2590,92 @@ export class E2EEBridge implements E2EEAdapter {
    */
   #noUsableDevice = new Set<string>();
 
+  // ---- Timed and deletable messages (see "Ephemeral messages" below) ----
+
+  /** Whether this shell has the ephemeral commands; absent = not known. */
+  #ephShell = new ReactiveMap<"state", "present" | "missing">();
+  /** A `_with` command was answered as unknown (`#withCommandUnknown`). */
+  #withProvedMissing = false;
+
+  /** Per peer: do all their devices honor ephemeral messages (hint). */
+  #peerEph = new ReactiveMap<string, "ok" | "lacks">();
+  /** Per peer: active devices at the last capability read. */
+  #peerDevices = new Map<string, number>();
+  #peerEphLoading = new Set<string>();
+  #peerEphFailedAt = new Map<string, number>();
+
+  /** Files of own timed messages, released only by an expiry. */
+  #ownBlobs = new OwnBlobs();
+  #blobsReleased = new Set<string>();
+  #blobDeleteUnsupported = false;
+
+  /** `conversation/id` removed on this page: an earlier read is stale. */
+  #removedIds = new Set<string>();
+  #removedQueue: Promise<void> = Promise.resolve();
+  #removedSubscription: Promise<() => void> | null = null;
+  /** The shell's event is live; until then a result's own list is used. */
+  #removedByEvent = false;
+  /**
+   * Ids this page knew as encrypted rows and took out (`#dropRow`). Trust
+   * goes with the object, but the id must still never reach a server
+   * delete: the plain-chat timer can hold it (`wasEncryptedMessage`).
+   */
+  #droppedEncrypted = new Set<string>();
+  /** `onRowRemoved` listeners: rows this bridge read back as gone. */
+  #rowRemovedListeners = new Set<(id: string, channelId: string) => void>();
+
+  /** One parked-delete reconcile per sender, at most every 30 s. */
+  #parkedReconcileAt = new Map<string, number>();
+  #parkedTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  /** The own-key replenish in flight (`#replenish`). */
+  #replenishing: Promise<void> | null = null;
+
+  #visibilityListener: (() => void) | null = null;
+
+  /** The app's one expiry timer. The bridge only exists in the main window. */
+  #expiry = new ExpiryScheduler({
+    now: () => Date.now(),
+    setTimer: (fn, ms) => setTimeout(fn, ms),
+    clearTimer: (handle) =>
+      clearTimeout(handle as ReturnType<typeof setTimeout>),
+    sweep: () => this.#sweep(),
+    beforeSweep: (now) => this.#releaseBlobs(this.#ownBlobs.takeDue(now)),
+    expired: (ids) =>
+      this.#noteRemoved(
+        ids.flatMap((id): [string, string][] => {
+          const meta = this.messageMeta.get(id);
+          return meta ? [[meta.conversation, id]] : [];
+        }),
+      ),
+  });
+
+  #retractor = new Retractor({
+    now: () => Date.now(),
+    mintKey: () => newMid(),
+    store: () => this.#pendingRetracts(),
+    native: (conversation, mids) =>
+      this.#invokeDeleteForEveryone(conversation, mids),
+    post: async (payload) =>
+      (
+        await this.#api<{ receipts: unknown }>(
+          "POST",
+          "/e2ee/messages",
+          payload,
+        )
+      ).receipts,
+    receipts: async (receipts) => {
+      await this.#invoke("e2ee_handle_receipts", { receipts });
+    },
+    reconcile: async (conversation) => {
+      await this.#reconcileDevices(conversation);
+    },
+    releaseBlobs: (blobIds) => this.#releaseBlobs(blobIds),
+    notify: (notice) => this.retractNotices.set(notice.key, notice),
+    log: (step, error) =>
+      console.warn(`[e2ee] delete ${step} failed:`, errorName(error)),
+  });
+
   constructor(client: Client) {
     this.#client = client;
     this.#transport = createNativeTransport();
@@ -2458,6 +2715,8 @@ export class E2EEBridge implements E2EEAdapter {
     this.#watchOrphanedBackup();
     // Desktop and iOS: re-check the backup when the main window regains focus
     this.#watchBackupFocus();
+    // Timers do not run while a window or phone sleeps: sweep on return
+    this.#watchVisibility();
   }
 
   /**
@@ -2502,12 +2761,20 @@ export class E2EEBridge implements E2EEAdapter {
   // IPC + raw HTTP plumbing
   // ================================================================
 
+  /**
+   * The one way to native. After a command that may have removed rows or set
+   * a deadline (`SWEEP_AFTER`) a sweep is asked for, unless `quiet`: the
+   * reads that follow a removal, which must not start the next one.
+   */
   #invoke<T>(
     command: string,
     args?: Record<string, unknown> | Uint8Array,
-    options?: { headers?: Record<string, string> },
+    options?: { headers?: Record<string, string>; quiet?: boolean },
   ): Promise<T> {
-    return this.#transport.invoke<T>(command, args, options);
+    const run = this.#transport.invoke<T>(command, args, options);
+    if (options?.quiet || !SWEEP_AFTER.has(command)) return run;
+    // In a `finally`, so a failed decrypt or send sweeps too
+    return run.finally(() => this.#expiry.request());
   }
 
   /**
@@ -2865,6 +3132,9 @@ export class E2EEBridge implements E2EEAdapter {
       // A "this app shares its identity" verdict from an earlier run of
       // this install, for this device id (multi-device D5/D6).
       if (status.device_id) this.#restoreDeviceShared(status.device_id);
+
+      // Timed messages: what expired while the app was closed goes first
+      if (status.enabled) this.#expiry.request();
 
       if (status.enabled && !status.published) {
         // A restore, or a "Start fresh" whose MFA'd first publication never
@@ -3505,6 +3775,9 @@ export class E2EEBridge implements E2EEAdapter {
       console.error("[e2ee] post-claim housekeeping failed", error);
     }
 
+    // Deletes the other side is still owed: the POST needs this bound session
+    void this.#retractor.resume();
+
     // Refresh the backup if native says one is due, on the shells that do
     // (`refreshesBackup`: Tauri, Electron, iOS; never Android).
     // On iOS this also uploads a recovery bundle the native sheet kept for
@@ -3816,7 +4089,15 @@ export class E2EEBridge implements E2EEAdapter {
     });
   }
 
-  async #replenish(): Promise<void> {
+  /** Single-flight: a self reconcile and its caller may both ask. */
+  #replenish(): Promise<void> {
+    this.#replenishing ??= this.#replenishNow().finally(() => {
+      this.#replenishing = null;
+    });
+    return this.#replenishing;
+  }
+
+  async #replenishNow(): Promise<void> {
     const state = this.status.get("state");
     if (!state?.device_id) return;
 
@@ -3902,6 +4183,8 @@ export class E2EEBridge implements E2EEAdapter {
        * this install never minted, twice running (multi-device D6).
        */
       own_device_diverged?: boolean;
+      /** Self reconcile only: our listing lacks this build's capability */
+      republish_needed?: boolean;
     }>("e2ee_reconcile_devices", { userId, devices });
 
     if (userId === this.#client.user?.id && report.new_devices.length) {
@@ -3913,6 +4196,13 @@ export class E2EEBridge implements E2EEAdapter {
     ) {
       this.#raiseDeviceShared("diverged");
     }
+    if (userId === this.#client.user?.id && report.republish_needed === true) {
+      void this.#replenish().catch((error) =>
+        console.warn("[e2ee] republish failed:", errorName(error)),
+      );
+    }
+    // Their capability bits came with this listing
+    if (userId !== this.#client.user?.id) this.#refreshPeerEph(userId);
 
     // Peer new devices: arm (or, when the listing is fully covered,
     // disarm) the bundle prefetch for the next send (§1 / MAJOR-4)
@@ -4124,6 +4414,7 @@ export class E2EEBridge implements E2EEAdapter {
       // Before the mode/sync work, so a failure there cannot cost the call
       // its notice
       this.#emitDeviceRevoked(userId, deviceId);
+      if (userId !== this.#client.user?.id) this.#refreshPeerEph(userId);
       await this.#refreshMode(userId);
       await this.#syncRecent(userId);
     } catch (error) {
@@ -4211,7 +4502,13 @@ export class E2EEBridge implements E2EEAdapter {
     // EVERY outcome is durably processed native-side → always ack
     this.#client.events.send({ type: "E2EEAck", ids: [outcome.id] });
 
-    if (outcome.kind === "duplicate") return;
+    this.#noteResultRemoved(outcome);
+
+    if (outcome.kind === "duplicate") {
+      // Nothing shown: no unread, no notification, no reorder
+      this.#onSilentOutcome(outcome, envelope.sender_user_id);
+      return;
+    }
 
     const conversation = outcome.conversation;
     const isGroup =
@@ -4375,6 +4672,7 @@ export class E2EEBridge implements E2EEAdapter {
       content,
       opportunistic,
       data.e2eeAttachments ?? [],
+      this.#sendOptionsOf(data),
     );
     if (!result) {
       // Opportunistic establishment found no usable peer keys (stale or
@@ -4424,6 +4722,7 @@ export class E2EEBridge implements E2EEAdapter {
             sequence: null,
             detail: null,
             created_at: Math.floor(Date.now() / 1000),
+            ...this.#echoExtras(result),
           },
           true,
         ),
@@ -4579,6 +4878,7 @@ export class E2EEBridge implements E2EEAdapter {
       content,
       data.e2eeAttachments ?? [],
       [...channel.recipientIds.values()],
+      this.#sendOptionsOf(data),
     );
 
     let receipts: unknown[];
@@ -4612,6 +4912,7 @@ export class E2EEBridge implements E2EEAdapter {
             sequence: null,
             detail: null,
             created_at: Math.floor(Date.now() / 1000),
+            ...this.#echoExtras(result),
           },
           true,
         ),
@@ -4657,9 +4958,16 @@ export class E2EEBridge implements E2EEAdapter {
     content: string,
     attachmentIds: string[],
     memberIds: string[],
+    send: E2EESendOptions,
   ): Promise<EncryptResult> {
     const bundles: KeyBundle[] = [];
     const fetched = new Set<string>();
+
+    // Timed messages are 1:1 only; the core refuses one here as well
+    if (send.ttlS !== undefined) {
+      throw new E2EESendRefusedError("not_encrypted_dm");
+    }
+    const withOptions = await this.#sendsWithOptions(send);
 
     const selfId = this.#client.user!.id;
     const prefetchedMembers: string[] = [];
@@ -4683,13 +4991,21 @@ export class E2EEBridge implements E2EEAdapter {
 
     for (let attempt = 0; attempt < 8; attempt++) {
       try {
-        const result = await this.#invoke<EncryptResult>("e2ee_encrypt_group", {
+        const args = {
           conversationId,
           selfUserId: selfId,
           bundles,
           content,
           attachments: attachmentIds,
-        });
+        };
+        // Decided before the call: nothing that goes wrong with the new
+        // command is ever routed to the old one
+        const result = withOptions
+          ? await this.#invoke<EncryptResult>("e2ee_encrypt_group_with", {
+              ...args,
+              options: nativeSendOptions(send),
+            })
+          : await this.#invoke<EncryptResult>("e2ee_encrypt_group", args);
         // Pins are durable in the native store — stop prefetching. Self
         // clears optimistically (DM parity); member flags go through the
         // MAJOR-4 consume-check: only a reconcile reporting zero
@@ -4723,6 +5039,13 @@ export class E2EEBridge implements E2EEAdapter {
             "This encrypted group is too large to send to (too many member devices).",
             "native",
           );
+        }
+        if (withOptions && isUnknownCommand("e2ee_encrypt_group_with", raw)) {
+          throw this.#withCommandUnknown(send);
+        }
+        if (withOptions) {
+          const refusal = sendRefusalOf("e2ee_encrypt_group_with", raw);
+          if (refusal) throw new E2EESendRefusedError(refusal);
         }
         throw raw;
       }
@@ -6108,7 +6431,7 @@ export class E2EEBridge implements E2EEAdapter {
       limit: 10,
     });
     for (const row of rows.reverse()) {
-      this.#inject(channelId, row, live);
+      if (!this.#isStaleRow(row)) this.#inject(channelId, row, live);
     }
     return rows;
   }
@@ -6182,10 +6505,16 @@ export class E2EEBridge implements E2EEAdapter {
     content: string,
     opportunistic = false,
     attachments: string[] = [],
+    send: E2EESendOptions = { mid: newMid() },
   ): Promise<EncryptResult | null> {
     const selfId = this.#client.user!.id;
     let peerBundle: unknown = null;
     let selfBundle: unknown = null;
+    let capabilityRetried = false;
+
+    // Decided before anything is fetched or encrypted: a timed message on a
+    // shell without the command is refused here, for good
+    const withOptions = await this.#sendsWithOptions(send);
 
     if (this.#selfDevicesUnpinned) {
       // Own devices need pinning and the core only pins them from a
@@ -6224,14 +6553,25 @@ export class E2EEBridge implements E2EEAdapter {
 
     for (let attempt = 0; ; attempt++) {
       try {
-        const result = await this.#invoke<EncryptResult>("e2ee_encrypt", {
+        const args = {
           peerUserId: peerId,
           selfUserId: selfId,
           peerBundle,
           selfBundle,
           content,
           attachments,
-        });
+        };
+        const result = withOptions
+          ? await this.#invoke<EncryptResult>("e2ee_encrypt_with", {
+              ...args,
+              options: nativeSendOptions(send),
+            })
+          : await this.#invoke<EncryptResult>("e2ee_encrypt", args);
+        // The core's answer decides, not the request: a timed message that
+        // did not come back as one is never submitted
+        if (send.ttlS !== undefined && typeof result.expires_at !== "number") {
+          throw new E2EESendRefusedError("rejected");
+        }
         // Pins are durable in the native store — stop prefetching
         if (selfBundle) this.#selfDevicesUnpinned = false;
         if (peerBundlePrefetched) {
@@ -6242,7 +6582,21 @@ export class E2EEBridge implements E2EEAdapter {
         }
         return result;
       } catch (error) {
+        if (error instanceof E2EESendRefusedError) throw error;
         const native = error as NativeError;
+
+        if (
+          withOptions &&
+          native?.type === "peer_lacks_capability" &&
+          !capabilityRetried
+        ) {
+          // Their devices may have updated since this one last looked: read
+          // the signed listing once, try once more. Never without the timer.
+          capabilityRetried = true;
+          attempt--;
+          peerBundle = await this.#freshCapability(peerId, peerBundle);
+          continue;
+        }
 
         if (native.type === "needs_bundle" && attempt < 2) {
           let bundle: unknown;
@@ -6286,6 +6640,20 @@ export class E2EEBridge implements E2EEAdapter {
             "No trusted device of the recipient can currently receive encrypted messages. The message was NOT sent unencrypted.",
             "no_devices",
           );
+        }
+
+        if (withOptions && isUnknownCommand("e2ee_encrypt_with", error)) {
+          throw this.#withCommandUnknown(send);
+        }
+        if (withOptions) {
+          const refusal = sendRefusalOf("e2ee_encrypt_with", error);
+          if (refusal === "peer_lacks") this.#peerEph.set(peerId, "lacks");
+          if (refusal) {
+            throw new E2EESendRefusedError(
+              refusal,
+              stringList(native.device_ids),
+            );
+          }
         }
 
         throw new E2EESendError(
@@ -6393,7 +6761,9 @@ export class E2EEBridge implements E2EEAdapter {
       limit,
     });
 
-    const messages = rows.map((row) => this.#inject(channel.id, row, false));
+    const messages = rows
+      .filter((row) => !this.#isStaleRow(row))
+      .map((row) => this.#inject(channel.id, row, false));
 
     // Start of local history: the "history starts here" divider (older
     // messages, if any ever existed, live only on the devices that
@@ -6450,7 +6820,7 @@ export class E2EEBridge implements E2EEAdapter {
     });
 
     for (const row of rows.reverse()) {
-      this.#inject(channel.id, row, live);
+      if (!this.#isStaleRow(row)) this.#inject(channel.id, row, live);
     }
     return { channel, rows };
   }
@@ -6843,6 +7213,7 @@ export class E2EEBridge implements E2EEAdapter {
     // Attachment metadata (reactive) + kick off pending ciphertext
     // fetches — also resumes fetches interrupted by a restart
     this.#trackAttachments(row);
+    this.#trackMeta(row);
 
     // Author: prefer the native sender attribution (group transcripts carry
     // it); fall back to the dm heuristic (out ⇒ us, in ⇒ the conversation
@@ -6860,6 +7231,8 @@ export class E2EEBridge implements E2EEAdapter {
       system: isText
         ? undefined
         : { type: "text", content: this.#markerText(row) },
+      // A "deleted" / "expired" line never notifies (the silent flag)
+      ...(rowMarkerOf(row.kind) ? { flags: 1 } : {}),
     };
 
     // The row id is the server's envelope id, and getOrCreate returns a
@@ -6918,6 +7291,20 @@ export class E2EEBridge implements E2EEAdapter {
    */
   isEncryptedMessage(id: string): boolean {
     return isTrustedId(this.#encryptedIds, this.#seedOnly, id);
+  }
+
+  /**
+   * Whether this page ever knew `id` as an encrypted row: trusted now, with
+   * native meta, or taken out since (deleted, or a timed one that ran out).
+   * Never grants trust. The plain-chat timer asks it before a server
+   * delete, which must never be sent for an encrypted message.
+   */
+  wasEncryptedMessage(id: string): boolean {
+    return (
+      this.isEncryptedMessage(id) ||
+      this.messageMeta.has(id) ||
+      this.#droppedEncrypted.has(id)
+    );
   }
 
   /**
@@ -7353,6 +7740,7 @@ export class E2EEBridge implements E2EEAdapter {
 
   /** Populate the send-mode cache for the composer indicator (idempotent) */
   primeSendMode(peerId: string): Promise<void> {
+    this.#refreshPeerEph(peerId);
     return this.#refreshMode(peerId);
   }
 
@@ -7436,6 +7824,805 @@ export class E2EEBridge implements E2EEAdapter {
     // The indicator keeps a standing cached proof; the answer does not
     this.#writeGroupModeCached(conversationId, channel, verdict);
     return this.#composerMode(verdict);
+  }
+
+  // ================================================================
+  // Ephemeral messages: timed sends, deletes, expiry
+  //
+  // The core owns every decision: who may get a timed message, when a row
+  // is gone, what a delete removes. This side asks with the right command,
+  // sweeps when told to, and keeps what the app shows in step.
+  // ================================================================
+
+  /** The outbox entry's options, or fresh ones for a send without any. */
+  #sendOptionsOf(data: E2EEDataMessageSend): E2EESendOptions {
+    const options = readE2EESendOptions(data);
+    if (options === "invalid") {
+      throw new E2EESendRefusedError("invalid_options");
+    }
+    return options === "none" ? { mid: newMid() } : options;
+  }
+
+  #ephemeralShell(): EphemeralShell {
+    return this.#ephShell.get("state") ?? "unknown";
+  }
+
+  /**
+   * A `_with` command answered as unknown although this shell looked like it
+   * had them: an old Android plugin can fail a sweep with a typed error from
+   * its engine before it reaches its unknown-command branch, which read as
+   * "present". It is an old shell: marked missing for good on this page, so
+   * the next send takes the old command. A send without a timer is refused
+   * for now and may be retried as it is (the retry goes through
+   * `e2ee_encrypt`); a timed one is refused for good, never sent untimed.
+   * @param send The options of the refused send
+   */
+  #withCommandUnknown(send: E2EESendOptions): E2EESendRefusedError {
+    this.#withProvedMissing = true;
+    this.#noteShell("missing");
+    return new E2EESendRefusedError(
+      send.ttlS === undefined ? "shell_unknown" : "shell_lacks",
+    );
+  }
+
+  /**
+   * Whether this send goes through the commands that take options. Asked
+   * with a sweep when not known yet (it changes nothing, and a shell without
+   * it says so), never by trying the send itself. A shell that cannot be
+   * asked sends an ordinary message as it always did, and no timed one.
+   */
+  async #sendsWithOptions(send: E2EESendOptions): Promise<boolean> {
+    if (this.#ephemeralShell() === "unknown") await this.#expiry.runNow();
+    const shell = this.#ephemeralShell();
+    if (shell === "present") return true;
+    if (send.ttlS === undefined) return false;
+    throw new E2EESendRefusedError(
+      shell === "missing" ? "shell_lacks" : "shell_unknown",
+    );
+  }
+
+  /** What a local echo carries of a send with options. */
+  #echoExtras(result: EncryptResult): Partial<HistoryRow> {
+    const timed = typeof result.expires_at === "number";
+    return {
+      ...(result.mid ? { client_mid: result.mid } : {}),
+      ...(typeof result.sender_ts === "number"
+        ? { sender_ts: result.sender_ts }
+        : {}),
+      ...(timed ? { eph: true, expires_at: result.expires_at } : {}),
+    };
+  }
+
+  /**
+   * Read a peer's signed listing once because a device of theirs could not
+   * honor what was asked, and fetch a bundle if it named a device no send
+   * has pinned. Best effort: the retry that follows decides.
+   */
+  async #freshCapability(peerId: string, bundle: unknown): Promise<unknown> {
+    try {
+      await this.#reconcileDevices(peerId);
+      if (bundle === null && this.#bundleNeeded.has(peerId)) {
+        return await this.#api<unknown>("GET", `/e2ee/keys/${peerId}`);
+      }
+    } catch (error) {
+      console.warn("[e2ee] capability refresh failed:", errorName(error));
+    }
+    return bundle;
+  }
+
+  /**
+   * Whether the composer may offer a timer in `channel`. Reactive and cheap;
+   * a hint only, the core refuses what cannot be honored.
+   */
+  timedSendAvailable(channel: Channel): TimedSendAvailability {
+    const isDm = channel.type === "DirectMessage";
+    const peerId = isDm ? this.#peerOf(channel) : undefined;
+    const shell = this.#ephemeralShell();
+    const peer = peerId ? this.#peerEph.get(peerId) : undefined;
+    const answer = timedSendDecision({
+      isDm: !!peerId,
+      statusLoaded: !!this.status.get("state"),
+      selfReady: this.#deviceReady(),
+      mode: peerId ? this.sendModes.get(peerId) : undefined,
+      shell,
+      peer: peer ?? "unknown",
+    });
+    if (!answer.ok && answer.reason === "loading" && peerId) {
+      // Not from inside the caller's computation
+      queueMicrotask(() => {
+        if (shell === "unknown") this.#expiry.ensureAttempted();
+        else if (peer === undefined) this.#refreshPeerEph(peerId);
+      });
+    }
+    return answer;
+  }
+
+  /**
+   * How many active devices this device last read for a peer (from the
+   * same reads as the capability hint), for the words of a `peer_lacks`
+   * refusal (`oneDeviceLacks`). Undefined when not read yet.
+   */
+  peerDeviceCount(peerId: string): number | undefined {
+    return this.#peerDevices.get(peerId);
+  }
+
+  /** Re-read whether a peer's devices honor ephemeral messages. */
+  #refreshPeerEph(peerId: string): void {
+    if (this.#disposed || this.#ephemeralShell() !== "present") return;
+    if (this.#peerEphLoading.has(peerId)) return;
+    if (Date.now() - (this.#peerEphFailedAt.get(peerId) ?? 0) < 10_000) return;
+    this.#peerEphLoading.add(peerId);
+    void this.conversationState(peerId)
+      .then((state) => {
+        const support = peerSupport(state);
+        if (support === "unknown") throw { type: "malformed" };
+        this.#peerEphFailedAt.delete(peerId);
+        const devices = activeDevicesIn(state);
+        if (devices !== undefined) this.#peerDevices.set(peerId, devices);
+        if (this.#peerEph.get(peerId) !== support) {
+          this.#peerEph.set(peerId, support);
+        }
+      })
+      .catch(() => {
+        this.#peerEphFailedAt.set(peerId, Date.now());
+      })
+      .finally(() => {
+        this.#peerEphLoading.delete(peerId);
+      });
+  }
+
+  // ---- Sweeping ----
+
+  /** One `e2ee_sweep`, and what it says about this shell. Never rejects. */
+  async #sweep(): Promise<SweepAnswer> {
+    if (this.#disposed || !this.status.get("state")?.enabled) {
+      return { kind: "skipped" };
+    }
+    this.#watchRemoved();
+    try {
+      const outcome = await this.#invoke<{
+        removed?: unknown;
+        next_deadline_ms?: number | null;
+      } | null>("e2ee_sweep", {});
+      if (!Array.isArray(outcome?.removed)) return { kind: "failed" };
+      this.#noteShell("present");
+      this.#noteResultRemoved(outcome);
+      return { kind: "ok", nextDeadlineMs: outcome.next_deadline_ms ?? null };
+    } catch (error) {
+      if (isUnknownCommand("e2ee_sweep", error)) {
+        // A shell from before this: nothing timed can be stored here
+        this.#noteShell("missing");
+        this.#unwatchRemoved();
+        return { kind: "missing" };
+      }
+      if (isTypedError(error)) this.#noteShell("present");
+      return { kind: "failed" };
+    }
+  }
+
+  #noteShell(shell: "present" | "missing"): void {
+    // A shell that said it does not know a `_with` command stays missing:
+    // a later sweep failing with a typed error proves nothing
+    if (shell === "present" && this.#withProvedMissing) return;
+    if (this.#ephShell.get("state") !== shell) {
+      this.#ephShell.set("state", shell);
+    }
+  }
+
+  #watchVisibility(): void {
+    const doc = globalThis.document as Document | undefined;
+    if (!doc?.addEventListener) return;
+    const listener = () => {
+      if (doc.visibilityState === "visible") this.#expiry.resync();
+    };
+    this.#visibilityListener = listener;
+    doc.addEventListener("visibilitychange", listener);
+  }
+
+  /** Subscribe to the shell's removal event, once. Quiet on an old shell. */
+  #watchRemoved(): void {
+    if (this.#removedSubscription || this.#disposed) return;
+    const subscription = this.#transport.subscribeMessagesRemoved((payload) =>
+      this.#noteRemoved(parseRemoved(payload)),
+    );
+    this.#removedSubscription = subscription;
+    subscription.then(
+      () => {
+        if (this.#removedSubscription === subscription) {
+          this.#removedByEvent = true;
+          this.#reReadKnownRows();
+        }
+      },
+      () => {
+        if (this.#removedSubscription === subscription) {
+          this.#removedSubscription = null;
+        }
+      },
+    );
+  }
+
+  #unwatchRemoved(): void {
+    const subscription = this.#removedSubscription;
+    this.#removedSubscription = null;
+    this.#removedByEvent = false;
+    void subscription?.then(
+      (stop) => stop(),
+      () => {},
+    );
+  }
+
+  #stopEphemeral(): void {
+    this.#expiry.stop();
+    this.#retractor.stop();
+    this.#unwatchRemoved();
+    for (const timer of this.#parkedTimers.values()) clearTimeout(timer);
+    this.#parkedTimers.clear();
+    const listener = this.#visibilityListener;
+    if (listener) {
+      this.#visibilityListener = null;
+      document.removeEventListener("visibilitychange", listener);
+    }
+  }
+
+  /** A wipe destroyed the store: nothing of it may be shown, or owed. */
+  #forgetEphemeral(userId?: string, deviceId?: string | null): void {
+    this.#expiry.reset();
+    this.#ownBlobs.clear();
+    this.messageMeta.clear();
+    this.#peerEph.clear();
+    this.#removedIds.clear();
+    if (userId && deviceId) {
+      new PendingRetracts(
+        this.#deviceSharedStorage(),
+        userId,
+        deviceId,
+      ).clear();
+    }
+  }
+
+  // ---- Removed rows ----
+
+  /**
+   * Once the shell's event is live: read back every row this page already
+   * knows. An event the shell sent before the subscription took hold (a
+   * delete another window processed, a sweep of another caller) never
+   * reached this page, and no later event names that row again. Quiet, like
+   * any removal re-read: a row still stored is left alone, and nothing here
+   * asks for a sweep or reaches the network.
+   */
+  #reReadKnownRows(): void {
+    // Newest first (ids sort as text), at most 200: the rows on screen
+    const pairs = [...this.messageMeta]
+      .sort(([a], [b]) => (a < b ? 1 : a > b ? -1 : 0))
+      .slice(0, 200)
+      .map(([id, meta]): [string, string] => [meta.conversation, id]);
+    this.#noteRemoved(pairs);
+  }
+
+  /** A result's own list, used only while the shell's event is not live. */
+  #noteResultRemoved(result: unknown): void {
+    if (this.#removedByEvent) return;
+    this.#noteRemoved(parseRemoved(result));
+  }
+
+  /**
+   * Rows the core may have removed. A cache hint: each id is read back from
+   * the store first, and only an encrypted row of that very chat that is
+   * really gone, or is a marker line now, leaves the app. So a forged report
+   * changes nothing, a second report changes nothing, and nothing here
+   * reaches the network.
+   */
+  #noteRemoved(pairs: [string, string][]): void {
+    if (!pairs.length) return;
+    this.#removedQueue = this.#removedQueue.then(() =>
+      this.#dropRemoved(pairs).catch((error) =>
+        console.warn("[e2ee] removal failed:", errorName(error)),
+      ),
+    );
+  }
+
+  async #dropRemoved(pairs: [string, string][]): Promise<void> {
+    const byConversation = new Map<
+      string,
+      { ids: Set<string>; incoming: Set<string> }
+    >();
+    for (const [conversation, id] of pairs) {
+      if (this.#disposed) return;
+      const row = await this.#storedRow(conversation, id);
+      if (this.#disposed) return;
+      const meta = this.messageMeta.get(id);
+      const cached = this.#client.messages.has(id);
+      // Another chat's row, or a row that is not one of ours
+      if (meta ? meta.conversation !== conversation : cached) continue;
+      if (cached && !this.isEncryptedMessage(id)) continue;
+      if (!meta && !cached) {
+        // Nothing of it is shown or known here: a forged report, or a row
+        // of a chat not opened on this page. Only remembered as gone, so a
+        // history read already under way does not bring it back; no event,
+        // no recount of anything.
+        if (row === undefined) this.#noteGone(conversation, id);
+        continue;
+      }
+
+      if (row === "unreadable") {
+        // Not known to be gone. A timed row whose time is up is taken off
+        // the screen all the same; a later read decides.
+        if ((meta?.expiresAt ?? Infinity) > Date.now()) continue;
+      } else if (row) {
+        const marker = rowMarkerOf(row.kind);
+        if (!marker || meta?.marker === marker) continue;
+      }
+
+      const channel = this.#knownChannel(conversation);
+      if (row !== "unreadable") this.#noteGone(conversation, id);
+      this.#dropRow(id, channel?.id ?? conversation);
+      if (row && row !== "unreadable" && channel) {
+        this.#injectMarker(channel.id, row);
+      }
+      const removed = byConversation.get(conversation) ?? {
+        ids: new Set<string>(),
+        incoming: new Set<string>(),
+      };
+      removed.ids.add(id);
+      // Read before the drop above cleared it: only an incoming message
+      // (never a marker line, never one's own) was ever counted as unread
+      if (meta?.direction === "in" && !meta.marker) removed.incoming.add(id);
+      byConversation.set(conversation, removed);
+    }
+    for (const [conversation, removed] of byConversation) {
+      await this.#recomputeNewest(conversation, removed.ids, removed.incoming);
+    }
+  }
+
+  /** The stored row of one id, if any. Quiet: it must not ask for a sweep. */
+  async #storedRow(
+    conversation: string,
+    id: string,
+  ): Promise<HistoryRow | undefined | "unreadable"> {
+    try {
+      const rows = await this.#invoke<HistoryRow[]>(
+        "e2ee_history",
+        { peerUserId: conversation, before: cursorAt(id), limit: 1 },
+        { quiet: true },
+      );
+      return rows.find((row) => row.id === id);
+    } catch {
+      return "unreadable";
+    }
+  }
+
+  #noteGone(conversation: string, id: string): void {
+    if (this.#removedIds.size >= 5_000) {
+      const oldest = this.#removedIds.values().next().value;
+      if (oldest !== undefined) this.#removedIds.delete(oldest);
+    }
+    this.#removedIds.add(`${conversation}/${id}`);
+  }
+
+  /** The open channel of a conversation. Never opens or fetches one. */
+  #knownChannel(conversation: string): Channel | undefined {
+    const group = this.#groupChannel(conversation);
+    if (group) return group;
+    const resolved = resolveDmConversation(
+      conversation,
+      this.#client.user?.id,
+      this.#client.channels.values(),
+    );
+    return resolved.kind === "existing" ? resolved.channel : undefined;
+  }
+
+  /** Take one row out of the app, with the events everything else hears. */
+  #dropRow(id: string, channelId: string): void {
+    this.attachmentMeta.delete(id);
+    this.messageMeta.delete(id);
+    this.#expiry.forget(id);
+    this.#ownBlobs.rowRemoved(id, Date.now());
+    if (this.#droppedEncrypted.size >= 5_000) {
+      const oldest = this.#droppedEncrypted.values().next().value;
+      if (oldest !== undefined) this.#droppedEncrypted.delete(oldest);
+    }
+    this.#droppedEncrypted.add(id);
+    // No object, no trust: an id that stayed trusted would put whatever the
+    // server sends under it behind the lock
+    this.#seedOnly.delete(id);
+    this.#encryptedIds.delete(id);
+    if (this.#client.messages.has(id)) this.#evictUntrusted(id);
+    else this.#client.emit("messageDeleteId", id, channelId);
+    for (const listener of [...this.#rowRemovedListeners]) {
+      try {
+        listener(id, channelId);
+      } catch (error) {
+        console.warn("[e2ee] row-removed listener failed:", errorName(error));
+      }
+    }
+  }
+
+  /**
+   * Hear every encrypted row this bridge takes out (deleted, or a timed one
+   * that ran out), after it was read back from the native store as gone. The
+   * only source to believe for an encrypted id: a server `MessageDelete`
+   * under such an id says nothing about the row. Not for an object merely
+   * replaced by its decrypted copy.
+   * @returns Unsubscribe
+   */
+  onRowRemoved(listener: (id: string, channelId: string) => void): () => void {
+    this.#rowRemovedListeners.add(listener);
+    return () => {
+      this.#rowRemovedListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Show a "deleted" / "expired" line. Announced as a live row only where
+   * the open view would put it right, at the end; an older one is in place
+   * at the next load. It never notifies (`#inject` sets the silent flag) and
+   * never counts as unread or moves the chat.
+   */
+  #injectMarker(channelId: string, row: HistoryRow): void {
+    let newest = true;
+    for (const message of this.#client.messages.values()) {
+      if (message.channelId !== channelId) continue;
+      if (message.id.localeCompare(row.id) === 1) {
+        newest = false;
+        break;
+      }
+    }
+    this.#inject(channelId, row, newest);
+  }
+
+  /** A row read before its removal was processed. Markers never are. */
+  #isStaleRow(row: HistoryRow): boolean {
+    return (
+      row.kind === "text" &&
+      this.#removedIds.has(`${row.conversation}/${row.id}`)
+    );
+  }
+
+  /** Record a row's meta, its timer and, on the sender, its files. */
+  #trackMeta(row: HistoryRow): void {
+    const meta = messageMetaOf(row);
+    if (!meta) return;
+    if (!sameMeta(this.messageMeta.get(row.id), meta)) {
+      this.messageMeta.set(row.id, meta);
+    }
+    if (meta.expiresAt === undefined) return;
+    this.#expiry.note(row.id, meta.expiresAt);
+    if (meta.thisDevice) {
+      this.#ownBlobs.track(row.id, meta.expiresAt, this.#blobIdsOf(row.id));
+    }
+  }
+
+  #blobIdsOf(id: string): string[] {
+    return this.attachmentsFor(id).flatMap((meta) => meta.blob_id ?? []);
+  }
+
+  /** The "deleted" / "expired" marker of a row, if it is one. Reactive. */
+  rowMarker(messageId: string): E2EERowMarker | undefined {
+    return this.messageMeta.get(messageId)?.marker;
+  }
+
+  /** When a timed message disappears (Unix ms). Reactive. */
+  expiresAt(messageId: string): number | undefined {
+    return this.messageMeta.get(messageId)?.expiresAt;
+  }
+
+  /**
+   * The chat's last message and unread state after rows went away. Only
+   * moved back from a row that is gone; marker lines never count. The
+   * unread count only goes down, by the removed rows that were incoming
+   * (`incoming`) and past the read pointer, so the plain messages of a chat
+   * that has both are never taken off it.
+   */
+  async #recomputeNewest(
+    conversation: string,
+    removed: Set<string>,
+    incoming: Set<string>,
+  ): Promise<void> {
+    const channel = this.#knownChannel(conversation);
+    if (!channel) return;
+    try {
+      if (channel.lastMessageId && removed.has(channel.lastMessageId)) {
+        const newest = await this.#invoke<{ id?: unknown } | null>(
+          "e2ee_newest_message",
+          { conversation },
+        );
+        const id = typeof newest?.id === "string" ? newest.id : undefined;
+        // A message that arrived meanwhile wins
+        if (channel.lastMessageId && removed.has(channel.lastMessageId)) {
+          this.#client.channels.updateUnderlyingObject(
+            channel.id,
+            "lastMessageId",
+            id as never,
+          );
+        }
+      }
+
+      if (!this.#client.channelUnreads.has(channel.id)) return;
+      const unread = this.#client.channelUnreads.for(channel);
+      for (const id of removed) unread.messageMentionIds.delete(id);
+      const removedUnread = () =>
+        [...incoming].filter((id) => pastPointer(unread.lastMessageId, id))
+          .length;
+      if (!unread.unreadCount || !removedUnread()) return;
+      const rows = await this.#invoke<HistoryRow[]>(
+        "e2ee_history",
+        { peerUserId: conversation, before: null, limit: 100 },
+        { quiet: true },
+      );
+      // Read again after the wait: a message may have come in, or been read
+      if (!unread.unreadCount) return;
+      const next = unreadAfterRemoval(
+        {
+          count: unread.unreadCount,
+          hasAttachments: !!unread.unreadHasAttachments,
+        },
+        removedUnread(),
+        unread.lastMessageId,
+        rows,
+      );
+      if (
+        next.count === unread.unreadCount &&
+        next.hasAttachments === !!unread.unreadHasAttachments
+      ) {
+        return;
+      }
+      this.#client.channelUnreads.updateUnderlyingObject(
+        channel.id,
+        "unreadCount",
+        next.count,
+      );
+      this.#client.channelUnreads.updateUnderlyingObject(
+        channel.id,
+        "unreadHasAttachments",
+        next.hasAttachments,
+      );
+    } catch (error) {
+      console.warn("[e2ee] newest recompute failed:", errorName(error));
+    }
+  }
+
+  /** A decrypt that showed nothing (`silentAction`). */
+  #onSilentOutcome(
+    outcome: { silent?: string; conversation?: string; row_id?: string },
+    sender: unknown,
+  ): void {
+    const action = silentAction(outcome);
+    if (action.kind === "reconcile_sender") {
+      if (typeof sender === "string" && sender) this.#reconcileParked(sender);
+      return;
+    }
+    if (action.kind !== "expired_line") return;
+
+    const { conversation, rowId } = action;
+    void this.#refreshMode(conversation);
+    if (!rowId) return;
+    // Caught here: one failure must not stop the queue for every removal
+    this.#removedQueue = this.#removedQueue
+      .then(async () => {
+        const row = await this.#storedRow(conversation, rowId);
+        const channel = this.#knownChannel(conversation);
+        if (!row || row === "unreadable" || !channel || this.#disposed) return;
+        if (!rowMarkerOf(row.kind)) return;
+        // The one line is renewed under the same id: never a second row
+        if (this.isEncryptedMessage(row.id)) this.#trackMeta(row);
+        else this.#injectMarker(channel.id, row);
+      })
+      .catch((error) =>
+        console.warn("[e2ee] expired line failed:", errorName(error)),
+      );
+  }
+
+  /**
+   * A delete is parked until its sender's device is proved: read their
+   * listing. At most once per 30 s and sender, so a burst of deletes is not
+   * a burst of listings; the last one is still followed by one.
+   */
+  #reconcileParked(sender: string): void {
+    if (this.#parkedTimers.has(sender) || this.#disposed) return;
+    const wait =
+      (this.#parkedReconcileAt.get(sender) ?? -Infinity) + 30_000 - Date.now();
+    const run = () => {
+      this.#parkedTimers.delete(sender);
+      this.#parkedReconcileAt.set(sender, Date.now());
+      void this.#reconcileDevices(sender).catch((error) =>
+        console.warn("[e2ee] parked delete reconcile:", errorName(error)),
+      );
+    };
+    if (wait <= 0) run();
+    else this.#parkedTimers.set(sender, setTimeout(run, wait));
+  }
+
+  // ---- Deletes ----
+
+  /** The native conversation id of a chat encrypted rows live in. */
+  #conversationOf(channel: Channel | undefined): string | undefined {
+    if (channel?.type === "Group") return channel.id;
+    return channel?.type === "DirectMessage"
+      ? this.#peerOf(channel)
+      : undefined;
+  }
+
+  /**
+   * Delete encrypted messages from this device (and no other). Resolves with
+   * the ids that went away; throws `E2EEDeleteError` when nothing could be.
+   * Never touches the server or any file there.
+   */
+  async deleteForMe(channelId: string, ids: string[]): Promise<string[]> {
+    const conversation = this.#conversationOf(
+      this.#client.channels.get(channelId),
+    );
+    if (!conversation || !ids.length) throw new E2EEDeleteError("not_allowed");
+    let removed: string[];
+    try {
+      removed = await this.#invoke<string[]>("e2ee_delete_messages", {
+        conversation,
+        ids,
+      });
+    } catch (error) {
+      throw new E2EEDeleteError(
+        isUnknownCommand("e2ee_delete_messages", error)
+          ? "unsupported"
+          : isTypedError(error) && error.type === "invalid_argument"
+            ? "not_allowed"
+            : "failed",
+      );
+    }
+    // Gone here is not expired: their files are never released for it
+    for (const id of removed) this.#ownBlobs.forget(id);
+    this.#noteResultRemoved(removed.map((id) => [conversation, id]));
+    return removed;
+  }
+
+  /**
+   * Delete own messages for both people in a 1:1 encrypted chat. The local
+   * rows go when the core agrees; the other side's when their app next gets
+   * the envelope (no promise that nobody saw it). Never throws.
+   */
+  async deleteForEveryone(
+    channelId: string,
+    ids: string[],
+  ): Promise<DeleteForEveryoneResult> {
+    const channel = this.#client.channels.get(channelId);
+    const peerId =
+      channel?.type === "DirectMessage" ? this.#peerOf(channel) : undefined;
+    if (!peerId) return { ok: false, reason: "not_allowed" };
+    if (this.#ephemeralShell() === "missing") {
+      return { ok: false, reason: "unsupported" };
+    }
+    const rows: { id: string; mid: string; blobIds: string[] }[] = [];
+    for (const id of ids) {
+      const meta = this.messageMeta.get(id);
+      if (meta?.direction !== "out" || !meta.mid) {
+        return { ok: false, reason: "not_allowed" };
+      }
+      // Before the call: the rows, and these with them, go when it returns
+      rows.push({ id, mid: meta.mid, blobIds: this.#blobIdsOf(id) });
+    }
+    const result = await this.#retractor.start(peerId, channelId, rows);
+    if (!result.ok && result.reason === "peer_lacks") {
+      this.#peerEph.set(peerId, "lacks");
+    }
+    return result;
+  }
+
+  /** Whether the menu may offer "delete for everyone". Reactive; a hint. */
+  canDeleteForEveryone(row: { id: string }): boolean {
+    const meta = this.messageMeta.get(row.id);
+    if (meta?.direction !== "out" || !meta.mid || meta.marker) return false;
+    return (
+      this.#ephemeralShell() === "present" &&
+      this.#deviceReady() &&
+      this.sendModes.get(meta.conversation) === "encrypt" &&
+      this.#peerEph.get(meta.conversation) === "ok"
+    );
+  }
+
+  /** Whether the menu may offer "delete for me". Reactive; a hint. */
+  canDeleteForMe(row: { id: string }): boolean {
+    return (
+      this.#ephemeralShell() === "present" &&
+      this.messageMeta.has(row.id) &&
+      this.isEncryptedMessage(row.id)
+    );
+  }
+
+  /** The user has been told about a delete that did not go through. */
+  dismissRetractNotice(key: string): void {
+    this.retractNotices.delete(key);
+  }
+
+  #pendingRetracts(): PendingRetracts | null {
+    const userId = this.#client.user?.id;
+    const deviceId = this.status.get("state")?.device_id;
+    if (this.#disposed || !userId || !deviceId) return null;
+    return new PendingRetracts(this.#deviceSharedStorage(), userId, deviceId);
+  }
+
+  /** The native half, with the bundles it asks for. */
+  async #invokeDeleteForEveryone(
+    conversation: string,
+    mids: string[],
+  ): Promise<{ payload: unknown }> {
+    const selfUserId = this.#client.user!.id;
+    const bundles: { peerBundle: unknown; selfBundle: unknown } = {
+      peerBundle: null,
+      selfBundle: null,
+    };
+    if (this.#bundleNeeded.has(conversation)) {
+      // As for a send: pin a device this one only saw in a listing
+      bundles.peerBundle = await this.#api<unknown>(
+        "GET",
+        `/e2ee/keys/${conversation}`,
+      ).catch(() => null);
+    }
+    for (let attempt = 0; ; attempt++) {
+      try {
+        // By message id, never by row: a resend names rows that are gone
+        const result = await this.#invoke<{
+          payload: unknown;
+          removed?: unknown;
+        }>("e2ee_delete_for_everyone", {
+          conversation,
+          selfUserId,
+          ...bundles,
+          ids: [],
+          mids,
+        });
+        this.#noteResultRemoved(result);
+        return result;
+      } catch (raw) {
+        const native = raw as NativeError;
+        if (
+          native?.type !== "needs_bundle" ||
+          !native.user_id ||
+          attempt >= 2
+        ) {
+          throw raw;
+        }
+        const bundle = await this.#api<unknown>(
+          "GET",
+          `/e2ee/keys/${native.user_id}`,
+        );
+        if (native.user_id === conversation) bundles.peerBundle = bundle;
+        else bundles.selfBundle = bundle;
+      }
+    }
+  }
+
+  /**
+   * Delete encrypted files this account uploaded. Only the retractor (a
+   * delete for everyone the server took) and an own expiry call this. Each
+   * file once per page; a server without the route is not asked again.
+   */
+  #releaseBlobs(blobIds: string[]): void {
+    for (const blobId of blobIds) {
+      if (this.#blobDeleteUnsupported || this.#blobsReleased.has(blobId)) {
+        continue;
+      }
+      this.#blobsReleased.add(blobId);
+      void deleteBlob(
+        {
+          request: async (id) => {
+            // A replaced client's session is not used again
+            if (this.#disposed) return { status: 400 };
+            const [authHeader, authValue] = this.#client.authenticationHeader;
+            const response = await fetch(
+              `${this.#client.configuration!.features.autumn.url}/e2ee/${id}`,
+              { method: "DELETE", headers: { [authHeader]: authValue } },
+            );
+            const seconds = Number(response.headers.get("Retry-After"));
+            return {
+              status: response.status,
+              retryAfterMs: seconds > 0 ? seconds * 1000 : null,
+            };
+          },
+          sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+        },
+        blobId,
+      ).then((outcome) => {
+        if (outcome === "unsupported") this.#blobDeleteUnsupported = true;
+      });
+    }
   }
 
   // ================================================================
@@ -7684,6 +8871,7 @@ export class E2EEBridge implements E2EEAdapter {
     this.#reconciledAt.clear();
     this.#selfDevicesUnpinned = false;
     this.sendModes.clear();
+    this.#forgetEphemeral(userId, deviceId);
     // The own-device half of every cached proof named the wiped device
     this.#provenPlain.clear();
     this.#heldPlain.clear();
@@ -8596,6 +9784,7 @@ export class E2EEBridge implements E2EEAdapter {
     this.disposeProtected();
     // The held_elsewhere retry must not claim for a replaced client
     this.#clearClaimRetry();
+    this.#stopEphemeral();
     if (this.#disposed) return;
     this.#disposed = true;
     this.#claimAccepted = null;
@@ -8858,6 +10047,8 @@ export class E2EEBridge implements E2EEAdapter {
       status: "active" | "identity_changed" | "revoked";
       binding_verified: boolean;
       has_active_session: boolean;
+      /** Capability bits the device proved; absent = none */
+      features?: number;
     }[];
   }> {
     return this.#invoke("e2ee_conversation_state", { peerUserId });
