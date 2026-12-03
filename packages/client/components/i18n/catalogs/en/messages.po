@@ -8106,6 +8106,14 @@ msgstr "occurrences"
 msgid "Off"
 msgstr "Off"
 
+#: components/app/interface/settings/user/notifications/Notifications.tsx
+msgid "When off, notifications for disappearing messages show only who sent them. When on, the text can stay in your device's notification history after the message disappears. Push notifications never include it."
+msgstr "When off, notifications for disappearing messages show only who sent them. When on, the text can stay in your device's notification history after the message disappears. Push notifications never include it."
+
+#: components/app/interface/settings/user/notifications/Notifications.tsx
+msgid "Show text of disappearing messages"
+msgstr "Show text of disappearing messages"
+
 #: components/app/interface/settings/server/apps/AppsList.tsx
 msgid "Official"
 msgstr "Official"

@@ -35,6 +35,7 @@ import MdNotifications from "@material-design-icons/svg/outlined/notifications.s
 import MdNotificationsOff from "@material-design-icons/svg/outlined/notifications_off.svg?component-solid";
 import MdPhoneLocked from "@material-design-icons/svg/outlined/phone_locked.svg?component-solid";
 import MdRingVolume from "@material-design-icons/svg/outlined/ring_volume.svg?component-solid";
+import MdTimer from "@material-design-icons/svg/outlined/timer.svg?component-solid";
 import Sounds from "./Sounds";
 
 /** ntfy, the UnifiedPush app we point the Google-free build at */
@@ -99,6 +100,15 @@ export default function Notifications(props: { isDesktop: boolean }) {
   function toggleRingCalls() {
     settings.setValue("notifications:ring_calls", !ringCalls());
     void resyncPushPrefs();
+  }
+
+  // Whether notifications built here show the text of a disappearing
+  // message. Only a stored true is on.
+  const showTimedText = () =>
+    settings.getValue("notifications:timed_preview") === true;
+
+  function toggleTimedText() {
+    settings.setValue("notifications:timed_preview", !showTimedText());
   }
 
   // Whether a call that comes in while this phone is unlocked and the app
@@ -276,6 +286,21 @@ export default function Notifications(props: { isDesktop: boolean }) {
                 settings.setValue("notifications:dm_preview", mode)
               }
             />
+            <CategoryButton
+              action={<Checkbox checked={showTimedText()} />}
+              onClick={toggleTimedText}
+              icon={<MdTimer {...iconSize(22)} />}
+              description={
+                <Trans>
+                  When off, notifications for disappearing messages show only
+                  who sent them. When on, the text can stay in your device's
+                  notification history after the message disappears. Push
+                  notifications never include it.
+                </Trans>
+              }
+            >
+              <Trans>Show text of disappearing messages</Trans>
+            </CategoryButton>
           </CategoryButton.Group>
           <Text class="label">
             <Trans>

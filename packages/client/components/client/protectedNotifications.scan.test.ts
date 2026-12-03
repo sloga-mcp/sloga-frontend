@@ -139,6 +139,10 @@ function decideFor(protectedRow: boolean, e2eeGate = "notify") {
   const decide = run(`${decl}\nreturn decide;`, {
     protectedRow,
     e2eeGate,
+    // `decide` also reads the timed-message rule; off here, so these tests
+    // see the protected and E2EE rules alone (the timed rule has its own
+    // spec, `timedNotificationPreview.test.ts`).
+    timedHidden: false,
     policy: {},
     decidePreview: () => ({
       show: true,

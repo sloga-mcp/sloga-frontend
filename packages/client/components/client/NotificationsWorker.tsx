@@ -75,6 +75,7 @@ import type { ProtectedToastKind } from "./protectedTextTypes";
 import { webRingtoneAllowed } from "./pushPolicy";
 import { slimAllowsChannel, slimRedirectFor } from "./slimRoutePolicy";
 import { connectionUrl } from "./streamConnections";
+import { isTimedRow, timedPreviewHidden } from "./timedNotificationPreview";
 import { toastSurfaceFor } from "./toastPolicy";
 import { toastSupported, useToastShell } from "./toastShell";
 import { type UnreadBadge, sameBadge, unreadBadge } from "./unreadBadge";
@@ -566,6 +567,14 @@ export function NotificationsWorker() {
     )
       return;
 
+    // Whether this is a timed (disappearing) message. Read before the lookup
+    // below awaits: an encrypted one's deadline is the bridge's native meta,
+    // which goes when the row runs out, and must not then read as untimed.
+    const timedRow = isTimedRow(
+      receiver.e2ee as E2EEBridge | undefined,
+      message,
+    );
+
     // In an encrypted conversation the transcript hides every message this
     // device did not decrypt itself (Messages.tsx), so it must not notify
     // either: announced under the peer's name, it would let the server speak
@@ -592,6 +601,17 @@ export function NotificationsWorker() {
     // text either, since the OS keeps what it draws. The body is fixed copy.
     // Decided after the awaits: a channel only ever becomes protected.
     const protectedRow = isProtectedRow(message, receiver);
+
+    // A timed message's text stays off every notification built here unless
+    // the user turned `notifications:timed_preview` on (owner decision 3):
+    // the notification then says only who wrote, as "Show sender only" does.
+    // It only takes away, so with the setting on `dm_preview` and its
+    // per-conversation overrides decide as for any message. A protected row
+    // keeps its own fixed body and path, untouched by this.
+    const timedHidden = timedPreviewHidden(
+      timedRow && !protectedRow,
+      state.settings.getValue("notifications:timed_preview") === true,
+    );
 
     // How much this notification may reveal. Decided before the sound so
     // "Off" stays silent, and before the payload so a withheld body is never
@@ -631,6 +651,13 @@ export function NotificationsWorker() {
       // Quick replies are only offered in DMs and groups, which are never
       // protected; this fails closed if that ever changes.
       if (protectedRow) {
+        decision.showImage = false;
+        decision.allowReply = false;
+      }
+      // A timed message, text not chosen: who wrote only. No text, no image
+      // and no reply box; with no body the title is the sender-only one.
+      if (timedHidden) {
+        decision.showBody = false;
         decision.showImage = false;
         decision.allowReply = false;
       }

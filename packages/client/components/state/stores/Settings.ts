@@ -179,6 +179,15 @@ interface SettingsDefinition {
   "notifications:dm_preview_overrides": Record<string, DmPreviewMode>;
 
   /**
+   * Whether a notification this device builds (the Sloga toast, the OS or
+   * browser notification) shows the text of a timed (disappearing) message.
+   * Off by default: it says only who wrote. On, it still shows no more than
+   * "notifications:dm_preview" and its overrides allow. Push notifications
+   * never carry that text either way. Per-device (this store does not sync).
+   */
+  "notifications:timed_preview": boolean;
+
+  /**
    * Ring for calls on this device. When off, this device does not ring for
    * incoming calls; the user's other devices still do. Per-device on purpose
    * (this store does not sync), so silencing one device never silences
@@ -460,6 +469,7 @@ const EXPECTED_TYPES: { [K in keyof SettingsDefinition]: ValueType<K> } = {
     }
     return out;
   },
+  "notifications:timed_preview": "boolean",
   "notifications:ring_calls": "boolean",
   "notifications:ring_style": "string",
   "appearance:unicode_emoji": "string",
@@ -525,6 +535,9 @@ const DEFAULT_VALUES: TypeSettings = {
   // has never heard of — which is every existing user, for a new key.
   "notifications:dm_preview": DM_PREVIEW_DEFAULT,
   "notifications:dm_preview_overrides": {},
+  // Off: a timed message's text stays out of notifications until the user
+  // turns it on (owner decision 3).
+  "notifications:timed_preview": false,
   // On, so shipping the switch stops nobody's device from ringing.
   "notifications:ring_calls": true,
   // What the app did before the setting existed, so shipping it changes
@@ -602,6 +615,9 @@ export class Settings extends AbstractStore<"settings", TypeSettings> {
       // Mirrored in DEFAULT_VALUES — see the note there.
       "notifications:dm_preview": DM_PREVIEW_DEFAULT,
       "notifications:dm_preview_overrides": {},
+      // Off, and a stored value that is not a boolean falls back to this.
+      // Mirrored in DEFAULT_VALUES — see the note there.
+      "notifications:timed_preview": false,
       // On: every device rang before the switch existed, and a stored value
       // that is not a boolean falls back to this. Mirrored in DEFAULT_VALUES;
       // see the note there.
