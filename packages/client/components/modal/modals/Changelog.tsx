@@ -5,12 +5,15 @@ import { styled } from "styled-system/jsx";
 
 import dayjs from "dayjs";
 
+import { distributionChannel } from "@revolt/client/distribution";
 import { renderChangelogMarkdown } from "@revolt/markdown";
 import { useState } from "@revolt/state";
 import { Checkbox, Column, Dialog, DialogProps } from "@revolt/ui";
 import type { DialogAction } from "@revolt/ui/components/design/Dialog";
 
 import { Modals } from "../types";
+
+import { changelogForChannel, changelogsForChannel } from "./changelogStore";
 
 /**
  * Patch notes are written in English only, so their date is always rendered
@@ -35,13 +38,13 @@ export interface ChangelogResponse {
 export async function fetchLatestChangelog(): Promise<ChangelogResponse | null> {
   // Patch notes are maintained locally in changelogData.ts (newest first)
   const { CHANGELOGS } = await import("./changelogData");
-  return CHANGELOGS[0] ?? null;
+  return changelogForChannel(CHANGELOGS[0], distributionChannel()) ?? null;
 }
 
 export async function fetchAllChangelogs(): Promise<ChangelogResponse[]> {
   // Full patch notes history, newest first (see changelogData.ts)
   const { CHANGELOGS } = await import("./changelogData");
-  return CHANGELOGS;
+  return changelogsForChannel(CHANGELOGS, distributionChannel());
 }
 
 export function ChangelogModal(

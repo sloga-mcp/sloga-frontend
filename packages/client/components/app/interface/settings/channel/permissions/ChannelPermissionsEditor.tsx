@@ -20,6 +20,7 @@ import {
 import { css } from "styled-system/css";
 import { styled } from "styled-system/jsx";
 
+import { useModals } from "@revolt/modal";
 import { Button, Checkbox2, OverrideSwitch, Row, Text } from "@revolt/ui";
 
 type Props = (
@@ -43,6 +44,7 @@ type Context = API.Channel["channel_type"] | "Thread" | "Forum" | "Server";
  */
 export function ChannelPermissionsEditor(props: Props) {
   const { t } = useLingui();
+  const { showError } = useModals();
 
   const context: Context =
     // eslint-disable-next-line solid/reactivity
@@ -116,35 +118,50 @@ export function ChannelPermissionsEditor(props: Props) {
   }
 
   /**
-   * Commit changes
-   * @todo mutator
+   * Whether a save request is in flight
    */
-  function save() {
-    switch (props.type) {
-      case "server_default":
-        props.context.setPermissions(undefined, Number(value()[0]));
-        break;
-      case "server_role":
-        props.context.setPermissions(props.roleId, {
-          allow: Number(value()[0]),
-          deny: Number(value()[1]),
-        });
-        break;
-      case "channel_default":
-        props.context.setPermissions(undefined, {
-          allow: Number(value()[0]),
-          deny: Number(value()[1]),
-        });
-        break;
-      case "channel_role":
-        props.context.setPermissions(props.roleId, {
-          allow: Number(value()[0]),
-          deny: Number(value()[1]),
-        });
-        break;
-      case "group":
-        props.context.setPermissions(undefined, Number(value()[0]));
-        break;
+  const [saving, setSaving] = createSignal(false);
+
+  /**
+   * Commit changes. A refusal (NotElevated when the role ranks at or above
+   * the member's own, MissingPermission, ...) is shown to the member; it used
+   * to be dropped, so Save looked like it did nothing.
+   */
+  async function save() {
+    if (saving()) return;
+    setSaving(true);
+
+    try {
+      switch (props.type) {
+        case "server_default":
+          await props.context.setPermissions(undefined, Number(value()[0]));
+          break;
+        case "server_role":
+          await props.context.setPermissions(props.roleId, {
+            allow: Number(value()[0]),
+            deny: Number(value()[1]),
+          });
+          break;
+        case "channel_default":
+          await props.context.setPermissions(undefined, {
+            allow: Number(value()[0]),
+            deny: Number(value()[1]),
+          });
+          break;
+        case "channel_role":
+          await props.context.setPermissions(props.roleId, {
+            allow: Number(value()[0]),
+            deny: Number(value()[1]),
+          });
+          break;
+        case "group":
+          await props.context.setPermissions(undefined, Number(value()[0]));
+          break;
+      }
+    } catch (error) {
+      showError(error);
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -636,7 +653,7 @@ export function ChannelPermissionsEditor(props: Props) {
       <StickyPanel>
         <Row>
           <Button
-            isDisabled={!unsavedChanges()}
+            isDisabled={!unsavedChanges() || saving()}
             variant="text"
             size={unsavedChanges() ? "md" : "sm"}
             onPress={reset}
@@ -644,7 +661,7 @@ export function ChannelPermissionsEditor(props: Props) {
             Reset
           </Button>
           <Button
-            isDisabled={!unsavedChanges()}
+            isDisabled={!unsavedChanges() || saving()}
             size={unsavedChanges() ? "md" : "sm"}
             onPress={save}
           >

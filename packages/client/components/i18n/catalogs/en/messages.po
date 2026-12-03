@@ -13794,16 +13794,16 @@ msgid "Create a server"
 msgstr "Create a server"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Find any setting with search"
-msgstr "Find any setting with search"
+msgid "Translate messages on your computer (beta)"
+msgstr "Translate messages on your computer (beta)"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Lock the app on Android and iPhone"
-msgstr "Lock the app on Android and iPhone"
+msgid "Search server members"
+msgstr "Search server members"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Save pictures and videos from chat"
-msgstr "Save pictures and videos from chat"
+msgid "See when big files will be deleted"
+msgstr "See when big files will be deleted"
 
 #: src/interface/home/WhatsNewCard.tsx
 msgid "New in v{HIGHLIGHTS_RELEASE}"
