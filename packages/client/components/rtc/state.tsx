@@ -1254,10 +1254,25 @@ class Voice {
         track: LocalVideoTrack;
         source: MediaStreamTrack;
         qualities: Partial<Record<ScreenShareQualityName, ScreenShareQuality>>;
+        /**
+         * The last tier ASKED for, set when an apply is queued (the name
+         * signal only moves once one finishes). What a shield attach/detach
+         * re-applies, since `stopProcessor` restores the capture's
+         * start-time constraints.
+         */
+        requested: ScreenShareQualityName;
       }
     | undefined;
   /** Serialises quality applies so two quick picks cannot interleave. */
   #shareQualityQueue: Promise<void> = Promise.resolve();
+  /**
+   * Each screen-share track's RAW capture, kept apart from `#liveShare`
+   * because it must outlive `#clearLiveShare`: with the shield on, the
+   * track's `mediaStreamTrack` is a canvas stream that stays live after the
+   * shared window closes, and the stop path clears `#liveShare` before a
+   * republish in flight gets to ask whether the capture ended.
+   */
+  #shareSources = new WeakMap<LocalTrack, MediaStreamTrack>();
 
   fullscreen: Accessor<boolean>;
   #setFullscreen: Setter<boolean>;
@@ -7786,8 +7801,20 @@ class Voice {
             const pub = room.localParticipant.trackPublications.get(sid);
             const track = pub?.track;
             if (!pub || !track) continue;
+            if (this.#captureEnded(track)) continue;
             await room.localParticipant.unpublishTrack(track, false);
             if (this.room() !== room) return;
+            // Re-checked AFTER the unpublish: a shared window closed during
+            // that round trip has already run the stop path (livekit's own
+            // `ended` hook went with the unpublish; ours on the track did
+            // not), and republishing the dead track would leave viewers a
+            // frozen tile while the sharer's UI says they are not sharing.
+            if (this.#captureEnded(track)) {
+              // Unpublished with stop=false above, so nothing else will
+              // release it (or its shield processor).
+              track.stop();
+              continue;
+            }
             await room.localParticipant.publishTrack(track, pub.options);
           }
         } finally {
@@ -8953,10 +8980,25 @@ class Voice {
       } else if (!want && this.#screenShield) {
         await track.stopProcessor();
         this.#screenShield = undefined;
+      } else {
+        return;
       }
     } catch (error) {
       console.error("screen shield sync failed", error);
       this.#screenShield = undefined;
+    }
+    // Re-apply the tier last ASKED for, queued behind any apply in flight.
+    // livekit's `stopProcessor` re-applies the capture's START-time
+    // constraints, and the start dialog fires this sync and its quality pick
+    // together, unordered — so unticking the shield while picking 1440p
+    // could land the reset last and put the capture back on the start tier
+    // under a 1440p checkmark. An attach needs it too: the shield's fresh
+    // canvas track carries no content hint.
+    const share = this.#liveShare;
+    const quality =
+      share && share.track === track && share.qualities[share.requested];
+    if (share && quality) {
+      void this.#queueScreenShareQuality(share.track, share.source, quality);
     }
   }
 
@@ -10914,6 +10956,26 @@ class Voice {
     await this.#queueScreenShareQuality(share.track, share.source, quality);
   }
 
+  /**
+   * Whether a local track's CAPTURE has ended. `mediaStreamTrack` alone is
+   * not enough for a shielded screen share: it is the shield's canvas stream,
+   * which keeps running after the shared window closes — the raw capture held
+   * in `#liveShare` is the one that ends.
+   */
+  #captureEnded(track: LocalTrack) {
+    // Screen sources only. A mic or camera whose device ended is livekit's
+    // to recover (its device fallback restarts the track), and skipping one
+    // here would drop it from the call while the UI still shows it on.
+    if (
+      track.source !== Track.Source.ScreenShare &&
+      track.source !== Track.Source.ScreenShareAudio
+    ) {
+      return false;
+    }
+    const raw = this.#shareSources.get(track) ?? track.mediaStreamTrack;
+    return raw.readyState === "ended";
+  }
+
   /** Drop the live-share handle; the share it described is gone. */
   #clearLiveShare() {
     this.#liveShare = undefined;
@@ -10930,6 +10992,9 @@ class Voice {
     source: MediaStreamTrack,
     quality: ScreenShareQuality,
   ) {
+    if (this.#liveShare?.track === shareTrack) {
+      this.#liveShare.requested = quality.name;
+    }
     // `.catch` first: the apply is written never to reject, but one that did
     // must not leave the queue rejected and silently skip every later pick.
     const run = this.#shareQualityQueue
@@ -10972,6 +11037,13 @@ class Voice {
       // A snackbar, not `onErr`: Chrome's OverconstrainedError usually has
       // an empty message, so the raw exception reads as a blank error modal.
       console.warn("could not change screen-share quality", error);
+      // Fall back to the tier that IS applied, unless a newer pick has
+      // already replaced this request — so a shield toggle does not retry a
+      // tier the capture just rejected.
+      const share = this.#liveShare;
+      if (share?.track === shareTrack && share.requested === quality.name) {
+        share.requested = this.screenShareQualityName() ?? share.requested;
+      }
       const notice = t`Couldn't change stream quality`;
       if (this.#snackbar) {
         this.#snackbar.show({
@@ -11522,21 +11594,10 @@ class Voice {
             track: shareTrack,
             source: shareSource,
             qualities,
+            requested: initialQuality.name,
           };
+          this.#shareSources.set(shareTrack, shareSource);
           this.#setScreenShareQualityName(initialQuality.name);
-          // Off the CAPTURE, not the publication: after a republish the
-          // publication-level `ended` listener below no longer fires (livekit
-          // detaches it in `setTrack(undefined)`), and the switcher must not
-          // outlive the window the user just closed.
-          shareSource.addEventListener(
-            "ended",
-            () => {
-              if (this.#liveShare?.source === shareSource) {
-                this.#clearLiveShare();
-              }
-            },
-            { once: true },
-          );
           // The consent decision, made HERE (its inputs are all in hand) so
           // the hold is set before the first await below: a 1->0 edge
           // landing during `setProcessor(shield)` or `screenAudioSupported`
@@ -11611,7 +11672,22 @@ class Voice {
           // This event is only fired if the screen share is ended by closing the window being streamed.
           // This catches the ending and disables screen sharing on our side. If this weren't here,
           // livekit would still share stream audio after closing the window being streamed.
-          localTrack.on("ended", () => {
+          //
+          // 🔴 On the TRACK, not the publication. The publication only
+          // relays the track's `ended`, and livekit detaches that relay in
+          // `setTrack(undefined)` on every unpublish — so after any republish
+          // (reconnect, E2EE flip, declaration seam) a listener on `localTrack`
+          // never fired again. Closing the shared window then left livekit to
+          // unpublish on its own while `screenshare()` stayed true: the share
+          // button stuck on "Stop sharing" for a share that no longer existed.
+          // The track object survives republishes, and livekit drops its own
+          // `ended` hook in `stop()`, so a deliberate stop cannot fire this.
+          shareTrack.on("ended", () => {
+            // Never let a late event START a share: `toggleScreenshare` with
+            // `screenshare()` false is the start branch. And only for the share
+            // this listener was attached to.
+            if (!this.screenshare()) return;
+            if (this.#liveShare?.track !== shareTrack) return;
             this.toggleScreenshare();
             const oldAudioTrack = room.localParticipant.getTrackPublication(
               Track.Source.ScreenShareAudio,
