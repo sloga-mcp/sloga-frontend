@@ -13,6 +13,14 @@ import { CONFIGURATION, insecureUniqueId } from "@revolt/common";
 import { State } from "..";
 // Pure modules, by relative path: the @revolt/client barrel would cycle, and
 // the Draft specs load this file under plain node
+import type { E2EESendOptions } from "../../client/e2eeEphemeral.ts";
+import {
+  attachE2EESendOptions,
+  isMid,
+  isTtl,
+  newMid,
+  refusedSendError,
+} from "../../client/e2eeEphemeral.ts";
 import { isProtectedSendError } from "../../client/protectedSendError.ts";
 import type { ProtectedNoticeKind } from "../../client/protectedShield.ts";
 import { protectedNoticeForError } from "../../client/protectedShield.ts";
@@ -116,6 +124,47 @@ export type UnsentMessage = {
    * this entry. Not kept across a reload (files are not either).
    */
   textWent?: "encrypted" | "plain";
+
+  /**
+   * Message id for the encrypted path (`newMid()`), made once for this
+   * entry and kept across retries and reloads, so a retry names the same
+   * message. Replaced only when the files it went out with are lost (see
+   * `midFiles`). Unset on an entry from an older build: made at its next send.
+   */
+  mid?: string;
+
+  /**
+   * Disappearing timer in seconds, when the message is a timed one. Kept on
+   * the entry for every retry and across a reload: a timed entry is never
+   * sent untimed.
+   */
+  ttlS?: number;
+
+  /**
+   * When the entry was first queued (Unix ms), kept across retries. A timed
+   * entry whose timer would have run out by now is dropped, not sent.
+   */
+  createdAt?: number;
+
+  /**
+   * How many prepared encrypted files `mid` last went out with; unset while
+   * no send has used it. The files themselves are kept in memory only, so
+   * a retry after a reload has none and takes a new `mid`.
+   */
+  midFiles?: number;
+
+  /**
+   * Refused for good: sending it again as it is would be refused the same
+   * way, so Retry sends nothing
+   */
+  permanent?: boolean;
+
+  /**
+   * Set when the message itself was removed from the entry (text, replies
+   * and files dropped): its timer ran out, or it was deleted, before it was
+   * sent. The entry stays as a failed row only to say so.
+   */
+  dropped?: "expired" | "deleted";
 } & DraftData;
 
 /**
@@ -150,6 +199,205 @@ export function isFirstFileNeedsText(value: unknown): boolean {
     (value as { name?: unknown } | null)?.name === "FirstFileNeedsTextError"
   );
 }
+
+/**
+ * Outbox entry `error` of a timed message whose timer ran out before it was
+ * sent. The message is gone from the entry. English: stores can't
+ * translate; the row can swap it for translated copy by this constant.
+ */
+export const TIMED_DRAFT_EXPIRED_SEND_ERROR =
+  "The timer on this disappearing message ran out before it could be sent, so it was removed.";
+
+/**
+ * Outbox entry `error` of a message deleted before it was sent (the
+ * encrypted core refused its id as deleted). The message is gone from the
+ * entry.
+ */
+export const DRAFT_DELETED_SEND_ERROR =
+  "This message was deleted before it could be sent, so it was removed.";
+
+/**
+ * Message of `DraftNotRetryableError` for an entry refused for good. Like
+ * the two above, the row swaps it for translated copy by this constant.
+ */
+export const DRAFT_NOT_RETRYABLE_SEND_ERROR =
+  "This message can't be sent again as it is.";
+
+/**
+ * Passed to `retrySend`'s `onError` for an entry that is not sent again:
+ * refused for good, or its message was dropped. The entry already says why.
+ */
+export class DraftNotRetryableError extends Error {
+  readonly reason: "permanent" | "expired" | "deleted";
+
+  constructor(reason: "permanent" | "expired" | "deleted") {
+    super(
+      reason === "expired"
+        ? TIMED_DRAFT_EXPIRED_SEND_ERROR
+        : reason === "deleted"
+          ? DRAFT_DELETED_SEND_ERROR
+          : DRAFT_NOT_RETRYABLE_SEND_ERROR,
+    );
+    this.name = "DraftNotRetryableError";
+    this.reason = reason;
+  }
+}
+
+/**
+ * The encrypted path's refusal of a send (`E2EESendRefusedError`), read by
+ * shape: importing it from @revolt/client would cycle
+ * @param error Thrown value
+ * @returns Its reason and whether it is for good, or null for anything else
+ */
+function sendRefusalOf(
+  error: unknown,
+): { reason: string; permanent: boolean } | null {
+  const { name, kind, reason, permanent } = (error ?? {}) as {
+    name?: unknown;
+    kind?: unknown;
+    reason?: unknown;
+    permanent?: unknown;
+  };
+  if (
+    name !== "E2EESendError" ||
+    kind !== "refused" ||
+    typeof reason !== "string"
+  ) {
+    return null;
+  }
+  // Anything but an explicit `false` is for good: a refusal must never be
+  // retried by accident
+  return { reason, permanent: permanent !== false };
+}
+
+/**
+ * When a timed entry's timer runs out (Unix ms), or undefined for an entry
+ * without a timer. A timed entry without a usable start counts as already
+ * run out: it is never sent untimed, and never sent late.
+ * @param entry Outbox entry
+ */
+export function timedDraftDeadline(
+  entry: Pick<UnsentMessage, "ttlS" | "createdAt">,
+): number | undefined {
+  if (entry.ttlS === undefined) return undefined;
+  if (
+    !isTtl(entry.ttlS) ||
+    typeof entry.createdAt !== "number" ||
+    !Number.isFinite(entry.createdAt)
+  ) {
+    return -Infinity;
+  }
+  return entry.createdAt + entry.ttlS * 1000;
+}
+
+/**
+ * Whether a timed entry's timer has run out
+ * @param entry Outbox entry
+ * @param now Unix ms
+ */
+export function isTimedDraftExpired(
+  entry: Pick<UnsentMessage, "ttlS" | "createdAt">,
+  now: number,
+): boolean {
+  const deadline = timedDraftDeadline(entry);
+  return deadline !== undefined && now >= deadline;
+}
+
+/**
+ * Whether a send may go out under the entry's existing `mid`. The core
+ * takes the same id again only for the same text and the same prepared
+ * files, so the id is replaced when the files it went out with are lost
+ * (a reload keeps none) or differ, and only then.
+ * @param entry The entry's id and how many files it last went out with
+ * @param planned Prepared encrypted files this send carries
+ * @param kept Prepared files kept in memory for this id, if any
+ */
+export function canReuseMid(
+  entry: Pick<UnsentMessage, "mid" | "midFiles">,
+  planned: readonly string[],
+  kept: readonly string[] | undefined,
+): boolean {
+  if (!isMid(entry.mid)) return false;
+  // No send has used it yet
+  if (entry.midFiles === undefined) return true;
+  if (kept) {
+    return (
+      kept.length === planned.length &&
+      kept.every((id, index) => planned[index] === id)
+    );
+  }
+  return entry.midFiles === 0 && planned.length === 0;
+}
+
+/**
+ * The timer fields of a stored outbox entry, checked. A timer that is not
+ * usable as stored drops the message rather than sending it untimed.
+ * @param stored Entry as read from storage
+ * @param now Unix ms
+ * @returns Fields to keep, or `"expired"` when the message must be dropped
+ */
+export function restoredTiming(
+  stored: Partial<Record<keyof UnsentMessage, unknown>>,
+  now: number,
+): EntryTiming | "expired" {
+  const kept: EntryTiming = {};
+
+  if (isMid(stored.mid)) kept.mid = stored.mid;
+  if (
+    typeof stored.midFiles === "number" &&
+    Number.isInteger(stored.midFiles) &&
+    stored.midFiles >= 0
+  ) {
+    kept.midFiles = stored.midFiles;
+  }
+  if (
+    typeof stored.createdAt === "number" &&
+    Number.isFinite(stored.createdAt)
+  ) {
+    kept.createdAt = stored.createdAt;
+  }
+
+  // Only a missing key is untimed (a timer is never stored as null)
+  if (stored.ttlS !== undefined) {
+    if (!isTtl(stored.ttlS)) return "expired";
+    kept.ttlS = stored.ttlS;
+    if (isTimedDraftExpired(kept, now)) return "expired";
+  }
+
+  return kept;
+}
+
+/**
+ * The failed row left in place of a dropped message: no text, replies or
+ * files, and not sent again
+ * @param idempotencyKey Entry key
+ * @param why Why the message was dropped
+ */
+function droppedEntry(
+  idempotencyKey: string,
+  why: "expired" | "deleted",
+): UnsentMessage {
+  return {
+    idempotencyKey,
+    content: "",
+    status: "failed",
+    error:
+      why === "expired"
+        ? TIMED_DRAFT_EXPIRED_SEND_ERROR
+        : DRAFT_DELETED_SEND_ERROR,
+    permanent: true,
+    dropped: why,
+  };
+}
+
+/**
+ * What an entry's send carries on the encrypted path, before its id is
+ * settled
+ */
+type EntryTiming = Pick<
+  UnsentMessage,
+  "mid" | "ttlS" | "createdAt" | "midFiles"
+>;
 
 /**
  * The adapter's first-send query, read structurally: importing the bridge
@@ -464,6 +712,28 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
   private outboxLoaded = false;
 
   /**
+   * Prepared encrypted files per outbox `mid`, so a retry sends the same
+   * ones under the same id (the core refuses other files for that id).
+   * Memory only: after a reload there are none, and the retry takes a new
+   * id.
+   */
+  private preparedFiles = new Map<string, string[]>();
+
+  /**
+   * Disappearing timer picked in each channel's composer, in seconds. Read
+   * by `draftTimer()`; plain copy for the send path, signal for readers.
+   */
+  private draftTimers: Record<string, number> = {};
+
+  /**
+   * Mirror of `draftTimers` read only by `draftTimer()`
+   */
+  private draftTimersSignal: [
+    Accessor<Record<string, number>>,
+    Setter<Record<string, number>>,
+  ];
+
+  /**
    * Construct store
    * @param state State
    */
@@ -472,6 +742,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     this.fileCache = {};
     this.nodeReplacementsSignal = createSignal<NodeReplacementEntry[]>([]);
     this.composerFocusSignal = createSignal<Record<string, string[]>>({});
+    this.draftTimersSignal = createSignal<Record<string, number>>({});
 
     this.getFile = this.getFile.bind(this);
     this.setEditingMessageContent = this.setEditingMessageContent.bind(this);
@@ -483,6 +754,125 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
   hydrate(): void {
     // State.hydrate() calls this after loading every store from disk
     this.outboxLoaded = true;
+
+    // Timed entries kept from the last session go when their timer runs out
+    for (const channelId of Object.keys(this.get().outbox ?? {})) {
+      for (const entry of this.getPendingMessages(channelId)) {
+        this.armExpiry(channelId, entry);
+      }
+    }
+  }
+
+  /**
+   * Pick the disappearing timer for a channel's next sends (the composer
+   * calls this). Each send takes the timer as it is at that moment and keeps
+   * it on its outbox entry.
+   * @param channelId Channel ID
+   * @param ttlS Seconds, or null for no timer
+   * @throws RangeError for a timer the encrypted core would refuse: a timer
+   * the composer offers is never quietly dropped
+   */
+  setDraftTimer(channelId: string, ttlS: number | null) {
+    if (ttlS !== null && !isTtl(ttlS)) {
+      throw new RangeError("Disappearing timer out of range");
+    }
+
+    const next = { ...this.draftTimers };
+    if (ttlS === null) delete next[channelId];
+    else next[channelId] = ttlS;
+
+    this.draftTimers = next;
+    this.draftTimersSignal[1](next);
+  }
+
+  /**
+   * Disappearing timer picked for a channel. Reactive.
+   * @param channelId Channel ID
+   * @returns Seconds, or null for no timer
+   */
+  draftTimer(channelId: string): number | null {
+    return this.draftTimersSignal[0]()[channelId] ?? null;
+  }
+
+  /**
+   * Forget what this page holds in memory for the signed-in account: the
+   * timers picked in its composers and the encrypted files prepared for its
+   * retries. Called when the session ends (sign-out, a revoked session), so
+   * the next account to sign in on this page never sends with a timer it
+   * did not pick or names files it never prepared.
+   */
+  forgetSession() {
+    this.preparedFiles.clear();
+    this.draftTimers = {};
+    this.draftTimersSignal[1]({});
+  }
+
+  /**
+   * Drop every timed entry of a channel whose timer has run out, unless it
+   * is being sent right now (its send settles it). The message is removed
+   * and a failed row says why.
+   * @param channelId Channel ID
+   * @returns Whether anything was dropped
+   */
+  private expireDue(channelId: string): boolean {
+    const now = Date.now();
+    const due = this.getPendingMessages(channelId).filter(
+      (entry) =>
+        entry.status !== "sending" &&
+        !entry.dropped &&
+        isTimedDraftExpired(entry, now),
+    );
+    for (const entry of due) {
+      this.dropEntry(channelId, entry.idempotencyKey, "expired");
+    }
+    return due.length > 0;
+  }
+
+  /**
+   * Check a timed entry again when its timer runs out
+   * @param channelId Channel ID
+   * @param entry Outbox entry
+   */
+  private armExpiry(channelId: string, entry: UnsentMessage) {
+    const deadline = timedDraftDeadline(entry);
+    if (deadline === undefined || entry.dropped) return;
+
+    // Timers are at most an hour; a little late is fine, early is not
+    const wait = Math.min(Math.max(deadline - Date.now(), 0) + 50, 3_700_000);
+    const handle = setTimeout(() => this.expireDue(channelId), wait);
+    // Never holds a process open (node specs)
+    (handle as unknown as { unref?: () => void }).unref?.();
+  }
+
+  /**
+   * Replace an entry's message with a failed row saying why it is gone. Its
+   * files and prepared encrypted files are let go.
+   * @param channelId Channel ID
+   * @param idempotencyKey Entry key
+   * @param why Why the message was dropped
+   */
+  private dropEntry(
+    channelId: string,
+    idempotencyKey: string,
+    why: "expired" | "deleted",
+  ) {
+    const entry = this.getPendingMessages(channelId).find(
+      (other) => other.idempotencyKey === idempotencyKey,
+    );
+    if (!entry) return;
+
+    if (entry.mid) this.preparedFiles.delete(entry.mid);
+    for (const fileId of entry.files ?? []) this.deleteFile(fileId);
+
+    this.set(
+      "outbox",
+      channelId,
+      this.getPendingMessages(channelId).map((other) =>
+        other.idempotencyKey === idempotencyKey
+          ? droppedEntry(idempotencyKey, why)
+          : other,
+      ),
+    );
   }
 
   /**
@@ -642,6 +1032,36 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
                 msg.error = message.error;
               }
 
+              // A dropped message stays dropped, and a timed entry keeps
+              // its id and timer, or is dropped when its timer has run out
+              // (or is unreadable): never sent untimed after a reload
+              const timing = restoredTiming(message, Date.now());
+              if (
+                timing === "expired" ||
+                message.dropped === "expired" ||
+                message.dropped === "deleted"
+              ) {
+                messages.push(
+                  droppedEntry(
+                    message.idempotencyKey,
+                    message.dropped === "deleted" ? "deleted" : "expired",
+                  ),
+                );
+                continue;
+              }
+              Object.assign(msg, timing);
+
+              // Refused for good stays refused, with its reason
+              if (
+                message.permanent === true &&
+                message.status === "failed" &&
+                typeof message.error === "string"
+              ) {
+                msg.status = "failed";
+                msg.error = message.error;
+                msg.permanent = true;
+              }
+
               messages.push(msg);
             }
           }
@@ -740,6 +1160,17 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
 
     this.bindClient(client);
 
+    // The entry's id and timer for the encrypted path: kept from the entry
+    // on a retry, the composer's timer on a fresh send
+    const timing = this.timingFor(channel.id, existingDraft, retryOf);
+
+    // A retry of an entry refused for good, or of a dropped message, sends
+    // nothing; a timed one whose timer has run out is dropped now
+    if (retryOf) {
+      const refusal = this.notRetryable(channel.id, retryOf);
+      if (refusal) throw refusal;
+    }
+
     const draft = existingDraft ?? this.popDraft(channel.id);
 
     // Check if this is something we can even send
@@ -783,7 +1214,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
           );
         }
 
-        return this.sendSplitFirst(client, channel, draft, retryOf);
+        return this.sendSplitFirst(client, channel, draft, timing, retryOf);
       }
     }
 
@@ -800,21 +1231,30 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
           prepareDraftAttachments: PrepareAttachments;
         })
       | undefined;
+    // A retry sends the encrypted files its id already went out with, as
+    // they are: the core takes the same id only with the same files, and
+    // preparing them again would make new ones
+    const kept =
+      e2ee && timing.mid && draft.files?.length
+        ? this.preparedFiles.get(timing.mid)
+        : undefined;
     try {
-      e2eeAttachments = e2ee
-        ? await e2ee.prepareDraftAttachments(
-            channel,
-            (draft.files ?? []).map((fileId) => {
-              const entry = this.getFile(fileId);
-              return {
-                file: entry.file,
-                onProgress: (fraction: number) =>
-                  entry.uploadProgress[1](fraction),
-              };
-            }),
-            { textWentPlain: textWent === "plain" },
-          )
-        : null;
+      e2eeAttachments = kept
+        ? [...kept]
+        : e2ee
+          ? await e2ee.prepareDraftAttachments(
+              channel,
+              (draft.files ?? []).map((fileId) => {
+                const entry = this.getFile(fileId);
+                return {
+                  file: entry.file,
+                  onProgress: (fraction: number) =>
+                    entry.uploadProgress[1](fraction),
+                };
+              }),
+              { textWentPlain: textWent === "plain" },
+            )
+          : null;
 
       // The text of this split send went out encrypted, so its files go
       // encrypted or not at all: no plain upload below
@@ -841,7 +1281,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
         refusal.kind === "first_file"
       ) {
         if (draft.content) {
-          return this.sendSplitFirst(client, channel, draft, retryOf);
+          return this.sendSplitFirst(client, channel, draft, timing, retryOf);
         }
         error = new FirstFileNeedsTextError();
       }
@@ -855,18 +1295,32 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
       throw error;
     }
 
+    // The entry's id goes out again only with the same files; otherwise this
+    // send takes a new one (never a timed entry without its timer). Settled
+    // and kept on the entry before the send: an attempt that fails after
+    // the core stored it still holds the id to these files.
+    const planned = e2eeAttachments ?? [];
+    const send = this.settleMid(timing, planned, kept);
+
     // Add message to the outbox, replacing the entry being retried
     const idempotencyKey = ulid();
+    const queued = {
+      ...draft,
+      idempotencyKey,
+      status: "sending",
+      mid: send.mid,
+      ttlS: send.ttlS,
+      createdAt: timing.createdAt,
+      midFiles: planned.length,
+    } as UnsentMessage;
+    if (queued.ttlS === undefined) delete queued.ttlS;
     this.set("outbox", channel.id, [
       ...this.getPendingMessages(channel.id).filter(
         (entry) => entry.idempotencyKey !== retryOf,
       ),
-      {
-        ...draft,
-        idempotencyKey,
-        status: "sending",
-      } as UnsentMessage,
+      queued,
     ]);
+    this.armExpiry(channel.id, queued);
 
     // Try sending the message
     const { content, replies, files } = draft;
@@ -882,6 +1336,10 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     if (e2eeAttachments?.length) {
       data.e2eeAttachments = e2eeAttachments;
     }
+
+    // On this very object: the encrypted path reads them from what it is
+    // handed, and a copy would lose them (they never reach a plain request)
+    attachE2EESendOptions(data, send);
 
     // Both the upload loop and the send itself must share one catch: an upload
     // that throws outside it leaves the outbox entry wedged at "sending"
@@ -1021,6 +1479,11 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
         }
       }
 
+      // Purged on success, timed or not. Where the timer is enforced follows
+      // from where the message went, never from the mode before the send:
+      // an encrypted one carries it to the core; a plain one is left to the
+      // composer's plain-chat timer, unchanged
+      this.preparedFiles.delete(send.mid);
       this.set(
         "outbox",
         channel.id,
@@ -1041,6 +1504,90 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
         throw error;
       }
     }
+  }
+
+  /**
+   * The id and timer a send carries. An outbox entry (a retry, or the files
+   * half of a split send) keeps its own; a fresh send takes the timer picked
+   * in the channel's composer and gets its id once it is queued.
+   * @param channelId Channel ID
+   * @param existingDraft Outbox entry being retried, or a draft to send
+   * @param retryOf Idempotency key of the outbox entry being retried
+   */
+  private timingFor(
+    channelId: string,
+    existingDraft: DraftData | undefined,
+    retryOf: string | undefined,
+  ): EntryTiming {
+    const entry = existingDraft as Partial<UnsentMessage> | undefined;
+    if (retryOf) {
+      return {
+        mid: entry?.mid,
+        ttlS: entry?.ttlS,
+        // An entry from an older build has none; it has no timer either
+        createdAt: entry?.createdAt ?? Date.now(),
+        midFiles: entry?.midFiles,
+      };
+    }
+
+    const ttlS = this.draftTimers[channelId];
+    return {
+      createdAt: Date.now(),
+      ...(ttlS !== undefined ? { ttlS } : {}),
+    };
+  }
+
+  /**
+   * The options a send goes out with: the entry's id when the core will
+   * take it again for these files (`canReuseMid`), else a new one, and
+   * always the entry's timer. Remembers the prepared files under the id.
+   * @param timing The entry's id and timer
+   * @param planned Prepared encrypted files this send carries
+   * @param kept Prepared files kept for the entry's id, if any
+   * @returns Options for `attachE2EESendOptions`
+   */
+  private settleMid(
+    timing: EntryTiming,
+    planned: readonly string[],
+    kept: readonly string[] | undefined,
+  ): E2EESendOptions {
+    let mid = timing.mid;
+    if (!mid || !canReuseMid(timing, planned, kept)) {
+      if (mid) this.preparedFiles.delete(mid);
+      mid = newMid();
+    }
+
+    if (planned.length) this.preparedFiles.set(mid, [...planned]);
+    else this.preparedFiles.delete(mid);
+
+    return timing.ttlS === undefined ? { mid } : { mid, ttlS: timing.ttlS };
+  }
+
+  /**
+   * Why an outbox entry is not sent again, if it is not: refused for good,
+   * its message dropped, or a timed one whose timer has run out (dropped
+   * here, and the row says so)
+   * @param channelId Channel ID
+   * @param idempotencyKey Entry key
+   * @returns The error for the caller, or null when it may be sent
+   */
+  private notRetryable(
+    channelId: string,
+    idempotencyKey: string,
+  ): DraftNotRetryableError | null {
+    const entry = this.getPendingMessages(channelId).find(
+      (other) => other.idempotencyKey === idempotencyKey,
+    );
+    if (!entry) return null;
+
+    if (entry.dropped) return new DraftNotRetryableError(entry.dropped);
+    if (entry.permanent) return new DraftNotRetryableError("permanent");
+    if (isTimedDraftExpired(entry, Date.now())) {
+      this.dropEntry(channelId, idempotencyKey, "expired");
+      return new DraftNotRetryableError("expired");
+    }
+
+    return null;
   }
 
   /**
@@ -1074,38 +1621,58 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
    * @param client Client
    * @param channel Channel
    * @param draft Draft with text and files
+   * @param timing The draft's id and timer: the text keeps the id (it is
+   * text only, as the id may have gone out before), the files get their own,
+   * and both keep the timer
    * @param retryOf Idempotency key of the outbox entry being retried
    */
   private async sendSplitFirst(
     client: Client,
     channel: Channel,
     draft: DraftData,
+    timing: EntryTiming,
     retryOf?: string,
   ): Promise<void> {
     const { content, replies, files } = draft;
     const textKey = ulid();
     const filesKey = ulid();
 
+    const textSend = this.settleMid(timing, [], undefined);
+    const timer = timing.ttlS === undefined ? {} : { ttlS: timing.ttlS };
+    const textEntry = {
+      content,
+      replies,
+      idempotencyKey: textKey,
+      status: "sending",
+      mid: textSend.mid,
+      ...timer,
+      createdAt: timing.createdAt,
+      midFiles: 0,
+    } as UnsentMessage;
+    const filesEntryQueued = {
+      files,
+      idempotencyKey: filesKey,
+      status: "sending",
+      mid: newMid(),
+      ...timer,
+      createdAt: timing.createdAt,
+    } as UnsentMessage;
+
     this.set("outbox", channel.id, [
       ...this.getPendingMessages(channel.id).filter(
         (entry) => entry.idempotencyKey !== retryOf,
       ),
-      {
-        content,
-        replies,
-        idempotencyKey: textKey,
-        status: "sending",
-      } as UnsentMessage,
-      {
-        files,
-        idempotencyKey: filesKey,
-        status: "sending",
-      } as UnsentMessage,
+      textEntry,
+      filesEntryQueued,
     ]);
+    this.armExpiry(channel.id, textEntry);
 
     let sent: Message;
     try {
-      sent = await channel.sendMessage({ content, replies }, textKey);
+      sent = await channel.sendMessage(
+        attachE2EESendOptions({ content, replies }, textSend),
+        textKey,
+      );
     } catch (error) {
       // The text did not go, so no file is uploaded. Back to one failed row
       // holding the whole draft: a retry decides the split again.
@@ -1128,6 +1695,10 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
             : [{ ...entry, status: "failed", error: reason }];
         }),
       );
+
+      // A refusal for good, a dropped message or a timer run out apply to
+      // the row that is left, as for a single send
+      this.markFailed(channel.id, textRowLeft ? textKey : filesKey, error);
 
       // Same rule as a single send: an error the composer handles reaches
       // it, anything else is a failed row
@@ -1436,6 +2007,14 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
         return;
       }
 
+      // Refused for good, or its message dropped: sends nothing. A timed
+      // entry whose timer ran out is dropped here instead of being sent.
+      const refusal = this.notRetryable(channel.id, idempotencyKey);
+      if (refusal) {
+        onError?.(refusal);
+        return;
+      }
+
       // The entry stays in the outbox, shown as sending, until sendDraft
       // queues its replacement; a send refused before that (the E2EE gate)
       // marks it failed again instead of losing the message.
@@ -1467,6 +2046,11 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
    * @param idempotencyKey Idempotency key
    */
   cancelSend(channel: Channel, idempotencyKey: string) {
+    const mid = this.getPendingMessages(channel.id).find(
+      (entry) => entry.idempotencyKey === idempotencyKey,
+    )?.mid;
+    if (mid) this.preparedFiles.delete(mid);
+
     this.set(
       "outbox",
       channel.id,
@@ -1487,6 +2071,30 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     idempotencyKey: string,
     error: unknown,
   ) {
+    // The encrypted core refused the id as deleted or run out: the message
+    // is gone, so it leaves the entry
+    const refusal = sendRefusalOf(error);
+    if (
+      refusal?.reason === "mid_deleted" ||
+      refusal?.reason === "mid_expired"
+    ) {
+      this.dropEntry(
+        channelId,
+        idempotencyKey,
+        refusal.reason === "mid_deleted" ? "deleted" : "expired",
+      );
+      return;
+    }
+
+    // Refused for good: kept with its reason, never sent again as it is
+    const permanent = refusal?.permanent === true;
+    if (permanent) {
+      const mid = this.getPendingMessages(channelId).find(
+        (entry) => entry.idempotencyKey === idempotencyKey,
+      )?.mid;
+      if (mid) this.preparedFiles.delete(mid);
+    }
+
     this.set(
       "outbox",
       channelId,
@@ -1495,11 +2103,19 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
           ? {
               ...entry,
               status: "failed",
-              error: describeSendError(error),
+              // A refusal is stored by reason, never as the bridge's
+              // English: the row puts translated words to it
+              error: refusal
+                ? refusedSendError(refusal.reason)
+                : describeSendError(error),
+              ...(permanent ? { permanent: true } : {}),
             }
           : entry,
       ),
     );
+
+    // A timed entry whose timer ran out while it was sending goes now
+    this.expireDue(channelId);
   }
 
   /**

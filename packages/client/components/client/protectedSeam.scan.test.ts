@@ -124,9 +124,16 @@ const SRC = readFileSync(FILE, "utf8");
  * back in the backup refresh, sloga-desktop feat/tauri-backup-async): the
  * region is the value above plus only that branch's
  * `NativeTransport.refreshesBackup` doc comment change.
+ *
+ * Re-pinned for timed and deletable encrypted messages
+ * (feat/e2ee-ephemeral, lane fe1; was 26d574ea...): the region gains exactly
+ * the `NativeTransport.subscribeMessagesRemoved` member, its one method in
+ * each of TauriTransport, ElectronTransport and CapacitorTransport, and the
+ * `E2eeCapacitorPlugin.addListener("e2ee-messages-removed")` overload. Only
+ * added lines (`diff` against main 474800c1 removes none).
  */
 const TRANSPORT_REGION_SHA256 =
-  "26d574eaacc769d6f7f54caa40570ee6565950266b91d37a48b96a2271580aac";
+  "04b005b30e0c1114ac4e91c987ddee15467be84fc269b19a6716865b58506ef7";
 
 /**
  * S7 D9 / PA-7: the text commands Android signs only after a tap on a native

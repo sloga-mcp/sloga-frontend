@@ -24,6 +24,7 @@ import { ApkUpdateWorker } from "@revolt/client/ApkUpdateWorker";
 import { ChannelListQueriesWorker } from "@revolt/client/ChannelListQueriesWorker";
 import { DiscordImportWorker } from "@revolt/client/DiscordImportWorker";
 import { E2EEDeviceToastWorker } from "@revolt/client/E2EEDeviceToastWorker";
+import { E2EERetractNoticeWorker } from "@revolt/client/E2EERetractNoticeWorker";
 import { FossUpdateNotice } from "@revolt/client/FossUpdateNotice";
 import { KeybindsWorker } from "@revolt/client/KeybindsWorker";
 import { NotificationsWorker } from "@revolt/client/NotificationsWorker";
@@ -335,6 +336,7 @@ const Interface = (props: { children: JSX.Element }) => {
 
         <NotificationsWorker />
         <E2EEDeviceToastWorker />
+        <E2EERetractNoticeWorker />
         {/* Receives friends-popout actions and notification clicks from the
             shell (or, on web, the popout's postMessage) and runs them in this
             window. Main window only: the popout and overlay never reach this

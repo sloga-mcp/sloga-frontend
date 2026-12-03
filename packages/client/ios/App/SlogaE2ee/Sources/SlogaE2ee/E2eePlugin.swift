@@ -24,8 +24,10 @@
 // 7.2). Exporter and epoch secrets and MLS group state never leave Rust.
 // Capacitor calls these methods on its bridge queue, so each one only reads
 // its arguments and hands off. Nothing here runs on the main thread except
-// `load()` (it hooks the empty `backupBundleWaiting` event) and that event's
-// emit; the key-push relay is attached by SlogaBridgeViewController. Nothing
+// `load()` (it hooks the empty `backupBundleWaiting` event), that event's
+// emit and the `e2ee-messages-removed` emit (ids of rows the core removed,
+// posted after the mux); the key-push relay is attached by
+// SlogaBridgeViewController. Nothing
 // here is logged: no argument and no result, frame keys included.
 import AcutestE2eeBindings
 import Capacitor
@@ -104,6 +106,24 @@ public final class E2eePlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    /// Message rows the core removed (Slice 1, plan F6): `{removed:
+    /// [[conversation, id], ...]}`, ids only, never content. A cache hint
+    /// for every window of the page; the frontend re-reads each id and never
+    /// makes a network call from it.
+    static let messagesRemovedEvent = "e2ee-messages-removed"
+
+    /// Posts `e2ee-messages-removed` with `rows`, nothing when there are
+    /// none. On main, like the other events, because Capacitor resets a
+    /// page's listener table there on navigation.
+    private func emitMessagesRemoved(_ rows: [[String]]) {
+        if rows.isEmpty {
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.notifyListeners(Self.messagesRemovedEvent, data: ["removed": rows])
+        }
+    }
+
     @objc func call(_ call: CAPPluginCall) {
         guard Self.armedOrReject(call) else { return }
         // `__cmd`, not `name`: the arguments are spread beside it, and
@@ -119,6 +139,12 @@ public final class E2eePlugin: CAPPlugin, CAPBridgedPlugin {
                     let json = try E2eeRuntime.shared.withBackgroundTask("gg.sloga.e2ee.call") {
                         try Self.runGeneric(name, E2eeCallArgs(call))
                     }
+                    // After the mux, by command name (a generic arm returns
+                    // only its own engine call, G8b-return). The result
+                    // drained the core's queue of removed rows and is their
+                    // only report, so they are posted whatever the page then
+                    // does with this call.
+                    self.emitMessagesRemoved(Self.removedRows(name, json, E2eeCallArgs(call)))
                     return .json(json)
                 }
             }
@@ -497,6 +523,42 @@ private extension E2eePlugin {
         }
     }
 
+    /// The `[conversation, id]` rows a generic result reports removed. Four
+    /// commands report rows: decrypt, delete_for_everyone and sweep in the
+    /// top-level `removed` of their result object; delete_messages as the
+    /// bare array of ids it removed, each paired with the `conversation` it
+    /// was called with. No other result is read (`removed` lists devices or
+    /// user ids there). A malformed entry is dropped, never guessed at.
+    static func removedRows(_ name: String, _ json: String, _ args: E2eeCallArgs) -> [[String]] {
+        let parsed = try? JSONSerialization.jsonObject(with: Data(json.utf8), options: [.fragmentsAllowed])
+        switch name {
+        case "e2ee_decrypt", "e2ee_delete_for_everyone", "e2ee_sweep":
+            guard let rows = (parsed as? [String: Any])?["removed"] as? [Any] else {
+                return []
+            }
+            return rows.compactMap { row -> [String]? in
+                guard let pair = row as? [Any], pair.count == 2,
+                      let conversation = pair[0] as? String, let id = pair[1] as? String
+                else {
+                    return nil
+                }
+                return [conversation, id]
+            }
+        case "e2ee_delete_messages":
+            guard let ids = parsed as? [Any], let conversation = try? args.string("conversation") else {
+                return []
+            }
+            return ids.compactMap { entry -> [String]? in
+                guard let id = entry as? String else {
+                    return nil
+                }
+                return [conversation, id]
+            }
+        default:
+            return []
+        }
+    }
+
     /// The two native attachment exports. Swift owns the consent and the
     /// write (AttachmentTransfer); the plaintext never comes back here.
     static func nativeJob(_ name: String, _ args: E2eeCallArgs) throws -> () throws -> Resolution {
@@ -518,7 +580,7 @@ private extension E2eePlugin {
     }
 
     /// The generic commands, on the engine worker. The case labels are
-    /// exactly the 39 generic names of E2eeCommands: a confirm-gated
+    /// exactly the 45 generic names of E2eeCommands: a confirm-gated
     /// command here would run without its own thread, and a native-only
     /// engine method here would hand a recovery code or plaintext to the
     /// webview (G8), so neither kind ever appears. JSON text from the core
@@ -586,6 +648,51 @@ private extension E2eePlugin {
         case "e2ee_device_removed":
             try engine.deviceRemoved(userId: args.string("userId"), deviceId: args.string("deviceId"))
             return "null"
+        case "e2ee_encrypt_with":
+            // `options` is REQUIRED and only ever an object: absent, null or
+            // anything else is invalid_argument{options}, never a default and
+            // never the plain encrypt (a timed message must not leave as an
+            // ordinary one). The core parses the object strictly.
+            return try engine.encryptWith(
+                peerUserId: args.string("peerUserId"),
+                selfUserId: args.string("selfUserId"),
+                peerBundleJson: args.optionalObjectJSON("peerBundle"),
+                selfBundleJson: args.optionalObjectJSON("selfBundle"),
+                content: args.string("content"),
+                attachments: args.optionalStrings("attachments") ?? [],
+                optionsJson: args.objectJSON("options")
+            )
+        case "e2ee_encrypt_group_with":
+            // As e2ee_encrypt_with.
+            return try engine.encryptGroupWith(
+                conversationId: args.string("conversationId"),
+                selfUserId: args.string("selfUserId"),
+                bundlesJson: args.optionalArrayJSON("bundles"),
+                content: args.string("content"),
+                attachments: args.optionalStrings("attachments") ?? [],
+                optionsJson: args.objectJSON("options")
+            )
+        case "e2ee_delete_messages":
+            // Resolves the bare array of ids removed; the mux pairs each
+            // with `conversation` for e2ee-messages-removed.
+            return try engine.deleteMessages(
+                conversation: args.string("conversation"),
+                ids: args.strings("ids")
+            )
+        case "e2ee_delete_for_everyone":
+            // `ids` and `mids` are both required ([] when unused).
+            return try engine.deleteForEveryone(
+                conversation: args.string("conversation"),
+                selfUserId: args.string("selfUserId"),
+                peerBundleJson: args.optionalObjectJSON("peerBundle"),
+                selfBundleJson: args.optionalObjectJSON("selfBundle"),
+                ids: args.strings("ids"),
+                mids: args.strings("mids")
+            )
+        case "e2ee_sweep":
+            return try engine.sweep()
+        case "e2ee_newest_message":
+            return try engine.newestMessage(conversation: args.string("conversation"))
         case "e2ee_send_mode_group":
             return try engine.sendModeGroup(conversationId: args.string("conversationId"))
         case "e2ee_acknowledge_group_plaintext":

@@ -986,6 +986,18 @@ internal open class UniffiVTableCallbackInterfaceTextConfirm(
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -1041,6 +1053,10 @@ fun uniffi_acutest_e2ee_checksum_method_e2eeengine_conversation_state(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_decrypt(
 ): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_delete_for_everyone(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_delete_messages(
+): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_device_removed(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_downgrade(
@@ -1054,6 +1070,10 @@ fun uniffi_acutest_e2ee_checksum_method_e2eeengine_enable_group(
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_encrypt(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_encrypt_group(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_encrypt_group_with(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_encrypt_with(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_group_reconcile(
 ): Short
@@ -1115,6 +1135,8 @@ fun uniffi_acutest_e2ee_checksum_method_e2eeengine_mls_publish_key_packages(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_mls_replenish(
 ): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_newest_message(
+): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_notify_downgrade(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_open_attachment_for_render(
@@ -1158,6 +1180,8 @@ fun uniffi_acutest_e2ee_checksum_method_e2eeengine_split_stage(
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_status(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_store_owner(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_sweep(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_admit(
 ): Short
@@ -1312,6 +1336,10 @@ fun uniffi_acutest_e2ee_fn_method_e2eeengine_conversation_state(`ptr`: Pointer,`
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_decrypt(`ptr`: Pointer,`envelopeJson`: RustBuffer.ByValue,`selfUserId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_delete_for_everyone(`ptr`: Pointer,`conversation`: RustBuffer.ByValue,`selfUserId`: RustBuffer.ByValue,`peerBundleJson`: RustBuffer.ByValue,`selfBundleJson`: RustBuffer.ByValue,`ids`: RustBuffer.ByValue,`mids`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_delete_messages(`ptr`: Pointer,`conversation`: RustBuffer.ByValue,`ids`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_device_removed(`ptr`: Pointer,`userId`: RustBuffer.ByValue,`deviceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_downgrade(`ptr`: Pointer,`conversationId`: RustBuffer.ByValue,`selfUserId`: RustBuffer.ByValue,`bundlesJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1325,6 +1353,10 @@ fun uniffi_acutest_e2ee_fn_method_e2eeengine_enable_group(`ptr`: Pointer,`conver
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_encrypt(`ptr`: Pointer,`peerUserId`: RustBuffer.ByValue,`selfUserId`: RustBuffer.ByValue,`peerBundleJson`: RustBuffer.ByValue,`selfBundleJson`: RustBuffer.ByValue,`content`: RustBuffer.ByValue,`attachments`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_encrypt_group(`ptr`: Pointer,`conversationId`: RustBuffer.ByValue,`selfUserId`: RustBuffer.ByValue,`bundlesJson`: RustBuffer.ByValue,`content`: RustBuffer.ByValue,`attachments`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_encrypt_group_with(`ptr`: Pointer,`conversationId`: RustBuffer.ByValue,`selfUserId`: RustBuffer.ByValue,`bundlesJson`: RustBuffer.ByValue,`content`: RustBuffer.ByValue,`attachments`: RustBuffer.ByValue,`optionsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_encrypt_with(`ptr`: Pointer,`peerUserId`: RustBuffer.ByValue,`selfUserId`: RustBuffer.ByValue,`peerBundleJson`: RustBuffer.ByValue,`selfBundleJson`: RustBuffer.ByValue,`content`: RustBuffer.ByValue,`attachments`: RustBuffer.ByValue,`optionsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_group_reconcile(`ptr`: Pointer,`conversationId`: RustBuffer.ByValue,`displayed`: RustBuffer.ByValue,`selfUserId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -1386,6 +1418,8 @@ fun uniffi_acutest_e2ee_fn_method_e2eeengine_mls_publish_key_packages(`ptr`: Poi
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_mls_replenish(`ptr`: Pointer,`userId`: RustBuffer.ByValue,`serverRemaining`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_newest_message(`ptr`: Pointer,`conversation`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_notify_downgrade(`ptr`: Pointer,`conversationId`: RustBuffer.ByValue,`selfUserId`: RustBuffer.ByValue,`bundlesJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_open_attachment_for_render(`ptr`: Pointer,`messageId`: RustBuffer.ByValue,`idx`: Int,uniffi_out_err: UniffiRustCallStatus, 
@@ -1429,6 +1463,8 @@ fun uniffi_acutest_e2ee_fn_method_e2eeengine_split_stage(`ptr`: Pointer,`session
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_status(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_store_owner(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_sweep(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_admit(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -1686,6 +1722,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_decrypt() != 556.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_delete_for_everyone() != 16774.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_delete_messages() != 18911.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_device_removed() != 62585.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1705,6 +1747,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_encrypt_group() != 31947.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_encrypt_group_with() != 21019.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_encrypt_with() != 5710.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_group_reconcile() != 58081.toShort()) {
@@ -1797,6 +1845,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_mls_replenish() != 21555.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_newest_message() != 56499.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_notify_downgrade() != 62209.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1861,6 +1912,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_store_owner() != 49521.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_sweep() != 47799.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_admit() != 58626.toShort()) {
@@ -2556,6 +2610,23 @@ public interface E2eeEngineInterface {
     fun `decrypt`(`envelopeJson`: kotlin.String, `selfUserId`: kotlin.String?): kotlin.String
     
     /**
+     * "Delete for everyone" in a 1:1 dm: JSON `DeleteForEveryone` (the
+     * envelopes to submit, the `mids` to pass back if submitting them
+     * fails, and the rows removed here). Refused whole with
+     * `cannot_retract{ids}`. Never provisions: no store answers
+     * `not_enabled`.
+     */
+    fun `deleteForEveryone`(`conversation`: kotlin.String, `selfUserId`: kotlin.String, `peerBundleJson`: kotlin.String?, `selfBundleJson`: kotlin.String?, `ids`: List<kotlin.String>, `mids`: List<kotlin.String>): kotlin.String
+    
+    /**
+     * "Delete for me": local rows only, at most
+     * `acutest_e2ee_core::MAX_LOCAL_DELETE_IDS` of them. JSON array of the
+     * ids removed, all of `conversation`. Never provisions (no store, no
+     * rows: `[]`).
+     */
+    fun `deleteMessages`(`conversation`: kotlin.String, `ids`: List<kotlin.String>): kotlin.String
+    
+    /**
      * A bonfire `E2EEDeviceDelete` event for a peer (or own) device.
      * Never-provision fast path (post-wipe design §1): our own wipe's
      * server-side revoke fans this event back to us seconds after the
@@ -2612,6 +2683,24 @@ public interface E2eeEngineInterface {
      * JSON `EncryptResult` for a group message (audience = pinned roster).
      */
     fun `encryptGroup`(`conversationId`: kotlin.String, `selfUserId`: kotlin.String, `bundlesJson`: kotlin.String?, `content`: kotlin.String, `attachments`: List<kotlin.String>): kotlin.String
+    
+    /**
+     * [`Self::encrypt_group`] with the webview's required options: JSON
+     * `EncryptResult`. A timer is refused (`invalid_argument{eph}`: timed
+     * messages are 1:1 only). Options and never-provision as in
+     * [`Self::encrypt_with`].
+     */
+    fun `encryptGroupWith`(`conversationId`: kotlin.String, `selfUserId`: kotlin.String, `bundlesJson`: kotlin.String?, `content`: kotlin.String, `attachments`: List<kotlin.String>, `optionsJson`: kotlin.String): kotlin.String
+    
+    /**
+     * [`Self::encrypt`] with the webview's required options (a message id,
+     * and a timer or none): JSON `EncryptResult`. The options are read
+     * strictly and first (module docs); a timed send is refused, never sent
+     * as an ordinary one (`peer_lacks_capability{device_ids}`,
+     * `invalid_argument{eph}` / `{ttl_s}`). Never provisions, unlike
+     * [`Self::encrypt`]: no store answers `not_enabled`.
+     */
+    fun `encryptWith`(`peerUserId`: kotlin.String, `selfUserId`: kotlin.String, `peerBundleJson`: kotlin.String?, `selfBundleJson`: kotlin.String?, `content`: kotlin.String, `attachments`: List<kotlin.String>, `optionsJson`: kotlin.String): kotlin.String
     
     /**
      * Reconcile a group's displayed member list against the pinned roster;
@@ -2862,6 +2951,11 @@ public interface E2eeEngineInterface {
     fun `mlsReplenish`(`userId`: kotlin.String, `serverRemaining`: kotlin.ULong): kotlin.String
     
     /**
+     * JSON `NewestRow` of a conversation, or JSON `null`. Never provisions.
+     */
+    fun `newestMessage`(`conversation`: kotlin.String): kotlin.String
+    
+    /**
      * Late-device downgrade notify (needs-bundle slice §2) — no prompt,
      * no local state change. Never-provision fast path: a fresh store has
      * no conversation row — the same typed refusal, minus the open.
@@ -3107,6 +3201,13 @@ public interface E2eeEngineInterface {
      * which no JS gate can see.
      */
     fun `storeOwner`(): kotlin.String?
+    
+    /**
+     * Remove every expired message: JSON `SweepOutcome` (the rows removed
+     * since the last report, and when to sweep next). Takes no time from
+     * the caller. Never provisions (no store, nothing to sweep).
+     */
+    fun `sweep`(): kotlin.String
     
     /**
      * `e2ee_text_admit`: JSON `SubmitMlsCommitPayload`. Never provisions.
@@ -3744,6 +3845,45 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
 
     
     /**
+     * "Delete for everyone" in a 1:1 dm: JSON `DeleteForEveryone` (the
+     * envelopes to submit, the `mids` to pass back if submitting them
+     * fails, and the rows removed here). Refused whole with
+     * `cannot_retract{ids}`. Never provisions: no store answers
+     * `not_enabled`.
+     */
+    @Throws(E2eeException::class)override fun `deleteForEveryone`(`conversation`: kotlin.String, `selfUserId`: kotlin.String, `peerBundleJson`: kotlin.String?, `selfBundleJson`: kotlin.String?, `ids`: List<kotlin.String>, `mids`: List<kotlin.String>): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_delete_for_everyone(
+        it, FfiConverterString.lower(`conversation`),FfiConverterString.lower(`selfUserId`),FfiConverterOptionalString.lower(`peerBundleJson`),FfiConverterOptionalString.lower(`selfBundleJson`),FfiConverterSequenceString.lower(`ids`),FfiConverterSequenceString.lower(`mids`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * "Delete for me": local rows only, at most
+     * `acutest_e2ee_core::MAX_LOCAL_DELETE_IDS` of them. JSON array of the
+     * ids removed, all of `conversation`. Never provisions (no store, no
+     * rows: `[]`).
+     */
+    @Throws(E2eeException::class)override fun `deleteMessages`(`conversation`: kotlin.String, `ids`: List<kotlin.String>): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_delete_messages(
+        it, FfiConverterString.lower(`conversation`),FfiConverterSequenceString.lower(`ids`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * A bonfire `E2EEDeviceDelete` event for a peer (or own) device.
      * Never-provision fast path (post-wipe design §1): our own wipe's
      * server-side revoke fans this event back to us seconds after the
@@ -3870,6 +4010,46 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
     uniffiRustCallWithError(E2eeException) { _status ->
     UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_encrypt_group(
         it, FfiConverterString.lower(`conversationId`),FfiConverterString.lower(`selfUserId`),FfiConverterOptionalString.lower(`bundlesJson`),FfiConverterString.lower(`content`),FfiConverterSequenceString.lower(`attachments`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * [`Self::encrypt_group`] with the webview's required options: JSON
+     * `EncryptResult`. A timer is refused (`invalid_argument{eph}`: timed
+     * messages are 1:1 only). Options and never-provision as in
+     * [`Self::encrypt_with`].
+     */
+    @Throws(E2eeException::class)override fun `encryptGroupWith`(`conversationId`: kotlin.String, `selfUserId`: kotlin.String, `bundlesJson`: kotlin.String?, `content`: kotlin.String, `attachments`: List<kotlin.String>, `optionsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_encrypt_group_with(
+        it, FfiConverterString.lower(`conversationId`),FfiConverterString.lower(`selfUserId`),FfiConverterOptionalString.lower(`bundlesJson`),FfiConverterString.lower(`content`),FfiConverterSequenceString.lower(`attachments`),FfiConverterString.lower(`optionsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * [`Self::encrypt`] with the webview's required options (a message id,
+     * and a timer or none): JSON `EncryptResult`. The options are read
+     * strictly and first (module docs); a timed send is refused, never sent
+     * as an ordinary one (`peer_lacks_capability{device_ids}`,
+     * `invalid_argument{eph}` / `{ttl_s}`). Never provisions, unlike
+     * [`Self::encrypt`]: no store answers `not_enabled`.
+     */
+    @Throws(E2eeException::class)override fun `encryptWith`(`peerUserId`: kotlin.String, `selfUserId`: kotlin.String, `peerBundleJson`: kotlin.String?, `selfBundleJson`: kotlin.String?, `content`: kotlin.String, `attachments`: List<kotlin.String>, `optionsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_encrypt_with(
+        it, FfiConverterString.lower(`peerUserId`),FfiConverterString.lower(`selfUserId`),FfiConverterOptionalString.lower(`peerBundleJson`),FfiConverterOptionalString.lower(`selfBundleJson`),FfiConverterString.lower(`content`),FfiConverterSequenceString.lower(`attachments`),FfiConverterString.lower(`optionsJson`),_status)
 }
     }
     )
@@ -4447,6 +4627,22 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
 
     
     /**
+     * JSON `NewestRow` of a conversation, or JSON `null`. Never provisions.
+     */
+    @Throws(E2eeException::class)override fun `newestMessage`(`conversation`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_newest_message(
+        it, FfiConverterString.lower(`conversation`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Late-device downgrade notify (needs-bundle slice §2) — no prompt,
      * no local state change. Never-provision fast path: a fresh store has
      * no conversation row — the same typed refusal, minus the open.
@@ -4925,6 +5121,24 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
     callWithPointer {
     uniffiRustCallWithError(E2eeException) { _status ->
     UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_store_owner(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Remove every expired message: JSON `SweepOutcome` (the rows removed
+     * since the last report, and when to sweep next). Takes no time from
+     * the caller. Never provisions (no store, nothing to sweep).
+     */
+    @Throws(E2eeException::class)override fun `sweep`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_sweep(
         it, _status)
 }
     }

@@ -13,7 +13,7 @@ type Props = Omit<
     JSX.DirectiveAttributes &
     Pick<
       JSX.ButtonHTMLAttributes<HTMLButtonElement>,
-      "role" | "tabIndex" | "aria-selected" | "style"
+      "role" | "tabIndex" | "aria-selected" | "aria-disabled" | "style"
     >,
   "onClick" | "disabled"
 >;
@@ -26,6 +26,7 @@ type Props = Omit<
 export function IconButton(props: Props) {
   const [passthrough, propsRest] = splitProps(props, [
     "aria-selected",
+    "aria-disabled",
     "tabIndex",
     "role",
     "style",
@@ -61,7 +62,12 @@ export function IconButton(props: Props) {
       })}
       // @codegen directives props=rest include=floating
     >
-      <Show when={!buttonProps.disabled}>
+      <Show
+        when={
+          !buttonProps.disabled &&
+          String(passthrough["aria-disabled"]) !== "true"
+        }
+      >
         <Ripple />
       </Show>
       {rest.children}
@@ -93,6 +99,18 @@ const iconButton2 = cva({
 
     color: "var(--colour)",
     fill: "var(--colour)",
+
+    // Shown disabled but still focusable (`aria-disabled="true"`, no
+    // `disabled`), so a tap, Enter or a screen reader reaches what it says
+    // about why. Dimmed through `--colour`, the token every variant reads;
+    // the attribute selector outranks a variant's own `--colour`. Only
+    // callers that pass the attribute get it (see the disabled styles
+    // below, which `isDisabled` callers rely on as they are).
+    "&[aria-disabled=true]": {
+      "--colour":
+        "color-mix(in srgb, 38% var(--md-sys-color-on-surface), transparent)",
+      cursor: "not-allowed",
+    },
 
     // Modern: keyboard focus ring, as on Button
     _modern: {
@@ -207,7 +225,10 @@ const iconButton2 = cva({
     _compositionSendMessage: false,
   },
   compoundVariants: [
-    // disabled styles
+    // disabled styles. `--color` here is not the `--colour` the base reads,
+    // so these never dimmed the icon itself, only its background. Every
+    // `isDisabled` caller looks that way today, so it is left as it is; a
+    // caller that needs the icon dimmed passes `aria-disabled` (base).
     {
       variant: ["filled", "tonal", "outlined"],
       disabled: true,

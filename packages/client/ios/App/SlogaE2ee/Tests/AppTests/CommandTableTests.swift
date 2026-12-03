@@ -19,6 +19,12 @@
 //
 // Multi-device (plan D5): e2ee_split_commit / e2ee_split_discard (generic)
 // and e2ee_split_begin → splitBegin (confirm-gated) were added here.
+//
+// Slice 1 (encrypted delete and timed disappearing, plan F8): the six generic
+// commands, their compile-time engine references, the required `options`
+// object of the two timed sends, and sweep / newest_message among the reads
+// that never provision were added here. They compile only against bindings
+// regenerated with those methods (desktop 1557f9c or later).
 //   - The surface Capacitor resolves: JS name, method list, selectors.
 //   - Behaviour through a real CAPPluginCall, invoked the way Capacitor's
 //     handleJSCall does (`perform(selector, with:)` on a serial queue):
@@ -27,7 +33,8 @@
 //
 // Engine use: the plugin always goes through E2eeRuntime.shared, i.e. the
 // app's REAL store directory. Valid arguments are sent only to commands that
-// never provision (is_provisioned, status, send_mode). Every other command
+// never provision (is_provisioned, status, send_mode, sweep,
+// newest_message). Every other command
 // here carries arguments the plugin must refuse before an engine method runs.
 // wipe (no arguments to get wrong) is therefore never invoked.
 //
@@ -69,6 +76,12 @@ private let contractGeneric: [String] = [
     "e2ee_reconcile_devices",
     "e2ee_handle_receipts",
     "e2ee_device_removed",
+    "e2ee_encrypt_with",
+    "e2ee_encrypt_group_with",
+    "e2ee_delete_messages",
+    "e2ee_delete_for_everyone",
+    "e2ee_sweep",
+    "e2ee_newest_message",
     "e2ee_send_mode_group",
     "e2ee_acknowledge_group_plaintext",
     "e2ee_encrypt_group",
@@ -91,6 +104,16 @@ private let contractGeneric: [String] = [
     "e2ee_backup_mark_uploaded",
     "e2ee_backup_forget_local",
     "e2ee_backup_rederive_republish",
+]
+
+/// Slice 1 (plan F8): the six generic commands, hand-typed from the plan.
+private let contractSliceOne: [String] = [
+    "e2ee_encrypt_with",
+    "e2ee_encrypt_group_with",
+    "e2ee_delete_messages",
+    "e2ee_delete_for_everyone",
+    "e2ee_sweep",
+    "e2ee_newest_message",
 ]
 
 private let contractNative: [String] = [
@@ -303,6 +326,19 @@ private func callPlaneEngineMethods() -> [(method: String, reference: Any)] {
     ]
 }
 
+/// Slice 1's six engine methods, same technique: the labels the generic arms
+/// pass. Compiles only against bindings that export them.
+private func sliceOneEngineMethods() -> [(method: String, reference: Any)] {
+    [
+        ("encryptWith", E2eeEngine.encryptWith(peerUserId:selfUserId:peerBundleJson:selfBundleJson:content:attachments:optionsJson:) as Any),
+        ("encryptGroupWith", E2eeEngine.encryptGroupWith(conversationId:selfUserId:bundlesJson:content:attachments:optionsJson:) as Any),
+        ("deleteMessages", E2eeEngine.deleteMessages(conversation:ids:) as Any),
+        ("deleteForEveryone", E2eeEngine.deleteForEveryone(conversation:selfUserId:peerBundleJson:selfBundleJson:ids:mids:) as Any),
+        ("sweep", E2eeEngine.sweep as Any),
+        ("newestMessage", E2eeEngine.newestMessage(conversation:) as Any),
+    ]
+}
+
 /// The engine method behind the dedicated callConfirmDowngrade, same
 /// technique (the dialog is core's, through NativeConfirm).
 private func callConfirmDowngradeEngineMethod() -> (method: String, reference: Any) {
@@ -472,7 +508,7 @@ final class CommandTableTests: XCTestCase {
         let dedicated = tableNames { dedicatedTarget($0) != nil }
         let out = tableNames { $0 == .out }
 
-        XCTAssertEqual(generic.count, pin(39, wrong: 38))
+        XCTAssertEqual(generic.count, pin(45, wrong: 44))
         XCTAssertEqual(native.count, 2)
         XCTAssertEqual(call.count, pin(22, wrong: 23))
         XCTAssertEqual(dedicated.count, 8)
@@ -481,13 +517,13 @@ final class CommandTableTests: XCTestCase {
         // Protected S4 appended these two desktop text-plane names; iOS
         // never builds the text manager, so both stay `.out` here.
         XCTAssertEqual(Array(out.suffix(2)), ["e2ee_text_history_link_build", "e2ee_text_history_import"])
-        XCTAssertEqual(E2eeCommands.genericCount, 39)
+        XCTAssertEqual(E2eeCommands.genericCount, 45)
         XCTAssertEqual(E2eeCommands.nativeCount, 2)
         XCTAssertEqual(E2eeCommands.callCount, pin(22, wrong: 0))
         XCTAssertEqual(E2eeCommands.dedicatedCount, 8)
         XCTAssertEqual(E2eeCommands.outCount, 35)
-        XCTAssertEqual(E2eeCommands.table.count, 39 + 2 + 22 + 8 + 35)
-        XCTAssertEqual(E2eeCommands.table.count, 106)
+        XCTAssertEqual(E2eeCommands.table.count, 45 + 2 + 22 + 8 + 35)
+        XCTAssertEqual(E2eeCommands.table.count, 112)
     }
 
     func testEveryNameIsAnE2eeCommandName() {
@@ -499,8 +535,8 @@ final class CommandTableTests: XCTestCase {
         XCTAssertEqual(malformedNames(E2eeCommands.table.map { $0.name }), pin([], wrong: ["e2ee_status"]))
     }
 
-    func testGenericSetIsExactlyTheContract39() {
-        XCTAssertEqual(contractGeneric.count, 39, "the hand-typed contract list itself")
+    func testGenericSetIsExactlyTheContract45() {
+        XCTAssertEqual(contractGeneric.count, 45, "the hand-typed contract list itself")
         XCTAssertEqual(duplicates(contractGeneric), [])
 
         let generic = Set(tableNames { $0 == .generic })
@@ -549,6 +585,25 @@ final class CommandTableTests: XCTestCase {
         XCTAssertEqual(engineMethodName("e2ee_call_confirm_downgrade"), confirm.method)
         XCTAssertEqual(contractDedicated["e2ee_call_confirm_downgrade"], confirm.method)
         XCTAssertFalse(methods.contains(confirm.method), "the confirm-gated engine method is never on the call mux")
+    }
+
+    func testSliceOneNamesAreGenericAndNameRealEngineMethods() {
+        XCTAssertEqual(contractSliceOne.count, 6)
+        XCTAssertTrue(Set(contractSliceOne).isSubset(of: contractGeneric))
+        for name in contractSliceOne {
+            XCTAssertEqual(E2eeCommands.route(for: name), pin(.generic, wrong: .out), name)
+        }
+        let references = sliceOneEngineMethods()
+        let methods = references.map { $0.method }
+        XCTAssertEqual(duplicates(methods), [])
+        // The derived method names and the compiled references are one set.
+        XCTAssertEqual(
+            Set(contractSliceOne.map(engineMethodName)),
+            Set(pin(methods, wrong: Array(methods.dropLast())))
+        )
+        // Never routed to the plain sends: their names stay their own.
+        XCTAssertEqual(E2eeCommands.route(for: "e2ee_encrypt"), .generic)
+        XCTAssertEqual(E2eeCommands.route(for: "e2ee_encrypt_group"), .generic)
     }
 
     func testDedicatedMappingsAreExact() {
@@ -779,6 +834,48 @@ final class CommandTableTests: XCTestCase {
         }
     }
 
+    /// The timed sends' `options` is required and only an object: absent,
+    /// null or any other JSON type is invalid_argument{options}, read before
+    /// the engine method runs (so nothing is sent, as plain or otherwise).
+    func testTimedSendsRefuseOptionsThatAreNotAnObject() {
+        let sends: [(String, [String: Any])] = [
+            ("e2ee_encrypt_with", ["peerUserId": peerId, "selfUserId": selfId, "content": "x"]),
+            ("e2ee_encrypt_group_with", ["conversationId": conversationId, "selfUserId": selfId, "content": "x"]),
+        ]
+        let values: [Any?] = [nil, NSNull(), "{}", "{\"eph\":null}", ["eph"], 5, true]
+        for (name, base) in sends {
+            for value in values {
+                var options = base.merging(["__cmd": name]) { $1 }
+                options["options"] = value
+                let result = invoke("call", options)
+                assertInvalidArgument(result, field: "options", inline: nil, "\(name) options: \(String(describing: value))")
+            }
+            // A present `attachments` that is not a list of strings is refused
+            // too, never read as "no attachments".
+            let badAttachments: [Any] = ["a", ["a", 5] as [Any]]
+            for attachments in badAttachments {
+                let options = base.merging(["__cmd": name, "attachments": attachments, "options": ["eph": NSNull()]]) { $1 }
+                let result = invoke("call", options)
+                assertInvalidArgument(result, field: "attachments", inline: nil, "\(name) attachments: \(attachments)")
+            }
+        }
+    }
+
+    func testDeleteCommandsRefuseMissingLists() {
+        let cases: [([String: Any], String)] = [
+            (["__cmd": "e2ee_delete_messages", "conversation": conversationId], "ids"),
+            (["__cmd": "e2ee_delete_messages", "conversation": conversationId, "ids": [5]], "ids"),
+            (["__cmd": "e2ee_delete_messages", "ids": [peerId]], "conversation"),
+            (["__cmd": "e2ee_delete_for_everyone", "conversation": conversationId, "selfUserId": selfId, "mids": [String]()], "ids"),
+            (["__cmd": "e2ee_delete_for_everyone", "conversation": conversationId, "selfUserId": selfId, "ids": [String]()], "mids"),
+            (["__cmd": "e2ee_newest_message"], "conversation"),
+        ]
+        for (options, field) in cases {
+            let result = invoke("call", options)
+            assertInvalidArgument(result, field: field, inline: nil, "\(options)")
+        }
+    }
+
     func testNativeExportsRefuseBadArgumentsBeforeAnyHandOff() {
         let baseline = topIdentity()
         let cases: [([String: Any], String)] = [
@@ -861,7 +958,16 @@ final class CommandTableTests: XCTestCase {
             XCTAssertEqual(mode, "plaintext")
         }
 
-        // None of the three may have provisioned the store.
+        // Slice 1: the sweep and the newest-row read never provision either.
+        let sweepText = resolvedJSON(invoke("call", ["__cmd": "e2ee_sweep"]), "sweep")
+        let sweep = sweepText.flatMap(jsonValue) as? [String: Any]
+        XCTAssertTrue(sweep?["removed"] is [Any], "sweep resolves {removed, next_deadline_ms}, got \(String(describing: sweepText))")
+        let newestText = resolvedJSON(invoke("call", ["__cmd": "e2ee_newest_message", "conversation": conversationId]), "newest_message")
+        if !provisioned {
+            XCTAssertEqual(newestText, "null")
+        }
+
+        // None of the five may have provisioned the store.
         let after = resolvedJSON(invoke("call", ["__cmd": "e2ee_is_provisioned"]), "is_provisioned (after)")
         XCTAssertEqual(after, pin(before, wrong: provisioned ? "false" : "true"))
     }

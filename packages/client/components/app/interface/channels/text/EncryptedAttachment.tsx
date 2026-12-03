@@ -1,4 +1,4 @@
-import { Match, Show, Switch } from "solid-js";
+import { Match, Show, Switch, onCleanup } from "solid-js";
 
 import { useLingui } from "@lingui-solid/solid/macro";
 import { Message } from "stoat.js";
@@ -16,6 +16,7 @@ import { Symbol } from "@revolt/ui/components/utils/Symbol";
 // `useMessage` at evaluation time. Message.tsx reaches the menu the same way.
 import { MessageContextMenu } from "../../../menus/MessageContextMenu";
 import { useMessage } from "./Message";
+import { attachmentListed, viewersShowing } from "./disappearingRow";
 
 /**
  * One end-to-end encrypted attachment (slice 3.5).
@@ -34,11 +35,35 @@ export function EncryptedAttachment(props: {
   e2ee: E2EEBridge;
 }) {
   const { t } = useLingui();
-  const { openModal, showError } = useModals();
+  const modals = useModals();
+  const { openModal, showError } = modals;
   const { reactPicker } = useMessage();
 
   const url = () =>
     props.e2ee.attachmentUrl(props.messageId, props.meta.idx ?? 0);
+
+  /** The inline video or audio element, when one is rendered */
+  let media: HTMLMediaElement | undefined;
+
+  // The message went away (deleted, or a timed one ran out): the bridge
+  // drops its attachment entry first, which is what unmounts this. Then
+  // nothing may keep showing or playing the file. Any other unmount
+  // (scrolling, switching chats, a state change that relists the file)
+  // finds the file still listed and leaves an open viewer alone. The
+  // viewer also closes itself (it watches the same listing), which covers
+  // one that outlived this row: a chat switch, a closed pop-out.
+  onCleanup(() => {
+    const idx = props.meta.idx ?? 0;
+    if (attachmentListed(props.e2ee.attachmentsFor(props.messageId), idx)) {
+      return;
+    }
+    if (media) {
+      media.pause();
+      media.removeAttribute("src");
+      media.load();
+    }
+    for (const id of viewersShowing(modals.modals, url())) modals.remove(id);
+  });
 
   const save = () =>
     void props.e2ee
@@ -189,6 +214,8 @@ export function EncryptedAttachment(props: {
                   humanReadableSize: humanSize(),
                   onSave: save,
                   onCopyImage: canCopy() ? runCopy : undefined,
+                  messageId: props.messageId,
+                  idx: props.meta.idx ?? 0,
                 },
               })
             }
@@ -209,6 +236,7 @@ export function EncryptedAttachment(props: {
               maxHeight: "420px",
               borderRadius: "var(--borderRadius-md)",
             })}
+            ref={(element) => (media = element)}
             controls
             playsinline
             preload="metadata"
@@ -222,7 +250,12 @@ export function EncryptedAttachment(props: {
         <StateContainer>
           <Details>
             <span>{props.meta.name}</span>
-            <audio controls src={url()} use:floating={{ contextMenu }} />
+            <audio
+              ref={(element) => (media = element)}
+              controls
+              src={url()}
+              use:floating={{ contextMenu }}
+            />
           </Details>
         </StateContainer>
       </Match>

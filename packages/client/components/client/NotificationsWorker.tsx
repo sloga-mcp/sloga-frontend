@@ -306,6 +306,51 @@ export function NotificationsWorker() {
   // idempotent and final for that bridge.
   onCleanup(lifecycle.onSignOut(() => bridge()?.disposeProtected?.()));
 
+  // Signing out also ends what the draft store holds in memory for this
+  // account: the disappearing timers picked in its composers and the
+  // encrypted files prepared for its retries, never carried into the next
+  // account's sends (`Draft.forgetSession`).
+  onCleanup(lifecycle.onSignOut(() => state.draft.forgetSession()));
+
+  /**
+   * Per conversation, the newest message this page notified about (a
+   * Sloga toast or an OS notification), so a removed message's
+   * notification can be taken down (`channelsToClearFor`).
+   */
+  const newestNotified = new Map<string, string>();
+
+  // A message that went away (deleted for everyone, deleted here, or a
+  // timed one that ran out) takes its held notification with it. The
+  // shells clear per conversation only, so that conversation's toasts go;
+  // see `toastRemoval.ts` for what is and is not covered.
+  // An encrypted row is believed gone only from its bridge, which read it
+  // back from the native store (`onRowRemoved`); a server MessageDelete
+  // under an id that was ever encrypted is ignored here.
+  createEffect(() => {
+    const c = client();
+    if (!c) return;
+    const e2ee = c.e2ee as E2EEBridge | undefined;
+    const onRemoved = (messageId: string, channelId?: string) => {
+      for (const cleared of toastShell.clearRemovedMessage(
+        messageId,
+        channelId,
+        newestNotified,
+      )) {
+        newestNotified.delete(cleared);
+      }
+    };
+    const onServerRemoved = (messageId: string, channelId?: string) => {
+      if (e2ee?.wasEncryptedMessage(messageId)) return;
+      onRemoved(messageId, channelId);
+    };
+    c.on("messageDeleteId", onServerRemoved);
+    const offBridge = e2ee?.onRowRemoved(onRemoved);
+    onCleanup(() => {
+      c.removeListener("messageDeleteId", onServerRemoved);
+      offBridge?.();
+    });
+  });
+
   // The draft store's protected wiring (resolver, outbox keys) follows the
   // current client. This worker mounts once per signed-in session, and
   // `bindClient` is idempotent per client, rebinding when it changes.
@@ -773,6 +818,7 @@ export function NotificationsWorker() {
         )
         .catch(() => false))
     ) {
+      newestNotified.set(message.channelId, message.id);
       // Showing it awaited (avatar fetch, page registration); if the user
       // opened this conversation meanwhile, take it straight back down.
       if (isViewing(message.channelId))
@@ -802,6 +848,7 @@ export function NotificationsWorker() {
 
     console.info(`[notification] ${channel.type} body=${osPreview.showBody}`);
 
+    newestNotified.set(message.channelId, message.id);
     showNotification({
       title: titleFor(osPreview)!,
       icon,
