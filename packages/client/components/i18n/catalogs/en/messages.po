@@ -11317,6 +11317,10 @@ msgstr "Stream End"
 msgid "Stream Start"
 msgstr "Stream Start"
 
+#: components/ui/components/features/voice/callCard/VoiceScreenShareQualityButton.tsx
+msgid "Stream quality"
+msgstr "Stream quality"
+
 #: components/app/interface/settings/UserSettings.tsx
 msgid "Streamer Mode"
 msgstr "Streamer Mode"
@@ -12858,6 +12862,10 @@ msgstr "You've reached the limit of 50 groups. Delete one to make room."
 #: components/modal/modals/FriendGroups.tsx
 msgid "Couldn't create that group."
 msgstr "Couldn't create that group."
+
+#: components/rtc/state.tsx
+msgid "Couldn't change stream quality"
+msgstr "Couldn't change stream quality"
 
 #: components/auth/src/flows/FlowOAuthCallback.tsx
 msgid "The Google sign-in was canceled."
