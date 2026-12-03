@@ -12,7 +12,10 @@
 //  P2  the calls sit inside one try whose catch hands the error to
 //      `showError` (from `useModals`) and whose finally clears `saving`;
 //  P3  a second press while a save is in flight does nothing, and the Save
-//      button is disabled while `saving()`.
+//      button is disabled while `saving()`;
+//  P4  Reset is disabled while `saving()` too: a Reset mid-save put the grid
+//      back to the old value, then the server's update moved the stored
+//      value, so the grid showed the change reversed and still dirty.
 //
 // Point `CHANNEL_PERMS_EDITOR_FILE` at another copy (a known-bad control) to
 // check that instead; it must fail.
@@ -67,5 +70,12 @@ test("P3 no double submit while a save is in flight", () => {
   assert.match(
     SRC,
     /isDisabled=\{!unsavedChanges\(\) \|\| saving\(\)\}\s*size=\{[^}]*\}\s*onPress=\{save\}/,
+  );
+});
+
+test("P4 Reset is disabled while a save is in flight", () => {
+  assert.match(
+    SRC,
+    /isDisabled=\{!unsavedChanges\(\) \|\| saving\(\)\}\s*variant="text"\s*size=\{[^}]*\}\s*onPress=\{reset\}/,
   );
 });

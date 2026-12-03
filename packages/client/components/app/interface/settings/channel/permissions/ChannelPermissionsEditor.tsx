@@ -653,7 +653,7 @@ export function ChannelPermissionsEditor(props: Props) {
       <StickyPanel>
         <Row>
           <Button
-            isDisabled={!unsavedChanges()}
+            isDisabled={!unsavedChanges() || saving()}
             variant="text"
             size={unsavedChanges() ? "md" : "sm"}
             onPress={reset}
