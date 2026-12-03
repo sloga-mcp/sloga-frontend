@@ -9,6 +9,7 @@ import { styled } from "styled-system/jsx";
 import { useClient, useE2EE } from "@revolt/client";
 import { buildPlainWriteInput } from "@revolt/client/encryptedOnlyGuard";
 import { useError } from "@revolt/i18n";
+import { useState } from "@revolt/state";
 import { Column, Dialog, DialogProps, Form2, IconButton, MenuItem } from "@revolt/ui";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
@@ -30,6 +31,7 @@ export function CreatePollModal(
 ) {
   const { t } = useLingui();
   const client = useClient();
+  const state = useState();
   const e2ee = useE2EE();
   const err = useError();
   const { showError } = useModals();
@@ -119,6 +121,13 @@ export function CreatePollModal(
       if (check !== "allowed") {
         // Nothing was sent; the modal stays open with the input intact
         setRefused(check);
+        return;
+      }
+      // A disappearing timer is picked in this chat's composer, and a poll
+      // cannot carry one: refused, never sent untimed. The composer hides
+      // the action then; this is the second key, right before the request.
+      if (state.draft.draftTimer(props.channel.id) !== null) {
+        showError(new Error(t`This message could not be sent with a timer.`));
         return;
       }
       await props.channel.createPoll({

@@ -48,6 +48,7 @@ import {
   ContextMenuSubMenu,
 } from "./ContextMenu";
 import { selectedTextInMessage } from "./messageSelection";
+import { timedMessageRefuses } from "./timedMessageActions";
 
 /**
  * One-click reactions shown across the top of the menu. These are the exact
@@ -190,6 +191,7 @@ export function MessageContextMenu(props: {
    */
   const canForward = () =>
     !hidden("forward") &&
+    !timedMessageRefuses(props.message!, "forward") &&
     !props.message!.isEphemeral &&
     !props.message!.systemMessage &&
     !props.message!.isPoll &&
@@ -210,6 +212,7 @@ export function MessageContextMenu(props: {
     const channel = message.channel;
     if (
       hidden("publish") ||
+      timedMessageRefuses(message, "publish") ||
       !channel?.isAnnouncement ||
       message.isCrossposted ||
       message.isCrosspost ||
@@ -601,6 +604,7 @@ export function MessageContextMenu(props: {
         </Show>
         <Show
           when={
+            !timedMessageRefuses(props.message!, "pin") &&
             !props.message!.isEphemeral &&
             !isEncrypted() &&
             (props.message!.channel?.type === "DirectMessage" ||

@@ -37,6 +37,7 @@ import {
 } from "@revolt/common/lib/translationSensitivity";
 import { useTime } from "@revolt/i18n";
 import { Markdown, renderSimpleMarkdown } from "@revolt/markdown";
+import { useModals } from "@revolt/modal";
 import { useState } from "@revolt/state";
 import {
   Attachment,
@@ -80,7 +81,7 @@ import {
 } from "./ProtectedMessageMarker";
 import { SoftResMessage, isSoftResMessage } from "./SoftResMessage";
 import { TimelockMessage, isTimelockMessage } from "./TimelockMessage";
-import { encryptedRowExpiry, encryptedRowMarker } from "./disappearingRow";
+import { encryptedRowMarker, rowExpiry } from "./disappearingRow";
 import { serverActionsBlocked } from "./e2eeTranscriptTrust";
 import {
   protectedRowBody,
@@ -205,6 +206,8 @@ export function Message(props: Props) {
   const { t } = useLingui();
   const client = useClient();
   const e2ee = useE2EE();
+  // Read in the media reply's handler only, never while rendering
+  const modals = useModals();
 
   const [isHovering, setIsHovering] = createSignal(false);
   const [reactPicker, setReactPicker] = createSignal<MediaPickerProps>();
@@ -405,10 +408,18 @@ export function Message(props: Props) {
   const e2eeMarker = () => encryptedRowMarker(e2ee, props.message.id);
 
   /**
-   * When this encrypted timed row disappears (epoch ms), for its caption.
-   * Undefined on every other row, plain chats included.
+   * When this timed row disappears (epoch ms), for its caption: an
+   * encrypted row from the native store, a plain direct message from the
+   * server's deletion time (Slice 2). `rowExpiry` decides which and never
+   * lets the server caption an encrypted or protected row (the row's
+   * protected scope, list and foreign rows included). Undefined on every
+   * other row.
    */
-  const disappearsAt = () => encryptedRowExpiry(e2ee, props.message.id);
+  const disappearsAt = () =>
+    rowExpiry(e2ee, props.message, {
+      directMessage: props.message.channel?.type === "DirectMessage",
+      protectedRow: protectedRow(),
+    });
 
   /*
    * The ordinary row. Written as an accessor rather than inline in the
@@ -660,6 +671,16 @@ export function Message(props: Props) {
               ) {
                 return;
               }
+              // A disappearing timer is picked in this chat's composer, and a
+              // reply from the row cannot carry one: refused before anything
+              // is sent, never sent untimed (Slice 2). With no timer picked
+              // it goes as before.
+              if (state.draft.draftTimer(props.message.channelId) !== null) {
+                modals.showError(
+                  new Error(t`This message could not be sent with a timer.`),
+                );
+                return;
+              }
               props.message?.channel?.sendMessage({
                 content,
                 replies: [{ id: props.message.id, mention: true }],
@@ -827,9 +848,10 @@ export function Message(props: Props) {
             <MessageComponents message={props.message} />
           </Show>
         </Show>
-        {/* Encrypted timed rows only: when the row disappears. Under the
-            files as well as the text, so voice, video, camera and file
-            rows show it the same way */}
+        {/* Timed rows only (encrypted, or a plain direct message the
+            server times): when the row disappears. Under the files as
+            well as the text, so voice, video, camera and file rows show
+            it the same way */}
         <Show when={disappearsAt()}>
           {(at) => <DisappearsIn expiresAt={at()} />}
         </Show>

@@ -21,6 +21,7 @@ import { styled } from "styled-system/jsx";
 
 import { serverActionsBlocked } from "@revolt/app/interface/channels/text/e2eeTranscriptTrust";
 import { useClient, useE2EE } from "@revolt/client";
+import { useState } from "@revolt/state";
 import {
   Column,
   Dialog,
@@ -55,6 +56,7 @@ export function CreateSoftResModal(
 ) {
   const { t } = useLingui();
   const client = useClient();
+  const state = useState();
   const e2ee = useE2EE();
   const { showError } = useModals();
 
@@ -322,6 +324,15 @@ export function CreateSoftResModal(
 
       const channel = targetChannel();
       if (!channel) return;
+      // A disappearing timer is picked in this chat's composer, and a new
+      // sheet cannot carry one: refused, never sent untimed. The composer
+      // hides the action and refuses `/softres` then; this is the second
+      // key, for every way into this dialog. A settings edit (above) sends
+      // no new message.
+      if (state.draft.draftTimer(channel.id) !== null) {
+        showError(new Error(t`This message could not be sent with a timer.`));
+        return;
+      }
       const message = await channel.createSoftRes({
         title,
         edition: edition()!,

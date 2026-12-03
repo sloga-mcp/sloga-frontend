@@ -17,6 +17,8 @@ import {
   DRAFT_DELETED_SEND_ERROR,
   DRAFT_NOT_RETRYABLE_SEND_ERROR,
   TIMED_DRAFT_EXPIRED_SEND_ERROR,
+  TIMER_NOT_HONORED_SEND_ERROR,
+  TIMER_NOT_HONORED_UNDELETED_SEND_ERROR,
 } from "@revolt/state/stores/Draft";
 import {
   DM_PAUSED_SEND_ERROR,
@@ -81,6 +83,15 @@ export function DraftMessage(props: Props) {
     }
     if (stored === DRAFT_NOT_RETRYABLE_SEND_ERROR) {
       return t`This message can't be sent again as it is.`;
+    }
+
+    // A timed message the server sent without its timer: deleted at once,
+    // or every delete failed. The composer's modal says the same words.
+    if (stored === TIMER_NOT_HONORED_SEND_ERROR) {
+      return t`This server cannot send disappearing messages yet. The message was deleted.`;
+    }
+    if (stored === TIMER_NOT_HONORED_UNDELETED_SEND_ERROR) {
+      return t`This server cannot send disappearing messages yet, and the message could not be deleted. Delete it yourself.`;
     }
 
     return stored;

@@ -7686,6 +7686,16 @@ msgid "No channels available to create an invite for."
 msgstr "No channels available to create an invite for."
 
 #: components/modal/modals/InviteToServer.tsx
+#: src/interface/channels/text/Composition.tsx
+msgid "This server cannot send disappearing messages yet. The message was deleted."
+msgstr "This server cannot send disappearing messages yet. The message was deleted."
+
+#: components/modal/modals/InviteToServer.tsx
+#: src/interface/channels/text/Composition.tsx
+msgid "This server cannot send disappearing messages yet, and the message could not be deleted. Delete it yourself."
+msgstr "This server cannot send disappearing messages yet, and the message could not be deleted. Delete it yourself."
+
+#: components/modal/modals/InviteToServer.tsx
 msgid "The invite to {name} could not be sent with the disappearing timer picked in your chat. Turn off the timer there to send it."
 msgstr "The invite to {name} could not be sent with the disappearing timer picked in your chat. Turn off the timer there to send it."
 

@@ -124,6 +124,15 @@ export function ScheduleMessageModal(
         return;
       }
 
+      // A disappearing timer is picked in this chat's composer, and a
+      // scheduled message goes out without one: refused, never scheduled
+      // untimed. The composer hides the action then; this is the second
+      // key, right before the request.
+      if (state.draft.draftTimer(props.channel.id) !== null) {
+        showError(new Error(t`This message could not be sent with a timer.`));
+        return;
+      }
+
       await props.channel.scheduleMessage(
         {
           content: draft().content,

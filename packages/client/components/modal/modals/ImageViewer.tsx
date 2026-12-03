@@ -32,6 +32,8 @@ import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
 import { Modals } from "../types";
 
+import { wireViewerMessageGone } from "./viewerMessageGone";
+
 export function ImageViewerModal(
   props: DialogProps & Modals & { type: "image_viewer" },
 ) {
@@ -48,6 +50,22 @@ export function ImageViewerModal(
     if (!props.show) return;
     const e2ee = client()?.e2ee as E2EEBridge | undefined;
     if (viewerFileGone(e2ee, props.encrypted)) untrack(() => props.onClose());
+  });
+
+  // Opened from a message row: close once that message is deleted, on the
+  // server or here (a timed one reaching its deadline included), so its
+  // media is not left open to save or copy. Bound to the client of the
+  // moment, and unwired when the viewer closes.
+  createEffect(() => {
+    if (!props.show) return;
+    const current = client();
+    const openedFor = props.messageId;
+    if (!current || !openedFor) return;
+    onCleanup(
+      wireViewerMessageGone(current, openedFor, () =>
+        untrack(() => props.onClose()),
+      ),
+    );
   });
 
   /**

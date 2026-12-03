@@ -9,6 +9,7 @@ import { styled } from "styled-system/jsx";
 import { useClient, useE2EE } from "@revolt/client";
 import { buildPlainWriteInput } from "@revolt/client/encryptedOnlyGuard";
 import { useError } from "@revolt/i18n";
+import { useState } from "@revolt/state";
 import { Column, Dialog, DialogProps } from "@revolt/ui";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
@@ -39,6 +40,7 @@ export function ForwardMessageModal(
 ) {
   const { t } = useLingui();
   const client = useClient();
+  const state = useState();
   const e2ee = useE2EE();
   const err = useError();
   const { showError } = useModals();
@@ -143,6 +145,16 @@ export function ForwardMessageModal(
         showError(
           t`The forward keeps a copy of the message as it is right now — later edits or deletion of the original won't change it. Encrypted conversations can't receive forwards.`,
         );
+        return;
+      }
+
+      // A disappearing timer is picked in the destination's composer, and
+      // the server's forward route cannot carry one: refused, never sent
+      // as a permanent copy. Read after the last wait, right before the
+      // request, so a timer picked meanwhile still refuses.
+      if (state.draft.draftTimer(destination.id) !== null) {
+        setSelected(undefined);
+        showError(new Error(t`This message could not be sent with a timer.`));
         return;
       }
 

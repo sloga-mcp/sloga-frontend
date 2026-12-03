@@ -2618,7 +2618,8 @@ export class E2EEBridge implements E2EEAdapter {
   /**
    * Ids this page knew as encrypted rows and took out (`#dropRow`). Trust
    * goes with the object, but the id must still never reach a server
-   * delete: the plain-chat timer can hold it (`wasEncryptedMessage`).
+   * delete (the outbox's check of a timed send) or take a server caption
+   * (`wasEncryptedMessage`).
    */
   #droppedEncrypted = new Set<string>();
   /** `onRowRemoved` listeners: rows this bridge read back as gone. */
@@ -4667,12 +4668,17 @@ export class E2EEBridge implements E2EEAdapter {
     }
 
     const content = data.content ?? "";
+    // The server's timer never rides an encrypted message (Slice 2): the
+    // options carry the same timer or the send is refused. Here, after the
+    // verdict, so it holds when a first send turns encrypted on the way.
+    const options = this.#sendOptionsOf(data);
+    this.#refuseStrayServerTimer(data, options);
     const result = await this.#encryptWithBundles(
       peerId,
       content,
       opportunistic,
       data.e2eeAttachments ?? [],
-      this.#sendOptionsOf(data),
+      options,
     );
     if (!result) {
       // Opportunistic establishment found no usable peer keys (stale or
@@ -4873,12 +4879,15 @@ export class E2EEBridge implements E2EEAdapter {
     }
 
     const content = data.content ?? "";
+    // As in the DM path: the server's timer never rides an encrypted message
+    const options = this.#sendOptionsOf(data);
+    this.#refuseStrayServerTimer(data, options);
     const result = await this.#encryptGroupWithBundles(
       conversationId,
       content,
       data.e2eeAttachments ?? [],
       [...channel.recipientIds.values()],
-      this.#sendOptionsOf(data),
+      options,
     );
 
     let receipts: unknown[];
@@ -7296,8 +7305,10 @@ export class E2EEBridge implements E2EEAdapter {
   /**
    * Whether this page ever knew `id` as an encrypted row: trusted now, with
    * native meta, or taken out since (deleted, or a timed one that ran out).
-   * Never grants trust. The plain-chat timer asks it before a server
-   * delete, which must never be sent for an encrypted message.
+   * Never grants trust. The outbox asks it before the one server delete it
+   * may send (a timed send the server did not take, `enforceSentTimer`),
+   * which must never be sent for an encrypted message, and the message row
+   * before it shows a server-given "Disappears in" caption.
    */
   wasEncryptedMessage(id: string): boolean {
     return (
@@ -7841,6 +7852,32 @@ export class E2EEBridge implements E2EEAdapter {
       throw new E2EESendRefusedError("invalid_options");
     }
     return options === "none" ? { mid: newMid() } : options;
+  }
+
+  /**
+   * The server's timer (`ephemeral`, Slice 2) rides the same object as the
+   * outbox entry's options, for the plain request only. An encrypted
+   * message carries a timer through its options (`ttlS`) alone, so a body
+   * that asks for the server's timer without the same timer in its options
+   * would go out encrypted and never disappear: refused for good, never
+   * stripped. Asked only on the encrypted route; where the send goes plain,
+   * `ephemeral` is the plain request's to carry.
+   * @param data What `sendMessage` was handed
+   * @param options Its options (`#sendOptionsOf`)
+   */
+  #refuseStrayServerTimer(
+    data: E2EEDataMessageSend,
+    options: E2EESendOptions,
+  ): void {
+    const ephemeral = (data as { ephemeral?: unknown }).ephemeral;
+    if (ephemeral === undefined) return;
+    const ttl =
+      typeof ephemeral === "object" && ephemeral !== null
+        ? (ephemeral as { ttl_s?: unknown }).ttl_s
+        : undefined;
+    if (options.ttlS === undefined || ttl !== options.ttlS) {
+      throw new E2EESendRefusedError("invalid_options");
+    }
   }
 
   #ephemeralShell(): EphemeralShell {

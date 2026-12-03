@@ -7,7 +7,7 @@
 //
 // Run: node --test --conditions=browser \
 //   components/app/interface/channels/text/draftMessageWords.scan.test.ts
-// Declared test count: 2.
+// Declared test count: 3.
 // Named control: DRAFT_MESSAGE_TSX (another DraftMessage.tsx, absolute).
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -58,6 +58,16 @@ test("the outbox's English constants get translated words, by constant", () => {
       "DRAFT_NOT_RETRYABLE_SEND_ERROR",
       "This message can't be sent again as it is.",
     ],
+    // Slice 2: a timed message the server sent without its timer. The same
+    // msgids as the composer's modal (Composition's isTimerNotHonored branch)
+    [
+      "TIMER_NOT_HONORED_SEND_ERROR",
+      "This server cannot send disappearing messages yet. The message was deleted.",
+    ],
+    [
+      "TIMER_NOT_HONORED_UNDELETED_SEND_ERROR",
+      "This server cannot send disappearing messages yet, and the message could not be deleted. Delete it yourself.",
+    ],
   ]) {
     assert.ok(
       words.includes(`if (stored === ${constant}) { return t\`${msg}\`; }`),
@@ -71,6 +81,14 @@ test("the outbox's English constants get translated words, by constant", () => {
   }
   // Never matched by the English itself
   assert.doesNotMatch(words, /stored === "/);
+});
+
+test("any other stored error is shown as it is", () => {
+  const words = flat(between(ROW, "function sendErrorText(", "\n  }\n"));
+  // Every mapping returns early; what none of them matched falls through
+  // unchanged as the function's last statement
+  assert.ok(words.endsWith("} return stored; }"), words.slice(-80));
+  assert.equal(words.match(/return stored;/g)?.length, 1);
 });
 
 test("a refusal gets words by its reason", () => {
@@ -101,9 +119,13 @@ test("a refusal gets words by its reason", () => {
     refusedReasonOf(`${E2EE_REFUSED_SEND_ERROR_PREFIX}peer_lacks`),
     "peer_lacks",
   );
+  // Re-pinned (Slice 2, lane s2_fe): a timed message the server sent
+  // without its timer (deleted at once) stores its own English constant
+  // (`TIMER_NOT_HONORED_*`, the error's message) between the refusal and
+  // the generic description. A refusal is still stored by its reason first.
   assert.ok(
     flat(DRAFT).includes(
-      "error: refusal ? refusedSendError(refusal.reason) : describeSendError(error),",
+      "error: refusal ? refusedSendError(refusal.reason) : notHonored ? error.message : describeSendError(error),",
     ),
   );
 });

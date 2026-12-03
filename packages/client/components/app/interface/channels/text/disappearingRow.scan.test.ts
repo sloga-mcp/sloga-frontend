@@ -6,7 +6,8 @@
 //  R1  Message.tsx: a marker line is rendered INSTEAD of the ordinary row,
 //      decided by `encryptedRowMarker`; the ordinary row (badges, menus,
 //      toolbar, reactions, the "Silent" badge) is never built for it.
-//  R2  Message.tsx: the caption is built from `encryptedRowExpiry` only,
+//  R2  Message.tsx: the caption is built from `rowExpiry` only (Slice 2:
+//      encrypted rows from the store, plain DM rows from the server),
 //      once, under the files as well as the text.
 //  R3  E2EEMarkerRow.tsx: contentless and without actions; the row's time.
 //  R4  DisappearsIn.tsx: the four strings, exact, with bare placeholders;
@@ -115,13 +116,31 @@ test("R1: a marker row renders the marker line instead of the ordinary row", () 
 
 // ---- R2 ---------------------------------------------------------------------
 
-test("R2: the caption is for encrypted timed rows, under the files too", () => {
+// Re-pinned (Slice 2, item 5): the caption was `encryptedRowExpiry` only.
+// Plain timed direct messages now get it from the server's deletion time,
+// through `rowExpiry`, which reads the native store for an encrypted row
+// and the server only for a plain row in a 1:1 DM that is not protected
+// (its rule is run for real in disappearingRow.test.ts). Message.tsx feeds
+// it the row's place from the channel type and the row's protected scope
+// (`protectedRow()`, which counts the list's channel too), and reads
+// neither deadline itself.
+test("R2: the caption is for timed rows (encrypted, or a plain DM), under the files too", () => {
   assert.match(
-    MESSAGE_FN,
-    /const disappearsAt = \(\) => encryptedRowExpiry\(e2ee, props\.message\.id\);/,
+    flat(MESSAGE_FN),
+    /const disappearsAt = \(\) => rowExpiry\(e2ee, props\.message, \{ directMessage: props\.message\.channel\?\.type === "DirectMessage", protectedRow: protectedRow\(\), \}\);/,
   );
-  assert.equal(count(code(MESSAGE), "encryptedRowExpiry("), 1);
+  assert.match(
+    flat(MESSAGE_FN),
+    /const protectedRow = \(\) => rowScope\(\) !== "open";/,
+  );
+  assert.equal(count(code(MESSAGE), "rowExpiry("), 1);
+  assert.equal(count(code(MESSAGE), "encryptedRowExpiry("), 0, "via rowExpiry");
   assert.equal(count(code(MESSAGE), ".expiresAt("), 0, "no direct read");
+  assert.equal(
+    count(code(MESSAGE), "ephemeralExpiresAt"),
+    0,
+    "the server's time is read by rowExpiry only",
+  );
 
   assert.equal(count(code(MESSAGE), "<DisappearsIn"), 1);
   assert.match(

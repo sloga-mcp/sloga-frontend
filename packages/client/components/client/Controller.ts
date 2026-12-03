@@ -24,6 +24,7 @@ import {
 import { E2EEBridge, nativeE2EEAvailable } from "./e2ee";
 import { installPlainWriteGuard } from "./encryptedOnlyGuard";
 import { bindLatchAccount } from "./encryptedOnlyLatch";
+import { loadEphemeralDmFlag } from "./ephemeralDmFlag";
 import {
   type LoggingInEvent,
   helloFailureError,
@@ -326,6 +327,9 @@ class Lifecycle {
         // connect asks again, so a server restart with a new length is picked
         // up.
         void loadServerCallRingSecs(this.client.api);
+        // The plain-chat timed message advert, for the same reason and the
+        // same way: a failure keeps the last answer (`ephemeralDmFlag.ts`).
+        void loadEphemeralDmFlag(this.client.api);
         this.#controller.state.auth.markValid();
         this.#setLoadedOnce(true);
         this.#connectionFailures = 0;

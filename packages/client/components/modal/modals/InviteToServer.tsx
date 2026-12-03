@@ -7,6 +7,11 @@ import { attachE2EESendOptions, newMid } from "@revolt/client/e2eeEphemeral";
 import { inviteUrl } from "@revolt/common";
 import { useState } from "@revolt/state";
 import {
+  enforceSentTimer,
+  isTimerNotHonored,
+  serverTimerFields,
+} from "@revolt/state/stores/Draft";
+import {
   Avatar,
   Checkbox,
   Column,
@@ -80,8 +85,10 @@ export function InviteToServerModal(
       const link = inviteUrl(invite._id);
 
       // DM each selected friend the invite link. A disappearing timer picked
-      // in that DM goes with it: an encrypted DM sends it timed or refuses
-      // it (never untimed); a plain DM ignores it and sends as before.
+      // in that DM goes with it, either way the send goes: an encrypted DM
+      // sends it timed or refuses it; a plain DM carries the server's timer
+      // (Slice 2), and one the server sent without it is deleted at once.
+      // Never untimed.
       const selectedIds = selected();
       for (const userId of selectedIds) {
         const user = client().users.get(userId);
@@ -89,15 +96,26 @@ export function InviteToServerModal(
         const dm = await user.openDM();
         const ttlS = state.draft.draftTimer(dm.id);
         try {
-          await dm.sendMessage(
+          const sent = await dm.sendMessage(
             ttlS === null
               ? link
               : attachE2EESendOptions(
-                  { content: link },
+                  { content: link, ...serverTimerFields(dm, ttlS) },
                   { mid: newMid(), ttlS },
                 ),
           );
+          await enforceSentTimer(client(), sent, ttlS);
         } catch (err) {
+          if (isTimerNotHonored(err)) {
+            showError(
+              new Error(
+                err.deleted
+                  ? t`This server cannot send disappearing messages yet. The message was deleted.`
+                  : t`This server cannot send disappearing messages yet, and the message could not be deleted. Delete it yourself.`,
+              ),
+            );
+            return;
+          }
           if (!timedRefusal(err)) throw err;
           const name = user.displayName;
           showError(

@@ -7,7 +7,7 @@
 // (the known-bad controls).
 //
 // Run: node --test --conditions=browser components/client/e2eeEphemeralBridge.test.ts
-// Declared test count: 46.
+// Declared test count: 48 (Slice 2 lane s2_fe added the last 2).
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -1865,4 +1865,111 @@ test("a self reconcile that asks for it republishes once, the payload untouched"
   bridge.onEvent({ type: "E2EEDeviceCreate", user_id: SELF, device_id: DEV });
   await settle();
   assert.equal(requests.filter((r) => r.method === "PUT").length, 2);
+});
+
+// ---- The server's timer (Slice 2, item 4) ------------------------------------------------
+
+/** Send data carrying the server's timer (`ephemeral`), with or without options */
+const withServerTimer = (ephemeral: unknown, options?: Json): Json => {
+  const data: Json = { content: "hello", ephemeral };
+  return options ? lib.attachE2EESendOptions(data, options) : data;
+};
+
+/**
+ * A DM whose send goes encrypted: already encrypted ("encrypted"), or a
+ * first send that turns encrypted on the way ("upgrade")
+ */
+async function encryptedDmSend(order: "encrypted" | "upgrade") {
+  if (order === "upgrade") {
+    native.mode = "plaintext";
+    native.handlers.set("e2ee_encrypt_with", (args) => {
+      if (!args.peerBundle) throw { type: "needs_bundle", user_id: PEER };
+      return native.store(args);
+    });
+  }
+  const opened = await ready();
+  if (order === "upgrade") {
+    opened.client.users.set(PEER, {
+      id: PEER,
+      username: "p",
+      e2eeEnabled: true,
+    });
+  }
+  return opened;
+}
+
+test("the server's timer never rides an encrypted message, in both orders", async () => {
+  for (const order of ["encrypted", "upgrade"] as const) {
+    // The same timer in the options: sent timed by the core; the server's
+    // timer reaches neither the core nor the request
+    native = new Native();
+    requests = [];
+    let opened = await encryptedDmSend(order);
+    const sent = await opened.bridge.handleDirectMessageSend(
+      opened.dm,
+      withServerTimer({ ttl_s: 60 }, { mid: mid(1), ttlS: 60 }),
+    );
+    assert.ok(sent, `never null: that would send it plain (${order})`);
+    assert.ok(opened.bridge.isEncryptedMessage(sent.id), order);
+    const encrypts = cmds("e2ee_encrypt_with");
+    assert.deepEqual(
+      encrypts.at(-1)!.args.options,
+      { mid: mid(1), eph: { ttl_s: 60 } },
+      order,
+    );
+    assert.equal(JSON.stringify(encrypts).includes("ephemeral"), false);
+    assert.equal(JSON.stringify(requests).includes("ephemeral"), false);
+    assert.equal(cmds("e2ee_encrypt").length, 0, order);
+
+    // Without the same timer in the options: refused for good, before the
+    // core is asked to encrypt, and nothing is posted
+    for (const [ephemeral, options] of [
+      [{ ttl_s: 60 }, { mid: mid(2) }],
+      [{ ttl_s: 60 }, undefined],
+      [{ ttl_s: 30 }, { mid: mid(2), ttlS: 60 }],
+      [null, { mid: mid(2), ttlS: 60 }],
+      [{}, { mid: mid(2), ttlS: 60 }],
+      ["60", { mid: mid(2), ttlS: 60 }],
+    ] as const) {
+      native = new Native();
+      requests = [];
+      opened = await encryptedDmSend(order);
+      const at = JSON.stringify({ order, ephemeral, options });
+      const error = await refusal(
+        opened.bridge.handleDirectMessageSend(
+          opened.dm,
+          withServerTimer(ephemeral, options as Json | undefined),
+        ),
+      );
+      assert.equal(error.kind, "refused", at);
+      assert.equal(error.reason, "invalid_options", at);
+      assert.equal(error.permanent, true, at);
+      assert.deepEqual(cmds("e2ee_encrypt", "e2ee_encrypt_with"), [], at);
+      assert.deepEqual(
+        requests.filter((r) => r.path === "/e2ee/messages"),
+        [],
+        at,
+      );
+    }
+  }
+});
+
+test("a group refuses the server's timer the same way; a plain DM leaves it to the plain request", async () => {
+  const { bridge, client, dm } = await ready();
+  const error = await refusal(
+    bridge.handleGroupMessageSend(
+      client.channels.get(GROUP),
+      withServerTimer({ ttl_s: 60 }, { mid: mid(1) }),
+    ),
+  );
+  assert.equal(error.reason, "invalid_options");
+  assert.deepEqual(cmds("e2ee_encrypt_group", "e2ee_encrypt_group_with"), []);
+
+  // Plaintext, no upgrade: the bridge hands the send back untouched, so
+  // stoat.js's plain request carries `ephemeral` to the server
+  native.mode = "plaintext";
+  const data = withServerTimer({ ttl_s: 60 }, { mid: mid(2), ttlS: 60 });
+  assert.equal(await bridge.handleDirectMessageSend(dm, data), null);
+  assert.deepEqual(data.ephemeral, { ttl_s: 60 }, "not stripped");
+  assert.deepEqual(cmds("e2ee_encrypt", "e2ee_encrypt_with"), []);
 });

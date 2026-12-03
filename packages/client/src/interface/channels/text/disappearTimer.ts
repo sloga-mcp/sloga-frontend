@@ -5,9 +5,11 @@
  * Node; `Composition.tsx` turns the reasons into words.
  *
  * Two routes, never mixed:
- * - plain: the rule the composer had before, unchanged (Slice 1 keeps the
- *   tab scheduler for plain chats). Hidden wherever new plaintext is
- *   withheld and in every encrypted or ambiguous mode.
+ * - plain: a 1:1 direct message on a server that takes the timer
+ *   (`ephemeral` on the send, Slice 2) and deletes the message itself.
+ *   Nothing on this device deletes a plain message, so a group, a server
+ *   channel or an older server never gets the picker. Hidden wherever new
+ *   plaintext is withheld and in every encrypted or ambiguous mode.
  * - encrypted: a 1:1 direct message the composer shows locked. The timer
  *   rides the draft into the send and the native core honors it or refuses
  *   the send; `timedSendAvailable` only decides whether it is offered.
@@ -46,6 +48,13 @@ export type DisappearGateInput = {
   /** `plaintextFeaturesBlocked()` */
   plaintextBlocked: boolean;
   /**
+   * `ephemeralDmAdvertised()` (`ephemeralDmFlag.ts`, a raw `GET /`): the
+   * server takes a timer on a plain 1:1 direct message and deletes the
+   * message when it runs out. `undefined` while the server has not answered
+   * yet: the plain timer is not offered, and a pick already made stays
+   */
+  ephemeralDm: boolean | undefined;
+  /**
    * `timedSendAvailableOn(e2ee, channel)`, asked only for an encrypted
    * direct message (it may start a capability read)
    */
@@ -76,13 +85,20 @@ export function disappearGate(i: DisappearGateInput): DisappearGate {
     }
   }
 
+  // Plain: the server enforces the timer, and only in a 1:1 direct message
+  // (it refuses `ephemeral` anywhere else, and an older server ignores it)
   if (
+    i.dm &&
     !i.plaintextBlocked &&
     i.mode !== "encrypt" &&
     i.mode !== "blocked" &&
     i.mode !== "peer_downgraded"
   ) {
-    return { kind: "offered", route: "plain" };
+    if (i.ephemeralDm === true) return { kind: "offered", route: "plain" };
+    // The server has not answered yet: not offered, and a pick stays
+    if (i.ephemeralDm === undefined) {
+      return { kind: "hidden", keepChoice: true };
+    }
   }
 
   return { kind: "hidden", keepChoice: i.dm && !i.modeKnown };
@@ -101,96 +117,6 @@ export function disappearGate(i: DisappearGateInput): DisappearGate {
 export function dropsChoice(gate: DisappearGate): boolean {
   if (gate.kind === "offered" || gate.kind === "disabled") return false;
   return !gate.keepChoice;
-}
-
-/** How long the plain-chat timer waits for the sent message to come back */
-export const PLAIN_DISAPPEAR_LISTEN_MS = 15_000;
-
-/** The parts of a sent message the plain-chat timer reads */
-export interface PlainDisappearMessage {
-  id: string;
-  channelId: string;
-  authorId?: string;
-  delete(): Promise<unknown>;
-}
-
-export interface PlainDisappearOptions<M extends PlainDisappearMessage> {
-  /** Listen to every new message (`client().on("messageCreate", fn)`) */
-  on(listener: (message: M) => void): void;
-  /** Stop listening (`client().removeListener("messageCreate", fn)`) */
-  off(listener: (message: M) => void): void;
-  channelId: string;
-  /** The signed-in user: only their own message is taken */
-  userId: string;
-  seconds: number;
-  /**
-   * `E2EEBridge.wasEncryptedMessage`: whether the id was ever an encrypted
-   * row on this page. Asked when the message comes back and again before
-   * the delete, so a send that turned encrypted on the way (or a row the
-   * core has since removed) never reaches a server delete
-   */
-  wasEncrypted(id: string): boolean;
-  setTimer?: (fn: () => void, ms: number) => unknown;
-  clearTimer?: (handle: unknown) => void;
-}
-
-/**
- * The plain-chat disappearing timer (Slice 1 keeps it for plain chats until
- * Slice 2 moves it to the server): the next message of this user in this
- * channel within 15 s is deleted through the server after `seconds`. Never
- * a message that was ever encrypted: the encrypted core enforces its own
- * timer, and a server delete of an encrypted message's id must never go
- * out. Arm it only on the plain route.
- * @returns Disarm: stops listening and cancels a delete not yet sent. For
- * a send that failed or was refused, so the next message is not taken.
- */
-export function armPlainDisappear<M extends PlainDisappearMessage>(
-  o: PlainDisappearOptions<M>,
-): () => void {
-  const setTimer = o.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
-  const clearTimer =
-    o.clearTimer ??
-    ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
-  let listening = true;
-  let pending: unknown;
-
-  const stop = () => {
-    if (!listening) return;
-    listening = false;
-    o.off(onMessage);
-    clearTimer(listenTimer);
-  };
-
-  function onMessage(message: M) {
-    if (message.channelId !== o.channelId || message.authorId !== o.userId) {
-      return;
-    }
-    stop();
-    // The send turned encrypted on the way: the core has the timer
-    if (o.wasEncrypted(message.id)) return;
-    pending = setTimer(() => {
-      pending = undefined;
-      if (o.wasEncrypted(message.id)) return;
-      try {
-        void message.delete().catch(() => undefined);
-      } catch {
-        // Best-effort self-destruct: the message may already be gone.
-      }
-    }, o.seconds * 1000);
-  }
-
-  // The window first, then the listener: nothing can call `stop` before
-  // both exist
-  const listenTimer = setTimer(stop, PLAIN_DISAPPEAR_LISTEN_MS);
-  o.on(onMessage);
-
-  return () => {
-    stop();
-    if (pending !== undefined) {
-      clearTimer(pending);
-      pending = undefined;
-    }
-  };
 }
 
 /** Which words a refused timed send gets */

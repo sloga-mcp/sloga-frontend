@@ -1,6 +1,6 @@
 import { Accessor, Setter, batch, createSignal } from "solid-js";
 
-import type { E2EEDraftFile } from "stoat.js";
+import type { E2EEDraftFile, MessageEphemeralSend } from "stoat.js";
 import { API, Channel, Client, Message } from "stoat.js";
 // The refusal class is read off the namespace rather than named above: the
 // Draft specs load this file against a stoat.js stand-in that exports only
@@ -244,6 +244,150 @@ export class DraftNotRetryableError extends Error {
 }
 
 /**
+ * Outbox entry `error` of a timed message in a plain direct message that
+ * came back without the server's timer (a server that predates it, or one
+ * that dropped it): the message was deleted at once (Slice 2, fail closed).
+ * English: stores can't translate; the composer shows its own words.
+ */
+export const TIMER_NOT_HONORED_SEND_ERROR =
+  "This server cannot send disappearing messages yet. The message was deleted.";
+
+/**
+ * As `TIMER_NOT_HONORED_SEND_ERROR`, when every delete of the message failed
+ */
+export const TIMER_NOT_HONORED_UNDELETED_SEND_ERROR =
+  "This server cannot send disappearing messages yet, and the message could not be deleted. Delete it yourself.";
+
+/**
+ * Thrown by a timed send that went out plain without the server's timer,
+ * after the message was deleted (`deleted`), or after every delete failed
+ */
+export class TimerNotHonoredError extends Error {
+  readonly deleted: boolean;
+
+  constructor(deleted: boolean) {
+    super(
+      deleted
+        ? TIMER_NOT_HONORED_SEND_ERROR
+        : TIMER_NOT_HONORED_UNDELETED_SEND_ERROR,
+    );
+    this.name = "TimerNotHonoredError";
+    this.deleted = deleted;
+  }
+}
+
+/**
+ * Whether a thrown value is a `TimerNotHonoredError`, by name (the class
+ * may come from another copy of this module)
+ * @param error Thrown value
+ */
+export function isTimerNotHonored(
+  error: unknown,
+): error is TimerNotHonoredError {
+  return (error as { name?: unknown } | null)?.name === "TimerNotHonoredError";
+}
+
+/** Waits before each delete of a message whose timer the server did not take */
+const UNHONORED_DELETE_WAITS_MS = [0, 1_000, 3_000];
+
+/**
+ * The server's timer for the plain route of a timed send: `ephemeral` in a
+ * 1:1 direct message, nothing anywhere else (the server refuses it there,
+ * and `sendDraft` never sends a timed entry there). It rides the same
+ * object as the encrypted path's options and each route reads its own: the
+ * plain request sends `ephemeral`; the encrypted path carries `ttlS` and
+ * refuses an `ephemeral` its options do not match (`e2ee.ts`).
+ * @param channel Channel the send is for
+ * @param ttlS The entry's timer, if any
+ */
+export function serverTimerFields(
+  channel: Pick<Channel, "type">,
+  ttlS: number | null | undefined,
+): { ephemeral?: MessageEphemeralSend } {
+  return typeof ttlS === "number" && channel.type === "DirectMessage"
+    ? { ephemeral: { ttl_s: ttlS } }
+    : {};
+}
+
+/**
+ * A timed send that went out plain must come back with the server's
+ * deletion time (`ephemeralExpiresAt`). If it did not (a server that
+ * predates the timer, or one that dropped it), the message is deleted at
+ * once through the ordinary delete, tried three times, and the send fails
+ * with `TimerNotHonoredError`: a timed message is never left to stay. This
+ * is the only delete of a sent message on this device. A message that went
+ * encrypted is never checked or deleted here: the core keeps its timer, and
+ * a server delete of an encrypted message's id must never go out. The
+ * bridge is asked whether the id was EVER encrypted on this page
+ * (`wasEncryptedMessage`): a short timer can run out while the send settles,
+ * and the core's removal takes the row's trust with it.
+ * @param client Client (its bridge says whether the message went encrypted)
+ * @param sent The message the send resolved with
+ * @param ttlS The timer the send asked for, if any
+ * @param wait Delay before a delete attempt (specs pass their own)
+ * @throws TimerNotHonoredError
+ */
+export async function enforceSentTimer(
+  client: Pick<Client, "e2ee">,
+  sent: Pick<Message, "id" | "ephemeralExpiresAt" | "delete">,
+  ttlS: number | null | undefined,
+  wait: (ms: number) => Promise<void> = (ms) =>
+    new Promise((resolve) => setTimeout(resolve, ms)),
+): Promise<void> {
+  if (typeof ttlS !== "number") return;
+  // Read structurally: `wasEncryptedMessage` is the app bridge's, not in
+  // the SDK's adapter type
+  const bridge = client.e2ee as
+    | {
+        isEncryptedMessage(id: string): boolean;
+        wasEncryptedMessage?(id: string): boolean;
+      }
+    | null
+    | undefined;
+  if (
+    bridge?.isEncryptedMessage(sent.id) ||
+    bridge?.wasEncryptedMessage?.(sent.id)
+  ) {
+    return;
+  }
+  const at = sent.ephemeralExpiresAt;
+  if (at instanceof Date && Number.isFinite(at.getTime())) return;
+
+  let deleted = false;
+  for (const ms of UNHONORED_DELETE_WAITS_MS) {
+    if (ms > 0) await wait(ms);
+    try {
+      await sent.delete();
+      deleted = true;
+      break;
+    } catch {
+      // Tried again; the error says so when every try failed
+    }
+  }
+  throw new TimerNotHonoredError(deleted);
+}
+
+/**
+ * A timed send for a conversation that is not a 1:1 direct message (an
+ * entry kept from an older build): refused for good before anything is
+ * sent, never sent untimed. Shaped like the encrypted path's refusal
+ * (`E2EESendRefusedError`, read by shape) so the outbox and the composer
+ * treat it the same way.
+ */
+function timerOutsideDirectMessage(): Error {
+  const error = new Error(
+    "Disappearing messages only work in direct messages. Nothing was sent.",
+  );
+  error.name = "E2EESendError";
+  return Object.assign(error, {
+    kind: "refused",
+    reason: "not_encrypted_dm",
+    permanent: true,
+    deviceIds: [] as string[],
+  });
+}
+
+/**
  * The encrypted path's refusal of a send (`E2EESendRefusedError`), read by
  * shape: importing it from @revolt/client would cycle
  * @param error Thrown value
@@ -426,9 +570,11 @@ type PrepareAttachments = (
 
 /**
  * Whether a send error is one the composer handles itself, so `sendDraft`
- * throws it on as well as failing the entry: a fail-closed E2EE send, or a
- * peer who may no longer be Encrypted-only (the composer asks to confirm).
- * By name, to avoid a dependency cycle into @revolt/client.
+ * throws it on as well as failing the entry: a fail-closed E2EE send, a
+ * peer who may no longer be Encrypted-only (the composer asks to confirm),
+ * or a timed message the server sent without its timer (deleted; the
+ * composer says so). By name, to avoid a dependency cycle into
+ * @revolt/client.
  * @param error Thrown value
  */
 function reachesComposer(error: unknown): boolean {
@@ -438,6 +584,7 @@ function reachesComposer(error: unknown): boolean {
   };
   return (
     name === "E2EESendError" ||
+    name === "TimerNotHonoredError" ||
     (name === "EncryptedOnlyBlockedError" && reason === "peer-changed")
   );
 }
@@ -1179,6 +1326,20 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
       return;
     }
 
+    // A timer goes only into a 1:1 direct message: the server refuses it
+    // anywhere else and nothing on this device deletes a plain message. A
+    // timed entry for any other conversation is refused for good here,
+    // before any split, upload or send, never sent untimed.
+    if (timing.ttlS !== undefined && channel.type !== "DirectMessage") {
+      return this.refuseUnqueued(
+        channel.id,
+        draft,
+        timerOutsideDirectMessage(),
+        existingDraft,
+        retryOf,
+      );
+    }
+
     // The files half of a split first send (its text already went out) is
     // never split again and never asked for text
     const textWent = (existingDraft as Partial<UnsentMessage> | undefined)
@@ -1325,12 +1486,18 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     // Try sending the message
     const { content, replies, files } = draft;
 
-    // Construct message object
+    // Construct message object. A timed entry carries the server's timer
+    // for the plain route (`serverTimerFields`) and its options for the
+    // encrypted one: whichever way it goes, it goes timed or not at all.
     const attachments: string[] = [];
-    const data: API.DataMessageSend & { e2eeAttachments?: string[] } = {
+    const data: API.DataMessageSend & {
+      e2eeAttachments?: string[];
+      ephemeral?: MessageEphemeralSend;
+    } = {
       content,
       replies,
       attachments,
+      ...serverTimerFields(channel, send.ttlS),
     };
 
     if (e2eeAttachments?.length) {
@@ -1471,7 +1638,11 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
       }
 
       // Send the message and clear the draft
-      await channel.sendMessage(data, idempotencyKey);
+      const sent = await channel.sendMessage(data, idempotencyKey);
+
+      // A timed message that went out plain without the server's timer is
+      // deleted now and fails the entry, before anything is cleared
+      await enforceSentTimer(client, sent, send.ttlS);
 
       if (files) {
         for (const file of files) {
@@ -1481,8 +1652,8 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
 
       // Purged on success, timed or not. Where the timer is enforced follows
       // from where the message went, never from the mode before the send:
-      // an encrypted one carries it to the core; a plain one is left to the
-      // composer's plain-chat timer, unchanged
+      // an encrypted one carries it to the core, a plain one to the server
+      // (checked just above). Nothing on this device deletes it later.
       this.preparedFiles.delete(send.mid);
       this.set(
         "outbox",
@@ -1670,9 +1841,15 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     let sent: Message;
     try {
       sent = await channel.sendMessage(
-        attachE2EESendOptions({ content, replies }, textSend),
+        attachE2EESendOptions(
+          { content, replies, ...serverTimerFields(channel, textSend.ttlS) },
+          textSend,
+        ),
         textKey,
       );
+      // The text went plain without the server's timer: deleted now, and
+      // the files are not sent (the failed row below keeps them)
+      await enforceSentTimer(client, sent, textSend.ttlS);
     } catch (error) {
       // The text did not go, so no file is uploaded. Back to one failed row
       // holding the whole draft: a retry decides the split again.
@@ -2086,8 +2263,12 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
       return;
     }
 
-    // Refused for good: kept with its reason, never sent again as it is
-    const permanent = refusal?.permanent === true;
+    // Refused for good: kept with its reason, never sent again as it is. So
+    // is a timed message the server sent without its timer: it went out
+    // and was deleted (or could not be), and the same server would do the
+    // same again. The text stays on the row to copy until its timer runs out.
+    const notHonored = isTimerNotHonored(error);
+    const permanent = refusal?.permanent === true || notHonored;
     if (permanent) {
       const mid = this.getPendingMessages(channelId).find(
         (entry) => entry.idempotencyKey === idempotencyKey,
@@ -2107,7 +2288,9 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
               // English: the row puts translated words to it
               error: refusal
                 ? refusedSendError(refusal.reason)
-                : describeSendError(error),
+                : notHonored
+                  ? error.message
+                  : describeSendError(error),
               ...(permanent ? { permanent: true } : {}),
             }
           : entry,

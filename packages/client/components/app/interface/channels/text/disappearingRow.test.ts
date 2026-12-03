@@ -25,6 +25,7 @@ import {
   attachmentListed,
   encryptedRowExpiry,
   encryptedRowMarker,
+  rowExpiry,
   viewersShowing,
 } from "./disappearingRow.ts";
 
@@ -129,6 +130,98 @@ describe("encryptedRowExpiry: the caption is for encrypted timed rows only", () 
   it("keeps a deadline that has already passed (the caption says now)", () => {
     const b = bridge({ x: { trusted: true, expiresAt: 1 } });
     assert.equal(encryptedRowExpiry(b, "x"), 1);
+  });
+});
+
+// Slice 2, item 5: plain 1:1 direct messages get the caption from the
+// server's deletion time; a server can never caption an encrypted or a
+// protected row, or a row outside a direct message.
+describe("rowExpiry: encrypted rows from the store, plain DM rows from the server", () => {
+  const SERVER_AT = new Date(AT + 60_000);
+  const DM = { directMessage: true, protectedRow: false };
+
+  /** `bridge` with `wasEncryptedMessage` for ids in `was` */
+  function bridgeWas(
+    rows: Parameters<typeof bridge>[0],
+    was: string[],
+  ): ReturnType<typeof bridge> {
+    const b = bridge(rows);
+    return {
+      ...b,
+      wasEncryptedMessage(id: string) {
+        b.asked.push(`was:${id}`);
+        return was.includes(id);
+      },
+    };
+  }
+
+  it("a plain row in a 1:1 DM: the server's deletion time", () => {
+    const b = bridgeWas({ p: { trusted: false } }, []);
+    assert.equal(
+      rowExpiry(b, { id: "p", ephemeralExpiresAt: SERVER_AT }, DM),
+      SERVER_AT.getTime(),
+    );
+    // On the web (no bridge) the same
+    for (const none of [undefined, null]) {
+      assert.equal(
+        rowExpiry(none, { id: "p", ephemeralExpiresAt: SERVER_AT }, DM),
+        SERVER_AT.getTime(),
+      );
+    }
+    // Untimed, or a date that is no date: nothing
+    assert.equal(rowExpiry(b, { id: "p" }, DM), undefined);
+    assert.equal(
+      rowExpiry(b, { id: "p", ephemeralExpiresAt: new Date(NaN) }, DM),
+      undefined,
+    );
+    assert.equal(
+      rowExpiry(b, { id: "p", ephemeralExpiresAt: AT as unknown as Date }, DM),
+      undefined,
+      "a number is not the parsed date",
+    );
+  });
+
+  it("an encrypted row: the store's deadline only, never the server's", () => {
+    const b = bridgeWas({ x: { trusted: true, expiresAt: AT } }, ["x"]);
+    assert.equal(
+      rowExpiry(b, { id: "x", ephemeralExpiresAt: SERVER_AT }, DM),
+      AT,
+    );
+    // An untimed encrypted row the server says is timed: no caption
+    const u = bridgeWas({ y: { trusted: true } }, ["y"]);
+    assert.equal(
+      rowExpiry(u, { id: "y", ephemeralExpiresAt: SERVER_AT }, DM),
+      undefined,
+    );
+  });
+
+  it("a row that was encrypted and is no longer trusted: nothing", () => {
+    const b = bridgeWas({ x: { trusted: false } }, ["x"]);
+    assert.equal(
+      rowExpiry(b, { id: "x", ephemeralExpiresAt: SERVER_AT }, DM),
+      undefined,
+    );
+    assert.deepEqual(b.asked, ["trusted:x", "was:x"]);
+  });
+
+  it("a protected row, or any row outside a 1:1 DM: nothing, whatever the server says", () => {
+    const b = bridgeWas({ p: { trusted: false } }, []);
+    for (const place of [
+      { directMessage: true, protectedRow: true },
+      { directMessage: false, protectedRow: true },
+      { directMessage: false, protectedRow: false },
+    ]) {
+      assert.equal(
+        rowExpiry(b, { id: "p", ephemeralExpiresAt: SERVER_AT }, place),
+        undefined,
+        JSON.stringify(place),
+      );
+      assert.equal(
+        rowExpiry(null, { id: "p", ephemeralExpiresAt: SERVER_AT }, place),
+        undefined,
+        `web ${JSON.stringify(place)}`,
+      );
+    }
   });
 });
 

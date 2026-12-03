@@ -10,6 +10,7 @@ import {
 } from "stoat.js";
 import { css } from "styled-system/css";
 
+import { useMessage } from "@revolt/app";
 import { useModals } from "@revolt/modal";
 import { SizedContent } from "@revolt/ui/components/utils";
 
@@ -23,6 +24,12 @@ import { TextEmbed } from "./TextEmbed";
  */
 export function Embed(props: { embed: MessageEmbed }) {
   const { openModal } = useModals();
+  const { message } = useMessage();
+
+  /**
+   * The row's message, so the viewer closes once it is deleted
+   */
+  const messageId = () => message?.id;
 
   /**
    * Whether the embed is a GIF
@@ -85,6 +92,7 @@ export function Embed(props: { embed: MessageEmbed }) {
               openModal({
                 type: "image_viewer",
                 embed: image(),
+                messageId: messageId(),
               })
             }
           />
@@ -107,6 +115,7 @@ export function Embed(props: { embed: MessageEmbed }) {
               openModal({
                 type: "image_viewer",
                 gif: video(),
+                messageId: messageId(),
               })
             }
           />

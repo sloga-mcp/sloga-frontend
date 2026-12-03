@@ -12,7 +12,6 @@
  * lands or the setting changes.
  */
 import { useLingui } from "@lingui-solid/solid/macro";
-import type { Channel } from "stoat.js";
 import { ulid } from "ulid";
 
 import { tauriInvoke } from "@revolt/common";
@@ -23,7 +22,6 @@ import { streamerModeActive } from "@revolt/state/streamer";
 
 import { useClient } from ".";
 import { routeConversation } from "../chatWindows/openConversation";
-import type { E2EEBridge } from "./e2ee";
 import { DM_PREVIEW_DEFAULT } from "./notificationPreviewPolicy";
 import {
   type ReplyError,
@@ -281,27 +279,6 @@ export function useToastShell(): {
   }
 
   /**
-   * Whether a send in `channel` provably goes plain: no encryption on this
-   * device, a channel that is never encrypted, or a direct message / group
-   * whose native send mode is plaintext. Anything not known (pending,
-   * blocked, not loaded) counts as encrypted.
-   * @param channel Conversation
-   */
-  function provablyPlain(channel: Channel): boolean {
-    const e2ee = client()?.e2ee as E2EEBridge | undefined;
-    if (!e2ee?.status.get("state")?.enabled) return true;
-    if (channel.type !== "DirectMessage" && channel.type !== "Group") {
-      return true;
-    }
-    const conversation =
-      channel.type === "Group" ? channel.id : channel.recipient?.id;
-    return (
-      conversation !== undefined &&
-      e2ee.sendModes.get(conversation) === "plaintext"
-    );
-  }
-
-  /**
    * Start sending a reply typed into a toast, if everything that put the
    * reply box up still holds.
    * @returns The send, or null when the reply may not go from the toast
@@ -332,14 +309,11 @@ export function useToastShell(): {
       });
     if (!channel || !allowed) return null;
 
-    // A disappearing timer is picked in this conversation's composer and
-    // the reply would go encrypted: it carries no timer, so it may not go
-    // from the toast (the card asks the user to open Sloga). A plain chat
-    // replies as it always has.
-    if (
-      state.draft.draftTimer(channel.id) !== null &&
-      !provablyPlain(channel)
-    ) {
+    // A disappearing timer is picked in this conversation's composer: the
+    // reply carries no timer, so it may not go from the toast (the card asks
+    // the user to open Sloga). Plain direct messages too since the server
+    // keeps the timer (Slice 2): a plain reply would stay for good.
+    if (state.draft.draftTimer(channel.id) !== null) {
       return null;
     }
 

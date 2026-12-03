@@ -61,8 +61,14 @@ export const AttachmentContainer = styled(Column, {
  */
 export function Attachment(props: { file: File; message?: Message }) {
   const { openModal } = useModals();
-  const { reactPicker } = useMessage();
+  const { message: rowMessage, reactPicker } = useMessage();
   const { t } = useLingui();
+
+  /**
+   * The message this file belongs to: the one passed in, else the row's (a
+   * text embed's media), so the viewer closes once it is deleted
+   */
+  const messageId = () => props.message?.id ?? rowMessage?.id;
 
   return (
     <Host>
@@ -81,6 +87,7 @@ export function Attachment(props: { file: File; message?: Message }) {
                 openModal({
                   type: "image_viewer",
                   file: props.file,
+                  messageId: messageId(),
                 })
               }
               loading="lazy"

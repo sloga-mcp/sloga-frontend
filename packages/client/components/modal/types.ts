@@ -516,6 +516,11 @@ export type Modals =
       gif?: VideoEmbed;
       file?: File;
       /**
+       * The message the file, embed or GIF belongs to, when a message row
+       * opened the viewer: it closes once that message is deleted.
+       */
+      messageId?: string;
+      /**
        * Decrypted E2EE attachment (slice 3.5): served via the shell's
        * `e2ee-att` protocol, so saving must go through the native bridge
        * rather than an anchor download.

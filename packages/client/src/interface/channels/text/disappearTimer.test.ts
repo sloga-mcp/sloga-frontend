@@ -3,17 +3,30 @@
 // under Node (Solid, lingui, stoat.js). Run from packages/client:
 //   node --test --conditions=browser \
 //     src/interface/channels/text/disappearTimer.test.ts
-// Declared test count: 22 (the runner also exits 0 when it finds no tests at
-// all, so compare this against its pass count).
+// Declared test count: 26 (the runner also exits 0 when it finds no tests at
+// all, so compare this against its pass count). Slice 2 (lane s2_fe): the
+// three specs of the deleted plain-chat scheduler are replaced by "the
+// client scheduler is gone", "an older server" and "the server-timer words".
+// Slice 2 round 3 (lane s2fe3b1): "the gate follows the server's advert"
+// is added; the gate reads `ephemeralDmFlag.ts`, not the SDK configuration.
+// Round 3 fix (re-review MAJOR): "the server's answer: unknown keeps the
+// pick hidden, ..." and "a plain DM's timer is taken at the press" are
+// added; the advert has three states and a failure keeps the last answer.
+// Round 3 (r3): "a channel switch during a pre-send wait sends nothing".
 //
 // `DISAPPEAR_TIMER_TS=<path>` loads another copy of the module,
-// `DISAPPEAR_COMPOSITION_TSX=<path>` scans another copy of the composer and
-// `DISAPPEAR_ICON_BUTTON_TSX=<path>` another IconButton.tsx (for failing
-// controls).
+// `DISAPPEAR_COMPOSITION_TSX=<path>` scans another copy of the composer,
+// `DISAPPEAR_ICON_BUTTON_TSX=<path>` another IconButton.tsx and
+// `EPHEMERAL_DM_FLAG_TS=<path>` loads another copy of the advert's store
+// (for failing controls).
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
+
+import { createComputed, createRoot } from "solid-js";
+
+import type * as FlagModule from "../../../../components/client/ephemeralDmFlag.ts";
 
 import type * as Module from "./disappearTimer.ts";
 
@@ -23,6 +36,12 @@ const mod: typeof Module = await import(
     : "./disappearTimer.ts"
 );
 const { disappearGate, dropsChoice, timedRefusalCopy } = mod;
+
+const flagMod: typeof FlagModule = await import(
+  process.env.EPHEMERAL_DM_FLAG_TS
+    ? pathToFileURL(process.env.EPHEMERAL_DM_FLAG_TS).href
+    : "../../../../components/client/ephemeralDmFlag.ts"
+);
 
 type Input = Module.DisappearGateInput;
 type Timed = Module.TimedAvailability;
@@ -67,6 +86,7 @@ function input(over: Partial<Input>): Input {
     mode: undefined,
     modeKnown: true,
     plaintextBlocked: false,
+    ephemeralDm: true,
     timed: neverAsked,
     ...over,
   };
@@ -93,52 +113,139 @@ function oldRule(i: Input): boolean {
   );
 }
 
+/**
+ * The plain route's rule from Slice 2: the old rule, and only in a 1:1
+ * direct message on a server that takes the timer (it deletes the message;
+ * nothing on this device does any more)
+ */
+function plainRule(i: Input): boolean {
+  return i.dm && i.ephemeralDm === true && oldRule(i);
+}
+
 // ---- The gate ---------------------------------------------------------------
 
-test("plain chats keep the old rule exactly; the native layer is never asked", () => {
+// Re-pinned (Slice 2, item 1): the plain route was the old rule in every
+// chat, enforced by the tab scheduler. The scheduler is deleted and the
+// server enforces the timer in 1:1 direct messages only, so the plain route
+// is the old rule there, on a server that says it takes the timer.
+test("plain route: the old rule, only in a 1:1 DM on a server that takes the timer; the native layer is never asked", () => {
   let checked = 0;
   for (const dm of [true, false]) {
     for (const mode of MODES) {
       for (const plaintextBlocked of [true, false]) {
         for (const protectedHidden of [true, false]) {
           for (const modeKnown of [true, false]) {
-            const i = input({
-              dm,
-              mode,
-              plaintextBlocked,
-              protectedHidden,
-              modeKnown,
-            });
-            // The encrypted DM is the one change (tested below)
-            if (dm && mode === "encrypt" && !protectedHidden) continue;
-            const gate = disappearGate(i);
-            assert.equal(
-              gate.kind === "offered",
-              oldRule(i),
-              JSON.stringify({ dm, mode, plaintextBlocked, protectedHidden }),
-            );
-            if (gate.kind === "offered") assert.equal(gate.route, "plain");
-            assert.notEqual(gate.kind, "disabled", "a plain chat is disabled");
-            checked++;
+            for (const ephemeralDm of [true, false, undefined]) {
+              const i = input({
+                dm,
+                mode,
+                plaintextBlocked,
+                protectedHidden,
+                modeKnown,
+                ephemeralDm,
+              });
+              // The encrypted DM is its own route (tested below)
+              if (dm && mode === "encrypt" && !protectedHidden) continue;
+              const gate = disappearGate(i);
+              const at = JSON.stringify({
+                dm,
+                mode,
+                plaintextBlocked,
+                protectedHidden,
+                ephemeralDm,
+              });
+              assert.equal(gate.kind === "offered", plainRule(i), at);
+              if (gate.kind === "offered") {
+                assert.equal(gate.route, "plain", at);
+              }
+              assert.notEqual(gate.kind, "disabled", `disabled: ${at}`);
+              checked++;
+            }
           }
         }
       }
     }
   }
-  assert.equal(checked, 2 * MODES.length * 2 * 2 * 2 - 2 * 2);
+  // Round 3: the advert has a third value, "not answered yet" (undefined)
+  assert.equal(checked, 2 * MODES.length * 2 * 2 * 2 * 3 - 2 * 2 * 3);
 });
 
-test("plain DM, plain group and server channel offer the plain route", () => {
+// Round 3 (re-review MAJOR): the advert has three states. Only "off" (the
+// server answered and does not take the timer) drops a pick; "not answered
+// yet" keeps it hidden, so a failed or slow `GET /` never clears the timer
+// of an open direct message.
+test("the server's answer: unknown keeps the pick hidden, off drops it, on offers it", () => {
+  for (const mode of [undefined, "unencrypted"]) {
+    const unknown = disappearGate(input({ mode, ephemeralDm: undefined }));
+    assert.deepEqual(unknown, { kind: "hidden", keepChoice: true }, mode);
+    assert.equal(dropsChoice(unknown), false, mode);
+
+    const off = disappearGate(input({ mode, ephemeralDm: false }));
+    assert.deepEqual(off, { kind: "hidden", keepChoice: false }, mode);
+    assert.equal(dropsChoice(off), true, mode);
+
+    assert.deepEqual(disappearGate(input({ mode, ephemeralDm: true })), {
+      kind: "offered",
+      route: "plain",
+    });
+  }
+  // Unknown changes nothing where the plain route is closed anyway: a group,
+  // a server channel, a blocked or peer-downgraded DM, withheld plaintext
+  for (const over of [
+    { dm: false },
+    { mode: "blocked" },
+    { mode: "peer_downgraded" },
+    { plaintextBlocked: true },
+  ] as Partial<Input>[]) {
+    assert.deepEqual(
+      disappearGate(input({ ...over, ephemeralDm: undefined })),
+      disappearGate(input({ ...over, ephemeralDm: false })),
+      JSON.stringify(over),
+    );
+  }
+  // Nor where the core enforces the timer
+  assert.deepEqual(
+    disappearGate(encryptedDm({ ok: true }, { ephemeralDm: undefined })),
+    { kind: "offered", route: "encrypted" },
+  );
+});
+
+// Re-pinned (Slice 2, item 1): a plain group and a server channel offered
+// the plain route (the tab scheduler deleted there). The server refuses
+// `ephemeral` outside 1:1 direct messages, so they never get the timer and
+// a pick there is dropped.
+test("only a plain 1:1 DM offers the plain route; a group or server channel drops the pick", () => {
   for (const over of [
     { dm: true, mode: undefined },
     { dm: true, mode: "unencrypted" },
-    { dm: false, mode: undefined },
   ] as Partial<Input>[]) {
     assert.deepEqual(disappearGate(input(over)), {
       kind: "offered",
       route: "plain",
     });
   }
+  for (const over of [
+    { dm: false, mode: undefined },
+    { dm: false, mode: "unencrypted" },
+    { dm: false, mode: undefined, modeKnown: false },
+  ] as Partial<Input>[]) {
+    const gate = disappearGate(input(over));
+    assert.deepEqual(gate, { kind: "hidden", keepChoice: false });
+    assert.equal(dropsChoice(gate), true, JSON.stringify(over));
+  }
+});
+
+test("an older server: the plain DM timer is hidden and the pick dropped; the encrypted route is not the server's", () => {
+  for (const mode of [undefined, "unencrypted"]) {
+    const gate = disappearGate(input({ mode, ephemeralDm: false }));
+    assert.deepEqual(gate, { kind: "hidden", keepChoice: false }, mode);
+    assert.equal(dropsChoice(gate), true, mode);
+  }
+  // The core enforces an encrypted DM's timer, whatever the server is
+  assert.deepEqual(
+    disappearGate(encryptedDm({ ok: true }, { ephemeralDm: false })),
+    { kind: "offered", route: "encrypted" },
+  );
 });
 
 test("encrypted DM where a timer can be carried: offered, the core's route", () => {
@@ -404,10 +511,57 @@ test("Composition: the timer is offered only by the gate, hidden on protected", 
     "mode: e2eeMode(),",
     "modeKnown: disappearModeKnown(),",
     "plaintextBlocked: plaintextFeaturesBlocked(),",
+    // Slice 2: the server's own word that it takes the timer. Re-pinned
+    // (round 3, audit BLOCKER): this pinned
+    // `client().ephemeralDmSupported()`, which reads
+    // `client.configuration`; the controller puts a local stub there with
+    // no `ephemeral_dm`, so it was false in the real app and the plain timer
+    // was never offered. Now the reactive advert from a raw `GET /`.
+    "ephemeralDm: ephemeralDmAdvertised(),",
     "timed: () => timedSendAvailableOn(e2ee, props.channel),",
   ]) {
     assert.ok(gate.includes(fact), `the gate is not fed ${fact}: ${gate}`);
   }
+  // Never the SDK configuration (the stub), by any route
+  for (const banned of [
+    "configuration",
+    "ephemeralDmSupported",
+    "ephemeral_dm",
+    "client()",
+  ]) {
+    assert.ok(!gate.includes(banned), `the gate reads ${banned}: ${gate}`);
+  }
+  const all = code(COMPOSITION);
+  assert.ok(!all.includes("ephemeralDmSupported"), "the SDK helper is read");
+  assert.ok(!all.includes("ephemeral_dm"), "the wire key is read here");
+  assert.ok(
+    all.includes(
+      "import { ephemeralDmAdvertised, loadEphemeralDmFlag, } from " +
+        '"@revolt/client/ephemeralDmFlag";',
+    ),
+    "the advert is not imported from ephemeralDmFlag.ts",
+  );
+  // Re-pinned (round 3, re-review MAJOR): the controller asks on every
+  // connect (ephemeralDmFlag.test.ts pins that); a direct message composer
+  // asks again only while there is no answer yet, never awaited
+  const load = COMPOSITION.indexOf(
+    "createEffect(() => {\n    if (\n" +
+      '      props.channel.type === "DirectMessage" &&',
+  );
+  assert.ok(load > 0, "no effect that loads the advert");
+  assert.equal(
+    code(
+      COMPOSITION.slice(
+        load,
+        matchPair(COMPOSITION, COMPOSITION.indexOf("{", load)) + 2,
+      ),
+    ),
+    "createEffect(() => { " +
+      'if ( props.channel.type === "DirectMessage" && ' +
+      "ephemeralDmAdvertised() === undefined ) { " +
+      "void loadEphemeralDmFlag(client().api); } });",
+  );
+  assert.equal(all.split("loadEphemeralDmFlag(").length - 1, 1);
   // Declared after the protected predicate and the plaintext predicate,
   // and before the memo that reads it (TDZ)
   const at = (s: string) => COMPOSITION.indexOf(s);
@@ -427,6 +581,60 @@ test("Composition: the timer is offered only by the gate, hidden on protected", 
     [...order].sort((x, y) => x - y),
     "declaration order",
   );
+});
+
+// Round 3 (audit BLOCKER): the gate memo is built the way Composition builds
+// it (pinned above), over the advert's real store. The advert answers after
+// the composer is up; a memo over a plain read (the SDK configuration)
+// would never see it. Re-pinned (round 3 fix, re-review MAJOR): this pinned
+// "a refresh that fails closes it again, and the pick goes"; a failure now
+// keeps the timer offered and the pick, and only an answer of "off" drops it.
+test("Composition: the gate follows the server's advert after mount", async () => {
+  const flag = flagMod.createEphemeralDmFlag();
+  const answers: unknown[] = [];
+  const api: FlagModule.RootConfigApi = {
+    get: async () => {
+      const next = answers.shift();
+      if (next instanceof Error) throw next;
+      return next;
+    },
+  };
+  // Every value the gate takes, pushed by the advert (nothing pulls it)
+  const gates: Module.DisappearGate[] = [];
+  const waiting = { kind: "hidden", keepChoice: true };
+  const offered = { kind: "offered", route: "plain" };
+  await createRoot(async (dispose) => {
+    createComputed(() =>
+      gates.push(disappearGate(input({ ephemeralDm: flag.advertised() }))),
+    );
+    // Mounted before any answer: not offered, and a pick stays
+    assert.deepEqual(gates, [waiting]);
+    assert.equal(dropsChoice(gates[0]), false);
+    // A first request that fails: still waiting, the pick still stays
+    answers.push(new Error("503"));
+    await flag.load(api);
+    assert.deepEqual(gates, [waiting]);
+    // The server says it takes the timer: offered, with no remount
+    answers.push({ features: { ephemeral_dm: true } });
+    await flag.load(api);
+    assert.deepEqual(gates, [waiting, offered]);
+    // Refreshes that fail (network, 429, a 200 that is not a root config):
+    // still offered, and the pick is never dropped
+    for (const failure of [new Error("offline"), new Error("429"), "<html>"]) {
+      answers.push(failure);
+      await flag.load(api);
+    }
+    assert.deepEqual(gates, [waiting, offered]);
+    assert.equal(dropsChoice(gates[1]), false);
+    // The server answers that it no longer takes the timer: hidden, and the
+    // pick goes (a send in flight is stopped by the press capture)
+    answers.push({ features: { ephemeral_dm: false } });
+    await flag.load(api);
+    assert.equal(gates.length, 3);
+    assert.deepEqual(gates[2], { kind: "hidden", keepChoice: false });
+    assert.equal(dropsChoice(gates[2]), true);
+    dispose();
+  });
 });
 
 test("Composition: one working picker under disappearAllowed; the disabled one never opens", () => {
@@ -530,7 +738,128 @@ test("Composition: the pick lives on the draft; dropped where not offered", () =
   );
 });
 
-test("Composition: the tab scheduler is the plain route only; refusals get words", () => {
+// Round 3 fix (re-review MAJOR): a plain 1:1 DM takes its timer at the
+// press like an encrypted one. The waits before the send (the native mode
+// read) are where an "off" answer from the server can clear the pick; the
+// message must go with the timer that was showing at the press, or not at
+// all.
+test("Composition: a plain DM's timer is taken at the press; a change mid-send stops it", () => {
+  const send = code(
+    functionBody(
+      COMPOSITION,
+      "async function sendMessage(useContent?: unknown) {",
+    ),
+  );
+  const pressAt = send.indexOf("const timedAtPress =");
+  assert.ok(pressAt > 0, "no press capture");
+  const press = send.slice(pressAt, send.indexOf(";", pressAt) + 1);
+  assert.equal(
+    press,
+    'const timedAtPress = props.channel.type === "DirectMessage" ' +
+      "? state.draft.draftTimer(timedChannelId) : null;",
+  );
+  // Whatever the mode: no encryption condition on the capture
+  assert.ok(!/e2eeMode|encrypt/.test(press), press);
+  assert.equal((send.match(/const timedAtPress =/g) ?? []).length, 1);
+  // Taken before either wait, compared after both, before anything is sent
+  const stop = send.indexOf(
+    "if ( timedAtPress !== null && props.channel.id === timedChannelId && " +
+      "chosenTimer !== timedAtPress ) {",
+  );
+  assert.ok(stop > 0, "no stop on a changed pick");
+  for (const wait of [
+    "await e2ee.sendModeNow(peer)",
+    "await e2ee.sendModeNowFor(group, { proof: true })",
+  ]) {
+    assert.ok(pressAt < send.indexOf(wait), `taken after ${wait}`);
+    assert.ok(stop > send.indexOf(wait), `compared before ${wait}`);
+  }
+  for (const next of [
+    "stopTyping();",
+    "state.draft.sendDraft(",
+    "props.channel.sendMessage(useContent)",
+  ]) {
+    assert.ok(stop < send.indexOf(next), next);
+  }
+  // The same words and the same return as the encrypted path
+  assert.ok(
+    send
+      .slice(stop)
+      .startsWith(
+        "if ( timedAtPress !== null && props.channel.id === timedChannelId && " +
+          "chosenTimer !== timedAtPress ) { openModal({ type: " +
+          '"error2", error: timedRefusalText("timer", props.channel), }); return; }',
+      ),
+  );
+  // The timer read for the send is the one compared
+  assert.ok(
+    send.indexOf(
+      "const chosenTimer = state.draft.draftTimer(props.channel.id);",
+    ) < stop,
+  );
+});
+
+// Round 3 fix (coordinator, lane s2fe3b1_r3): the DM pre-send guard had no
+// "channel moved" return after its native wait, so a switch during
+// `sendModeNow(peer)` sent the other channel's draft (one the user never
+// pressed Send on) on this direct message's verdict. Both pre-send waits
+// now return when the composer moved; the group one was there already.
+test("Composition: a channel switch during a pre-send wait sends nothing", () => {
+  const send = code(
+    functionBody(
+      COMPOSITION,
+      "async function sendMessage(useContent?: unknown) {",
+    ),
+  );
+  // Direct message: the id is taken before the wait and compared right
+  // after its try/catch, before the blocked / peer_downgraded routing
+  const dmBlock = send.slice(send.indexOf("if (peer && e2ee) {"));
+  assert.ok(
+    dmBlock.startsWith(
+      "if (peer && e2ee) { const dmChannelId = props.channel.id; " +
+        'let mode: Awaited<ReturnType<E2EEBridge["sendModeNow"]>>; ' +
+        "try { mode = await e2ee.sendModeNow(peer); } catch {",
+    ),
+    dmBlock.slice(0, 300),
+  );
+  const dmGuard = send.indexOf("if (props.channel.id !== dmChannelId) return;");
+  assert.ok(dmGuard > 0, "no channel-moved return after the DM wait");
+  const dmWait = send.indexOf("await e2ee.sendModeNow(peer)");
+  assert.ok(dmGuard > dmWait);
+  // Straight after the catch (nothing between the catch's return and it)
+  const afterCatch = send.indexOf("Nothing was sent.`, }); return; }", dmWait);
+  assert.ok(afterCatch > dmWait, "the DM catch moved");
+  assert.equal(
+    send.slice(afterCatch).indexOf("} if (props.channel.id !== dmChannelId)"),
+    "Nothing was sent.`, }); return; ".length,
+  );
+  for (const next of [
+    'if (mode === "blocked")',
+    'if (mode === "peer_downgraded")',
+    "stopTyping();",
+    "state.draft.sendDraft(",
+    "props.channel.sendMessage(useContent)",
+  ]) {
+    assert.ok(dmGuard < send.indexOf(next), next);
+  }
+  // Group: the same return after its proof wait
+  const groupGuard = send.indexOf("if (props.channel.id !== group.id) return;");
+  assert.ok(
+    groupGuard >
+      send.indexOf("await e2ee.sendModeNowFor(group, { proof: true })"),
+  );
+  assert.ok(groupGuard < send.indexOf('if (mode === "unconfirmed")'));
+  assert.ok(groupGuard < send.indexOf("state.draft.sendDraft("));
+});
+
+// Re-pinned (Slice 2, items 2 and 3): this pinned the tab scheduler (armed
+// on the plain route, disarmed first in the catch, an authoritative mode
+// re-check before arming) and a group-only refusal. The scheduler is
+// deleted: the server deletes a plain timed message, so the send path has
+// no listener, no timer and no delete; a timer outside a 1:1 DM is refused
+// before anything is taken; a timed message the server sent without its
+// timer (deleted by Draft) is put in words first in the catch.
+test("Composition: no tab scheduler; a timer goes only into a direct message; refusals get words", () => {
   const send = code(
     functionBody(
       COMPOSITION,
@@ -542,18 +871,28 @@ test("Composition: the tab scheduler is the plain route only; refusals get words
       "const chosenTimer = state.draft.draftTimer(props.channel.id);",
     ),
   );
-  assert.ok(
-    send.includes(
-      'let timer = disappearAllowed() && disappearRoute() === "plain" ? chosenTimer : null;',
-    ),
-    "the scheduler is armed outside the plain route",
-  );
-  // An encrypted DM's pick is taken at the press, before the first native
-  // wait, and a pick that vanished meanwhile stops the send before the
-  // draft is popped: never sent without the timer that was showing
+  // Nothing on this device deletes a sent message, or waits for one
+  for (const gone of [
+    "armPlainDisappear",
+    "disarmTimer",
+    "messageCreate",
+    "removeListener",
+    ".delete(",
+    "let timer =",
+    "disappearRoute",
+    "sendModeNowFor(props.channel",
+  ]) {
+    assert.ok(!send.includes(gone), `still in the send path: ${gone}`);
+  }
+  // A 1:1 DM's pick is taken at the press, before the first native wait,
+  // and a pick that vanished meanwhile stops the send before the draft is
+  // popped: never sent without the timer that was showing. Re-pinned
+  // (round 3 fix, re-review MAJOR): this was taken in an encrypted DM only
+  // (`&& e2eeMode() === "encrypt"`); a plain DM's pick cleared during the
+  // wait (the server answered "off") let that message go out permanent.
   const press = send.indexOf(
     "const timedChannelId = props.channel.id; const timedAtPress = " +
-      'props.channel.type === "DirectMessage" && e2eeMode() === "encrypt" ' +
+      'props.channel.type === "DirectMessage" ' +
       "? state.draft.draftTimer(timedChannelId) : null;",
   );
   const firstWait = send.indexOf("await e2ee.sendModeNow(peer)");
@@ -565,11 +904,34 @@ test("Composition: the tab scheduler is the plain route only; refusals get words
   const firstSend = send.indexOf("state.draft.sendDraft(");
   assert.ok(press > 0 && press < firstWait, "pick not taken at the press");
   assert.ok(stop > firstWait && stop < firstSend, "a vanished pick is sent");
-  // The authoritative re-check before arming stays
-  assert.ok(
-    send.includes('if (mode !== null && mode !== "plaintext") timer = null;'),
+
+  // A timer outside a 1:1 direct message (a group, a server channel) stops
+  // after the waits and before anything is taken from the draft or sent:
+  // a GIF sent straight to the channel would go untimed
+  const outside = send.indexOf(
+    'if (chosenTimer !== null && props.channel.type !== "DirectMessage") { ' +
+      'openModal({ type: "error2", error: timedRefusalText("timer", props.channel), }); return; }',
   );
+  assert.ok(outside > 0, "no refusal outside a direct message");
+  assert.ok(
+    outside > send.indexOf("await e2ee.sendModeNowFor(group, { proof: true })"),
+  );
+  assert.ok(outside < send.indexOf("stopTyping();"));
+  assert.ok(outside < firstSend);
+  assert.ok(outside < send.indexOf("props.channel.sendMessage(useContent)"));
+
   const tail = send.slice(send.lastIndexOf("} catch (error) {"));
+  // Slice 2 item 2: first in the catch, our words for a timed message the
+  // server sent without its timer (Draft deleted it, or could not)
+  assert.ok(
+    tail.startsWith(
+      "} catch (error) { if (isTimerNotHonored(error)) { " +
+        'openModal({ type: "error2", error: error.deleted ' +
+        "? t`This server cannot send disappearing messages yet. The message was deleted.` " +
+        ": t`This server cannot send disappearing messages yet, and the message could not be deleted. Delete it yourself.`, }); return; }",
+    ),
+    tail.slice(0, 400),
+  );
   const refusal = tail.indexOf(
     "const timedCopy = timedRefusalCopy(error, chosenTimer !== null); " +
       "if (timedCopy) { const oneDevice = oneDeviceLacks( " +
@@ -584,50 +946,6 @@ test("Composition: the tab scheduler is the plain route only; refusals get words
   assert.ok(refusal > 0, "no timed refusal branch");
   assert.ok(encryptedOnly > 0 && encryptedOnly < refusal);
   assert.ok(generic > refusal, "the generic branch shows the English first");
-
-  // fe_fix item 1: armed through `armPlainDisappear` (spec'd below) on the
-  // plain route only, asking the bridge whether the id was ever encrypted;
-  // disarmed first thing when the send fails or is refused
-  // Round 2: the client is read once, so listening and stopping happen on
-  // the same one
-  const arm = send.indexOf(
-    "let disarmTimer: (() => void) | undefined; if (timer !== null) { " +
-      "const timerClient = client(); " +
-      "disarmTimer = armPlainDisappear<Message>({ " +
-      'on: (listener) => timerClient.on("messageCreate", listener), ' +
-      "off: (listener) => " +
-      'timerClient.removeListener("messageCreate", listener), ' +
-      "channelId: props.channel.id, userId: timerClient.user!.id,",
-  );
-  assert.ok(arm > 0, "the plain timer is not armed through the helper");
-  assert.ok(!send.includes('client().on("messageCreate"'));
-  assert.ok(!send.includes('client().removeListener("messageCreate"'));
-  assert.ok(
-    send.includes("wasEncrypted: (id) => !!e2ee?.wasEncryptedMessage(id),"),
-  );
-  assert.equal(
-    (send.match(/armPlainDisappear/g) ?? []).length,
-    1,
-    "armed once",
-  );
-  assert.ok(!send.includes(".delete("), "the composer deletes nothing itself");
-  assert.ok(
-    tail.startsWith("} catch (error) { disarmTimer?.();"),
-    "not disarmed first in the catch",
-  );
-
-  // fe_fix item 11: a group whose mode turned out not to be plain, with a
-  // timer picked, stops before anything is sent (a GIF would go untimed)
-  const group = send.indexOf(
-    "if ( chosenTimer !== null && timer === null && " +
-      'props.channel.type === "Group" ) { openModal({ type: "error2", ' +
-      'error: timedRefusalText("timer", props.channel), }); return; }',
-  );
-  assert.ok(group > 0, "no group refusal");
-  assert.ok(group > send.indexOf("const mode = await e2ee.sendModeNowFor("));
-  assert.ok(group < send.indexOf("stopTyping();"));
-  assert.ok(group < send.indexOf("props.channel.sendMessage(useContent)"));
-  assert.ok(group < arm);
 
   // fe_fix item 6: an untimed refusal gets our words, not the English
   assert.ok(
@@ -675,9 +993,10 @@ test("Composition: a timer picked where it cannot be carried stops the send befo
   assert.ok(
     late > send.indexOf("await e2ee.sendModeNowFor(group, { proof: true })"),
   );
+  // Re-pinned (Slice 2): "armPlainDisappear" left this list with the
+  // scheduler it named
   for (const next of [
     "stopTyping();",
-    "armPlainDisappear",
     "state.draft.sendDraft(",
     "props.channel.sendMessage(useContent)",
   ]) {
@@ -802,111 +1121,53 @@ test("IconButton: aria-disabled reaches the button and dims it; isDisabled looks
   );
 });
 
-// ---- The plain-chat timer (fe_fix item 1) -------------------------------------
+// ---- The plain-chat timer: gone (Slice 2, item 3) ------------------------------
 
-/** A client's messageCreate, timers on a hand-wound clock, and deletes */
-function plainHarness(encrypted: Set<string> = new Set()) {
-  const listeners = new Set<(m: Module.PlainDisappearMessage) => void>();
-  const timers = new Map<number, { at: number; fn: () => void }>();
-  const deleted: string[] = [];
-  let now = 0;
-  let next = 1;
-  const message = (
-    id: string,
-    over: Partial<Module.PlainDisappearMessage> = {},
-  ) => ({
-    id,
-    channelId: "C1",
-    authorId: "ME",
-    delete: async () => void deleted.push(id),
-    ...over,
-  });
-  const arm = (seconds = 5) =>
-    mod.armPlainDisappear({
-      on: (fn) => void listeners.add(fn),
-      off: (fn) => void listeners.delete(fn),
-      channelId: "C1",
-      userId: "ME",
-      seconds,
-      wasEncrypted: (id) => encrypted.has(id),
-      setTimer: (fn, ms) => {
-        const id = next++;
-        timers.set(id, { at: now + ms, fn });
-        return id;
-      },
-      clearTimer: (id) => void timers.delete(id as number),
-    });
-  const emit = (m: Module.PlainDisappearMessage) => {
-    for (const fn of [...listeners]) fn(m);
-  };
-  const advance = async (ms: number) => {
-    now += ms;
-    for (const [id, t] of [...timers].sort((a, b) => a[1].at - b[1].at)) {
-      if (t.at > now) continue;
-      timers.delete(id);
-      t.fn();
-    }
-    await Promise.resolve();
-  };
-  return { listeners, deleted, message, arm, emit, advance, encrypted };
-}
-
-test("plain chat: one's own next message here is deleted after the timer, as before", async () => {
-  const h = plainHarness();
-  h.arm(5);
-  // Someone else's message, or one in another channel, is not it
-  h.emit(h.message("A", { authorId: "THEM" }));
-  h.emit(h.message("B", { channelId: "C2" }));
-  assert.equal(h.listeners.size, 1);
-  h.emit(h.message("MINE"));
-  assert.equal(h.listeners.size, 0, "listens for one message only");
-  await h.advance(4_999);
-  assert.deepEqual(h.deleted, []);
-  await h.advance(1);
-  assert.deepEqual(h.deleted, ["MINE"]);
-  // And it stops listening after 15 s when nothing came back
-  const late = plainHarness();
-  late.arm(5);
-  await late.advance(mod.PLAIN_DISAPPEAR_LISTEN_MS);
-  assert.equal(late.listeners.size, 0);
-  late.emit(late.message("LATE"));
-  await late.advance(60_000);
-  assert.deepEqual(late.deleted, []);
+// Replaces the three specs of `armPlainDisappear` (fe_fix item 1): the
+// scheduler took the user's next own message in the channel within 15 s
+// and deleted it through the server after the timer, from this tab only.
+// The server now takes the timer on a plain 1:1 direct message and deletes
+// the message itself, so the scheduler, its listener and its delete are
+// deleted. The one client-side delete left is Draft's fail-closed delete of
+// a timed send the server did not take (Draft.ephemeral.test.ts).
+test("the client scheduler is gone: no export, no listener, no timer, no client delete", () => {
+  for (const name of [
+    "armPlainDisappear",
+    "PLAIN_DISAPPEAR_LISTEN_MS",
+    "PlainDisappearMessage",
+  ]) {
+    assert.equal(name in mod, false, `still exported: ${name}`);
+  }
+  const helper = readFileSync(
+    process.env.DISAPPEAR_TIMER_TS ||
+      new URL("./disappearTimer.ts", import.meta.url),
+    "utf8",
+  );
+  const helperCode = code(helper);
+  for (const gone of [
+    "messageCreate",
+    ".delete(",
+    "setTimeout",
+    "armPlainDisappear",
+  ]) {
+    assert.ok(!helperCode.includes(gone), `disappearTimer.ts: ${gone}`);
+  }
+  // Nowhere in the composer: no import, no listener on new messages
+  const all = code(COMPOSITION);
+  assert.ok(!all.includes("armPlainDisappear"), "the composer arms it");
+  assert.ok(!/\.on\(\s*"messageCreate"/.test(all), "a messageCreate listener");
+  assert.ok(
+    !all.includes("disappearRoute"),
+    "the route only the scheduler read",
+  );
 });
 
-test("plain DM upgraded on send, with a timer: no server delete, ever", async () => {
-  // Encrypted when it comes back: the core has the timer
-  const h = plainHarness(new Set(["ENC"]));
-  h.arm(5);
-  h.emit(h.message("ENC"));
-  assert.equal(h.listeners.size, 0, "the listener goes with it");
-  await h.advance(3_600_000);
-  assert.deepEqual(h.deleted, [], "never deleted through the server");
-  // Not yet known as encrypted when it came back, but by the delete (the
-  // core has since removed it, trust and all: `wasEncryptedMessage` still
-  // says so)
-  const later = plainHarness();
-  later.arm(5);
-  later.emit(later.message("LATER"));
-  later.encrypted.add("LATER");
-  await later.advance(5_000);
-  assert.deepEqual(later.deleted, []);
-});
-
-test("a refused timed send: the listener goes, the next own message is untouched", async () => {
-  const h = plainHarness();
-  const disarm = h.arm(5);
-  // The send failed or was refused before anything came back
-  disarm();
-  assert.equal(h.listeners.size, 0);
-  h.emit(h.message("NEXT"));
-  await h.advance(60_000);
-  assert.deepEqual(h.deleted, [], "the next message is not taken");
-  // Disarmed after it came back: a delete not yet sent is cancelled
-  const after = plainHarness();
-  const off = after.arm(5);
-  after.emit(after.message("CAME"));
-  off();
-  await after.advance(60_000);
-  assert.deepEqual(after.deleted, []);
+test("Composition: the server-timer words, literal, once each", () => {
+  const all = code(COMPOSITION);
+  for (const msg of [
+    "t`This server cannot send disappearing messages yet. The message was deleted.`",
+    "t`This server cannot send disappearing messages yet, and the message could not be deleted. Delete it yourself.`",
+  ]) {
+    assert.equal(all.split(msg).length - 1, 1, msg);
+  }
 });

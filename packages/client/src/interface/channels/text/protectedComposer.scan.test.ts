@@ -207,12 +207,19 @@ test("P1 the protected guard is the first statement of sendMessage", () => {
     "{ return sendProtectedMessage(useContent); }",
     "the guard must only hand off to sendProtectedMessage",
   );
+  // Re-pinned (Slice 2, lane s2_fe): "disappearAllowed()" named the send
+  // path's only timer read, the tab scheduler's arming line. The scheduler
+  // is deleted (the server deletes a plain timed message), and the timer is
+  // now read in the send path as the draft's pick; that read, and the stop
+  // for a pick that cannot be carried, come after the guard. The memo's own
+  // pins (P4, P5) are unchanged.
   for (const later of [
     "/^\\/roll(\\s|$)/i",
     "parseGameCommand(",
     "/^\\/softres(\\s|$)/i",
     "sendInteraction(",
-    "disappearAllowed()",
+    "stopForBlockedTimer()",
+    "const chosenTimer = state.draft.draftTimer(props.channel.id);",
     "state.draft.sendDraft(",
   ]) {
     const at = SEND_MESSAGE.indexOf(later);

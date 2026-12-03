@@ -493,7 +493,15 @@ test("P5: hover picker keeps reacting, hides the GIF and sticker reply", () => {
     onMessage,
     /protectedActionsBlocked\(protectedRow\(\), "stickers"\)/,
   );
-  assert.match(onMessage, /return;/);
+  // Re-pinned (Slice 2, lane F4: refuse a timed-chat media reply that would
+  // go out permanent). The same window now also holds the timer refusal
+  // (pinned by timedSendPaths.scan.test.ts T9) and its own `return;`, so a
+  // bare `/return;/` no longer proves the Protected check returns: the
+  // return is pinned to that check's block.
+  assert.match(
+    onMessage,
+    /protectedActionsBlocked\(protectedRow\(\), "stickers"\)\s*\)\s*\{\s*return;\s*\}/,
+  );
   const gif = between(
     picker,
     "onClickGif: (event, ref) => {",
@@ -671,9 +679,19 @@ test("U2a: only an ordinary body opens the server-text gate", () => {
   // Every server-set field hangs off this gate and nothing else reopens it:
   // the Protected predicate is left on the picker, the editor, the body and
   // the gate itself, and the legacy reply target (FXUc) only.
+  // Re-pinned (Slice 2, lane s2_fe): 9 -> 10. The tenth site is the
+  // "Disappears in" caption's place (`rowExpiry`), which only WITHHOLDS:
+  // a protected row never takes the server's deletion time as a caption.
+  // It is pinned to that one shape, so it cannot become a reopening read.
   const uses = code(MESSAGE_FN).match(/protectedRow\(\)/g) ?? [];
-  assert.equal(uses.length, 9, "protectedRow() call sites");
+  assert.equal(uses.length, 10, "protectedRow() call sites");
   assert.doesNotMatch(code(MESSAGE_FN), /!protectedRow\(\) &&/);
+  const caption = between(MESSAGE_FN, "const disappearsAt = () =>", ";\n");
+  assert.match(
+    caption,
+    /\{\s*directMessage: [^,]+,\s*protectedRow: protectedRow\(\),\s*\}/,
+  );
+  assert.equal(caption.split("protectedRow()").length - 1, 1);
 });
 
 test("U2b: the checking line takes every other guarded row, with fixed copy only", () => {

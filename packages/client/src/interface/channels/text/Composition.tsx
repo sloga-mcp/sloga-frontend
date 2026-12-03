@@ -52,6 +52,10 @@ import {
 } from "@revolt/client/encryptedOnlyLatch";
 import { decideForKind } from "@revolt/client/encryptedOnlyPolicy";
 import {
+  ephemeralDmAdvertised,
+  loadEphemeralDmFlag,
+} from "@revolt/client/ephemeralDmFlag";
+import {
   composerCopy,
   errorUiCopy,
   markerCopy,
@@ -92,6 +96,7 @@ import { useState } from "@revolt/state";
 import {
   ALLOWED_IMAGE_TYPES,
   isFirstFileNeedsText,
+  isTimerNotHonored,
 } from "@revolt/state/stores/Draft";
 import {
   FIRST_FILE_NEEDS_TEXT_SEND_ERROR,
@@ -130,7 +135,6 @@ import { GameLookupPicker } from "./GameLookupPicker";
 import {
   type DisappearBlock,
   type TimedRefusalCopy,
-  armPlainDisappear,
   disappearGate,
   dropsChoice,
   timedRefusalCopy,
@@ -548,17 +552,20 @@ export function MessageComposition(props: Props) {
   );
 
   /**
-   * The disappearing-message timer (`disappearTimer.ts`). Plain chats keep
-   * the rule they had: hidden in encrypted (or blocked, or peer-downgraded)
-   * conversations and wherever new plaintext is withheld, because the tab
-   * scheduler deletes through the server and never reaches an encrypted
-   * message. An encrypted 1:1 direct message offers it when the native core
-   * can honor a timer there (`timedSendAvailable`), and shows it disabled
-   * with the reason when this app or the other person's cannot. The timer
-   * then rides the draft into the send, and the core sends the message
-   * timed or refuses it, never without the timer. Protected channels never
-   * get it. `disappearModeKnown` is declared before the memo, which reads
-   * it eagerly (see above).
+   * The disappearing-message timer (`disappearTimer.ts`). A plain 1:1
+   * direct message offers it only where the server takes the timer and
+   * deletes the message itself (`ephemeralDmAdvertised`, Slice 2); a group,
+   * a server channel or an older server never gets it, because nothing on
+   * this device deletes a plain message. It stays hidden in encrypted (or
+   * blocked, or peer-downgraded) conversations on that route and wherever
+   * new plaintext is withheld. An encrypted 1:1 direct message offers it
+   * when the native core can honor a timer there (`timedSendAvailable`),
+   * and shows it disabled with the reason when this app or the other
+   * person's cannot. Either way the timer rides the draft into the send,
+   * and the server or the core sends the message timed or it is refused,
+   * never sent without the timer. Protected channels never get it.
+   * `disappearModeKnown` is declared before the memo, which reads it
+   * eagerly (see above).
    */
   const disappearModeKnown = () => {
     if (!e2ee) return true;
@@ -569,6 +576,20 @@ export function MessageComposition(props: Props) {
       e2ee.sendModes.get(conversation) !== undefined
     );
   };
+  // The server's word that it takes the timer: `features.ephemeral_dm` in
+  // a raw `GET /` (`ephemeralDmFlag.ts`), never `client().configuration`,
+  // which holds the controller's local stub and never carries it. The
+  // controller asks on every connect; a direct message composer asks again
+  // only while there is no answer yet (that request failed, or has not been
+  // made). The gate reads the reactive answer.
+  createEffect(() => {
+    if (
+      props.channel.type === "DirectMessage" &&
+      ephemeralDmAdvertised() === undefined
+    ) {
+      void loadEphemeralDmFlag(client().api);
+    }
+  });
   const disappearGateNow = createMemo(() =>
     disappearGate({
       protectedHidden: protectedHides("disappearing_timer"),
@@ -576,6 +597,7 @@ export function MessageComposition(props: Props) {
       mode: e2eeMode(),
       modeKnown: disappearModeKnown(),
       plaintextBlocked: plaintextFeaturesBlocked(),
+      ephemeralDm: ephemeralDmAdvertised(),
       timed: () => timedSendAvailableOn(e2ee, props.channel),
     }),
   );
@@ -584,12 +606,6 @@ export function MessageComposition(props: Props) {
       !protectedHides("disappearing_timer") &&
       disappearGateNow().kind === "offered",
   );
-
-  /** Who enforces the timer here, where it is offered */
-  const disappearRoute = () => {
-    const gate = disappearGateNow();
-    return gate.kind === "offered" ? gate.route : undefined;
-  };
 
   /** Why the timer shows disabled here, if it does */
   const disappearBlocked = (): DisappearBlock | undefined => {
@@ -1534,6 +1550,18 @@ export function MessageComposition(props: Props) {
     command: ApplicationCommandData,
     args: string,
   ) {
+    // A disappearing timer is picked here, and a command cannot carry one:
+    // refused before anything is asked or sent, and the command stays in
+    // the composer. Commands are never offered in a direct message (the
+    // only place a timer is), so this is the second key.
+    if (timerPicked()) {
+      openModal({
+        type: "error2",
+        error: timedRefusalText("timer", props.channel),
+      });
+      return;
+    }
+
     // Fail closed: never route command text into an encrypted or blocked
     // conversation as plaintext, and never invoke interactions there either.
     // Like the plaintext send path, this awaits the AUTHORITATIVE native
@@ -1689,6 +1717,15 @@ export function MessageComposition(props: Props) {
     // is sent (and the draft is cleared so the command text doesn't linger)
     if (/^\/softres(\s|$)/i.test(trimmed)) {
       if (softresAllowed()) {
+        // A sheet cannot carry the disappearing timer picked here: refused
+        // with the reason, and the command stays in the composer
+        if (timerPicked()) {
+          openModal({
+            type: "error2",
+            error: timedRefusalText("timer", props.channel),
+          });
+          return;
+        }
         state.draft.setDraft(props.channel.id, { content: "" });
         openModal({ type: "create_softres", channel: props.channel });
         return;
@@ -1723,13 +1760,14 @@ export function MessageComposition(props: Props) {
       expandDraftEmoticon(rawContent);
     }
 
-    // A timer picked in an encrypted direct message goes with this message
-    // or stops it. The checks below wait on the native layer, and a pick
-    // dropped meanwhile (the other person's app turned out too old) would
+    // A timer picked in a 1:1 direct message, encrypted or plain, goes with
+    // this message or stops it. The checks below wait on the native layer,
+    // and a pick dropped or changed meanwhile (the other person's app turned
+    // out too old, the server said it no longer takes the timer) would
     // otherwise let the message go without the timer that was showing.
     const timedChannelId = props.channel.id;
     const timedAtPress =
-      props.channel.type === "DirectMessage" && e2eeMode() === "encrypt"
+      props.channel.type === "DirectMessage"
         ? state.draft.draftTimer(timedChannelId)
         : null;
 
@@ -1741,6 +1779,7 @@ export function MessageComposition(props: Props) {
     // sendDraft (attachments now ride the encrypted path, slice 3.5).
     const peer = peerUserId();
     if (peer && e2ee) {
+      const dmChannelId = props.channel.id;
       let mode: Awaited<ReturnType<E2EEBridge["sendModeNow"]>>;
       try {
         mode = await e2ee.sendModeNow(peer);
@@ -1752,6 +1791,12 @@ export function MessageComposition(props: Props) {
         });
         return;
       }
+
+      // The mode read waits on the native layer. If the composer moved to
+      // another channel meanwhile, sending now would pop and send THAT
+      // channel's draft on this direct message's verdict, so send nothing;
+      // this direct message's draft is still there.
+      if (props.channel.id !== dmChannelId) return;
 
       if (mode === "blocked") {
         // Peer identity change — cleared only by explicit acceptance.
@@ -1813,15 +1858,12 @@ export function MessageComposition(props: Props) {
     }
 
     // Disappearing-message timer. The choice is on the draft and goes out
-    // with it; in an encrypted direct message the native core enforces it
-    // and sends the message timed or refuses it. The tab scheduler below is
-    // the plain route only. Re-checked here, not only by hiding the icon: a
-    // timer picked while the conversation was plaintext must not arm the
-    // scheduler once it has become encrypted. The indicator mode is a cache,
-    // and for a group it stays unset if priming failed, so ask the native
-    // layer authoritatively (only when a timer is set; plain sends skip the
-    // round-trip). An unverifiable mode does not arm, and neither does an
-    // "unconfirmed" group: only "plaintext" (or a non-E2EE channel) arms.
+    // with it: in a plain 1:1 direct message the server deletes the message
+    // (`ephemeral`, Slice 2), in an encrypted one the native core does.
+    // Whichever way the send goes, it goes timed or it is refused: a send
+    // that turns encrypted on the way carries the timer to the core, and a
+    // plain one the server sent without it is deleted at once (Draft).
+    // Nothing on this device deletes a message later.
     const chosenTimer = state.draft.draftTimer(props.channel.id);
     if (
       timedAtPress !== null &&
@@ -1837,30 +1879,13 @@ export function MessageComposition(props: Props) {
     }
     // Again after the waits: the timer may have turned disabled meanwhile
     if (props.channel.id === timedChannelId && stopForBlockedTimer()) return;
-    let timer =
-      disappearAllowed() && disappearRoute() === "plain" ? chosenTimer : null;
-    if (
-      timer !== null &&
-      e2ee &&
-      (props.channel.type === "DirectMessage" || props.channel.type === "Group")
-    ) {
-      try {
-        const mode = await e2ee.sendModeNowFor(props.channel, { proof: true });
-        if (mode !== null && mode !== "plaintext") timer = null;
-      } catch {
-        timer = null;
-      }
-    }
 
-    // A group whose mode turned out not to be plain while a timer was
-    // picked: the encrypted path refuses a timer in a group, and a picked
-    // GIF or sticker (sent straight to the channel) would go out with none.
-    // Stop before anything is taken from the draft.
-    if (
-      chosenTimer !== null &&
-      timer === null &&
-      props.channel.type === "Group"
-    ) {
+    // A timer goes only into a 1:1 direct message. A group or a server
+    // channel never carries one (the server refuses it there, the encrypted
+    // path refuses it in a group), and a picked GIF or sticker sent straight
+    // to the channel would go out with none. Stop before anything is taken
+    // from the draft.
+    if (chosenTimer !== null && props.channel.type !== "DirectMessage") {
       openModal({
         type: "error2",
         error: timedRefusalText("timer", props.channel),
@@ -1871,25 +1896,6 @@ export function MessageComposition(props: Props) {
     stopTyping();
     sound.playSound("messageSent");
     props.onMessageSend?.();
-
-    // Schedule disappearing message deletion (the plain route only). It
-    // never deletes a message that was ever encrypted: a send that upgrades
-    // on the way carries the timer to the encrypted core instead. Disarmed
-    // when this send fails or is refused, so the next message is not taken.
-    // The client is read once: listening and stopping happen on the same one
-    let disarmTimer: (() => void) | undefined;
-    if (timer !== null) {
-      const timerClient = client();
-      disarmTimer = armPlainDisappear<Message>({
-        on: (listener) => timerClient.on("messageCreate", listener),
-        off: (listener) =>
-          timerClient.removeListener("messageCreate", listener),
-        channelId: props.channel.id,
-        userId: timerClient.user!.id,
-        seconds: timer,
-        wasEncrypted: (id) => !!e2ee?.wasEncryptedMessage(id),
-      });
-    }
 
     // The channel this send targets, kept for the error routing below
     const sendChannel = props.channel;
@@ -1924,9 +1930,18 @@ export function MessageComposition(props: Props) {
 
       await state.draft.sendDraft(client(), props.channel);
     } catch (error) {
-      // The send failed or was refused: the plain-chat timer must not take
-      // the next message instead
-      disarmTimer?.();
+      // A timed message the server sent without its timer (an older or
+      // misbehaving server): Draft deleted it at once, or could not, and
+      // its failed row keeps the text. Said in our words.
+      if (isTimerNotHonored(error)) {
+        openModal({
+          type: "error2",
+          error: error.deleted
+            ? t`This server cannot send disappearing messages yet. The message was deleted.`
+            : t`This server cannot send disappearing messages yet, and the message could not be deleted. Delete it yourself.`,
+        });
+        return;
+      }
 
       // Files that wait for a text message: nothing was sent and the draft
       // is back in the composer. Before the E2EESendError branch below,
@@ -2490,6 +2505,14 @@ export function MessageComposition(props: Props) {
     setShowBlockedReason(true);
     return true;
   }
+
+  /**
+   * Whether a disappearing timer is picked for this chat. Only the
+   * composer's own send carries it. Polls, scheduled messages and
+   * soft-reserve sheets are hidden while it is, and their dialogs and bot
+   * slash commands refuse, so none of them goes out without the timer.
+   */
+  const timerPicked = () => state.draft.draftTimer(props.channel.id) !== null;
 
   function selectDisappear(idx: number) {
     state.draft.setDraftTimer(props.channel.id, DISAPPEAR_OPTIONS[idx].seconds);
@@ -3112,7 +3135,7 @@ export function MessageComposition(props: Props) {
                         />
                       </MessageBox.InlineIcon>
                     </Show>
-                    <Show when={scheduleAllowed()}>
+                    <Show when={scheduleAllowed() && !timerPicked()}>
                       <MessageBox.InlineIcon>
                         <Tooltip
                           content={
@@ -3371,7 +3394,7 @@ export function MessageComposition(props: Props) {
                           </ComposerPopover>
                         </MessageBox.InlineIcon>
                       </Show>
-                      <Show when={pollAllowed()}>
+                      <Show when={pollAllowed() && !timerPicked()}>
                         <MessageBox.InlineIcon>
                           <Tooltip content={t`Create poll`} placement="top">
                             <IconButton
@@ -3387,7 +3410,7 @@ export function MessageComposition(props: Props) {
                           </Tooltip>
                         </MessageBox.InlineIcon>
                       </Show>
-                      <Show when={softresAllowed()}>
+                      <Show when={softresAllowed() && !timerPicked()}>
                         <MessageBox.InlineIcon>
                           <Tooltip
                             content={t`Create soft-reserve sheet`}

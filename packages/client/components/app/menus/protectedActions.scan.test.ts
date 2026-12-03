@@ -26,7 +26,12 @@
 //  A9  the plain delete blocks are byte-identical to main; the encrypted
 //      delete items sit in their own blocks directly after them (the plain
 //      block's `</Show>` is followed by them, nothing between), carry no
-//      protected gate, and never call the server delete.
+//      protected gate, and never call the server delete;
+//  A10 Slice 2: timed plain messages cannot be forwarded, pinned or
+//      crossposted, so Forward, Pin and Publish ask `timedMessageRefuses`
+//      (one helper, `timedMessageActions.ts`), each with its own action;
+//      reply, copy, react, delete and report do not; the toolbar offers
+//      none of the three itself (its "more" button opens this menu).
 //
 // Run: node --test --conditions=browser \
 //   components/app/menus/protectedActions.scan.test.ts
@@ -445,6 +450,19 @@ const TOOLBAR_DELETE_ITEM = `      <Show when={deleteForMeOffered()}>
       </Show>
 `;
 
+// Re-pinned for Slice 2: timed plain messages cannot be forwarded/pinned/
+// crossposted (the server refuses all three with FailedValidation), so the
+// menu hides them on a row whose `ephemeralExpiresAt` is set. One import
+// and one line per gate; nothing else in the menu moved, the toolbar did
+// not change (it has none of the three).
+const MENU_TIMED_IMPORT =
+  'import { timedMessageRefuses } from "./timedMessageActions";\n';
+const MENU_TIMED_GATES = {
+  forward: '    !timedMessageRefuses(props.message!, "forward") &&\n',
+  publish: '      timedMessageRefuses(message, "publish") ||\n',
+  pin: '            !timedMessageRefuses(props.message!, "pin") &&\n',
+} as const;
+
 test("A6: non-protected source is byte-identical to main 7fde1662", () => {
   const menu = normalise(
     MENU,
@@ -457,6 +475,13 @@ test("A6: non-protected source is byte-identical to main 7fde1662", () => {
         'import {\n  type ProtectedAction,\n  protectedActionsBlocked,\n} from "@revolt/client/protectedShield";\nimport { useProtectedMessage } from "@revolt/client/useProtectedChannel";\n',
         "",
       ],
+      // Not a protected addition (Slice 2: timed plain messages cannot be
+      // forwarded/pinned/crossposted). Undone byte for byte so the pin
+      // stays on 7fde1662; A10 checks where these three gates sit.
+      [MENU_TIMED_IMPORT, ""],
+      [MENU_TIMED_GATES.forward, ""],
+      [MENU_TIMED_GATES.publish, ""],
+      [MENU_TIMED_GATES.pin, ""],
       ['    !hidden("forward") &&\n', ""],
       ['      hidden("publish") ||\n', ""],
       [' && !hidden("attachments")', ""],
@@ -661,5 +686,75 @@ test("A9: plain delete unchanged; encrypted delete beside it", () => {
     TOOLBAR.slice(toolEnd, toolEnd + 1 + TOOLBAR_DELETE_ITEM.length),
     "\n" + TOOLBAR_DELETE_ITEM,
     "the encrypted toolbar item follows the plain trash icon's </Show>",
+  );
+});
+
+// ---- A10 --------------------------------------------------------------------
+
+test("A10: Forward, Pin and Publish are hidden on a timed message", () => {
+  // One import, from the one helper, and exactly three calls
+  assert.equal(count(MENU, MENU_TIMED_IMPORT), 1);
+  assert.equal(count(MENU, "timedMessageActions"), 1);
+  assert.equal(count(MENU, "timedMessageRefuses("), 3);
+  for (const gate of Object.values(MENU_TIMED_GATES)) {
+    assert.equal(count(MENU, gate), 1, gate);
+  }
+
+  // Forward: in canForward, right after the protected gate
+  assert.match(
+    CAN_FORWARD,
+    /^const canForward = \(\) =>\n {4}!hidden\("forward"\) &&\n {4}!timedMessageRefuses\(props\.message!, "forward"\) &&\n/,
+  );
+  // Publish: in canPublish's refusal list, right after the protected gate
+  assert.match(
+    CAN_PUBLISH,
+    /\n {6}hidden\("publish"\) \|\|\n {6}timedMessageRefuses\(message, "publish"\) \|\|\n/,
+  );
+  assert.match(CAN_PUBLISH, /const message = props\.message!;/);
+  // Pin: the first condition of the pin item's Show. The helper keeps
+  // "Unpin message" on a pinned row; the click still does both.
+  const pin = showWhen(MENU, "<Trans>Pin message</Trans>");
+  assert.equal(firstCondition(pin), MENU_TIMED_GATES.pin.trim());
+  assert.equal(
+    pin,
+    showWhen(MENU, "<Trans>Unpin message</Trans>"),
+    "Pin and Unpin are one item",
+  );
+  const pinBlock = showBlock(MENU, "<Trans>Pin message</Trans>");
+  assert.match(pinBlock, /props\.message!\.unpin\(\)\.catch\(showError\)/);
+  assert.match(pinBlock, /props\.message!\.pin\(\)\.catch\(showError\)/);
+
+  // Forward / Publish / Pin open or call nothing outside those gates
+  assert.equal(count(MENU, 'type: "forward_message"'), 1);
+  assert.equal(count(MENU, "<Trans>Forward</Trans>"), 1);
+  assert.equal(count(MENU, ".publish()"), 1);
+  assert.equal(count(MENU, "onClick={publish}"), 1);
+  assert.equal(count(MENU, ".pin()"), 1);
+
+  // Reply, copy, react, delete and report never ask the helper
+  for (const anchor of [
+    "<Trans>Reply</Trans>",
+    "<Trans>Copy text</Trans>",
+    "<Trans>Copy selected text</Trans>",
+    "<Trans>React</Trans>",
+    "<Trans>Delete message</Trans>",
+    "<Trans>Delete for me</Trans>",
+    "<Trans>Delete for everyone</Trans>",
+    "<Trans>Report message</Trans>",
+    "<UnicodeEmoji emoji={emoji} />",
+  ]) {
+    assert.doesNotMatch(showBlock(MENU, anchor), /timed/i, anchor);
+  }
+  assert.doesNotMatch(between(MENU, "const canReact = () =>", ";\n"), /timed/i);
+
+  // The toolbar offers none of the three itself; its "more" button opens
+  // this same menu for the same message, so the gates above cover it
+  assert.doesNotMatch(
+    TOOLBAR,
+    /MdForward|MdPin|MdCampaign|forward_message|\.pin\(|\.unpin\(|\.publish\(/,
+  );
+  assert.match(
+    TOOLBAR,
+    /contextMenu: \(\) => \(\n\s+<MessageContextMenu message=\{message!\} reactPicker=\{reactPicker\} \/>/,
   );
 });
