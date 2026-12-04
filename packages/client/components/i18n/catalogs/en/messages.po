@@ -6638,6 +6638,18 @@ msgid "Level Incoming Voices"
 msgstr "Level Incoming Voices"
 
 #: components/app/interface/settings/user/voice/VoiceProcessingOptions.tsx
+msgid "Separate Call Volume"
+msgstr "Separate Call Volume"
+
+#: components/app/interface/settings/user/voice/VoiceProcessingOptions.tsx
+msgid "Gives calls their own volume, so turning down a video or a game does not turn down the call. Bluetooth headphones may switch to lower-quality call sound."
+msgstr "Gives calls their own volume, so turning down a video or a game does not turn down the call. Bluetooth headphones may switch to lower-quality call sound."
+
+#: components/app/interface/settings/user/voice/VoiceProcessingOptions.tsx
+msgid "Takes effect when you next join a call, and only when you join with your microphone on."
+msgstr "Takes effect when you next join a call, and only when you join with your microphone on."
+
+#: components/app/interface/settings/user/voice/VoiceProcessingOptions.tsx
 msgid "Leveling Strength"
 msgstr "Leveling Strength"
 
