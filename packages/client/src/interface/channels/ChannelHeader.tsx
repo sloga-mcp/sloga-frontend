@@ -9,6 +9,7 @@ import { useClient } from "@revolt/client";
 import { plainGroupUnderLatch } from "@revolt/client/encryptedOnlyChat";
 import { buildPlainWriteInput } from "@revolt/client/encryptedOnlyGuard";
 import { latchedForClient } from "@revolt/client/encryptedOnlyLatch";
+import { isGuestUser } from "@revolt/client/guestPolicy";
 import { useProtectedShield } from "@revolt/client/useProtectedChannel";
 import { useDevice } from "@revolt/common";
 import { channelNounOf } from "@revolt/common/lib/channelNoun";
@@ -79,6 +80,11 @@ export function ChannelHeader(props: Props) {
   // Read-only (plan D27); null for a channel that is neither protected nor
   // pinned, which keeps its header exactly as before.
   const protectedShield = useProtectedShield(() => props.channel.id);
+
+  // A guest keeps voice join, the member list and the channel info.
+  // Video, threads, pins, search and following an announcement channel
+  // are not shown to them.
+  const guest = () => isGuestUser(client().user);
 
   // Encrypted-only chats. The other person's setting is public, so it is
   // labelled for anyone. A group that is not encrypted is labelled only for
@@ -306,7 +312,7 @@ export function ChannelHeader(props: Props) {
         </IconButton>
       </Show>
 
-      <Show when={props.channel.isAnnouncement}>
+      <Show when={!guest() && props.channel.isAnnouncement}>
         <IconButton
           onPress={() =>
             openModal({
@@ -345,23 +351,27 @@ export function ChannelHeader(props: Props) {
         >
           <Symbol>call</Symbol>
         </IconButton>
-        <IconButton
-          isDisabled={!!voice.joinBlocked(props.channel)}
-          onPress={async () => {
-            if (await voice.connect(props.channel, undefined, { video: true }))
-              await voice.toggleCamera();
-          }}
-          use:floating={{
-            tooltip: {
-              placement: "bottom",
-              content:
-                voice.joinRefusalMessage(props.channel) ??
-                t`Start a video call`,
-            },
-          }}
-        >
-          <Symbol>videocam</Symbol>
-        </IconButton>
+        <Show when={!guest()}>
+          <IconButton
+            isDisabled={!!voice.joinBlocked(props.channel)}
+            onPress={async () => {
+              if (
+                await voice.connect(props.channel, undefined, { video: true })
+              )
+                await voice.toggleCamera();
+            }}
+            use:floating={{
+              tooltip: {
+                placement: "bottom",
+                content:
+                  voice.joinRefusalMessage(props.channel) ??
+                  t`Start a video call`,
+              },
+            }}
+          >
+            <Symbol>videocam</Symbol>
+          </IconButton>
+        </Show>
       </Show>
 
       <Show
@@ -417,7 +427,11 @@ export function ChannelHeader(props: Props) {
         </Button>
       </Show>
 
-      <Show when={props.sidebarState && props.channel.type === "TextChannel"}>
+      <Show
+        when={
+          !guest() && props.sidebarState && props.channel.type === "TextChannel"
+        }
+      >
         <IconButton
           use:floating={{
             tooltip: {
@@ -439,7 +453,7 @@ export function ChannelHeader(props: Props) {
         </IconButton>
       </Show>
 
-      <Show when={props.sidebarState}>
+      <Show when={!guest() && props.sidebarState}>
         <IconButton
           use:floating={{
             tooltip: {
@@ -536,7 +550,7 @@ export function ChannelHeader(props: Props) {
 
       <Spacer />
 
-      <Show when={searchValue() !== null}>
+      <Show when={!guest() && searchValue() !== null}>
         <Show
           when={
             layout() === "desktop" || props.sidebarState!().state !== "default"

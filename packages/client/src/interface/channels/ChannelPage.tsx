@@ -14,6 +14,8 @@ import { styled } from "styled-system/jsx";
 import { useClient, useE2EE } from "@revolt/client";
 import { type ChatPanel, chatPanelFor } from "@revolt/client/encryptedOnlyChat";
 import { buildPlainWriteInput } from "@revolt/client/encryptedOnlyGuard";
+import { isGuestUser } from "@revolt/client/guestPolicy";
+import { guestAllowsChannel } from "@revolt/client/guestRoutePolicy";
 import { SLIM_ROOT, slimAllowsChannel } from "@revolt/client/slimRoutePolicy";
 import { useSlimMode } from "@revolt/client/useSlimMode";
 import { useModals } from "@revolt/modal";
@@ -94,6 +96,17 @@ export const ChannelPage: Component = () => {
   // answer is settled before this can navigate.
   const slimBlocked = createMemo(() => slim() && !slimAllowsChannel(channel()));
 
+  // A guest may open only the text channels of the one server they were
+  // let into. Any other channel gets a notice in its place. This never
+  // navigates: the route gate in Interface.tsx owns the redirects, and a
+  // second one here could loop. A channel that is still loading is allowed
+  // until it arrives.
+  const guestBlocked = createMemo(
+    () =>
+      isGuestUser(client().user) &&
+      !guestAllowsChannel(channel(), client().user?.guestServerId),
+  );
+
   // Encrypted-only chats: a latched account on the website, or on an app
   // where encryption is not set up, cannot read or write its direct
   // messages and groups here, so the whole chat is a panel saying why.
@@ -122,6 +135,19 @@ export const ChannelPage: Component = () => {
             does not return here. */}
         <Match when={slimBlocked()}>
           <Navigate href={SLIM_ROOT} />
+        </Match>
+        {/* Right after the Slim view redirect and ahead of every channel
+            kind below, so none of them mounts, fetches or joins a call for
+            a channel a guest may not open. A notice only, no redirect. */}
+        <Match when={guestBlocked()}>
+          <PanelBody role="status">
+            <PanelText>
+              <Trans>This channel isn't available to guests.</Trans>
+            </PanelText>
+            <GuestHint>
+              <Trans>Create your account to see everything.</Trans>
+            </GuestHint>
+          </PanelBody>
         </Match>
         <Match when={chatPanel()}>
           {(panel) => (
@@ -263,5 +289,16 @@ const PanelText = styled("p", {
     margin: 0,
     fontSize: "1rem",
     color: "var(--md-sys-color-on-surface)",
+  },
+});
+
+/**
+ * Second, quieter line of the guest notice
+ */
+const GuestHint = styled("p", {
+  base: {
+    maxWidth: "420px",
+    margin: 0,
+    fontSize: "0.875rem",
   },
 });

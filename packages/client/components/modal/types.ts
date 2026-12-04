@@ -46,6 +46,10 @@ export type Modals =
       client: Client;
     }
   | {
+      /** Turns a temporary guest into a full account without signing out */
+      type: "guest_upgrade";
+    }
+  | {
       type: "add_friend";
       client: Client;
       /** Prefill and lock the username (e.g. from a context menu), leaving

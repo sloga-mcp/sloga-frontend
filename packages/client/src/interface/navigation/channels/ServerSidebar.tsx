@@ -28,6 +28,7 @@ import { styled } from "styled-system/jsx";
 
 import { ContextMenu, ContextMenuButton } from "@revolt/app/menus/ContextMenu";
 import { useClient } from "@revolt/client";
+import { isGuestUser } from "@revolt/client/guestPolicy";
 import { shieldLabel } from "@revolt/client/protectedCopy";
 import { shieldPresentation } from "@revolt/client/protectedShield";
 import { useProtectedShield } from "@revolt/client/useProtectedChannel";
@@ -1426,6 +1427,7 @@ function ServerInfo(
   },
 ) {
   const navigate = useNavigate();
+  const client = useClient();
   const [createAnchor, setCreateAnchor] = createSignal<HTMLDivElement>();
   return (
     <Row align grow minWidth={0}>
@@ -1448,17 +1450,22 @@ function ServerInfo(
         </div>
         <HeaderCreateMenu server={props.server} anchor={createAnchor} />
       </Show>
-      <IconButton
-        size="xs"
-        width="narrow"
-        variant={props.server.banner ? "_header" : "standard"}
-        onPress={() => navigate(`/server/${props.server.id}/events`)}
-        use:floating={{
-          tooltip: { placement: "bottom", content: "Server Events" },
-        }}
-      >
-        <Symbol>calendar_month</Symbol>
-      </IconButton>
+      {/* The events page is not open to a guest, so the button is left out.
+          The create and settings buttons beside it need permissions a guest
+          never holds. */}
+      <Show when={!isGuestUser(client().user)}>
+        <IconButton
+          size="xs"
+          width="narrow"
+          variant={props.server.banner ? "_header" : "standard"}
+          onPress={() => navigate(`/server/${props.server.id}/events`)}
+          use:floating={{
+            tooltip: { placement: "bottom", content: "Server Events" },
+          }}
+        >
+          <Symbol>calendar_month</Symbol>
+        </IconButton>
+      </Show>
       <Show when={props.canManageServer}>
         <IconButton
           size="xs"

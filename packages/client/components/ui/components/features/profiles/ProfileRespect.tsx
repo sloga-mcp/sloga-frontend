@@ -6,6 +6,7 @@ import { User } from "stoat.js";
 import { styled } from "styled-system/jsx";
 
 import { useClient } from "@revolt/client";
+import { isGuestUser } from "@revolt/client/guestPolicy";
 
 import MdClose from "@material-design-icons/svg/outlined/close.svg?component-solid";
 
@@ -27,9 +28,17 @@ export function ProfileRespect(props: { user: User }) {
   const [draft, setDraft] = createSignal("");
   const [pending, setPending] = createSignal(false);
 
+  /**
+   * Guests have no respect wall and may not read one (the server refuses
+   * both), so nothing is asked for and nothing is shown.
+   */
+  const guestBlocked = () =>
+    isGuestUser(client().user) || isGuestUser(props.user);
+
   const query = useQuery(() => ({
     queryKey: ["respect", props.user.id],
     queryFn: () => props.user.fetchRespect(),
+    enabled: !guestBlocked(),
     retry: (failureCount, error) =>
       !isProfilePrivateError(error) && failureCount < 3,
   }));
@@ -77,7 +86,7 @@ export function ProfileRespect(props: { user: User }) {
   }
 
   return (
-    <Show when={query.data?.respect.length || canWrite()}>
+    <Show when={!guestBlocked() && (query.data?.respect.length || canWrite())}>
       <ProfileCard width={3}>
         <Text class="title" size="large">
           <Trans>Respect</Trans>

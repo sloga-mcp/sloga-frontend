@@ -343,6 +343,13 @@ export function useError() {
           return t`Add and confirm an email to send a note to someone you don't share a server or group with. You can still send the request without a note.`;
         return t`Add and confirm an email address first.`;
       }
+      // Guest access (same lag pattern).
+      if (errType === "GuestsDisabled")
+        return t`Guest access is turned off right now.`;
+      if (errType === "GuestNotAllowed")
+        return t`Guests can't do that. Create your account to unlock everything.`;
+      if (errType === "GuestCallEncrypted")
+        return t`This call is end-to-end encrypted, so guests can't join it.`;
 
       switch (err.type) {
         case "AlreadyFriends":

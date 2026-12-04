@@ -39,6 +39,7 @@ import { OverflowingText } from "@revolt/ui/components/utils";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
 import { DisplayName } from "../../DisplayName";
+import { GuestTag } from "../../GuestTag";
 import { isSlogaStaff } from "../../legacy/Username";
 import {
   isScreenLeg,
@@ -607,6 +608,7 @@ export function ParticipantTile(props: TileProps) {
                 name={displayName()}
                 brand={isSlogaStaff(user().user)}
               />
+              <GuestTag user={user().user} />
             </OverflowingText>
             <Row gap="md">
               {/* Per-participant media-E2EE lock (slice 6.5 §4.4): MLS member

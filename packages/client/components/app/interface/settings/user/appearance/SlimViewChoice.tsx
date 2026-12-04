@@ -5,6 +5,7 @@ import { Trans } from "@lingui-solid/solid/macro";
 import { useClient } from "@revolt/client";
 import { deviceStateOf } from "@revolt/client/encryptedOnlyGuard";
 import { latchedForClient } from "@revolt/client/encryptedOnlyLatch";
+import { isGuestUser } from "@revolt/client/guestPolicy";
 import { useSlimOffered } from "@revolt/client/useSlimMode";
 import { useModals } from "@revolt/modal";
 import { useOnlyAdvert } from "@revolt/modal/modals/EncryptedOnlyOnboarding";
@@ -24,12 +25,16 @@ import { slimOffersEncryptedOnly } from "./slimEncryptedOnlyOffer";
  * always be switched off. A staff account that has it stored sees the row
  * for that reason only: Slim view stays inactive for it either way.
  *
+ * A guest account never sees the row, even with the setting stored on this
+ * device. Nothing under it mounts for a guest, so nothing is asked.
+ *
  * It cannot be changed during a call: the box is disabled while one is up,
  * with a line under it saying so.
  *
  * Under it sits a short offer of Encrypted-only chats (`EncryptedOnlyOffer`).
  */
 export function SlimViewChoice() {
+  const client = useClient();
   const state = useState();
   const voice = useVoice();
   const offered = useSlimOffered();
@@ -37,7 +42,11 @@ export function SlimViewChoice() {
   const enabled = () =>
     state.settings.getValue("appearance:slim_view") === true;
 
-  const visible = () => offered() || enabled();
+  // `offered` is already false for a guest. The stored setting is not, so
+  // the guest test comes first.
+  const guest = () => isGuestUser(client().user);
+
+  const visible = () => !guest() && (offered() || enabled());
 
   // The call card's own test for being in a call (`VoiceCallCard.tsx`): the
   // channel is set from the moment a call starts connecting until it is

@@ -36,6 +36,7 @@ import { canDragParticipant } from "@revolt/rtc/voiceMovePolicy";
 import { Avatar, Ripple, livePill, typography } from "../../design";
 import { Row } from "../../layout";
 import { DisplayName } from "../DisplayName";
+import { GuestTag } from "../GuestTag";
 import { isSlogaStaff } from "../legacy/Username";
 
 import { dropLegPlaceholders, participantUserId } from "./participantIdentity";
@@ -521,6 +522,7 @@ function CommonUser(props: {
             brand={isSlogaStaff(user().user)}
           />
         </PreviewUsername>
+        <GuestTag user={user().user} />
         <Show when={rest.sharingScreen}>
           {/* No thumbnail: call media is end-to-end encrypted, so nobody
               outside the call holds a key to the frames and the server never

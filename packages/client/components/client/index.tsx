@@ -94,13 +94,15 @@ export function ClientContext(props: { state: State; children: JSXElement }) {
   onCleanup(() => controller.dispose());
 
   // Show patch notes on launch until the user checks "don't show again"
-  // (which suppresses them until the next changelog entry).
+  // (which suppresses them until the next changelog entry). A guest never
+  // gets them. The flag stays unset for a guest, so an account that signs
+  // in later on this page still sees them.
   let shownChangelog = false;
   createEffect(
     on(
-      () => controller.isLoggedIn(),
-      (loggedIn) => {
-        if (!loggedIn || shownChangelog) return;
+      () => controller.isLoggedIn() && !controller.lifecycle.isGuestSession(),
+      (eligible) => {
+        if (!eligible || shownChangelog) return;
         shownChangelog = true;
         fetchLatestChangelog().then((changelog) => {
           if (
@@ -109,7 +111,12 @@ export function ClientContext(props: { state: State; children: JSXElement }) {
           ) {
             // Delay past the initial post-login navigation, which dismisses
             // modals opened during the transition (seen on mobile).
-            setTimeout(() => openModal({ type: "changelog", changelog }), 2000);
+            setTimeout(() => {
+              // Asked again here: the user may have loaded since the check
+              // above, which only had the stored session to go on.
+              if (controller.lifecycle.isGuestSession()) return;
+              openModal({ type: "changelog", changelog });
+            }, 2000);
           }
         });
       },
@@ -120,7 +127,11 @@ export function ClientContext(props: { state: State; children: JSXElement }) {
     on(
       () => controller.lifecycle.policyAttentionRequired(),
       (attentionRequired) => {
-        if (typeof attentionRequired !== "undefined") {
+        // A guest is not asked to acknowledge policy changes.
+        if (
+          typeof attentionRequired !== "undefined" &&
+          !controller.lifecycle.isGuestSession()
+        ) {
           const [changes, acknowledge] = attentionRequired;
 
           openModal({

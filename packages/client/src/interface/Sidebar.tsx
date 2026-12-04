@@ -8,7 +8,7 @@ import {
   ChannelContextMenu,
   ServerSidebarContextMenu,
 } from "@revolt/app";
-import { useClient, useUser } from "@revolt/client";
+import { useClient, useClientLifecycle, useUser } from "@revolt/client";
 import { useSlimMode } from "@revolt/client/useSlimMode";
 import { useModals } from "@revolt/modal";
 import { useLocation, useParams, useSmartParams } from "@revolt/routing";
@@ -117,6 +117,13 @@ export const Sidebar = (props: {
   const state = useState();
   const client = useClient();
   const { openModal } = useModals();
+  const { lifecycle } = useClientLifecycle();
+
+  /**
+   * Temporary guest account. A guest has one server and nothing else: no
+   * DMs, no friends, no saved notes, and it cannot create or join servers.
+   */
+  const guest = () => lifecycle.isGuestSession();
 
   const params = useParams<{ server: string }>();
   const location = useLocation();
@@ -180,20 +187,25 @@ export const Sidebar = (props: {
             .orderedConversations(client())
             .filter(
               // TODO: muting channels
-              (channel) => channel.unread,
+              // A guest cannot open a DM or group, so none are listed
+              (channel) => !guest() && channel.unread,
             )}
           pendingFriendRequests={
-            client()
-              ?.users.toList()
-              .filter((user) => user.relationship === "Incoming").length ?? 0
+            guest()
+              ? 0
+              : (client()
+                  ?.users.toList()
+                  .filter((user) => user.relationship === "Incoming").length ??
+                0)
           }
           user={user()!}
           selectedServer={() => params.server}
           onCreateOrJoinServer={() =>
-            openModal({
-              type: "create_or_join_server",
-              client: client(),
-            })
+            openModal(
+              guest()
+                ? { type: "guest_upgrade" }
+                : { type: "create_or_join_server", client: client() },
+            )
           }
           menuGenerator={props.menuGenerator}
         />
@@ -204,8 +216,15 @@ export const Sidebar = (props: {
             Slim view the user bar below is what stays outside it. */}
         <PaneErrorBoundary pane="sidebar">
           {/* Slim view shows the chat list whatever the route says, never
-              a server's channel list. */}
-          <Switch fallback={<Home />}>
+              a server's channel list. A guest never gets the chat list: it
+              holds Friends, Saved Notes and the DM list. */}
+          <Switch
+            fallback={
+              <Show when={!guest()}>
+                <Home />
+              </Show>
+            }
+          >
             <Match when={!slim() && params.server}>
               <Server />
             </Match>

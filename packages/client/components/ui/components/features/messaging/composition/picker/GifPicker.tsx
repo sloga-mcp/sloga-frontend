@@ -1,5 +1,6 @@
 import {
   Match,
+  Show,
   Suspense,
   Switch,
   createContext,
@@ -14,6 +15,7 @@ import { useQuery } from "@tanstack/solid-query";
 import { styled } from "styled-system/jsx";
 
 import { useClient } from "@revolt/client";
+import { isGuestUser } from "@revolt/client/guestPolicy";
 import env from "@revolt/common/lib/env";
 import {
   CircularProgress,
@@ -46,9 +48,15 @@ function useMediaProxy() {
 }
 
 export function GifPicker() {
+  const client = useClient();
   const [filter, setFilter] = createSignal("");
 
   const fliterLowercase = () => filter().toLowerCase();
+
+  // A guest gets no GIF requests. Every request in this file is made by
+  // Categories or GifSearch, so for a guest neither is mounted and the pane
+  // stays empty. The composer already hides the GIF button for a guest.
+  const guest = () => isGuestUser(client()?.user);
 
   return (
     <Stack>
@@ -64,19 +72,21 @@ export function GifPicker() {
         }}
         onChange={(e) => setFilter(e.currentTarget.value)}
       />
-      <Suspense fallback={<CircularProgress />}>
-        <Switch
-          fallback={
-            <FilterContext.Provider value={setFilter}>
-              <Categories />
-            </FilterContext.Provider>
-          }
-        >
-          <Match when={fliterLowercase()}>
-            <GifSearch query={fliterLowercase()} />
-          </Match>
-        </Switch>
-      </Suspense>
+      <Show when={!guest()}>
+        <Suspense fallback={<CircularProgress />}>
+          <Switch
+            fallback={
+              <FilterContext.Provider value={setFilter}>
+                <Categories />
+              </FilterContext.Provider>
+            }
+          >
+            <Match when={fliterLowercase()}>
+              <GifSearch query={fliterLowercase()} />
+            </Match>
+          </Switch>
+        </Suspense>
+      </Show>
       <Attribution>Powered by GIPHY</Attribution>
     </Stack>
   );

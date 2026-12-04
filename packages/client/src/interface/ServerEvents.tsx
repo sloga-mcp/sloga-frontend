@@ -39,6 +39,7 @@ import { styled } from "styled-system/jsx";
 
 import { SOFTRES_CREATION_ENABLED } from "@revolt/app";
 import { useClient } from "@revolt/client";
+import { isGuestUser } from "@revolt/client/guestPolicy";
 import { useModals } from "@revolt/modal";
 import { useVoice } from "@revolt/rtc";
 import { useLocation, useNavigate, useParams } from "@revolt/routing";
@@ -144,6 +145,8 @@ export const ServerEvents: Component = () => {
 
   const [events, { refetch }] = createResource(
     () => {
+      // A guest never asks for events, so the page stays on its empty state.
+      if (isGuestUser(client().user)) return undefined;
       const s = server();
       if (!s) return undefined;
       const { from, to } = windowRange();

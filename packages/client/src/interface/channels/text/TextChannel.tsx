@@ -18,6 +18,7 @@ import { TranslationPackHint } from "@revolt/app/interface/channels/text/Transla
 import type { NewestOnScreenCheck } from "@revolt/app/interface/channels/text/newestOnScreen";
 import { useClient } from "@revolt/client";
 import { appLocked } from "@revolt/client/appLock";
+import { isGuestUser } from "@revolt/client/guestPolicy";
 import { useProtectedChannelOpen } from "@revolt/client/useProtectedChannel";
 import { resolveCurrent } from "@revolt/common";
 import { Keybind, KeybindAction, createKeybind } from "@revolt/keybinds";
@@ -69,6 +70,11 @@ export type SidebarState =
       state: "default";
     };
 
+/**
+ * Side column state for a guest: always the default (the member list)
+ */
+const GUEST_SIDEBAR_STATE: SidebarState = { state: "default" };
+
 export function canIHasSidebar(ch: Channel) {
   return !["SavedMessages", "DirectMessage"].includes(ch.type);
 }
@@ -80,6 +86,10 @@ export function TextChannel(props: ChannelPageProps) {
   const state = useState();
   const client = useClient();
   const sides = useLayoutSides();
+
+  // The server refuses search, pins, threads and scheduled messages for a
+  // guest, so none of them mounts here.
+  const guest = () => isGuestUser(client().user);
 
   // Protected channel open/refresh lifecycle (plan D8, D27). Mounted once,
   // here in the main view only; chat windows stay read-only. The hook keys
@@ -222,9 +232,14 @@ export function TextChannel(props: ChannelPageProps) {
   let sidebarScrollTargetElement!: HTMLDivElement;
 
   // Sidebar state
-  const [sidebarState, setSidebarState] = createSignal<SidebarState>({
+  const [openSidebarState, setSidebarState] = createSignal<SidebarState>({
     state: "default",
   });
+
+  // What the side column shows. A guest always gets the default, whatever
+  // was asked for or left open, so no panel mounts and nothing is fetched.
+  const sidebarState = (): SidebarState =>
+    guest() ? GUEST_SIDEBAR_STATE : openSidebarState();
 
   // todo: in the future maybe persist per ID?
   createEffect(
@@ -448,7 +463,9 @@ export function TextChannel(props: ChannelPageProps) {
             newestOnScreenCheckRef={(check) => (recheckNewest = check)}
           />
 
-          <ScheduledMessagesBar channel={props.channel} />
+          <Show when={!guest()}>
+            <ScheduledMessagesBar channel={props.channel} />
+          </Show>
 
           <MessageComposition
             channel={props.channel}
@@ -475,7 +492,8 @@ function ThreadBanner(props: { channel: Channel }) {
     on(
       () => props.channel.id,
       () => {
-        if (props.channel.isThread) {
+        // A guest has no access to threads, so there is nothing to ask for
+        if (props.channel.isThread && !isGuestUser(client().user)) {
           props.channel.fetchThreadMembers().catch(() => void 0);
         }
       },

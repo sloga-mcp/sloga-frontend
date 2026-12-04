@@ -1,5 +1,6 @@
 import {
   createEffect,
+  createMemo,
   createSignal,
   ErrorBoundary,
   JSX,
@@ -18,6 +19,7 @@ import { styled } from "styled-system/jsx";
 import { ChannelContextMenu, ServerContextMenu } from "@revolt/app";
 import { ConnectionIndicator } from "@revolt/app/interface/ConnectionIndicator";
 import { MessageCache } from "@revolt/app/interface/channels/text/MessageCache";
+import { GuestEnded } from "@revolt/auth/src/flows/GuestEnded";
 import { useClient, useClientLifecycle } from "@revolt/client";
 import { ActivityWorker } from "@revolt/client/ActivityWorker";
 import { ApkUpdateWorker } from "@revolt/client/ApkUpdateWorker";
@@ -26,6 +28,7 @@ import { DiscordImportWorker } from "@revolt/client/DiscordImportWorker";
 import { E2EEDeviceToastWorker } from "@revolt/client/E2EEDeviceToastWorker";
 import { E2EERetractNoticeWorker } from "@revolt/client/E2EERetractNoticeWorker";
 import { FossUpdateNotice } from "@revolt/client/FossUpdateNotice";
+import { GuestLandingWorker } from "@revolt/client/GuestLandingWorker";
 import { KeybindsWorker } from "@revolt/client/KeybindsWorker";
 import { NotificationsWorker } from "@revolt/client/NotificationsWorker";
 import { ProtStoreWorker } from "@revolt/client/ProtStoreWorker";
@@ -35,6 +38,7 @@ import {
   offerSignOutWhileLoading,
   SIGN_OUT_OFFER_AFTER_MS,
 } from "@revolt/client/connectionPolicy";
+import { guestHome, guestRedirectFor } from "@revolt/client/guestRoutePolicy";
 import { IS_OVERLAY_WINDOW, IS_POPOUT_WINDOW } from "@revolt/client/popout";
 import { slimIsRoot, slimRedirectFor } from "@revolt/client/slimRoutePolicy";
 import { useSlimMode } from "@revolt/client/useSlimMode";
@@ -66,6 +70,7 @@ import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
 import { ChatWindowsHost } from "../components/chatWindows/ChatWindowsHost";
 import { SlideDrawer } from "../components/ui/components/navigation/SlideDrawer";
+import { GuestBanner } from "./interface/GuestBanner";
 import { PaneErrorBoundary } from "./interface/PaneErrorBoundary";
 import { Sidebar } from "./interface/Sidebar";
 import { loginReturnPath } from "./lib/deepLinks";
@@ -135,12 +140,23 @@ const Interface = (props: { children: JSX.Element }) => {
     }
   });
 
+  // Whether the session signed in here is, or last was, a guest session. Kept
+  // past sign-out, when the lifecycle can no longer say whose session it was.
+  let guestSession = false;
+  createEffect(() => {
+    if (isLoggedIn()) guestSession = lifecycle.isGuestSession();
+  });
+
   createEffect(() => {
     if (!isLoggedIn()) {
       // Keeps the query string for settings deep links
       // (`/settings?cipher_tier=T149`), and never stores a path that
       // resolves to another origin (see src/lib/deepLinks.ts).
-      state.layout.setNextPath(loginReturnPath(pathname, search));
+      // A guest's path is not saved: it would send the next account that
+      // signs in here to the guest's server.
+      if (!guestSession && !lifecycle.isGuestSession()) {
+        state.layout.setNextPath(loginReturnPath(pathname, search));
+      }
       console.debug("WAITING... currently", lifecycle.state());
     }
   });
@@ -193,6 +209,37 @@ const Interface = (props: { children: JSX.Element }) => {
 
     const target = slimRedirectFor(routeLocation.pathname);
     if (target !== null) navigate(target, { replace: true });
+  });
+
+  // Guest route gate. A guest belongs to one server, so any other path,
+  // reached any way at all, goes to that server's home. `replace` keeps the
+  // refused page out of the back stack. The policy never redirects the home
+  // path and answers null while the server id is unknown, so this cannot
+  // loop. The content pane below shows nothing while a redirect is pending.
+  const guestRedirect = createMemo(() =>
+    isLoggedIn() && lifecycle.isGuestSession()
+      ? guestRedirectFor(routeLocation.pathname, client().user?.guestServerId)
+      : null,
+  );
+  createEffect(() => {
+    const target = guestRedirect();
+    if (target !== null) navigate(target, { replace: true });
+  });
+
+  // A guest whose server is unknown or no longer in the cache has nowhere to
+  // be. Only after the first Ready, with the user loaded: before that the
+  // server may simply not have arrived yet.
+  const guestServerGone = createMemo(() => {
+    if (!lifecycle.loadedOnce() || !lifecycle.isGuestSession()) return false;
+
+    const user = client().user;
+    const serverId = user?.guestServerId;
+    return (
+      !!user &&
+      (!serverId ||
+        guestHome(serverId) === null ||
+        !client().servers.has(serverId))
+    );
   });
 
   // Slim view on the phone layout: at the root the content pane is only a
@@ -253,6 +300,7 @@ const Interface = (props: { children: JSX.Element }) => {
             </BannerClose>
           </StreamerBanner>
         </Show>
+        <GuestBanner />
         <Switch fallback={<LoadingScreen />}>
           <Match when={!isLoggedIn()}>
             <Navigate href="/login" />
@@ -295,38 +343,51 @@ const Interface = (props: { children: JSX.Element }) => {
                 navRight={sides().nav === "right"}
               >
                 <PaneErrorBoundary pane="content">
-                  {/* Slim view only: a crash in the routed content offers the
-                      way out of Slim view. With Slim view off there is no
-                      extra boundary, so an error reaches the pane boundary
-                      above exactly as before. Switching Slim view builds the
-                      routed content again: a boundary catches for what was
-                      created under it, so one cannot be put around, or taken
-                      off, a page that is already mounted. */}
-                  <Show when={slim()} fallback={props.children}>
-                    <ErrorBoundary
-                      fallback={(error, reset) => {
-                        console.error("[slim-error]", error);
+                  {/* Guest sessions only: nothing while the guest gate's
+                      redirect is pending, so a refused page never shows, and
+                      the ended screen when the guest's server is gone. For
+                      everyone else both checks are false. */}
+                  <Show
+                    when={guestRedirect() === null && !guestServerGone()}
+                    fallback={
+                      <Show when={guestServerGone()}>
+                        <GuestEnded reason="server_gone" />
+                      </Show>
+                    }
+                  >
+                    {/* Slim view only: a crash in the routed content offers the
+                        way out of Slim view. With Slim view off there is no
+                        extra boundary, so an error reaches the pane boundary
+                        above exactly as before. Switching Slim view builds the
+                        routed content again: a boundary catches for what was
+                        created under it, so one cannot be put around, or taken
+                        off, a page that is already mounted. */}
+                    <Show when={slim()} fallback={props.children}>
+                      <ErrorBoundary
+                        fallback={(error, reset) => {
+                          console.error("[slim-error]", error);
 
-                        return (
-                          <SlimCrashed
-                            error={error}
-                            onTurnOff={() => {
-                              // Slim view going off swaps this boundary for
-                              // the plain content, which is what brings the
-                              // full app back. The reset covers a build
-                              // where Slim view stays on regardless.
-                              state.settings.setValue(
-                                "appearance:slim_view",
-                                false,
-                              );
-                              reset();
-                            }}
-                          />
-                        );
-                      }}
-                    >
-                      {props.children}
-                    </ErrorBoundary>
+                          return (
+                            <SlimCrashed
+                              error={error}
+                              onTurnOff={() => {
+                                // Slim view going off swaps this boundary for
+                                // the plain content, which is what brings the
+                                // full app back. The reset covers a build
+                                // where Slim view stays on regardless.
+                                state.settings.setValue(
+                                  "appearance:slim_view",
+                                  false,
+                                );
+                                reset();
+                              }}
+                            />
+                          );
+                        }}
+                      >
+                        {props.children}
+                      </ErrorBoundary>
+                    </Show>
                   </Show>
                 </PaneErrorBoundary>
               </Content>
@@ -347,6 +408,7 @@ const Interface = (props: { children: JSX.Element }) => {
         <ApkUpdateWorker />
         <ProtStoreWorker />
         <ChannelListQueriesWorker />
+        <GuestLandingWorker />
         <FossUpdateNotice />
         {/* Global and in-app keybinds, over the native hook and the focused
             window. Main window only. It reads the `Voice` store, so it has to

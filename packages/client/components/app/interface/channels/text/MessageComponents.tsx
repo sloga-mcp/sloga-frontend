@@ -16,6 +16,7 @@ import type { ComponentData, Message } from "stoat.js";
 import { styled } from "styled-system/jsx";
 
 import { useClient, useE2EE } from "@revolt/client";
+import { isGuestUser } from "@revolt/client/guestPolicy";
 import { useModals } from "@revolt/modal";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
@@ -108,7 +109,14 @@ export function MessageComponents(props: { message: Message }) {
   const actionsBlocked = () =>
     serverActionsBlocked(e2ee, props.message.channel, client().user?.id);
 
+  /**
+   * Whether the viewer is a guest. A guest cannot use bot components: they
+   * render disabled and a click sends nothing.
+   */
+  const guest = () => isGuestUser(client().user);
+
   async function interact(component: ComponentData, values?: string[]) {
+    if (guest()) return;
     if (component.disabled || pending()[component.custom_id]) return;
 
     const channel = props.message.channel;
@@ -201,7 +209,8 @@ export function MessageComponents(props: { message: Message }) {
                         disabled={
                           component.disabled ||
                           pending()[component.custom_id] ||
-                          actionsBlocked()
+                          actionsBlocked() ||
+                          guest()
                         }
                         onClick={() => interact(component)}
                       >
@@ -224,7 +233,8 @@ export function MessageComponents(props: { message: Message }) {
                         disabled={
                           component.disabled ||
                           pending()[component.custom_id] ||
-                          actionsBlocked()
+                          actionsBlocked() ||
+                          guest()
                         }
                         onChange={(event) => {
                           const value = event.currentTarget.value;

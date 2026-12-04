@@ -25,6 +25,7 @@ import {
   ContextMenuItem,
 } from "@revolt/app/menus/ContextMenu";
 import { useClient, useUser } from "@revolt/client";
+import { isGuestUser } from "@revolt/client/guestPolicy";
 import { useModals } from "@revolt/modal";
 import { useState } from "@revolt/state";
 import {
@@ -43,6 +44,7 @@ import MdContactPage from "@material-design-icons/svg/outlined/contact_page.svg?
 import MdDelete from "@material-design-icons/svg/outlined/delete.svg?component-solid";
 import MdEditNote from "@material-design-icons/svg/outlined/edit_note.svg?component-solid";
 import MdLogout from "@material-design-icons/svg/outlined/logout.svg?component-solid";
+import MdPersonAdd from "@material-design-icons/svg/outlined/person_add.svg?component-solid";
 
 interface Props {
   anchor: Accessor<HTMLDivElement | undefined>;
@@ -85,6 +87,10 @@ export function UserMenu(props: Props) {
   const client = useClient();
   const user = useUser();
   const state = useState();
+
+  // A guest gets a short menu: no presence, no status text, and one entry
+  // to turn the pass into a real account.
+  const guest = () => isGuestUser(client().user);
 
   const [show, setShow] = createSignal(false);
   const [ref, setRef] = createSignal<HTMLDivElement>();
@@ -158,6 +164,19 @@ export function UserMenu(props: Props) {
             transition={{ duration: 0.2, easing: [0.87, 0, 0.13, 1] }}
           >
             <ContextMenu>
+              <Show when={guest()}>
+                <ContextMenuButton
+                  icon={MdPersonAdd}
+                  onClick={() => {
+                    close();
+                    openModal({ type: "guest_upgrade" });
+                  }}
+                >
+                  <Trans>Create your account</Trans>
+                </ContextMenuButton>
+                <ContextMenuDivider />
+              </Show>
+
               <ContextMenuItem
                 onClick={() =>
                   navigator.clipboard.writeText(
@@ -187,61 +206,63 @@ export function UserMenu(props: Props) {
                 </Row>
               </ContextMenuItem>
 
-              <ContextMenuDivider />
+              <Show when={!guest()}>
+                <ContextMenuDivider />
 
-              <For each={PRESENCE_OPTIONS}>
-                {(option) => (
-                  <ContextMenuButton
-                    icon={
-                      <Status>
-                        <UserStatus size="10" status={option} noTooltip />
-                      </Status>
-                    }
-                    onClick={() => setPresence(option)}
-                    _titleCase={false}
-                  >
-                    <PresenceOption>
-                      <div>{presence.pickerLabel(option)}</div>
-                      <PresenceDescription>
-                        {presence.pickerDescription(option)}
-                      </PresenceDescription>
-                    </PresenceOption>
-                  </ContextMenuButton>
-                )}
-              </For>
+                <For each={PRESENCE_OPTIONS}>
+                  {(option) => (
+                    <ContextMenuButton
+                      icon={
+                        <Status>
+                          <UserStatus size="10" status={option} noTooltip />
+                        </Status>
+                      }
+                      onClick={() => setPresence(option)}
+                      _titleCase={false}
+                    >
+                      <PresenceOption>
+                        <div>{presence.pickerLabel(option)}</div>
+                        <PresenceDescription>
+                          {presence.pickerDescription(option)}
+                        </PresenceDescription>
+                      </PresenceOption>
+                    </ContextMenuButton>
+                  )}
+                </For>
 
-              <ContextMenuDivider />
+                <ContextMenuDivider />
 
-              <Show
-                when={user()?.status?.text}
-                fallback={
+                <Show
+                  when={user()?.status?.text}
+                  fallback={
+                    <ContextMenuButton
+                      icon={MdEditNote}
+                      onClick={() =>
+                        openModal({ type: "custom_status", client: client() })
+                      }
+                    >
+                      <Trans>Add status text</Trans>
+                    </ContextMenuButton>
+                  }
+                >
                   <ContextMenuButton
                     icon={MdEditNote}
                     onClick={() =>
                       openModal({ type: "custom_status", client: client() })
                     }
+                    _titleCase={false}
                   >
-                    <Trans>Add status text</Trans>
+                    <TruncatedStatusText>
+                      {user()!.status!.text}
+                    </TruncatedStatusText>
                   </ContextMenuButton>
-                }
-              >
-                <ContextMenuButton
-                  icon={MdEditNote}
-                  onClick={() =>
-                    openModal({ type: "custom_status", client: client() })
-                  }
-                  _titleCase={false}
-                >
-                  <TruncatedStatusText>
-                    {user()!.status!.text}
-                  </TruncatedStatusText>
-                </ContextMenuButton>
-                <ContextMenuButton
-                  icon={MdDelete}
-                  onClick={() => user()?.edit({ remove: ["StatusText"] })}
-                >
-                  <Trans>Clear status</Trans>
-                </ContextMenuButton>
+                  <ContextMenuButton
+                    icon={MdDelete}
+                    onClick={() => user()?.edit({ remove: ["StatusText"] })}
+                  >
+                    <Trans>Clear status</Trans>
+                  </ContextMenuButton>
+                </Show>
               </Show>
 
               <Show when={state.settings.getValue("advanced:copy_id")}>

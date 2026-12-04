@@ -1,7 +1,7 @@
 import { Show, createResource } from "solid-js";
 
 import { Plural, Trans } from "@lingui-solid/solid/macro";
-import { PublicChannelInvite, ServerPublicInvite } from "stoat.js";
+import { type Client, PublicChannelInvite, ServerPublicInvite } from "stoat.js";
 
 import { useClient } from "@revolt/client";
 import { useSlimMode } from "@revolt/client/useSlimMode";
@@ -13,6 +13,10 @@ import { Avatar, Button, Column, Text } from "@revolt/ui";
 
 import { css } from "styled-system/css";
 
+// Extensions spelled out so the component and the policy module next to it
+// cannot be mixed up by a resolver.
+import { GuestJoin } from "./GuestJoin.tsx";
+import { guestsOffered } from "./guestJoinPolicy.ts";
 import { googleSignInOffered, pendingInviteCode } from "./pendingInvite";
 
 /**
@@ -31,6 +35,80 @@ async function fetchGoogleSignInOffered(): Promise<boolean> {
   }
 }
 
+/** The invite as the API returns it. */
+type InviteResponse = Parameters<typeof PublicChannelInvite.from>[1];
+
+/** How long a fetched invite is reused before the server is asked again. */
+const INVITE_REUSE_MS = 60_000;
+
+/**
+ * Invite lookups that worked or are still in flight, keyed by invite code, so
+ * the card and the guest entry on one page share a single request. A failed
+ * lookup removes its own entry.
+ */
+const inviteLookups = new Map<
+  string,
+  { at: number; lookup: Promise<InviteResponse | undefined> }
+>();
+
+/**
+ * Look up an invite, once per code. Never rejects: a failed lookup resolves
+ * to `undefined` and is not remembered. The lookup needs no session.
+ */
+function fetchInvite(
+  client: Client,
+  code: string,
+): Promise<InviteResponse | undefined> {
+  const cached = inviteLookups.get(code);
+  if (cached && Date.now() - cached.at < INVITE_REUSE_MS) return cached.lookup;
+
+  const lookup: Promise<InviteResponse | undefined> = client.api
+    .get(`/invites/${code as ""}`)
+    .then(
+      (response): InviteResponse | undefined => response,
+      () => undefined,
+    )
+    .then((response) => {
+      // Only drop our own entry: a newer lookup may have taken the slot
+      if (!response && inviteLookups.get(code)?.lookup === lookup) {
+        inviteLookups.delete(code);
+      }
+      return response;
+    });
+
+  inviteLookups.set(code, { at: Date.now(), lookup });
+  return lookup;
+}
+
+/**
+ * The root API document, once it has loaded. A failed request is not
+ * remembered, so the next call asks again.
+ */
+let rootConfigLookup: Promise<unknown> | undefined;
+
+/**
+ * Fetch the root API document (`GET {api}/`), once per page. Never rejects:
+ * resolves to `undefined` when it cannot be read.
+ */
+function fetchRootConfig(): Promise<unknown> {
+  if (rootConfigLookup) return rootConfigLookup;
+
+  const lookup: Promise<unknown> = fetch(`${CONFIGURATION.DEFAULT_API_URL}/`)
+    .then((response): Promise<unknown> | undefined =>
+      response.ok ? response.json() : undefined,
+    )
+    .catch(() => undefined)
+    .then((config) => {
+      if (config === undefined && rootConfigLookup === lookup) {
+        rootConfigLookup = undefined;
+      }
+      return config;
+    });
+
+  rootConfigLookup = lookup;
+  return lookup;
+}
+
 /**
  * The server a signed-out visitor was invited to, shown before they sign up
  * so they know what they are joining. Renders nothing without a pending
@@ -46,8 +124,9 @@ export function PendingInviteCard() {
       slim() ? undefined : pendingInviteCode(state.get("layout").nextPath),
     async (code) => {
       try {
-        // The invite lookup needs no session
-        const response = await client().api.get(`/invites/${code as ""}`);
+        // Shared with PendingInviteGuestEntry: one request per code
+        const response = await fetchInvite(client(), code);
+        if (!response) return undefined;
         const invite = PublicChannelInvite.from(client(), response);
         return invite instanceof ServerPublicInvite ? invite : undefined;
       } catch {
@@ -101,6 +180,64 @@ export function PendingInviteCard() {
           </div>
         );
       }}
+    </Show>
+  );
+}
+
+/**
+ * Whether this is one of the desktop or phone apps rather than a browser.
+ * The Electron app only exposes `window.slogaShell`, which `isNativeShell()`
+ * does not look for, so it is checked here as well.
+ */
+function isAppShell(): boolean {
+  return isNativeShell() || "slogaShell" in window;
+}
+
+/**
+ * "Join as guest" for a signed-out visitor who arrived from an invite link.
+ * Renders nothing unless there is a pending invite, this is the web app, the
+ * server has guests turned on and the invited server takes guests.
+ *
+ * This is an optional way in, so a failed lookup is not reported: the button
+ * just stays hidden and the normal sign-up path is still there.
+ */
+export function PendingInviteGuestEntry() {
+  const state = useState();
+  const client = useClient();
+
+  // When the form clears the pending invite on submit, the source goes empty
+  // and the resource keeps its last value, so the form stays mounted until
+  // sign-in finishes or fails.
+  const [entry] = createResource(
+    () =>
+      // Checked first so the desktop and phone apps never make the requests
+      isAppShell()
+        ? undefined
+        : pendingInviteCode(state.get("layout").nextPath),
+    async (code) => {
+      const invite = await fetchInvite(client(), code);
+      if (invite?.type !== "Server") return undefined;
+
+      // Not in the generated API types yet
+      const guestsAllowed = (invite as { guests_allowed?: unknown })
+        .guests_allowed;
+      // Skip the root request for a server that does not take guests
+      if (guestsAllowed !== true) return undefined;
+
+      const offered = guestsOffered(
+        isAppShell(),
+        await fetchRootConfig(),
+        guestsAllowed,
+      );
+      return offered ? { code, serverName: invite.server_name } : undefined;
+    },
+  );
+
+  return (
+    <Show when={entry()}>
+      {(offer) => (
+        <GuestJoin code={offer().code} serverName={offer().serverName} />
+      )}
     </Show>
   );
 }

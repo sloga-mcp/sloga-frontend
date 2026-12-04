@@ -5,6 +5,7 @@ import { ServerMember, User } from "stoat.js";
 import { styled } from "styled-system/jsx";
 
 import { useClient } from "@revolt/client";
+import { isGuestUser } from "@revolt/client/guestPolicy";
 import { useModals } from "@revolt/modal";
 
 import { Avatar, Ripple, Text } from "../../design";
@@ -15,10 +16,19 @@ export function ProfileMutuals(props: { user: User; member?: ServerMember }) {
   const client = useClient();
   const { openModal } = useModals();
 
+  /**
+   * Whether mutuals are skipped. A guest has no friends or shared servers
+   * to list, and the server refuses the request when either side is a guest
+   */
+  function guestBlocked() {
+    return isGuestUser(client().user) || isGuestUser(props.user);
+  }
+
   const query = useQuery(() => ({
     queryKey: ["mutual", props.user.id],
+    enabled: !guestBlocked(),
     queryFn: async () => {
-      if (props.user.self || props.user.bot) {
+      if (guestBlocked() || props.user.self || props.user.bot) {
         return {
           users: [],
           groups: [],
@@ -69,7 +79,7 @@ export function ProfileMutuals(props: { user: User; member?: ServerMember }) {
 
   return (
     <>
-      <Show when={query.data?.users.length}>
+      <Show when={!guestBlocked() && query.data?.users.length}>
         <ProfileCard isLink onClick={openFriends}>
           <Ripple />
 
@@ -89,7 +99,7 @@ export function ProfileMutuals(props: { user: User; member?: ServerMember }) {
           </Grid>
         </ProfileCard>
       </Show>
-      <Show when={query.data?.groups.length}>
+      <Show when={!guestBlocked() && query.data?.groups.length}>
         <ProfileCard isLink onClick={openGroups}>
           <Ripple />
 

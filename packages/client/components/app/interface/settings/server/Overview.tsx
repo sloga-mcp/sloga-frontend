@@ -1,5 +1,13 @@
 import { createFormControl, createFormGroup } from "solid-forms";
-import { For, Match, Show, Switch, createEffect, on } from "solid-js";
+import {
+  For,
+  Match,
+  Show,
+  Switch,
+  createEffect,
+  createSignal,
+  on,
+} from "solid-js";
 
 import { Trans, useLingui } from "@lingui-solid/solid/macro";
 import type { API } from "stoat.js";
@@ -12,6 +20,7 @@ import {
   Checkbox,
   CircularProgress,
   Column,
+  FloatingSelect,
   Form2,
   MenuItem,
   Row,
@@ -20,6 +29,12 @@ import {
 
 import { useModals } from "@revolt/modal";
 
+import {
+  GUEST_VOICE_NONE,
+  allowGuestsPayload,
+  guestVoiceChannelOptions,
+  guestVoiceChannelPayload,
+} from "../../../../../src/lib/guestServerSettings";
 import { advertisedVoiceNodes } from "../../../../rtc/voiceNode";
 import { ServerSettingsProps } from "../ServerSettings";
 
@@ -61,6 +76,81 @@ export default function ServerOverview(props: ServerSettingsProps) {
     props.server
       .edit({ discoverable: false } as never)
       .catch(showError);
+  }
+
+  /**
+   * Guest access is an owner decision, like discovery. The block is also
+   * hidden unless the root config says the feature is on. The published
+   * config type predates the field, so it is read through a cast.
+   */
+  const guestsEnabled = () =>
+    (
+      client().configuration?.features as
+        | { guests?: { enabled?: unknown } }
+        | undefined
+    )?.guests?.enabled === true;
+
+  const guestVoiceChannels = () =>
+    guestVoiceChannelOptions(props.server.channels, props.server.id);
+
+  // One guest save at a time. The switch row is not marked disabled while
+  // it runs: a disabled row stops cancelling the click, and the checkbox
+  // would then flip by itself and no longer show the server's value.
+  const [guestSaving, setGuestSaving] = createSignal(false);
+
+  // True after the server accepted a clear. The reply to a clear does not
+  // carry the removed field, so the cached id stays until the update event.
+  const [guestVoiceCleared, setGuestVoiceCleared] = createSignal(false);
+
+  createEffect(
+    on(
+      () => props.server.guestVoiceChannelId,
+      () => setGuestVoiceCleared(false),
+      { defer: true },
+    ),
+  );
+
+  // Read from the server object, never from the last pick, so a refused
+  // save shows the server's value again.
+  const guestVoiceChoice = () =>
+    guestVoiceCleared()
+      ? GUEST_VOICE_NONE
+      : (props.server.guestVoiceChannelId ?? GUEST_VOICE_NONE);
+
+  function setAllowGuests(on: boolean) {
+    if (guestSaving()) return;
+
+    setGuestSaving(true);
+    props.server
+      .edit(allowGuestsPayload(on))
+      .catch(showError)
+      .finally(() => setGuestSaving(false));
+  }
+
+  function setGuestVoiceChannel(choice: string | undefined) {
+    // An empty value would read as a clear, so it is dropped here
+    if (!choice || guestSaving() || choice === guestVoiceChoice()) return;
+
+    // The server this save is for, kept for the check after the reply
+    const server = props.server;
+    const changes = guestVoiceChannelPayload(choice);
+    const clearing = "remove" in changes;
+
+    setGuestSaving(true);
+    server
+      .edit(changes)
+      .then(() => {
+        if (clearing) {
+          setGuestVoiceCleared(true);
+        } else if (server.guestVoiceChannelId === choice) {
+          setGuestVoiceCleared(false);
+        } else {
+          // The server answered OK but did not keep the channel
+          throw new Error(t`The guest voice channel could not be saved.`);
+        }
+      })
+      .catch(showError)
+      .finally(() => setGuestSaving(false));
   }
 
   /* eslint-disable solid/reactivity */
@@ -477,6 +567,44 @@ export default function ServerOverview(props: ServerSettingsProps) {
               </CategoryButton>
             </Show>
           </CategoryButton.Group>
+        </Column>
+      </Show>
+      <Show when={isOwner() && guestsEnabled()}>
+        <Column>
+          <CategoryButton.Group>
+            <CategoryButton
+              action={<Checkbox checked={props.server.allowGuests} />}
+              description={t`Anyone with an invite link can join from a browser without an account. Guests are temporary: they can read and chat in open channels and join voice, and they are removed after 7 days or when they leave. They can't DM, add friends, upload files or see mature or protected channels.`}
+              onClick={() => setAllowGuests(!props.server.allowGuests)}
+            >
+              <Trans>Allow guests</Trans>
+            </CategoryButton>
+          </CategoryButton.Group>
+          <Show when={props.server.allowGuests}>
+            <FloatingSelect
+              label={t`Guest voice channel`}
+              value={guestVoiceChoice()}
+              disabled={guestSaving()}
+              onChange={(event) =>
+                setGuestVoiceChannel(event.currentTarget.value)
+              }
+            >
+              <MenuItem value={GUEST_VOICE_NONE}>
+                <Trans>Don't auto-join voice</Trans>
+              </MenuItem>
+              <For each={guestVoiceChannels()}>
+                {(channel) => (
+                  <MenuItem value={channel.id}>{channel.name}</MenuItem>
+                )}
+              </For>
+            </FloatingSelect>
+            <Text class="label">
+              <Trans>
+                Guests who join with an invite land in this voice channel.
+                Encrypted calls can't take guests.
+              </Trans>
+            </Text>
+          </Show>
         </Column>
       </Show>
     </Column>

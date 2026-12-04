@@ -485,6 +485,35 @@ test("A6: non-protected source is byte-identical to main 7fde1662", () => {
       [MENU_TIMED_GATES.forward, ""],
       [MENU_TIMED_GATES.publish, ""],
       [MENU_TIMED_GATES.pin, ""],
+      // Not a protected addition: a temporary guest gets no Forward, Publish,
+      // Create thread or Pin. These six entries undo the guest import, the
+      // `guest()` helper and its four gates, so the pin stays on main's
+      // bytes. Each guest gate sits after the protected gate and, on
+      // Forward, Publish and Pin, after the timed gate, which the entries
+      // above undo first (A2 still reads the first condition, A10 the timed
+      // gate's place). Each entry carries the line beside its gate, so a
+      // guest gate anywhere else fails A6.
+      ['import { isGuestUser } from "@revolt/client/guestPolicy";\n', ""],
+      [
+        "\n  /**\n   * Whether the viewer is a temporary guest. A guest gets no Forward,\n   * Publish, Create thread or Pin.\n   */\n  const guest = () => isGuestUser(client().user);\n",
+        "",
+      ],
+      [
+        '    !hidden("forward") &&\n    !guest() &&\n',
+        '    !hidden("forward") &&\n',
+      ],
+      [
+        '      hidden("publish") ||\n      guest() ||\n',
+        '      hidden("publish") ||\n',
+      ],
+      [
+        '            !hidden("create_thread") &&\n            !guest() &&\n',
+        '            !hidden("create_thread") &&\n',
+      ],
+      [
+        '            !guest() &&\n            !props.message!.isEphemeral &&\n            !isEncrypted() &&\n            (props.message!.channel?.type === "DirectMessage" ||\n',
+        '            !props.message!.isEphemeral &&\n            !isEncrypted() &&\n            (props.message!.channel?.type === "DirectMessage" ||\n',
+      ],
       ['    !hidden("forward") &&\n', ""],
       ['      hidden("publish") ||\n', ""],
       [' && !hidden("attachments")', ""],

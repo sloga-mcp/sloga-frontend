@@ -1285,6 +1285,14 @@ msgstr "App Settings"
 msgid "Appear offline to everyone"
 msgstr "Appear offline to everyone"
 
+#: components/ui/components/features/GuestTag.tsx
+msgid "Temporary guest. Their messages are removed when they leave."
+msgstr "Temporary guest. Their messages are removed when they leave."
+
+#: components/ui/components/features/GuestTag.tsx
+msgid "Guest"
+msgstr "Guest"
+
 #: components/app/interface/settings/UserSettings.tsx
 #: components/app/interface/settings/user/Sync.tsx
 msgid "Appearance"
@@ -1366,6 +1374,10 @@ msgstr "Are you sure you want to remove {0} from {1}?"
 #: components/modal/modals/SignOut.tsx
 msgid "Are you sure you want to Sign out?"
 msgstr "Are you sure you want to Sign out?"
+
+#: components/modal/modals/SignOut.tsx
+msgid "Leave as a guest?"
+msgstr "Leave as a guest?"
 
 #: components/ui/components/design/presenceText.ts
 msgid "Around and available"
@@ -1835,6 +1847,23 @@ msgstr "Block user"
 #: src/interface/Friends.tsx
 msgid "Blocked"
 msgstr "Blocked"
+
+#: src/interface/GuestBanner.tsx
+msgid "You're here as a guest."
+msgstr "You're here as a guest."
+
+#: src/interface/GuestBanner.tsx
+msgid "Your guest pass ends today."
+msgstr "Your guest pass ends today."
+
+#. placeholder {0}: daysLeft() ?? 0
+#: src/interface/GuestBanner.tsx
+msgid "{0, plural, one {# day left as a guest.} other {# days left as a guest.}}"
+msgstr "{0, plural, one {# day left as a guest.} other {# days left as a guest.}}"
+
+#: src/interface/GuestBanner.tsx
+msgid "Create your account to keep this server"
+msgstr "Create your account to keep this server"
 
 #: src/interface/Home.tsx
 msgid "Select a chat"
@@ -3656,6 +3685,10 @@ msgstr "Create Thread"
 msgid "Create Webhook"
 msgstr "Create Webhook"
 
+#: components/app/interface/settings/server/Overview.tsx
+msgid "The guest voice channel could not be saved."
+msgstr "The guest voice channel could not be saved."
+
 #. placeholder {0}: view()!.summary!.channels_created
 #. placeholder {1}: view()!.summary!.categories_created
 #. placeholder {2}: view()!.summary!.roles_created ?? 0
@@ -4482,6 +4515,13 @@ msgstr "Delete Role"
 msgid "Delete Server"
 msgstr "Delete Server"
 
+#: components/app/interface/settings/UserSettings.tsx
+#: components/modal/modals/GuestUpgrade.tsx
+#: components/modal/modals/SignOut.tsx
+#: src/interface/navigation/servers/UserMenu.tsx
+msgid "Create your account"
+msgstr "Create your account"
+
 #: components/app/menus/ChannelContextMenu.tsx
 msgid "Delete thread"
 msgstr "Delete thread"
@@ -4526,6 +4566,14 @@ msgstr "Details"
 #: components/client/FossUpdateNotice.tsx
 msgid "Sloga {versionName} is available. Open sloga.gg to download it?"
 msgstr "Sloga {versionName} is available. Open sloga.gg to download it?"
+
+#: components/client/GuestLandingWorker.tsx
+msgid "There's no call to join right now."
+msgstr "There's no call to join right now."
+
+#: components/client/GuestLandingWorker.tsx
+msgid "Welcome! Pick a channel to get started."
+msgstr "Welcome! Pick a channel to get started."
 
 #: components/app/interface/settings/user/Language.tsx
 #: components/app/interface/settings/user/Language.tsx
@@ -6362,6 +6410,10 @@ msgstr "Importing stickers…"
 msgid "Importing…"
 msgstr "Importing…"
 
+#: src/interface/ServerHome.tsx
+msgid "Nothing here is open to guests yet."
+msgstr "Nothing here is open to guests yet."
+
 #: components/modal/modals/TimelockCompose.tsx
 #: components/modal/modals/ScheduleMessage.tsx
 msgid "In 1 hour"
@@ -6732,6 +6784,10 @@ msgstr "Leave group"
 msgid "Leave server"
 msgstr "Leave server"
 
+#: components/app/menus/ServerContextMenu.tsx
+msgid "Leave as guest"
+msgstr "Leave as guest"
+
 #: src/interface/channels/text/TextChannel.tsx
 msgid "Leave Thread"
 msgstr "Leave Thread"
@@ -6891,6 +6947,18 @@ msgstr "Last post"
 #: src/interface/channels/forum/PostTable.tsx
 msgid "by"
 msgstr "by"
+
+#: src/interface/channels/text/Composition.tsx
+msgid "Guests can't send files. Create your account to unlock everything."
+msgstr "Guests can't send files. Create your account to unlock everything."
+
+#: src/interface/channels/text/Composition.tsx
+msgid "Guests can mention one person per message."
+msgstr "Guests can mention one person per message."
+
+#: src/interface/channels/text/Composition.tsx
+msgid "Guests can't post links."
+msgstr "Guests can't post links."
 
 #: src/interface/ServerEvents.tsx
 msgid "Load more attendees"
@@ -9076,6 +9144,93 @@ msgstr "Please enter your email."
 msgid "Please fill in every field."
 msgstr "Please fill in every field."
 
+#: components/auth/src/flows/GuestEnded.tsx
+msgid "Your guest pass ended"
+msgstr "Your guest pass ended"
+
+#: components/auth/src/flows/GuestEnded.tsx
+msgid "Guest passes are temporary. Create an account to come back and keep your place."
+msgstr "Guest passes are temporary. Create an account to come back and keep your place."
+
+#: components/auth/src/flows/GuestEnded.tsx
+msgid "This server is no longer available"
+msgstr "This server is no longer available"
+
+#: components/auth/src/flows/GuestEnded.tsx
+msgid "The server you joined as a guest is gone or no longer takes guests."
+msgstr "The server you joined as a guest is gone or no longer takes guests."
+
+#: components/auth/src/flows/GuestEnded.tsx
+#: components/modal/modals/GuestUpgrade.tsx
+msgid "Create account"
+msgstr "Create account"
+
+#: components/auth/src/flows/GuestEnded.tsx
+msgid "Log in"
+msgstr "Log in"
+
+#: components/auth/src/flows/GuestJoin.tsx
+msgid "Enter a name to join."
+msgstr "Enter a name to join."
+
+#: components/auth/src/flows/GuestJoin.tsx
+msgid "Use at least {GUEST_NAME_MIN} characters."
+msgstr "Use at least {GUEST_NAME_MIN} characters."
+
+#: components/auth/src/flows/GuestJoin.tsx
+msgid "Use {GUEST_NAME_MAX} characters or fewer."
+msgstr "Use {GUEST_NAME_MAX} characters or fewer."
+
+#: components/auth/src/flows/GuestJoin.tsx
+msgid "This name has hidden characters or line breaks. Remove them and try again."
+msgstr "This name has hidden characters or line breaks. Remove them and try again."
+
+#: components/auth/src/flows/GuestJoin.tsx
+#: components/i18n/errors.ts
+msgid "Guest access is turned off right now."
+msgstr "Guest access is turned off right now."
+
+#: components/auth/src/flows/GuestJoin.tsx
+msgid "This server doesn't take guests."
+msgstr "This server doesn't take guests."
+
+#: components/auth/src/flows/GuestJoin.tsx
+#: components/modal/modals/GuestUpgrade.tsx
+msgid "Too many tries. Wait a bit, then try again."
+msgstr "Too many tries. Wait a bit, then try again."
+
+#: components/auth/src/flows/GuestJoin.tsx
+msgid "The captcha check failed. Try again."
+msgstr "The captcha check failed. Try again."
+
+#: components/auth/src/flows/GuestJoin.tsx
+msgid "That name wasn't accepted. Try a different one."
+msgstr "That name wasn't accepted. Try a different one."
+
+#: components/auth/src/flows/GuestJoin.tsx
+msgid "This invite is no longer valid."
+msgstr "This invite is no longer valid."
+
+#: components/auth/src/flows/GuestJoin.tsx
+msgid "This device is already signed in. Log out first to join as a guest."
+msgstr "This device is already signed in. Log out first to join as a guest."
+
+#: components/auth/src/flows/GuestJoin.tsx
+msgid "Join {serverName} as a guest"
+msgstr "Join {serverName} as a guest"
+
+#: components/auth/src/flows/GuestJoin.tsx
+msgid "Join as a guest"
+msgstr "Join as a guest"
+
+#: components/auth/src/flows/GuestJoin.tsx
+msgid "Join as guest"
+msgstr "Join as guest"
+
+#: components/auth/src/flows/GuestJoin.tsx
+msgid "By joining you agree to the"
+msgstr "By joining you agree to the"
+
 #: components/i18n/errors.ts
 msgid "Please log in again."
 msgstr "Please log in again."
@@ -9744,6 +9899,26 @@ msgstr "Reported content (server copy)"
 #: components/app/interface/settings/server/Overview.tsx
 msgid "Request public listing"
 msgstr "Request public listing"
+
+#: components/app/interface/settings/server/Overview.tsx
+msgid "Anyone with an invite link can join from a browser without an account. Guests are temporary: they can read and chat in open channels and join voice, and they are removed after 7 days or when they leave. They can't DM, add friends, upload files or see mature or protected channels."
+msgstr "Anyone with an invite link can join from a browser without an account. Guests are temporary: they can read and chat in open channels and join voice, and they are removed after 7 days or when they leave. They can't DM, add friends, upload files or see mature or protected channels."
+
+#: components/app/interface/settings/server/Overview.tsx
+msgid "Allow guests"
+msgstr "Allow guests"
+
+#: components/app/interface/settings/server/Overview.tsx
+msgid "Guest voice channel"
+msgstr "Guest voice channel"
+
+#: components/app/interface/settings/server/Overview.tsx
+msgid "Don't auto-join voice"
+msgstr "Don't auto-join voice"
+
+#: components/app/interface/settings/server/Overview.tsx
+msgid "Guests who join with an invite land in this voice channel. Encrypted calls can't take guests."
+msgstr "Guests who join with an invite land in this voice channel. Encrypted calls can't take guests."
 
 #: components/app/interface/settings/server/ProtectedChannels.tsx
 msgid "Open this channel to see its seats."
@@ -13156,6 +13331,14 @@ msgstr "New category name"
 msgid "Couldn't create that category."
 msgstr "Couldn't create that category."
 
+#: components/modal/modals/GuestUpgrade.tsx
+msgid "Keep your name, this server and your messages. Add an email and a password to make this account yours."
+msgstr "Keep your name, this server and your messages. Add an email and a password to make this account yours."
+
+#: components/modal/modals/GuestUpgrade.tsx
+msgid "If that address can be used, we sent it a code."
+msgstr "If that address can be used, we sent it a code."
+
 #: components/modal/modals/FriendGroups.tsx
 #: components/modal/modals/FriendGroups.tsx
 msgid "New group name"
@@ -13408,6 +13591,14 @@ msgstr "Add and confirm an email to send a note to someone you don't share a ser
 #: components/i18n/errors.ts
 msgid "Add and confirm an email address first."
 msgstr "Add and confirm an email address first."
+
+#: components/i18n/errors.ts
+msgid "Guests can't do that. Create your account to unlock everything."
+msgstr "Guests can't do that. Create your account to unlock everything."
+
+#: components/i18n/errors.ts
+msgid "This call is end-to-end encrypted, so guests can't join it."
+msgstr "This call is end-to-end encrypted, so guests can't join it."
 
 #: components/i18n/errors.ts
 msgid "This account is not activated! Please check your account's inbox and try again."
@@ -14954,6 +15145,14 @@ msgstr "View in channel"
 msgid "View members"
 msgstr "View members"
 
+#: src/interface/channels/ChannelPage.tsx
+msgid "This channel isn't available to guests."
+msgstr "This channel isn't available to guests."
+
+#: src/interface/channels/ChannelPage.tsx
+msgid "Create your account to see everything."
+msgstr "Create your account to see everything."
+
 #: src/interface/channels/ChannelHeader.tsx
 msgid "View pinned messages"
 msgstr "View pinned messages"
@@ -15284,6 +15483,10 @@ msgstr "Write something nice…"
 #: components/modal/modals/SignOut.tsx
 msgid "Yes"
 msgstr "Yes"
+
+#: components/modal/modals/SignOut.tsx
+msgid "Your guest pass ends when you sign out. You won't be able to come back as this guest. Create your account first to keep your place."
+msgstr "Your guest pass ends when you sign out. You won't be able to come back as this guest. Create your account first to keep your place."
 
 #: components/ui/components/features/voice/callCard/VoiceGiveControlButton.tsx
 msgid "Yes, that's the right screen"

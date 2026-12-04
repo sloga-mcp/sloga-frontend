@@ -1,8 +1,9 @@
-import { For, createResource, createSignal } from "solid-js";
+import { For, Show, createResource, createSignal } from "solid-js";
 
 import { Trans, useLingui } from "@lingui-solid/solid/macro";
 
-import { useClient } from "@revolt/client";
+import { useClient, useClientLifecycle } from "@revolt/client";
+import { isGuestUser } from "@revolt/client/guestPolicy";
 import {
   type SoundboardSoundInfo,
   ENTRANCE_NONE,
@@ -32,8 +33,11 @@ const INHERIT = "__inherit__";
  * everyone when you join a server voice channel. "All servers" chooses from
  * the global Sloga Sounds (the only ones that exist in every server); a
  * specific server can override with any of its own sounds, or opt out.
+ *
+ * Mounted by `EntranceSoundOptions` below, never for a guest: creating it
+ * is what asks the server for the sound lists.
  */
-export function EntranceSoundOptions() {
+function EntranceSoundBody() {
   const client = useClient();
   const state = useState();
   const { t } = useLingui();
@@ -160,5 +164,30 @@ export function EntranceSoundOptions() {
         </IconButton>
       </Row>
     </Column>
+  );
+}
+
+/**
+ * Entrance sound section of the voice settings page.
+ *
+ * A guest account keeps the page for its devices but gets nothing here:
+ * the server refuses the sound routes for guests, so the section is not
+ * mounted and no request is made.
+ */
+export function EntranceSoundOptions() {
+  const client = useClient();
+  const { lifecycle } = useClientLifecycle();
+
+  // `client().user` is a plain field. The lifecycle read comes first so
+  // this runs again when the user arrives after the page is open, and it
+  // already answers from the saved session before that.
+  const guest = () => lifecycle.isGuestSession() || isGuestUser(client().user);
+
+  // Show only acts when the answer flips, so a reconnect does not mount
+  // the section again for a normal account.
+  return (
+    <Show when={!guest()}>
+      <EntranceSoundBody />
+    </Show>
   );
 }

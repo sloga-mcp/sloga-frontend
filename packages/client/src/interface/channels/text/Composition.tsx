@@ -56,6 +56,7 @@ import {
   ephemeralDmAdvertised,
   loadEphemeralDmFlag,
 } from "@revolt/client/ephemeralDmFlag";
+import { guestSendBlock, isGuestUser } from "@revolt/client/guestPolicy";
 import { canAttach } from "@revolt/client/protectedAttachmentPolicy";
 import {
   attachRefusalCopy,
@@ -203,6 +204,48 @@ export function MessageComposition(props: Props) {
   const sound = useSound();
   const { openModal } = useModals();
   const { layout, isMobile } = useDevice();
+
+  /** Whether the signed-in user is a temporary guest */
+  const guest = () => isGuestUser(client().user);
+
+  /** Guest: the emoji picker has no GIF or sticker tab */
+  const guestPicker = (): { emojiOnly?: true } =>
+    guest() ? { emojiOnly: true } : {};
+
+  /**
+   * Files from a paste or a drop. A guest gets one notice and nothing is
+   * queued; everyone else goes on as before.
+   * @param files List of files
+   * @param target Captured at the gesture, if any
+   */
+  function onCollectedFiles(files: File[], target?: ZipTarget) {
+    if (guest()) {
+      openModal({
+        type: "error2",
+        error: new Error(
+          t`Guests can't send files. Create your account to unlock everything.`,
+        ),
+      });
+      return;
+    }
+    onFiles(files, target);
+  }
+
+  /**
+   * Advisory line above the editor for a guest's draft. It never stops a
+   * send: the server decides.
+   * @returns Copy, or undefined when there is nothing to say
+   */
+  function guestNotice(): string | undefined {
+    if (!guest()) return undefined;
+    const pings = (draft().replies ?? []).filter((r) => r.mention).length;
+    const block = guestSendBlock(draft().content ?? "", pings);
+    if (block === "mentions") {
+      return t`Guests can mention one person per message.`;
+    }
+    if (block === "link") return t`Guests can't post links.`;
+    return undefined;
+  }
 
   /**
    * One zip owner per channel this composer has shown. The composer is not
@@ -628,6 +671,7 @@ export function MessageComposition(props: Props) {
       ) &&
       props.channel.havePermission("SendMessage") &&
       !plaintextFeaturesBlocked() &&
+      !guest() &&
       !protectedHides("poll") &&
       encryptedOnlyAllows("poll") &&
       e2eeMode() !== "encrypt" &&
@@ -667,6 +711,7 @@ export function MessageComposition(props: Props) {
       ) &&
       props.channel.havePermission("SendMessage") &&
       !plaintextFeaturesBlocked() &&
+      !guest() &&
       !protectedHides("schedule") &&
       encryptedOnlyAllows("schedule") &&
       e2eeMode() !== "encrypt" &&
@@ -749,6 +794,7 @@ export function MessageComposition(props: Props) {
         props.channel.type,
       ) &&
       props.channel.havePermission("SendMessage") &&
+      !guest() &&
       !protectedHides("timelock") &&
       !currentSlowmode(),
   );
@@ -1823,15 +1869,16 @@ export function MessageComposition(props: Props) {
     const rawContent =
       typeof useContent === "string" ? useContent : currentValue();
     const trimmed = rawContent.trim();
-    if (/^\/roll(\s|$)/i.test(trimmed)) {
+    if (!guest() && /^\/roll(\s|$)/i.test(trimmed)) {
       await sendRoll(trimmed.slice(5).trim() || "1d20");
       return;
     }
 
     // Intercept game lookups (/game, /wowitem, /champion): the text is a
-    // search, never a plain message, whether or not the gate lets it run
+    // search, never a plain message, whether or not the gate lets it run.
+    // A guest has no lookups: as with /roll, the text goes on as typed
     const gameCommand = parseGameCommand(trimmed);
-    if (gameCommand) {
+    if (!guest() && gameCommand) {
       await runGameCommand(gameCommand);
       return;
     }
@@ -2630,6 +2677,7 @@ export function MessageComposition(props: Props) {
         return [];
       if (type !== "TextChannel" && type !== "Thread" && type !== "Group")
         return [];
+      if (guest()) return [];
       try {
         return await props.channel.fetchCommands();
       } catch {
@@ -2642,6 +2690,7 @@ export function MessageComposition(props: Props) {
 
   const searchSpace = createMemo(() => ({
     ...baseSearchSpace(),
+    ...(guest() ? { roles: [] } : {}),
     commands: availableCommands(),
   }));
 
@@ -3032,6 +3081,7 @@ export function MessageComposition(props: Props) {
           <span>{lookupPending() ? t`Looking up…` : lookupNotice()}</span>
         </LookupNotice>
       </Show>
+      <GuestNotice text={guestNotice()} />
       <Show when={encryptedOnlyLine()}>
         {(notice) => (
           <EncryptedOnlyNotice role="status">
@@ -3148,6 +3198,7 @@ export function MessageComposition(props: Props) {
                 // Protected: the picker offers emoji only, no GIF or
                 // sticker tab (plan D11)
                 emojiOnly={protectedHides("gif") || protectedHides("stickers")}
+                {...guestPicker()}
               >
                 {(triggerProps) => (
                   <>
@@ -3408,6 +3459,7 @@ export function MessageComposition(props: Props) {
                       <Show
                         when={
                           props.channel.type === "TextChannel" &&
+                          !guest() &&
                           !protectedHides("dice")
                         }
                       >
@@ -3677,14 +3729,16 @@ export function MessageComposition(props: Props) {
                           </Tooltip>
                         </MessageBox.InlineIcon>
                       </Show>
-                      <Show when={!protectedHides("stickers")}>
+                      <Show when={!guest() && !protectedHides("stickers")}>
                         <MessageBox.InlineIcon>
                           <IconButton onPress={triggerProps.onClickSticker}>
                             <Symbol>note_stack</Symbol>
                           </IconButton>
                         </MessageBox.InlineIcon>
                       </Show>
-                      <Show when={!canSend() && !protectedHides("gif")}>
+                      <Show
+                        when={!guest() && !canSend() && !protectedHides("gif")}
+                      >
                         <MessageBox.InlineIcon>
                           <IconButton onPress={triggerProps.onClickGif}>
                             <Symbol>gif</Symbol>
@@ -3789,13 +3843,13 @@ export function MessageComposition(props: Props) {
       {/* Inactive on a protected channel unless its file policy says yes (plan
           D9, S3): no file is collected */}
       <FilePasteCollector
-        onFiles={onFiles}
+        onFiles={onCollectedFiles}
         ctx={windowCtx}
         zipTarget={zipTarget}
         active={() => !protectedHides("attachments")}
       />
       <FileDropAnywhereCollector
-        onFiles={onFiles}
+        onFiles={onCollectedFiles}
         ctx={windowCtx}
         zipTarget={zipTarget}
         active={() => !protectedHides("attachments")}
@@ -4267,6 +4321,20 @@ const LookupNotice = styled("div", {
     color: "var(--md-sys-color-on-surface-variant)",
   },
 });
+
+/**
+ * Advisory line above the editor for a guest
+ */
+function GuestNotice(props: { text?: string }) {
+  return (
+    <Show when={props.text}>
+      <LookupNotice role="status">
+        <Symbol style={{ "font-size": "1rem" }}>info</Symbol>
+        <span>{props.text}</span>
+      </LookupNotice>
+    </Show>
+  );
+}
 
 /**
  * Composer encryption indicator. Green lock for an encrypted conversation;
