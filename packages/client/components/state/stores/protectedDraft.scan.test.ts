@@ -375,7 +375,7 @@ describe("protected Draft source scans", () => {
     );
     assert.match(
       CANCEL(),
-      /^\{\s*const running = this\.protectedSends\.get\(idempotencyKey\);\s*running\?\.abort\(\);\s*this\.set\(/,
+      /^\{\s*const running = this\.protectedSends\.get\(idempotencyKey\);\s*running\?\.abort\(\);\s*const mid = this\.getPendingMessages\(channel\.id\)\.find\(\s*\(entry\) => entry\.idempotencyKey === idempotencyKey,\s*\)\?\.mid;\s*if \(mid\) this\.preparedFiles\.delete\(mid\);\s*this\.set\(/,
     );
     assert.match(
       CANCEL(),
@@ -388,7 +388,7 @@ describe("protected Draft source scans", () => {
   it("S17 (FR-C, sec-L6): the plaintext path refuses a protected entry that has files before anything else of it", () => {
     const guard = at(
       SEND_DRAFT(),
-      "if (kept?.hadFiles || kept?.filesPosted) {",
+      "if (leftover?.hadFiles || leftover?.filesPosted) {",
     );
     for (const later of [
       "this.popDraft(",
@@ -403,7 +403,7 @@ describe("protected Draft source scans", () => {
     }
     assert.match(
       SEND_DRAFT().slice(guard),
-      /^[^{]*\{\s*const error = new StoatSdk\.ProtectedFieldRefusedClient\("protectedFiles"\);\s*const posted = kept\.filesPosted === true;\s*if \(retryOf\) \{\s*this\.markProtectedFailed\([^;]*\);\s*\}\s*throw error;\s*\}/,
+      /^[^{]*\{\s*const error = new StoatSdk\.ProtectedFieldRefusedClient\("protectedFiles"\);\s*const posted = leftover.filesPosted === true;\s*if \(retryOf\) \{\s*this\.markProtectedFailed\([^;]*\);\s*\}\s*throw error;\s*\}/,
     );
   });
 

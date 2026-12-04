@@ -1397,10 +1397,10 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     // A protected message that has files, should the channel ever stop
     // reading as protected: after a reload the entry holds only its text,
     // which never goes out alone or in the clear
-    const kept = existingDraft as Partial<UnsentMessage> | undefined;
-    if (kept?.hadFiles || kept?.filesPosted) {
+    const leftover = existingDraft as Partial<UnsentMessage> | undefined;
+    if (leftover?.hadFiles || leftover?.filesPosted) {
       const error = new StoatSdk.ProtectedFieldRefusedClient("protectedFiles");
-      const posted = kept.filesPosted === true;
+      const posted = leftover.filesPosted === true;
       if (retryOf) {
         this.markProtectedFailed(channel.id, retryOf, error, true, {
           hadFiles: true,
