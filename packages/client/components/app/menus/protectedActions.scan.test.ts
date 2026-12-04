@@ -242,6 +242,9 @@ test("A3: Copy text copies the decrypted view.text only", () => {
     { status: "pending" },
     { status: "marker", kind: "replay" },
     { status: "bogus", text: "x" },
+    // files only: there is no text to copy
+    { ...OK, text: "" },
+    { ...OK, text: "  " },
   ]) {
     assert.equal(loadCopyable(true, view, "SERVER"), null);
   }

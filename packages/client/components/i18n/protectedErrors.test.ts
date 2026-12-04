@@ -26,7 +26,11 @@
  *     resolve to non-empty, distinct copy, each in the en catalog;
  *  E10 no type in `PROTECTED_SERVER_ERROR_TYPES` lacks copy here, apart from
  *     the two this chain leaves generic on purpose (a set comparison);
- *  E11 the S2 strings of the protected block are unchanged.
+ *  E11 the S2 strings of the protected block are unchanged;
+ *  E12 S3 channel files: each type has the msgid the protected UI shows, no
+ *     permission changes `MissingPermission` (an ordinary channel answers
+ *     `UploadFiles` too, and its line is translated), only
+ *     `protected_attachments` adds a `FeatureDisabled` line.
  *
  * `errors.ts` imports the lingui Solid macro, `@lingui/core` and stoat.js,
  * which only load inside the build. A module hook swaps them for stand-ins:
@@ -42,7 +46,7 @@
  * no store), so the chain runs with the shipped helpers.
  */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -120,6 +124,7 @@ const {
 }: typeof import("../client/protectedCopy.ts") = await import(COPY_URL);
 const {
   PROTECTED_SERVER_ERROR_TYPES,
+  protectedNoticeForError,
 }: typeof import("../client/protectedShield.ts") = await import(SHIELD_URL);
 
 const translate = useError();
@@ -459,4 +464,77 @@ test("E11 the S2 strings of the protected block are unchanged", () => {
   for (const [body, text] of pins) {
     assert.equal(translate(body), text, JSON.stringify(body));
   }
+});
+
+test("E12 S3 channel files: the protected UI's msgids, and nothing else moves", () => {
+  const pairs: [object, string][] = [
+    [{ type: "ProtectedBlobInvalid" }, noticeCopy("files_send_failed")],
+    [
+      { type: "ProtectedStorageFull", used: 1, allowance: 2 },
+      noticeCopy("storage_full"),
+    ],
+    [
+      { type: "ProtectedStorageShareFull", used: 1, max_share: 2 },
+      noticeCopy("storage_share_full"),
+    ],
+    [
+      { type: "FeatureDisabled", feature: "protected_attachments" },
+      noticeCopy("files_unavailable"),
+    ],
+  ];
+  for (const [body, copy] of pairs) {
+    assert.equal(translate(body), copy);
+    assert.equal(translate(JSON.stringify(body)), copy);
+    assert.ok(copy.trim().length > 0);
+  }
+  assert.equal(new Set(pairs.map((x) => x[1])).size, pairs.length);
+  // every permission keeps the general copy; the protected wording of
+  // `UploadFiles` is the protected UI's alone
+  const GENERAL = "You do not have permission to do this.";
+  for (const permission of [
+    "UploadFiles",
+    "SendMessage",
+    "uploadfiles",
+    "",
+    7,
+    undefined,
+  ]) {
+    const body = { type: "MissingPermission", permission };
+    assert.equal(translate(body), GENERAL);
+    assert.equal(translate(JSON.stringify(body)), GENERAL);
+  }
+  assert.equal(
+    errorUiCopy(
+      protectedNoticeForError(
+        { type: "MissingPermission", permission: "UploadFiles" },
+        { op: "send" },
+      ),
+    ),
+    noticeCopy("files_not_permitted"),
+  );
+  assert.notEqual(noticeCopy("files_not_permitted"), GENERAL);
+  // ...and that msgid is translated, the protected one is English only
+  const po = (locale: string) =>
+    readFileSync(
+      new URL(`./catalogs/${locale}/messages.po`, import.meta.url),
+      "utf8",
+    );
+  const translated = readdirSync(new URL("./catalogs/", import.meta.url), {
+    withFileTypes: true,
+  }).filter(
+    (d) =>
+      d.isDirectory() &&
+      new RegExp(`\nmsgid "${GENERAL}"\nmsgstr "(?!${GENERAL})[^"]+"`).test(
+        po(d.name),
+      ),
+  );
+  assert.ok(translated.length > 0, "a locale translates the general line");
+  assert.equal(
+    translate({ type: "MissingUserPermission", permission: "UploadFiles" }),
+    "You do not have permission to do this.",
+  );
+  assert.equal(
+    translate({ type: "FeatureDisabled", feature: "attachments" }),
+    "This feature is currently disabled.",
+  );
 });

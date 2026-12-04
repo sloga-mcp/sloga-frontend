@@ -321,8 +321,8 @@ const KNOWN_WRITES: [string, string, number, string][] = [
   [
     "components/state/stores/Draft.ts",
     "sendMessage",
-    3,
-    "the outbox: timed or refused (Draft.ephemeral.test.ts); the protected draft never has a timer",
+    4,
+    "the outbox: timed or refused (Draft.ephemeral.test.ts); the protected draft and the protected-files send (sendProtectedDraft) never have a timer",
   ],
   [
     "src/interface/channels/text/Composition.tsx",

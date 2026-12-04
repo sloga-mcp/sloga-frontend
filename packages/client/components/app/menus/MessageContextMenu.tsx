@@ -175,12 +175,13 @@ export function MessageContextMenu(props: {
   /**
    * What "Copy text" puts on the clipboard. On a Protected channel only the
    * decrypted `view.text` of an ok view, never server `content`; anything
-   * else (no view yet, pending, a marker) is null and hides the action.
+   * else (no view yet, pending, a marker, a message of files only) is null
+   * and hides the action.
    */
   const copyableText = (): string | null => {
     if (!protectedRow()) return props.message!.content;
     const view = protectedView();
-    return view?.status === "ok" ? view.text : null;
+    return view?.status === "ok" && view.text.trim() ? view.text : null;
   };
 
   /**

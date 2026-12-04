@@ -20,6 +20,12 @@
 //       nothing else names `runTextDialog`. No dialog command literal appears
 //       anywhere in `call()`, and `resolveText` / `.text...(` appear in
 //       `call()` only inside the text arms.
+//   R1a. S3: the file commands `call()` takes are exactly the four of
+//       `ANDROID_FILE_ARMS`, each once, each body exactly the pinned one (so
+//       behind resolveText's guard, R2). No other `e2ee_text_attachment_`
+//       literal appears anywhere in `call()`: ciphertext, fetch targets and
+//       blob ids never cross the bridge on Android. They are not text arms
+//       for R1 / R2 / R3.
 //   R2. Every text arm's whole body is
 //       `resolveText(call) { engine.<camelCase command>(it) }`. `resolveText`
 //       and `runTextDialog` each OPEN with
@@ -96,7 +102,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import { TEXT_COMMANDS } from "./protectedTextTypes.ts";
+import {
+  TEXT_ATTACHMENT_COMMANDS,
+  TEXT_COMMANDS,
+} from "./protectedTextTypes.ts";
 
 const E2EE_DIR = "../../android/app/src/main/java/com/acutest/app/e2ee/";
 const DEFAULT_PLUGIN = new URL(`${E2EE_DIR}E2eePlugin.kt`, import.meta.url);
@@ -124,6 +133,25 @@ const DIALOGS = [
 const EMITS = ["emitKeysChanged", "emitFromOutcome"];
 const MIN_DELAY_MS = 700;
 const TEXT_SET = new Set<string>(TEXT_COMMANDS);
+
+/**
+ * S3: the file commands Android's `call()` takes, and each arm's whole body
+ * (whitespace removed). `_prepare` decodes its base64 in its own helper,
+ * which checks the length first; the transfers are plugin methods.
+ */
+const ANDROID_FILE_ARMS: Readonly<Record<string, string>> = {
+  e2ee_text_attachment_capability:
+    "resolveText(call){engine.textAttachmentCapability()}",
+  e2ee_text_attachment_prepare:
+    "resolveText(call){textAttachmentPrepare(engine,call)}",
+  e2ee_text_attachment_budget:
+    "resolveText(call){engine.textAttachmentBudget(it)}",
+  e2ee_text_attachment_release:
+    "resolveText(call){engine.textAttachmentRelease(it)}",
+};
+const FILE_PREFIX = "e2ee_text_attachment_";
+const isFileArm = (a: Arm) =>
+  a.labels.length === 1 && Object.hasOwn(ANDROID_FILE_ARMS, a.labels[0]);
 
 // ---- Shared helpers ---------------------------------------------------------
 
@@ -630,6 +658,8 @@ interface CallShape {
   arms: Arm[];
   /** Arms with a text label, or whose body names `resolveText`. */
   text: Arm[];
+  /** S3: the file arms (R1a), which are not text arms. */
+  files: Arm[];
 }
 
 function callShape(p: Kt, v: string[]): CallShape | null {
@@ -640,15 +670,17 @@ function callShape(p: Kt, v: string[]): CallShape | null {
     v.push("call(): no `when` arms found");
     return null;
   }
+  const files = arms.filter(isFileArm);
   const text = arms.filter(
     (a) =>
-      a.labels.some((l) => TEXT_SET.has(l) || l.startsWith("e2ee_text_")) ||
-      findAll(p.code, /(?<![\w$])resolveText\b/g, [
-        a.body[0] - 1,
-        a.body[1] + 1,
-      ]).length > 0,
+      !isFileArm(a) &&
+      (a.labels.some((l) => TEXT_SET.has(l) || l.startsWith("e2ee_text_")) ||
+        findAll(p.code, /(?<![\w$])resolveText\b/g, [
+          a.body[0] - 1,
+          a.body[1] + 1,
+        ]).length > 0),
   );
-  return { fun, arms, text };
+  return { fun, arms, text, files };
 }
 
 const armLine = (p: Kt, a: Arm) => `line ${lineOf(p.src, a.at)}`;
@@ -726,7 +758,8 @@ function checkR1(p: Kt): string[] {
       );
     }
   }
-  const textBodies = shape.text.map((a) => a.body);
+  // A file arm's whole body is pinned by R1a.
+  const textBodies = [...shape.text, ...shape.files].map((a) => a.body);
   const onlyInTextArms = [
     /(?<![\w$])resolveText\b/g,
     /\.\s*text[A-Z]\w*\s*\(/g,
@@ -738,6 +771,38 @@ function checkR1(p: Kt): string[] {
           `line ${lineOf(p.src, i)}: call() reaches the text plane outside a text arm`,
         );
       }
+    }
+  }
+  return v;
+}
+
+/** S3: the exact file arms of `call()` (see ANDROID_FILE_ARMS). */
+function checkR1a(p: Kt): string[] {
+  const v: string[] = [];
+  const shape = callShape(p, v);
+  if (!shape) return v;
+  for (const [label, want] of Object.entries(ANDROID_FILE_ARMS)) {
+    const arms = shape.arms.filter((a) => a.labels.includes(label));
+    if (arms.length !== 1) {
+      v.push(`call(): "${label}" has ${arms.length} arms, want 1`);
+      continue;
+    }
+    const [arm] = arms;
+    if (arm.labels.length !== 1) {
+      v.push(`${armLine(p, arm)}: "${label}" shares its arm`);
+    }
+    const got = squash(p.code.slice(arm.body[0], arm.body[1] + 1));
+    if (got !== want) {
+      v.push(
+        `${armLine(p, arm)}: arm "${label}" is \`${got}\`, not \`${want}\``,
+      );
+    }
+  }
+  const at = new RegExp(`"(${FILE_PREFIX}[^"\n]*)"`, "g");
+  for (const i of findAll(p.text, at, blockOf(shape.fun))) {
+    const label = /^"([^"\n]*)"/.exec(p.text.slice(i))![1];
+    if (!Object.hasOwn(ANDROID_FILE_ARMS, label)) {
+      v.push(`line ${lineOf(p.src, i)}: call() names file command "${label}"`);
     }
   }
   return v;
@@ -1890,6 +1955,11 @@ const RULES: Record<string, { title: string; check: Check }> = {
       "TEXT_COMMANDS = the call() text arms + the 4 dedicated dialog methods; no dialog command in call()",
     check: (p) => checkR1(p),
   },
+  R1a: {
+    title:
+      "S3: call() takes exactly four file commands, each behind resolveText; no other file command is named in it",
+    check: (p) => checkR1a(p),
+  },
   R2: {
     title:
       "every text arm goes through resolveText; resolveText and runTextDialog check usingWebMessageListener first",
@@ -1964,6 +2034,9 @@ test(`sources: ${String(PLUGIN_FILE)} + ${String(DIALOG_FILE)}`, () => {
   assert.match(PLUGIN.code, /\bclass\s+E2eePlugin\b/);
   assert.match(DIALOG.code, /\bclass\s+TextConfirmDialog\b/);
   assert.equal(TEXT_COMMANDS.length, 23);
+  for (const c of Object.keys(ANDROID_FILE_ARMS)) {
+    assert.ok((TEXT_ATTACHMENT_COMMANDS as readonly string[]).includes(c), c);
+  }
 });
 
 for (const [id, rule] of Object.entries(RULES)) {
@@ -2021,7 +2094,49 @@ const ARM = (c: string) =>
   `"${c}" -> resolveText(call) { engine.${camel(c)}(it) }`;
 const STORE_OWNER = String.raw`owner?.let { org.json.JSONObject.quote(it) } ?: "null"`;
 
+const FILE_ARM = (c: string) => `"${c}" -> `;
+
 const CONTROLS: Control[] = [
+  // R1a
+  {
+    id: "file-arm-renamed",
+    rule: "R1a",
+    file: "plugin",
+    edits: [
+      [
+        FILE_ARM("e2ee_text_attachment_release"),
+        FILE_ARM("e2ee_text_attachment_releases"),
+      ],
+    ],
+    expect: "fail",
+  },
+  {
+    id: "file-arm-outside-resolve-text",
+    rule: "R1a",
+    file: "plugin",
+    edits: [
+      [
+        `${FILE_ARM("e2ee_text_attachment_budget")}resolveText(call) { engine.textAttachmentBudget(it) }`,
+        `${FILE_ARM("e2ee_text_attachment_budget")}resolveJson(call, engine.textAttachmentBudget(call.data.toString()))`,
+      ],
+    ],
+    expect: "fail",
+  },
+  {
+    id: "ciphertext-arm-added",
+    rule: "R1a",
+    file: "plugin",
+    edits: [
+      [
+        FILE_ARM("e2ee_text_attachment_release"),
+        lines(
+          `"e2ee_text_attachment_fetch_target" -> resolveText(call) { engine.textAttachmentFetchTarget(it) }`,
+          `                ${FILE_ARM("e2ee_text_attachment_release")}`,
+        ),
+      ],
+    ],
+    expect: "fail",
+  },
   // R1
   {
     id: "dialog-command-arm",

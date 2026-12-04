@@ -247,8 +247,8 @@ export function ImageViewerModal(
                         </IconButton>
                       </a>
                     </Show>
-                    <Show when={props.encrypted}>
-                      <IconButton onPress={() => props.encrypted!.onSave()}>
+                    <Show when={props.encrypted?.onSave}>
+                      <IconButton onPress={() => props.encrypted?.onSave?.()}>
                         <Symbol>download</Symbol>
                       </IconButton>
                     </Show>

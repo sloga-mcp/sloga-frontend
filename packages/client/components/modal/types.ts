@@ -529,7 +529,8 @@ export type Modals =
         url: string;
         filename: string;
         humanReadableSize: string;
-        onSave: () => void;
+        /** Absent where this shell can't save it: no save button then. */
+        onSave?: () => void;
         /**
          * Absent when the attachment is not a copyable image, or when this
          * engine has no clipboard image support — the button is then not

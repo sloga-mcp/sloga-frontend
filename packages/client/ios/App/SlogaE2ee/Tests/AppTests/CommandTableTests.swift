@@ -512,18 +512,33 @@ final class CommandTableTests: XCTestCase {
         XCTAssertEqual(native.count, 2)
         XCTAssertEqual(call.count, pin(22, wrong: 23))
         XCTAssertEqual(dedicated.count, 8)
-        XCTAssertEqual(out.count, 35)
+        XCTAssertEqual(out.count, 47)
         XCTAssertEqual(out.count, E2eeCommands.outCount)
-        // Protected S4 appended these two desktop text-plane names; iOS
-        // never builds the text manager, so both stay `.out` here.
-        XCTAssertEqual(Array(out.suffix(2)), ["e2ee_text_history_link_build", "e2ee_text_history_import"])
+        // Protected S4 appended the two history names and S3 the twelve file
+        // commands; iOS never builds the text manager, so all stay `.out`.
+        XCTAssertEqual(Array(out.suffix(14)), [
+            "e2ee_text_history_link_build",
+            "e2ee_text_history_import",
+            "e2ee_text_attachment_prepare",
+            "e2ee_text_attachment_ciphertext",
+            "e2ee_text_attachment_attach",
+            "e2ee_text_attachment_release",
+            "e2ee_text_attachment_budget",
+            "e2ee_text_attachment_fetch_target",
+            "e2ee_text_attachment_expected_len",
+            "e2ee_text_attachment_store",
+            "e2ee_text_attachment_unavailable",
+            "e2ee_text_attachment_meta",
+            "e2ee_text_attachment_export",
+            "e2ee_text_attachment_capability",
+        ])
         XCTAssertEqual(E2eeCommands.genericCount, 45)
         XCTAssertEqual(E2eeCommands.nativeCount, 2)
         XCTAssertEqual(E2eeCommands.callCount, pin(22, wrong: 0))
         XCTAssertEqual(E2eeCommands.dedicatedCount, 8)
-        XCTAssertEqual(E2eeCommands.outCount, 35)
-        XCTAssertEqual(E2eeCommands.table.count, 45 + 2 + 22 + 8 + 35)
-        XCTAssertEqual(E2eeCommands.table.count, 112)
+        XCTAssertEqual(E2eeCommands.outCount, 47)
+        XCTAssertEqual(E2eeCommands.table.count, 45 + 2 + 22 + 8 + 47)
+        XCTAssertEqual(E2eeCommands.table.count, 124)
     }
 
     func testEveryNameIsAnE2eeCommandName() {

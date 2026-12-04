@@ -25,6 +25,13 @@
  */
 import { t } from "@lingui/core/macro";
 
+import { humanFileSize } from "../ui/components/utils/files/humanFileSize.ts";
+
+import type {
+  CanAttachResult,
+  ProtectedAttachRefusal,
+  ProtectedFileState,
+} from "./protectedAttachmentPolicy";
 import type {
   AUDIT_LOG_REASON_MAX_CHARS,
   BAN_REASON_MAX_CHARS,
@@ -108,6 +115,74 @@ function publishInFlightCopy(): string {
   return t`Saving the member list. You can make more changes when this finishes.`;
 }
 
+// S3 channel files: one function per string that has two callers.
+
+/** `flag_off` refusal, also the composer's D9d/D9e refusal. */
+function filesRefusedCopy(): string {
+  return t`Files can't be sent in protected channels yet.`;
+}
+
+/** Grey: refusal `capability_missing`, notice `files_not_on_device`. */
+function filesNotOnDeviceCopy(): string {
+  return t`Files aren't available on this device yet.`;
+}
+
+/** Notice `file_empty`, refusal `empty` (the catalog's existing msgid). */
+function fileEmptyCopy(): string {
+  return t`This file is empty.`;
+}
+
+/** More files than one message may carry. */
+function filesTooManyCopy(max: number): string {
+  return max === 1
+    ? t`You can send 1 file in one message here.`
+    : t`You can send up to ${max} files in one message here.`;
+}
+
+/** A file over a limit in bytes; null (unknown) names no number. */
+function fileTooLargeCopy(maxBytes: number | null): string {
+  if (maxBytes === null || !Number.isFinite(maxBytes) || maxBytes <= 0) {
+    return t`This file is too large.`;
+  }
+  const limit = humanFileSize(maxBytes);
+  return t`This file is too large. The limit is ${limit}.`;
+}
+
+/** Notice and refusal `storage_full` (409 `ProtectedStorageFull`). */
+function storageFullCopy(): string {
+  return t`This channel's file storage is full.`;
+}
+
+/** Notice and refusal `share_full` (409 `ProtectedStorageShareFull`). */
+function storageShareFullCopy(): string {
+  return t`You've used your share of this channel's file storage.`;
+}
+
+/** Notice and file state `downloads_frozen` (7.7.8). */
+function downloadsFrozenCopy(): string {
+  return t`Downloads are paused while this channel is frozen.`;
+}
+
+/** Notice `uploads_frozen`, refusal `frozen`. */
+function uploadsFrozenCopy(): string {
+  return t`Files can't be sent while this channel is frozen.`;
+}
+
+/** Notice `file_limit_today`, file state `limited`. */
+function fileLimitCopy(): string {
+  return t`Today's download limit for this file is reached. Try again tomorrow.`;
+}
+
+/** Notice `file_load_failed`, file state `failed`. */
+function fileLoadFailedCopy(): string {
+  return t`This file couldn't be loaded.`;
+}
+
+/** Notice `files_unavailable`, also the fail-closed refusal. */
+function filesUnavailableCopy(): string {
+  return t`Files in protected channels are unavailable right now.`;
+}
+
 /** A caller-supplied name, trimmed; null when absent or blank. */
 function displayName(name: string | null | undefined): string | null {
   if (typeof name !== "string") return null;
@@ -180,7 +255,8 @@ function noGroupRefusedCopy(): string {
 
 /**
  * Notice text for a channel-level kind. `max` is `ProtectedErrorUi.max`
- * (seat or device cap); null or absent falls back to copy without a count.
+ * (seat or device cap, bytes on `file_too_large`, seconds on
+ * `files_retry_later`); null or absent falls back to copy without a count.
  * `_names` is ignored by every kind: the refusal that names users is
  * `errorUiCopy`'s, and the slot stays so positional callers keep
  * `channelName`. `channelName`: the channel's display name for
@@ -331,6 +407,44 @@ export function noticeCopy(
     case "create_predecessor_unknown":
       // D21 re-run of an unaccepted create: the group it replaces is gone.
       return t`This channel's group couldn't be re-created right now. Try again later.`;
+    // S3 channel files (7.7.14)
+    case "files_send_failed":
+      return t`These files couldn't be sent. Try again.`;
+    case "files_too_long":
+      return t`This message is too long to send with these files. Shorten it or remove a file.`;
+    case "files_unavailable":
+      return filesUnavailableCopy();
+    case "files_not_on_device":
+      return filesNotOnDeviceCopy();
+    case "files_too_many":
+      return max === null
+        ? t`This message has too many files. Remove some and try again.`
+        : filesTooManyCopy(max);
+    case "files_not_permitted":
+      return t`You don't have permission to send files in this channel.`;
+    case "files_retry_later":
+      return retryAfterCopy(max);
+    case "storage_full":
+      return storageFullCopy();
+    case "storage_share_full":
+      return storageShareFullCopy();
+    case "file_too_large":
+      return fileTooLargeCopy(max);
+    case "file_empty":
+      return fileEmptyCopy();
+    case "upload_stopped":
+      return t`Upload stopped.`;
+    case "uploads_frozen":
+      return uploadsFrozenCopy();
+    case "downloads_frozen":
+      return downloadsFrozenCopy();
+    case "file_unavailable":
+      // The server's own 404 to a fetch that was allowed to ask.
+      return t`Sloga's servers no longer have this file.`;
+    case "file_limit_today":
+      return fileLimitCopy();
+    case "file_load_failed":
+      return fileLoadFailedCopy();
     default: {
       const _exhaustive: never = kind;
       return verifyChannelFailedCopy();
@@ -1158,9 +1272,117 @@ export const composerCopy = {
   /** `unverified`: the composer is hidden under the loud banner. */
   sendingBlocked: (): string =>
     t`Sending is turned off until this channel is verified again.`,
-  /** D9d/D9e: files refused before any upload (attachments are S3). */
-  filesRefused: (): string => t`Files can't be sent in protected channels yet.`,
+  /** D9d/D9e: files refused before any upload (S3: while files are off). */
+  filesRefused: filesRefusedCopy,
 };
+
+// ---------------------------------------------------------------------------
+// Channel files (S3, design 7.7; plan 2.7)
+// ---------------------------------------------------------------------------
+
+/**
+ * A 429 with its wait, in whole seconds (the caller rounds up). Long waits
+ * read as minutes or hours, rounded up again; null reads without a number.
+ */
+export function retryAfterCopy(seconds: number | null): string {
+  if (seconds === null || !Number.isSafeInteger(seconds) || seconds <= 0) {
+    return t`Too many requests. Try again later.`;
+  }
+  if (seconds === 1) return t`Try again in 1 second.`;
+  if (seconds < 120) return t`Try again in ${seconds} seconds.`;
+  if (seconds <= 7140) {
+    const minutes = Math.ceil(seconds / 60);
+    return t`Try again in ${minutes} minutes.`;
+  }
+  const hours = Math.ceil(seconds / 3600);
+  return t`Try again in ${hours} hours.`;
+}
+
+/** Why files can't be attached (`canAttach`), with the limit it names. */
+export function attachRefusalCopy(
+  refusal: Pick<
+    Extract<CanAttachResult, { ok: false }>,
+    "reason" | "maxSize" | "maxCount"
+  >,
+): string {
+  const reason: ProtectedAttachRefusal = refusal.reason;
+  switch (reason) {
+    case "flag_stripped":
+      return noticeCopy("flag_stripped");
+    case "unverified":
+      return verifyChannelFailedCopy();
+    case "flag_off":
+      return filesRefusedCopy();
+    case "frozen":
+      return uploadsFrozenCopy();
+    case "not_seated":
+      return noticeCopy("not_seated");
+    case "capacity":
+      return noticeCopy("capacity_device_cap");
+    case "not_available":
+      return shieldLabel("not_available");
+    case "resecuring":
+      return noticeCopy("resecuring");
+    case "capability_missing":
+      return filesNotOnDeviceCopy();
+    case "capability_unknown":
+      return t`Checking whether files are available on this device…`;
+    case "too_many":
+      return filesTooManyCopy(refusal.maxCount);
+    case "empty":
+      return fileEmptyCopy();
+    case "too_big":
+      return fileTooLargeCopy(refusal.maxSize);
+    case "storage_full":
+      return storageFullCopy();
+    case "share_full":
+      return storageShareFullCopy();
+    default: {
+      const _exhaustive: never = reason;
+      return filesUnavailableCopy();
+    }
+  }
+}
+
+/** A file's state line; null when the file itself is what shows. */
+export function fileStateCopy(state: ProtectedFileState): string | null {
+  switch (state) {
+    case "ready":
+      return null;
+    case "pending":
+      return t`Not downloaded yet.`;
+    case "unavailable":
+      // Native's verdict does not say why (a file id the row lacks, or the
+      // day's limit), so this never says the server deleted it.
+      return t`This file isn't available right now.`;
+    case "unsupported":
+      return t`Update Sloga to open this file.`;
+    case "too_large":
+      return t`This file is too large for this version of Sloga.`;
+    case "malformed":
+      return t`This file is damaged and can't be opened.`;
+    case "conflict":
+      return t`This file doesn't match the one first sent with this message, so it wasn't opened.`;
+    case "failed":
+      return fileLoadFailedCopy();
+    case "downloading":
+      return t`Downloading…`;
+    case "limited":
+      return fileLimitCopy();
+    case "type_unsupported":
+      return t`This file type can't be shown here.`;
+    case "not_ready":
+      return t`Files can't be downloaded in this channel right now.`;
+    case "downloads_frozen":
+      return downloadsFrozenCopy();
+    case "deleted":
+      return t`Files were deleted from Sloga's servers.`;
+    default: {
+      const _exhaustive: never = state;
+      return fileLoadFailedCopy();
+    }
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Messages (lane C6), search (lane C15), notifications (lane C18)

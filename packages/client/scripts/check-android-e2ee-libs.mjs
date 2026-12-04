@@ -22,13 +22,14 @@
  *    symbol the .kt names (the checksum functions and the contract version
  *    included) and, for the protected text plane, both the method and its
  *    checksum function;
- *  - the .kt declares and checksums the 23 protected-text methods plus
- *    text_capability (a pre-S7 .kt has none of them; an S7 .kt lacks S2's
- *    text_authority_sign; an S2 .kt lacks S4's text_history_link_build and
- *    text_history_import), and the six timed/delete methods of Slice 1
- *    (EPH_METHODS; every .kt before the Slice 1 regen lacks all six), and
- *    each .so exports both the method and its checksum function for those
- *    too;
+ *  - the .kt declares and checksums the 23 protected-text methods,
+ *    text_capability and S3's 12 channel file methods (a pre-S7 .kt has none
+ *    of them; an S7 .kt lacks S2's text_authority_sign; an S2 .kt lacks S4's
+ *    text_history_link_build and text_history_import; an S4 .kt lacks S3's
+ *    12 text_attachment_* methods), and the six timed/delete methods of
+ *    Slice 1 (EPH_METHODS; every .kt before the Slice 1 regen lacks all
+ *    six), and each .so exports both the method and its checksum function
+ *    for those too;
  *  - no PROVENANCE file sits anywhere under jniLibs/ (the old
  *    build-android.ps1 location), where the APK would package it.
  *
@@ -68,9 +69,9 @@ export const ABIS = {
   x86_64: { elfClass: 64, machine: 62 }, // EM_X86_64
 };
 
-// The protected text plane (S7 A1, plus S2's text_authority_sign and S4's two
-// history commands) and text_capability, as regen-android.sh lists them
-// (TEXT_METHODS).
+// The protected text plane (S7 A1, plus S2's text_authority_sign, S4's two
+// history commands and S3's channel file methods) and text_capability, as
+// regen-android.sh lists them (TEXT_METHODS: same names, same order).
 export const TEXT_METHODS = [
   "text_group_create",
   "text_join",
@@ -96,6 +97,18 @@ export const TEXT_METHODS = [
   "text_capability",
   "text_history_link_build",
   "text_history_import",
+  "text_attachment_capability",
+  "text_attachment_prepare",
+  "text_attachment_ciphertext",
+  "text_attachment_attach",
+  "text_attachment_release",
+  "text_attachment_budget",
+  "text_attachment_fetch_target",
+  "text_attachment_expected_len",
+  "text_attachment_store",
+  "text_attachment_unavailable",
+  "text_attachment_meta",
+  "text_attachment_open_for_render",
 ];
 
 // Timed messages and encrypted delete (Slice 1, plan F8), as regen-android.sh

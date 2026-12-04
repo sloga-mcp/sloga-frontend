@@ -11,6 +11,7 @@ import {
   on,
   onCleanup,
   onMount,
+  untrack,
   useContext,
 } from "solid-js";
 
@@ -55,7 +56,9 @@ import {
   ephemeralDmAdvertised,
   loadEphemeralDmFlag,
 } from "@revolt/client/ephemeralDmFlag";
+import { canAttach } from "@revolt/client/protectedAttachmentPolicy";
 import {
+  attachRefusalCopy,
   composerCopy,
   errorUiCopy,
   markerCopy,
@@ -68,6 +71,7 @@ import { isProtectedSendError } from "@revolt/client/protectedSendError";
 import {
   type ProtectedAction,
   type ProtectedComposerMode,
+  type ProtectedErrorContext,
   type ProtectedErrorUi,
   type ProtectedNoticeKind,
   type ProtectedShieldState,
@@ -79,6 +83,10 @@ import {
   protectedSelfIds,
   signingDeviceOf,
 } from "@revolt/client/protectedSigningDevice";
+import {
+  isStorageRefusal,
+  storageReadingsOf,
+} from "@revolt/client/protectedStorageMeter";
 import type { ProtectedChannelView } from "@revolt/client/protectedTextTypes";
 import {
   useProtectedMessage,
@@ -222,13 +230,32 @@ export function MessageComposition(props: Props) {
   }
 
   /**
+   * Targets captured on a protected channel, with what the file policy read
+   * then. Their files are only ever that channel's encrypted files, even when
+   * the composer shows another channel by the time they arrive.
+   */
+  const protectedGestures = new WeakMap<
+    ZipTarget,
+    { state: ProtectedShieldState | null; capability: boolean | null }
+  >();
+
+  /**
    * Target for a folder gesture made now: this channel and its upload limit
    * @returns Target
    */
-  const zipTarget = (): ZipTarget => ({
-    owner: zipOwnerFor(props.channel.id),
-    maxBytes: attachmentSizeLimit(),
-  });
+  const zipTarget = (): ZipTarget => {
+    const target: ZipTarget = {
+      owner: zipOwnerFor(props.channel.id),
+      maxBytes: attachmentSizeLimit(),
+    };
+    if (protectedChannel()) {
+      protectedGestures.set(target, {
+        state: protectedShield()?.state ?? null,
+        capability: attachCapability(),
+      });
+    }
+    return target;
+  };
 
   // Leaving the composer cancels its zips: nothing lands later or reports
   // an error over another screen
@@ -373,11 +400,14 @@ export function MessageComposition(props: Props) {
   );
 
   /**
-   * Whether a composer action is hidden here (plan D11)
+   * Whether a composer action is hidden here (plan D11). Files are the one
+   * action a protected channel may open (S3), on the policy's word only.
    * @param action Action
    */
   const protectedHides = (action: ProtectedAction) =>
-    protectedActionsBlocked(protectedChannel(), action);
+    protectedActionsBlocked(protectedChannel(), action, {
+      attachments: attachOpen(),
+    });
 
   /**
    * Design 9.1 shield, read-only (the open lifecycle is mounted once in
@@ -398,6 +428,99 @@ export function MessageComposition(props: Props) {
       return shield ? shieldPresentation(shield.state).composer : "disabled";
     },
   );
+
+  /** Whether this device can use the channel; files are not asked before */
+  const protectedCapable = createMemo(
+    () => protectedChannel() && protectedShield()?.capable === true,
+  );
+
+  /** Whether this shell has the channel file commands; null = not read yet */
+  const [attachCapability, setAttachCapability] = createSignal<boolean | null>(
+    null,
+  );
+
+  // The last answer stays until a new one is there: it is about this shell,
+  // and the shield alone already refuses while the device can't use the
+  // channel. Asked untracked: the call reads the bridge's status, and every
+  // tick of that would take the attach control, and its focus, away.
+  createEffect(() => {
+    if (!protectedCapable() || !e2ee) return;
+
+    let current = true;
+    onCleanup(() => (current = false));
+    untrack(() => e2ee.protectedAttachmentsAvailable()).then(
+      (available) => current && setAttachCapability(available === true),
+      () => current && setAttachCapability(false),
+    );
+  });
+
+  /**
+   * S3: whether files may be attached here now, and the limits. Only for a
+   * protected channel.
+   * @param files The whole list the message would carry; absent for the
+   * control itself
+   */
+  const attachDecision = (files?: readonly { size: number }[]) =>
+    canAttach({
+      channelState: protectedShield()?.state,
+      capability: attachCapability(),
+      flag: e2ee?.protectedFlag(),
+      flagStripped: client().isProtectedFlagStripped(props.channel.id),
+      files,
+      // Only for a list of files: a full channel keeps its attach control,
+      // so the refusal can be shown and asked about again
+      allowance: files && storageAllowance(props.channel.id),
+    });
+
+  /**
+   * The channel's storage as last read, for the file policy; null = unknown,
+   * which the policy allows. Unknown once a draft file was prepared: an
+   * earlier try may hold the space it needs, so only the server can tell.
+   * @param channelId Channel ID
+   */
+  function storageAllowance(channelId: string) {
+    const tried = (state.draft.getDraft(channelId).files ?? []).some(
+      (id) => state.draft.getFile(id)?.protectedFile !== undefined,
+    );
+    return tried ? null : storageReadingsOf(client()).fresh(channelId);
+  }
+
+  /**
+   * Read the channel's storage again after it was called full, here or by
+   * the server; any other answer changes nothing.
+   * @param channelId Channel ID
+   * @param refusal The policy's refusal, or what a send threw
+   */
+  function storageCalledFull(channelId: string, refusal: unknown) {
+    if (!isStorageRefusal(refusal)) return;
+    void storageReadingsOf(client()).refresh(channelId);
+  }
+
+  /** The attach controls, paste and drop of a protected channel */
+  const attachOpen = createMemo(
+    () =>
+      protectedChannel() &&
+      props.channel.havePermission("UploadFiles") &&
+      attachDecision().ok,
+  );
+
+  /**
+   * Why files are refused on a protected channel, in words
+   * @param files The whole list the message would carry
+   * @returns Copy, or undefined when they may go
+   */
+  function attachRefusal(
+    files?: readonly { size: number }[],
+  ): string | undefined {
+    const decision = attachDecision(files);
+    if (!decision.ok) {
+      storageCalledFull(props.channel.id, { code: decision.reason });
+      return attachRefusalCopy(decision);
+    }
+    return props.channel.havePermission("UploadFiles")
+      ? undefined
+      : noticeCopy("files_not_permitted");
+  }
 
   /**
    * The most specific notice for the shield; a loading shield is
@@ -2054,9 +2177,10 @@ export function MessageComposition(props: Props) {
    * The ONLY send path on a protected or pinned channel (plan D9c, D10):
    * the draft's text through `sendDraft`, whose protected outbox (lane C5)
    * reaches the SDK protected arm. No command interception, no timer, no
-   * files, no picker content. A refusal is shown through
+   * picker content; files only as far as the policy goes (S3), and then as
+   * the bridge's encrypted files. A refusal is shown through
    * `protectedNoticeForError`, never `error.message`; putting the draft
-   * text back is `sendDraft`'s job and is not repeated here.
+   * back is `sendDraft`'s job and is not repeated here.
    * @param useContent Picker content (a GIF or sticker URL), refused
    */
   async function sendProtectedMessage(useContent: unknown) {
@@ -2076,13 +2200,13 @@ export function MessageComposition(props: Props) {
 
     if (!canSend() || currentSlowmode()) return;
 
-    // Files are refused before anything is taken from the draft or
-    // uploaded (D9d/e); the guard inside sendDraft is the backstop
-    if (draft().files?.length) {
-      openModal({
-        type: "error2",
-        error: new Error(composerCopy.filesRefused()),
-      });
+    // The whole list is asked again before anything is taken from the draft
+    // or uploaded (D9d/e, S3); the guards inside sendDraft and the bridge
+    // are the backstop
+    const files = heldFiles(props.channel.id);
+    const refused = files.length > 0 ? attachRefusal(files) : undefined;
+    if (refused !== undefined) {
+      openModal({ type: "error2", error: new Error(refused) });
       return;
     }
 
@@ -2092,12 +2216,18 @@ export function MessageComposition(props: Props) {
     sound.playSound("messageSent");
     props.onMessageSend?.();
 
+    // Taken now: by the time it fails, the composer may show another channel
+    const channel = props.channel;
+    const notice = protectedNotice();
     try {
-      await state.draft.sendDraft(client(), props.channel);
+      await state.draft.sendDraft(client(), channel);
     } catch (error) {
+      storageCalledFull(channel.id, error);
       openModal({
         type: "error2",
-        error: new Error(protectedSendErrorText(error)),
+        error: new Error(
+          protectedSendErrorText(error, notice, files.length > 0),
+        ),
       });
     }
   }
@@ -2110,12 +2240,18 @@ export function MessageComposition(props: Props) {
    * `ProtectedFieldRefusedClient("attachments")` (lane C5). A cause with no
    * copy (`none`) still fails loudly.
    * @param error Rejection from sendDraft
+   * @param notice The shield's notice of the channel it was sent in
+   * @param files Whether the message had files
    */
-  function protectedSendErrorText(error: unknown): string {
+  function protectedSendErrorText(
+    error: unknown,
+    notice: ProtectedNoticeKind,
+    files: boolean,
+  ): string {
     const cause = isProtectedSendError(error) ? error.failure : error;
     if (isFilesRefusal(cause)) return composerCopy.filesRefused();
     return (
-      errorUiCopy(protectedSendErrorUi(cause, protectedNotice())) ??
+      errorUiCopy(protectedSendErrorUi(cause, notice, files)) ??
       noticeCopy("send_refused")
     );
   }
@@ -2171,9 +2307,14 @@ export function MessageComposition(props: Props) {
    * Every path that puts bytes into the draft must consult this — not just
    * the picker. The image editor re-encodes what it exports, so an edit can
    * land above the cap even though the original was under it.
+   *
+   * A protected channel has its own limit, from the server's advert, and
+   * the plaintext limits above are never read for it (S3).
    * @returns Maximum attachment size in bytes
    */
   function attachmentSizeLimit() {
+    if (protectedChannel()) return attachDecision().maxSize;
+
     const serverLimit = client().configured()
       ? (pickUploadLimit(
           client().configuration,
@@ -2245,14 +2386,80 @@ export function MessageComposition(props: Props) {
       }
     }
 
+    const admitted = admitProtectedFiles(channelId, validFiles, target);
+    if (admitted === null) return;
+
     for (const file of validFiles) {
-      state.draft.addFile(channelId, file);
+      state.draft.addFile(channelId, file, admitted);
     }
   }
 
   /**
-   * Protected channels take no files yet (plan D9; attachments are S3).
-   * Every entry point is hidden there; this is the composer's second key.
+   * Files waiting in a channel's draft
+   * @param channelId Channel ID
+   */
+  function heldFiles(channelId: string): File[] {
+    return (state.draft.getDraft(channelId).files ?? []).flatMap((id) => {
+      const entry = state.draft.getFile(id);
+      return entry ? [entry.file] : [];
+    });
+  }
+
+  /**
+   * Ask the file policy for files bound for a protected channel (S3): the
+   * draft's files, those still being read into it and these together, all or
+   * none of them. The state is the
+   * channel's now, or, for a channel no longer on screen, the one it had at
+   * the gesture (none = refused); sending asks again.
+   * @param channelId Channel they go to
+   * @param files New files
+   * @param target Captured at the gesture, if any
+   * @returns true = admitted; false = not a protected channel's files, as
+   * today; null = refused, and said so
+   */
+  function admitProtectedFiles(
+    channelId: string,
+    files: File[],
+    target?: ZipTarget,
+  ): boolean | null {
+    const gesture = target && protectedGestures.get(target);
+    if (gesture === undefined && !client().isProtectedChannel(channelId)) {
+      return false;
+    }
+    if (!files.length) return null;
+
+    const read =
+      channelId === props.channel.id
+        ? { state: protectedShield()?.state, capability: attachCapability() }
+        : gesture;
+    const decision = canAttach({
+      channelState: read?.state,
+      capability: read?.capability,
+      flag: e2ee?.protectedFlag(),
+      flagStripped: client().isProtectedFlagStripped(channelId),
+      files: [
+        ...heldFiles(channelId),
+        ...state.draft.attachingFiles(channelId),
+        ...files,
+      ],
+      allowance: storageAllowance(channelId),
+    });
+    if (decision.ok) {
+      // For the next files; a recent reading is not asked for again
+      void storageReadingsOf(client()).load(channelId);
+      return true;
+    }
+    storageCalledFull(channelId, { code: decision.reason });
+    openModal({
+      type: "error2",
+      error: new Error(attachRefusalCopy(decision)),
+    });
+    return null;
+  }
+
+  /**
+   * Protected channels take files only while the policy says so (S3).
+   * Every entry point is hidden otherwise; this is the composer's second key.
    * @param target For files from an earlier gesture: whose channel they go
    * to. The gesture was refused there already if it was protected, and the
    * channel on screen now is not where they go.
@@ -2265,7 +2472,7 @@ export function MessageComposition(props: Props) {
     if (!protectedHides("attachments")) return false;
     openModal({
       type: "error2",
-      error: new Error(composerCopy.filesRefused()),
+      error: new Error(attachRefusal() ?? composerCopy.filesRefused()),
     });
     return true;
   }
@@ -2275,6 +2482,11 @@ export function MessageComposition(props: Props) {
    */
   function addFile() {
     if (refuseProtectedFiles()) return;
+
+    // Taken now for a protected channel: what is picked is only ever its
+    // own, even if the composer has moved on by then
+    const target = protectedChannel() ? zipTarget() : undefined;
+    if (target) void storageReadingsOf(client()).load(props.channel.id);
 
     // In a chat window the picker must open over that window, so the input
     // lives in its document
@@ -2294,7 +2506,7 @@ export function MessageComposition(props: Props) {
 
       // Skip execution if no files specified
       if (!files) return;
-      onFiles([...files]);
+      onFiles([...files], target);
     });
 
     // iOS requires us to append the file input
@@ -2763,6 +2975,7 @@ export function MessageComposition(props: Props) {
       </Show>
       <FileCarousel
         files={draft().files ?? []}
+        maxFiles={protectedChannel() ? attachDecision().maxCount : undefined}
         getFile={state.draft.getFile}
         addFile={addFile}
         addFolder={folderPickable ? addFolder : undefined}
@@ -2876,6 +3089,22 @@ export function MessageComposition(props: Props) {
                   />
                 </ProtectedComposerShield>
               </MessageBox.InlineIcon>
+              <Show when={!protectedHides("attachments")}>
+                <MessageBox.InlineIcon>
+                  <IconButton onPress={addFile}>
+                    <Symbol>add</Symbol>
+                  </IconButton>
+                </MessageBox.InlineIcon>
+                <Show when={folderPickable}>
+                  <MessageBox.InlineIcon>
+                    <Tooltip content={t`Attach folder`} placement="top">
+                      <IconButton onPress={addFolder}>
+                        <Symbol>drive_folder_upload</Symbol>
+                      </IconButton>
+                    </Tooltip>
+                  </MessageBox.InlineIcon>
+                </Show>
+              </Show>
             </Match>
             <Match
               when={
@@ -3557,7 +3786,8 @@ export function MessageComposition(props: Props) {
         }
       />
       <span ref={composerEnd} hidden />
-      {/* Inactive on a protected channel (plan D9): no file is collected */}
+      {/* Inactive on a protected channel unless its file policy says yes (plan
+          D9, S3): no file is collected */}
       <FilePasteCollector
         onFiles={onFiles}
         ctx={windowCtx}
@@ -3592,8 +3822,9 @@ function isErrorClass(
 }
 
 /**
- * Whether a protected send was refused for carrying files (D9d/e;
- * attachments are S3): expected, not a client defect
+ * Whether a protected send was refused for carrying files (D9d/e): a shell
+ * without the file calls, or files a channel can't take. Expected, not a
+ * client defect
  * @param cause The `ProtectedSendError` failure, or the bare rejection
  */
 function isFilesRefusal(cause: unknown): boolean {
@@ -3607,7 +3838,27 @@ function isFilesRefusal(cause: unknown): boolean {
     return false;
   }
   const field = (cause as { field?: unknown }).field;
-  return field === "attachments" || field === "e2eeAttachments";
+  return (
+    field === "attachments" ||
+    field === "e2eeAttachments" ||
+    field === "protectedFiles"
+  );
+}
+
+/**
+ * What failed, for the notice: preparing or uploading a file, or the send
+ * @param cause The `ProtectedSendError` failure, or the bare rejection
+ * @param files Whether the message had files
+ */
+function protectedSendContext(
+  cause: unknown,
+  files: boolean,
+): ProtectedErrorContext {
+  const { name } = (cause ?? {}) as { name?: unknown };
+  return name === "ProtectedAttachmentError" ||
+    name === "ProtectedAttachmentRefused"
+    ? { op: "upload" }
+    : { op: "send", files };
 }
 
 /**
@@ -3616,10 +3867,12 @@ function isFilesRefusal(cause: unknown): boolean {
  * else goes through `protectedNoticeForError`, which fails closed.
  * @param cause The `ProtectedSendError` failure, or the bare rejection
  * @param shieldNotice The shield's current notice (D3 `enable_e2ee`)
+ * @param files Whether the message had files
  */
 function protectedSendErrorUi(
   cause: unknown,
   shieldNotice: ProtectedNoticeKind,
+  files: boolean,
 ): ProtectedErrorUi {
   if (
     isErrorClass(
@@ -3652,7 +3905,7 @@ function protectedSendErrorUi(
       { op: "send" },
     );
   }
-  return protectedNoticeForError(cause, { op: "send" });
+  return protectedNoticeForError(cause, protectedSendContext(cause, files));
 }
 
 // protected-pure:begin (no runtime imports, types only:
@@ -3776,6 +4029,10 @@ function ProtectedReplyPreview(props: {
   const { t } = useLingui();
   const view = useProtectedMessage(() => props.messageId);
 
+  /** What the message list's own replies say; never empty */
+  const filesLine = (count: number) =>
+    count > 1 ? t`Sent multiple attachments` : t`Sent an attachment`;
+
   const text = () => {
     const v = view();
     if (!v || v.status === "pending") return messageCopy.pending();
@@ -3787,6 +4044,8 @@ function ProtectedReplyPreview(props: {
     if (v.status === "plain") return "";
     // An unknown status fails closed to the pending line.
     if (v.status !== "ok") return messageCopy.pending();
+    // A message that is files alone: the line any reply to files has
+    if (!v.text.trim()) return filesLine(v.files?.length ?? 0);
     const flat = v.text.replace(/\n/g, " ");
     return flat.length > 128 ? flat.slice(0, 128) + "..." : flat;
   };

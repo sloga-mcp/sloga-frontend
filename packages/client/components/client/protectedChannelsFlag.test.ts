@@ -7,11 +7,10 @@
 // malformed, missing or failed answer is all off, and the fetch never
 // rejects. The backend shape is pinned ALWAYS against the in-repo fixture
 // `__fixtures__/protected/backend-protected-channels-flag.json` (copied from
-// the S2 backend `routes/root.rs`); an extra test checks that fixture against
+// the S3 backend `routes/root.rs`); an extra test checks that fixture against
 // the backend source when it is present (`SLOGA_BACKEND_DIR`, then
-// `W4_BACKEND_DIR`, then the S4 gate's backend copy; it skips, loudly, when
-// absent). The fixture still carries the S2 struct; the two fields the S4
-// backend appends are named here (`S4_STRUCT_FIELDS`).
+// `W4_BACKEND_DIR`, then the S3 backend worktree; it skips, loudly, when
+// absent). The fixture carries the whole struct, S3 fields included.
 // S2 (OR-12): `formats_v2` is parsed on its own. Only `true` is true;
 // absent (an S1 server) or malformed is false and never changes `enabled`
 // or the cap. Its backend shape is checked against `SLOGA_BACKEND_DIR` (the
@@ -19,6 +18,9 @@
 // S4 (R-W4-9): `history_setting` is strict the same way and moves no other
 // field, but `historySetting` is true only with `enabled` and `formatsV2`
 // both true (a history setting is a v2 list field). `ios` is not read.
+// S3 (7.1): `attachments` is strict and never combined with `enabled`; a
+// malformed advert is off whatever it says; the two limits fall back to their
+// defaults and never turn anything on.
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -27,16 +29,31 @@ import { test } from "node:test";
 import type { Client } from "stoat.js";
 
 import {
+  type ProtectedChannelsAdvert,
   type ProtectedFlagClient,
   fetchProtectedChannelsFlag,
+  FlagRereadGate,
   parseProtectedChannelsFeature,
+  PROTECTED_ATTACHMENT_DEFAULT_MAX_SIZE,
+  PROTECTED_ATTACHMENT_SIZE_CEILING,
+  PROTECTED_ATTACHMENTS_PER_MESSAGE_MAX,
+  PROTECTED_FLAG_REREAD_MS,
+  protectedAttachmentsFlagOf,
 } from "./protectedChannelsFlag.ts";
+
+/** The S3 fields of an advert that says nothing about files. */
+const NO_FILES = {
+  attachments: false,
+  attachmentMaxSize: 20_971_520,
+  attachmentsPerMessage: 5,
+};
 
 const OFF = {
   enabled: false,
   defaultDeviceCap: null,
   formatsV2: false,
   historySetting: false,
+  ...NO_FILES,
 };
 
 // Compile-time: the real SDK client satisfies the narrow parameter type.
@@ -72,6 +89,7 @@ test("well-formed advert parses both fields", () => {
       defaultDeviceCap: 7,
       formatsV2: false,
       historySetting: false,
+      ...NO_FILES,
     },
   );
   assert.deepEqual(
@@ -81,6 +99,7 @@ test("well-formed advert parses both fields", () => {
       defaultDeviceCap: 5,
       formatsV2: false,
       historySetting: false,
+      ...NO_FILES,
     },
   );
 });
@@ -93,6 +112,7 @@ test("device cap 0 (unlimited) is kept as 0, not unknown", () => {
       defaultDeviceCap: 0,
       formatsV2: false,
       historySetting: false,
+      ...NO_FILES,
     },
   );
 });
@@ -108,6 +128,7 @@ test("u32 bounds: max accepted, one above refused", () => {
       defaultDeviceCap: 4_294_967_295,
       formatsV2: false,
       historySetting: false,
+      ...NO_FILES,
     },
   );
   assert.deepEqual(
@@ -131,6 +152,7 @@ test("unknown extra keys are tolerated", () => {
       defaultDeviceCap: 3,
       formatsV2: false,
       historySetting: false,
+      ...NO_FILES,
     },
   );
 });
@@ -193,6 +215,7 @@ test("S2 formats_v2: true is true, with enabled and the cap untouched", () => {
       defaultDeviceCap: 7,
       formatsV2: true,
       historySetting: false,
+      ...NO_FILES,
     },
   );
   // the server advertises formats_v2 as configured, even with growth off
@@ -207,6 +230,7 @@ test("S2 formats_v2: true is true, with enabled and the cap untouched", () => {
       defaultDeviceCap: 5,
       formatsV2: true,
       historySetting: false,
+      ...NO_FILES,
     },
   );
   assert.deepEqual(
@@ -220,6 +244,7 @@ test("S2 formats_v2: true is true, with enabled and the cap untouched", () => {
       defaultDeviceCap: 0,
       formatsV2: false,
       historySetting: false,
+      ...NO_FILES,
     },
   );
 });
@@ -232,6 +257,7 @@ test("S2 formats_v2 absent (an S1 server) is false", () => {
       defaultDeviceCap: 7,
       formatsV2: false,
       historySetting: false,
+      ...NO_FILES,
     },
   );
   assert.deepEqual(
@@ -245,6 +271,7 @@ test("S2 formats_v2 absent (an S1 server) is false", () => {
       defaultDeviceCap: 7,
       formatsV2: false,
       historySetting: false,
+      ...NO_FILES,
     },
   );
 });
@@ -262,6 +289,7 @@ test("S2 formats_v2 malformed is false and never turns enabled off", () => {
         defaultDeviceCap: 7,
         formatsV2: false,
         historySetting: false,
+        ...NO_FILES,
       },
       `enabled on, ${name}`,
     );
@@ -276,6 +304,7 @@ test("S2 formats_v2 malformed is false and never turns enabled off", () => {
         defaultDeviceCap: 5,
         formatsV2: false,
         historySetting: false,
+        ...NO_FILES,
       },
       `enabled off, ${name}`,
     );
@@ -289,22 +318,22 @@ test("S2 an S1 root parses byte-identically, apart from formatsV2: false", async
     [
       "on",
       { enabled: true, default_device_cap: 7 },
-      '{"enabled":true,"defaultDeviceCap":7,"formatsV2":false,"historySetting":false}',
+      '{"enabled":true,"defaultDeviceCap":7,"formatsV2":false,"historySetting":false,"attachments":false,"attachmentMaxSize":20971520,"attachmentsPerMessage":5}',
     ],
     [
       "off",
       { enabled: false, default_device_cap: 5 },
-      '{"enabled":false,"defaultDeviceCap":5,"formatsV2":false,"historySetting":false}',
+      '{"enabled":false,"defaultDeviceCap":5,"formatsV2":false,"historySetting":false,"attachments":false,"attachmentMaxSize":20971520,"attachmentsPerMessage":5}',
     ],
     [
       "unlimited",
       { enabled: true, default_device_cap: 0 },
-      '{"enabled":true,"defaultDeviceCap":0,"formatsV2":false,"historySetting":false}',
+      '{"enabled":true,"defaultDeviceCap":0,"formatsV2":false,"historySetting":false,"attachments":false,"attachmentMaxSize":20971520,"attachmentsPerMessage":5}',
     ],
     [
       "malformed",
       { enabled: "yes", default_device_cap: 5 },
-      '{"enabled":false,"defaultDeviceCap":null,"formatsV2":false,"historySetting":false}',
+      '{"enabled":false,"defaultDeviceCap":null,"formatsV2":false,"historySetting":false,"attachments":false,"attachmentMaxSize":20971520,"attachmentsPerMessage":5}',
     ],
   ];
   for (const [name, advert, json] of s1) {
@@ -369,6 +398,7 @@ test("S2 fetch reads formats_v2 inside features.protected_channels only", async 
     defaultDeviceCap: 3,
     formatsV2: true,
     historySetting: false,
+    ...NO_FILES,
   });
   // the key one level up (beside protected_channels) is not the advert
   const misplaced = fakeClient(async () => ({
@@ -382,6 +412,7 @@ test("S2 fetch reads formats_v2 inside features.protected_channels only", async 
     defaultDeviceCap: 3,
     formatsV2: false,
     historySetting: false,
+    ...NO_FILES,
   });
 });
 
@@ -440,6 +471,7 @@ test("S4 history_setting: true is true with enabled and formats_v2 on", () => {
       defaultDeviceCap: 7,
       formatsV2: true,
       historySetting: true,
+      ...NO_FILES,
     },
   );
   // the unlimited cap and the key order make no difference
@@ -456,6 +488,7 @@ test("S4 history_setting: true is true with enabled and formats_v2 on", () => {
       defaultDeviceCap: 0,
       formatsV2: true,
       historySetting: true,
+      ...NO_FILES,
     },
   );
 });
@@ -474,6 +507,7 @@ test("S4 history_setting absent, false or malformed is false", () => {
         defaultDeviceCap: 7,
         formatsV2: true,
         historySetting: false,
+        ...NO_FILES,
       },
       name,
     );
@@ -490,6 +524,7 @@ test("S4 history_setting absent, false or malformed is false", () => {
       defaultDeviceCap: 7,
       formatsV2: true,
       historySetting: false,
+      ...NO_FILES,
     },
   );
 });
@@ -508,6 +543,7 @@ test("S4 history_setting stays false while enabled is false", () => {
       defaultDeviceCap: 5,
       formatsV2: true,
       historySetting: false,
+      ...NO_FILES,
     },
   );
   assert.deepEqual(
@@ -521,6 +557,7 @@ test("S4 history_setting stays false while enabled is false", () => {
       defaultDeviceCap: 5,
       formatsV2: false,
       historySetting: false,
+      ...NO_FILES,
     },
   );
 });
@@ -545,6 +582,7 @@ test("S4 history_setting is forced false while formats_v2 is off", async () => {
           defaultDeviceCap: 7,
           formatsV2: false,
           historySetting: false,
+          ...NO_FILES,
         },
         `formats_v2 ${name}`,
       );
@@ -649,6 +687,7 @@ test("S4 the wire key is history_setting, never historySetting", () => {
       defaultDeviceCap: 7,
       formatsV2: true,
       historySetting: false,
+      ...NO_FILES,
     },
   );
   // and the iPhone switch beside it is not the history setting
@@ -664,6 +703,7 @@ test("S4 the wire key is history_setting, never historySetting", () => {
       defaultDeviceCap: 7,
       formatsV2: true,
       historySetting: false,
+      ...NO_FILES,
     },
   );
 });
@@ -722,6 +762,7 @@ test("S4 fetch reads history_setting inside features.protected_channels only", a
     defaultDeviceCap: 3,
     formatsV2: true,
     historySetting: true,
+    ...NO_FILES,
   });
   // the key one level up (beside protected_channels) is not the advert
   const misplaced = fakeClient(async () => ({
@@ -739,6 +780,7 @@ test("S4 fetch reads history_setting inside features.protected_channels only", a
     defaultDeviceCap: 3,
     formatsV2: true,
     historySetting: false,
+    ...NO_FILES,
   });
 });
 
@@ -751,6 +793,7 @@ test("fetch asks GET / once and parses the advert", async () => {
     defaultDeviceCap: 7,
     formatsV2: false,
     historySetting: false,
+    ...NO_FILES,
   });
   assert.deepEqual(paths, ["/"]);
 });
@@ -797,27 +840,94 @@ const BACKEND = JSON.parse(
   ),
 ) as { advert_path: string[]; struct_fields: string[] };
 
-/**
- * What the S4 backend (2efca34c) appends to the struct after the fixture's
- * three S2 fields, in struct order. `ios` is advertised but never read here.
- */
-const S4_STRUCT_FIELDS = ["history_setting: bool", "ios: bool"];
+/** The whole struct, in order. `ios` is advertised but never read here. */
+const STRUCT_FIELDS = [
+  "enabled: bool",
+  "default_device_cap: u32",
+  "formats_v2: bool",
+  "history_setting: bool",
+  "ios: bool",
+  "attachments: bool",
+  "attachment_max_size: Option<u64>",
+  "attachments_per_message: Option<usize>",
+];
+
+/** `pub name: type,` of every struct field, generics included. */
+const FIELD = /pub (\w+): ([\w<>]+),/g;
+
+test("FE-M1 fetch: a failed request keeps the last good flag, the same object; an answer never does", async () => {
+  const good = parseProtectedChannelsFeature({
+    enabled: true,
+    default_device_cap: 7,
+    attachments: true,
+  });
+  let asked = 0;
+  const last = () => (asked++, good);
+  const failing = fakeClient(() => Promise.reject(new Error("offline")));
+  assert.equal(await fetchProtectedChannelsFlag(failing.client, last), good);
+  assert.equal(asked, 1);
+  const none = await fetchProtectedChannelsFlag(
+    failing.client,
+    () => undefined,
+  );
+  assert.deepEqual(none, OFF, "no good answer yet");
+  // Asked only once the request has failed: a newer answer counts.
+  let newest: ProtectedChannelsAdvert = OFF;
+  let reject: (e: unknown) => void = () => undefined;
+  const slow = fetchProtectedChannelsFlag(
+    fakeClient(() => new Promise((_resolve, r) => (reject = r))).client,
+    () => newest,
+  );
+  newest = good;
+  reject(new Error("timeout"));
+  assert.equal(await slow, good);
+  // An answer replaces it, also a malformed or an off one.
+  for (const body of [null, "x", {}, root(undefined), root({ enabled: "x" })]) {
+    const { client } = fakeClient(() => Promise.resolve(body));
+    assert.deepEqual(await fetchProtectedChannelsFlag(client, last), OFF);
+  }
+  assert.equal(asked, 1, "never asked for an answer");
+});
+
+test("FE-M1 the re-read bound: at most once per 30 s, whoever started the last read", () => {
+  let now = 5_000;
+  const gate = new FlagRereadGate(undefined, () => now);
+  assert.equal(PROTECTED_FLAG_REREAD_MS, 30_000);
+  assert.equal(gate.take(), true, "the first");
+  now += 29_999;
+  assert.equal(gate.take(), false);
+  now += 1;
+  assert.equal(gate.take(), true);
+  now += 20_000;
+  gate.note();
+  now += 20_000;
+  assert.equal(gate.take(), false, "a noted read counts");
+  now += 10_000;
+  assert.equal(gate.take(), true);
+  now -= 60_000;
+  assert.equal(gate.take(), true, "a clock that went back is due");
+  assert.equal(gate.take(), false);
+});
 
 test("pinned backend advert shape drives the parser", async () => {
-  assert.deepEqual(BACKEND.struct_fields, [
-    "enabled: bool",
-    "default_device_cap: u32",
-    "formats_v2: bool",
-  ]);
-  const [enabledKey, capKey, formatsKey] = BACKEND.struct_fields.map(
-    (f) => f.split(": ")[0],
-  );
+  assert.deepEqual(BACKEND.struct_fields, STRUCT_FIELDS);
+  const [
+    enabledKey,
+    capKey,
+    formatsKey,
+    historyKey,
+    ,
+    filesKey,
+    maxSizeKey,
+    perMessageKey,
+  ] = BACKEND.struct_fields.map((f) => f.split(": ")[0]);
   const advert = { [enabledKey]: true, [capKey]: 3, [formatsKey]: true };
   assert.deepEqual(parseProtectedChannelsFeature(advert), {
     enabled: true,
     defaultDeviceCap: 3,
     formatsV2: true,
     historySetting: false,
+    ...NO_FILES,
   });
   // enabled and the cap are load-bearing: dropping either one fails closed
   for (const key of [enabledKey, capKey]) {
@@ -833,6 +943,7 @@ test("pinned backend advert shape drives the parser", async () => {
     defaultDeviceCap: 3,
     formatsV2: false,
     historySetting: false,
+    ...NO_FILES,
   });
   // and the fetch reads it at the backend's path (`features.protected_channels`)
   assert.deepEqual(BACKEND.advert_path, ["features", "protected_channels"]);
@@ -846,9 +957,9 @@ test("pinned backend advert shape drives the parser", async () => {
     defaultDeviceCap: 3,
     formatsV2: true,
     historySetting: false,
+    ...NO_FILES,
   });
   // S4: the history key, by the backend's name, at the same path
-  const historyKey = S4_STRUCT_FIELDS[0].split(": ")[0];
   assert.equal(historyKey, "history_setting");
   const withHistory = { ...advert, [historyKey]: true };
   const on = {
@@ -856,6 +967,7 @@ test("pinned backend advert shape drives the parser", async () => {
     defaultDeviceCap: 3,
     formatsV2: true,
     historySetting: true,
+    ...NO_FILES,
   };
   assert.deepEqual(parseProtectedChannelsFeature(withHistory), on);
   const historyBody = BACKEND.advert_path.reduceRight<unknown>(
@@ -864,14 +976,29 @@ test("pinned backend advert shape drives the parser", async () => {
   );
   const history = fakeClient(() => Promise.resolve(historyBody));
   assert.deepEqual(await fetchProtectedChannelsFlag(history.client), on);
+  // S3: the file keys, by the backend's names
+  assert.deepEqual(
+    parseProtectedChannelsFeature({
+      ...withHistory,
+      [filesKey]: true,
+      [maxSizeKey]: 1_000_000,
+      [perMessageKey]: 3,
+    }),
+    {
+      ...on,
+      attachments: true,
+      attachmentMaxSize: 1_000_000,
+      attachmentsPerMessage: 3,
+    },
+  );
 });
 
 test("the backend fixture matches the backend source", (t) => {
-  // The gates' S4 tree first; never an S1 or S2 backend worktree.
+  // Never an older backend worktree: it lacks the S3 fields.
   const dir =
     process.env.SLOGA_BACKEND_DIR ??
     process.env.W4_BACKEND_DIR ??
-    "/home/mcp/pc-logs/s4/w4/be-2efca34c";
+    "/home/mcp/wt-protected-s3-be";
   const file = join(dir, "crates/delta/src/routes/root.rs");
   if (!existsSync(file)) {
     t.skip(`backend source absent: ${file}`);
@@ -882,11 +1009,9 @@ test("the backend fixture matches the backend source", (t) => {
     /pub struct ProtectedChannelsFeature \{([\s\S]*?)\n\}/,
   );
   assert.ok(struct, "ProtectedChannelsFeature struct not found");
-  const fields = [...struct[1].matchAll(/pub (\w+): (\w+),/g)].map(
-    (m) => `${m[1]}: ${m[2]}`,
-  );
-  // exact, in order: the fixture's S2 fields, then the two S4 ones
-  assert.deepEqual(fields, [...BACKEND.struct_fields, ...S4_STRUCT_FIELDS]);
+  const fields = [...struct[1].matchAll(FIELD)].map((m) => `${m[1]}: ${m[2]}`);
+  // exact, in order
+  assert.deepEqual(fields, BACKEND.struct_fields);
   assert.match(
     src,
     /pub protected_channels: ProtectedChannelsFeature,/,
@@ -909,17 +1034,15 @@ test("S2 backend source: formats_v2 is a bool inside protected_channels", (t) =>
     /((?:#\[[^\n]*\]\n)*)pub struct ProtectedChannelsFeature \{([\s\S]*?)\n\}/,
   );
   assert.ok(struct, "ProtectedChannelsFeature struct not found");
-  assert.doesNotMatch(struct[0], /serde/, "no serde attribute on the struct");
-  const fields = [...struct[2].matchAll(/pub (\w+): (\w+),/g)].map(
-    (m) => `${m[1]}: ${m[2]}`,
-  );
-  assert.deepEqual(fields, [
-    "enabled: bool",
-    "default_device_cap: u32",
-    "formats_v2: bool",
-    "history_setting: bool",
-    "ios: bool",
+  // S3: the one serde attribute is the two limits' "absent when None", which
+  // renames nothing
+  const serde = struct[0].match(/#\[serde[^\n]*\]/g) ?? [];
+  assert.deepEqual(serde, [
+    '#[serde(skip_serializing_if = "Option::is_none")]',
+    '#[serde(skip_serializing_if = "Option::is_none")]',
   ]);
+  const fields = [...struct[2].matchAll(FIELD)].map((m) => `${m[1]}: ${m[2]}`);
+  assert.deepEqual(fields, STRUCT_FIELDS);
   // advertised under `features.protected_channels`, as configured
   const advert = src.match(
     /protected_channels: ProtectedChannelsFeature \{([\s\S]*?)\n\s*\},/,
@@ -949,14 +1072,11 @@ test("S4 backend source: history_setting is a bool, advertised as configured", (
     /pub struct ProtectedChannelsFeature \{([\s\S]*?)\n\}/,
   );
   assert.ok(struct, "ProtectedChannelsFeature struct not found");
-  const keys = [...struct[1].matchAll(/pub (\w+): (\w+),/g)].map((m) => m[1]);
-  assert.deepEqual(keys, [
-    "enabled",
-    "default_device_cap",
-    "formats_v2",
-    "history_setting",
-    "ios",
-  ]);
+  const keys = [...struct[1].matchAll(FIELD)].map((m) => m[1]);
+  assert.deepEqual(
+    keys,
+    STRUCT_FIELDS.map((f) => f.split(": ")[0]),
+  );
   assert.match(struct[1], /\n {4}pub history_setting: bool,/);
   const advert = src.match(
     /protected_channels: ProtectedChannelsFeature \{([\s\S]*?)\n\s*\},/,
@@ -970,4 +1090,234 @@ test("S4 backend source: history_setting is a bool, advertised as configured", (
   );
   assert.doesNotMatch(advert[1], /history_setting[^,]*&&/);
   assert.doesNotMatch(advert[1], /&&[^,]*history_setting/);
+});
+
+// ---- S3: channel files ------------------------------------------------------
+
+const FILES_ON = {
+  enabled: true,
+  default_device_cap: 7,
+  attachments: true,
+  attachment_max_size: 20_971_520,
+  attachments_per_message: 5,
+};
+
+/** The three S3 fields of an answer. */
+const files = (raw: unknown) => {
+  const f = parseProtectedChannelsFeature(raw);
+  return [f.attachments, f.attachmentMaxSize, f.attachmentsPerMessage];
+};
+
+test("S3 limits: the default is the native 20 MiB, not the plaintext 20 MB", () => {
+  assert.equal(PROTECTED_ATTACHMENT_DEFAULT_MAX_SIZE, 20 * 1024 * 1024);
+  assert.equal(PROTECTED_ATTACHMENT_SIZE_CEILING, 20 * 1024 * 1024);
+  assert.equal(PROTECTED_ATTACHMENTS_PER_MESSAGE_MAX, 5);
+  assert.deepEqual(files(FILES_ON), [true, 20_971_520, 5]);
+});
+
+test("S3 attachments is not combined with enabled, formats_v2 or history_setting", () => {
+  let checked = 0;
+  for (const enabled of [true, false]) {
+    for (const formats_v2 of [true, false, undefined]) {
+      for (const history_setting of [true, false, undefined]) {
+        for (const attachments of [true, false]) {
+          const got = parseProtectedChannelsFeature({
+            enabled,
+            default_device_cap: 5,
+            formats_v2,
+            history_setting,
+            attachments,
+          });
+          const label = JSON.stringify({ enabled, formats_v2, attachments });
+          assert.equal(got.attachments, attachments, label);
+          // and it moves none of the others
+          assert.equal(got.enabled, enabled, label);
+          assert.equal(got.defaultDeviceCap, 5, label);
+          assert.equal(got.formatsV2, formats_v2 === true, label);
+          checked += 1;
+        }
+      }
+    }
+  }
+  assert.equal(checked, 36);
+});
+
+test("S3 attachments: only a literal true; absent or malformed is off", () => {
+  for (const v of [undefined, null, false, "true", "false", 1, 0, {}, [true]]) {
+    const got = parseProtectedChannelsFeature({ ...FILES_ON, attachments: v });
+    assert.equal(got.attachments, false, String(v));
+    assert.equal(got.enabled, true, String(v));
+  }
+  const { attachments: _drop, ...older } = FILES_ON;
+  assert.equal(parseProtectedChannelsFeature(older).attachments, false);
+});
+
+test("S3 a malformed advert is off whatever attachments says", () => {
+  const { enabled: _e, ...noEnabled } = FILES_ON;
+  const { default_device_cap: _c, ...noCap } = FILES_ON;
+  for (const raw of [
+    noEnabled,
+    noCap,
+    { ...FILES_ON, enabled: "true" },
+    { ...FILES_ON, enabled: null },
+    { ...FILES_ON, default_device_cap: -1 },
+    { ...FILES_ON, default_device_cap: "5" },
+    { ...FILES_ON, default_device_cap: 1.5 },
+    [FILES_ON],
+    null,
+    "attachments",
+  ]) {
+    assert.deepEqual(parseProtectedChannelsFeature(raw), OFF);
+  }
+});
+
+test("S3 limits: a malformed one is the default and never moves attachments", () => {
+  const badSizes = [
+    undefined,
+    null,
+    0,
+    -1,
+    1.5,
+    Number.NaN,
+    Infinity,
+    2 ** 53,
+    "1000",
+    5n,
+    {},
+    [1000],
+    true,
+  ];
+  for (const v of badSizes) {
+    for (const attachments of [true, false]) {
+      assert.deepEqual(
+        files({ ...FILES_ON, attachments, attachment_max_size: v }),
+        [attachments, 20_971_520, 5],
+        String(v),
+      );
+    }
+  }
+  for (const v of [undefined, null, 0, -1, 1.5, 6, 50, Number.NaN, "3", {}]) {
+    for (const attachments of [true, false]) {
+      assert.deepEqual(
+        files({ ...FILES_ON, attachments, attachments_per_message: v }),
+        [attachments, 20_971_520, 5],
+        String(v),
+      );
+    }
+  }
+});
+
+test("S3 limits: a smaller one is taken, a larger one stops at the ceiling", () => {
+  for (const [v, want] of [
+    [1, 1],
+    [20_000_000, 20_000_000],
+    [20_971_520, 20_971_520],
+    [20_971_521, 20_971_520],
+    [94_371_840, 20_971_520],
+    [Number.MAX_SAFE_INTEGER, 20_971_520],
+  ]) {
+    assert.equal(files({ ...FILES_ON, attachment_max_size: v })[1], want);
+  }
+  for (const v of [1, 2, 3, 4, 5]) {
+    assert.equal(files({ ...FILES_ON, attachments_per_message: v })[2], v);
+  }
+});
+
+test("S3 the wire keys are snake_case only", () => {
+  assert.deepEqual(
+    files({
+      enabled: true,
+      default_device_cap: 7,
+      attachments: true,
+      attachmentMaxSize: 1,
+      attachmentsPerMessage: 1,
+    }),
+    [true, 20_971_520, 5],
+  );
+});
+
+test("S3 protectedAttachmentsFlagOf: a stored flag, read as strictly", () => {
+  const stored = parseProtectedChannelsFeature({
+    ...FILES_ON,
+    attachment_max_size: 1000,
+    attachments_per_message: 2,
+  });
+  assert.deepEqual(protectedAttachmentsFlagOf(stored), {
+    attachments: true,
+    attachmentMaxSize: 1000,
+    attachmentsPerMessage: 2,
+  });
+  // the bridge's own "off" literal has no S3 keys
+  for (const flag of [
+    null,
+    undefined,
+    {},
+    [],
+    { enabled: true, defaultDeviceCap: 7, formatsV2: true },
+    { attachments: "true" },
+    { attachments: 1 },
+  ]) {
+    assert.deepEqual(protectedAttachmentsFlagOf(flag as object), NO_FILES);
+  }
+  // a stored limit is untrusted too
+  assert.deepEqual(
+    protectedAttachmentsFlagOf({
+      attachments: true,
+      attachmentMaxSize: 9e12,
+      attachmentsPerMessage: 99,
+    }),
+    { ...NO_FILES, attachments: true },
+  );
+});
+
+test("S3 fetch: attachments is read at the advert's path; a failure is off", async () => {
+  const on = fakeClient(async () => root({ ...FILES_ON, enabled: false }));
+  const got = await fetchProtectedChannelsFlag(on.client);
+  assert.equal(got.enabled, false);
+  assert.equal(got.attachments, true);
+  const misplaced = fakeClient(async () => ({
+    features: {
+      attachments: true,
+      protected_channels: { enabled: true, default_device_cap: 3 },
+    },
+  }));
+  assert.equal(
+    (await fetchProtectedChannelsFlag(misplaced.client)).attachments,
+    false,
+  );
+  const failed = fakeClient(() => Promise.reject(new Error("503")));
+  assert.deepEqual(await fetchProtectedChannelsFlag(failed.client), OFF);
+});
+
+test("S3 backend source: attachments is effective over e2ee only, its limits follow it", (t) => {
+  const dir = process.env.SLOGA_BACKEND_DIR;
+  if (!dir) {
+    t.skip("backend cross-check not run: set SLOGA_BACKEND_DIR (S3 backend)");
+    return;
+  }
+  const src = readFileSync(
+    join(dir, "crates/delta/src/routes/root.rs"),
+    "utf8",
+  );
+  assert.match(
+    src,
+    /let protected_attachments =\s*config\.features\.e2ee_enabled && config\.features\.protected_channels\.attachments;/,
+  );
+  const advert = src.match(
+    /protected_channels: ProtectedChannelsFeature \{([\s\S]*?)\n\s*\},/,
+  );
+  assert.ok(advert, "the protected_channels advert literal not found");
+  assert.match(advert[1], /\battachments: protected_attachments,/);
+  assert.match(
+    advert[1],
+    /\battachment_max_size: protected_attachments\.then_some\(PROTECTED_ATTACHMENT_MAX_SIZE\),/,
+  );
+  assert.match(
+    advert[1],
+    /\battachments_per_message: protected_attachments\s*\.then_some\(MAX_FILES_PER_PROTECTED_MESSAGE\),/,
+  );
+  assert.match(
+    src,
+    /const PROTECTED_ATTACHMENT_MAX_SIZE: u64 = 20 \* 1024 \* 1024;/,
+  );
 });

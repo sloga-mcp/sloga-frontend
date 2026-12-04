@@ -75,9 +75,11 @@ import { InteractionContext } from "./InteractionContext";
 import { MessageComponents } from "./MessageComponents";
 import { MessageTranslation } from "./MessageTranslation";
 import { PollMessage, isPollMessage } from "./PollMessage";
+import { ProtectedAttachments } from "./ProtectedAttachment";
 import {
   ProtectedFilesNote,
   ProtectedMessageMarker,
+  filesNoteShown,
 } from "./ProtectedMessageMarker";
 import { SoftResMessage, isSoftResMessage } from "./SoftResMessage";
 import { TimelockMessage, isTimelockMessage } from "./TimelockMessage";
@@ -757,7 +759,16 @@ export function Message(props: Props) {
                 <For each={protectedRowNotes(view())}>
                   {(note) => <ProtectedRowNote kind={note} />}
                 </For>
-                <ProtectedFilesNote view={view()} />
+                {/* The message's own files, from its ciphertext; the note
+                    where this device can't list them */}
+                <ProtectedAttachments
+                  view={view()}
+                  channelId={props.message.channelId}
+                  messageId={props.message.id}
+                  message={props.message}
+                  e2ee={e2ee}
+                  fallback={<ProtectedFilesNote view={view()} />}
+                />
               </>
             )}
           </Match>
@@ -930,6 +941,7 @@ export function Message(props: Props) {
  * loaded" until its page arrives with the normal history.
  */
 function ProtectedReplyPreview(props: { id: string; channelId: string }) {
+  const { t } = useLingui();
   const client = useClient();
 
   const target = () => {
@@ -951,6 +963,12 @@ function ProtectedReplyPreview(props: { id: string; channelId: string }) {
     const b = body();
     if (b.kind !== "ok") return "";
     const v = b.view;
+    // Only files: a fixed line, nothing of the files themselves.
+    if (!v.text.trim() && filesNoteShown(v)) {
+      return (v.files?.length ?? 0) > 1
+        ? t`Sent multiple attachments`
+        : t`Sent an attachment`;
+    }
     const line = v.text.length > 128 ? v.text.slice(0, 128) + "..." : v.text;
     return line.replace(/\n/g, " ");
   };

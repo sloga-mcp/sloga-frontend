@@ -12,7 +12,8 @@
 //  P2  body order: the editor is gated off Protected rows, then the marker,
 //      then the decrypted view, all BEFORE any branch that reads server
 //      `content`; the decrypted branch renders `view().text` only and
-//      carries the S2 files note (`ProtectedFilesNote`). It offers that same
+//      carries the message's files (S3: `ProtectedAttachments`, with the S2
+//      files note as its fallback). It offers that same
 //      text to translation exactly once, tagged with the row's computed
 //      sensitivity and behind the row's eligibility gate, and decides
 //      nothing about engines itself; no other Protected branch translates.
@@ -21,7 +22,9 @@
 //      what must hold here is that the tag is never a literal and the text
 //      is never the server's;
 //  P3  attachments, encrypted attachments, embeds and components render
-//      only inside `<Show when={!protectedRow()}>`;
+//      only inside `<Show when={!protectedRow()}>`; S3: channel files only
+//      in the decrypted branch, never beside those (a plain row's Autumn
+//      files never go through `ProtectedAttachments`);
 //  P4  replies: server `replyIds` are dropped on Protected rows; the
 //      preview reads the target's view, never server fields; the ids are
 //      capped, deduplicated and ULID-checked (CLIENT-CLAIMED);
@@ -265,12 +268,14 @@ test("P2: body order puts the protected branches before any server text, and onl
   // S4 (U2): the sender note is one of the bridge's row notes now (U2c), no
   // longer a `sender_not_verified` marker decided here.
   assert.doesNotMatch(ok, /kind="sender_not_verified"/);
-  // S2 (OR-20): the files note, last and unwrapped (its count gate lives
-  // inside ProtectedFilesNote, never a second gate here).
+  // S3 (was the S2 files note, OR-20): the files, last and unwrapped, from
+  // the decrypted view; the note is only their fallback. Each is gated
+  // inside its own component, never a second gate here.
   assert.match(
-    ok,
-    /<\/For>\s*<ProtectedFilesNote view=\{view\(\)\} \/>\s*<\/>/,
+    code(ok).replace(/\s+/g, " "),
+    /<\/For> <ProtectedAttachments view=\{view\(\)\} channelId=\{props\.message\.channelId\} messageId=\{props\.message\.id\} message=\{props\.message\} e2ee=\{e2ee\} fallback=\{<ProtectedFilesNote view=\{view\(\)\} \/>\} \/> <\/>/,
   );
+  assert.equal(MESSAGE_FN.split("<ProtectedAttachments").length - 1, 1);
   assert.equal(MESSAGE_FN.split("<ProtectedFilesNote").length - 1, 1);
 
   const marker = between(
@@ -434,6 +439,12 @@ test("P3: attachments, embeds and components are never on a Protected row", () =
   assert.ok(guarded.includes("props.message.attachments"));
   assert.ok(guarded.includes("e2ee?.attachmentsFor(props.message.id)"));
   assert.ok(guarded.includes("props.message.embeds"));
+
+  // S3: the row's own files never reach the channel file component, which
+  // is mounted once (P2) and outside this block; the DM one stays inside.
+  assert.doesNotMatch(guarded, /ProtectedAttachment/);
+  assert.equal(count(code(SRC), "ProtectedAttachment"), 3, "import + mount");
+  assert.equal(count(code(SRC), "message.attachments"), 1);
 });
 
 // ---- P4 ---------------------------------------------------------------------
@@ -463,6 +474,18 @@ test("P4: reply previews come from the decrypted view only", () => {
   // The target's own `username` folds in its masquerade / webhook name.
   assert.doesNotMatch(preview, /message\(\)\??\.username\b/);
   assert.doesNotMatch(preview, /<MessageReply\s+message=/);
+  // A files-only target is a fixed line: how many at most, nothing of them.
+  assert.ok(
+    code(preview)
+      .replace(/\s+/g, " ")
+      .includes(
+        "const v = b.view; if (!v.text.trim() && filesNoteShown(v)) { " +
+          "return (v.files?.length ?? 0) > 1 " +
+          "? t`Sent multiple attachments` : t`Sent an attachment`; } " +
+          "const line = v.text",
+      ),
+  );
+  assert.equal(count(preview, ".files"), 1);
 
   const ids = Array.from({ length: 8 }, (_, i) => ULID(i));
   assert.deepEqual(H.protectedReplyTargets(ids, ULID(99)), ids.slice(0, 5));

@@ -59,11 +59,14 @@ const ROW_OPENERS: { rel: string; source: string; opens: number }[] = [
  * Openers that are not a plain message row, with their open counts: a
  * profile's avatar and banner (no message), and the encrypted attachment
  * (closed by the bridge's listing, `viewerFileGone`, through
- * `encrypted.messageId`).
+ * `encrypted.messageId`), and the protected attachment (protected channels
+ * never carry a timer; it passes no message id, so a deleted protected
+ * message does not close an open viewer).
  */
 const OTHER_OPENERS: Record<string, number> = {
   "components/modal/modals/UserProfile.tsx": 2,
   "components/app/interface/channels/text/EncryptedAttachment.tsx": 1,
+  "components/app/interface/channels/text/ProtectedAttachment.tsx": 1,
 };
 
 const OPEN = /type:\s*"image_viewer"\s*,/g;

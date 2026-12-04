@@ -47,6 +47,7 @@ import {
 import { useWindowCtx } from "@revolt/client/windowCtx";
 import { useModals } from "@revolt/modal";
 import { ProtectedShieldIcon } from "@revolt/ui/components/features/protected/ProtectedShieldIcon";
+import { ProtectedStorageMeter } from "@revolt/ui/components/features/protected/ProtectedStorageMeter";
 
 /**
  * Protected channel header pill and its click panel (W4 lane C3, plan D14,
@@ -70,9 +71,13 @@ import { ProtectedShieldIcon } from "@revolt/ui/components/features/protected/Pr
  * of the owner; a long re-securing (D36) gets amber wording and at most one
  * action, never a state change.
  *
+ * S3: seated members get the channel's storage meter (`storageMeterShown`);
+ * this panel is the one place every member can open.
+ *
  * Reads only the read-only shield hook and the bridge's `ProtectedUiApi`;
  * no request is sent unless the user clicks an action, except one read of
- * this account's own device listing to name the device in an owner notice.
+ * this account's own device listing to name the device in an owner notice,
+ * and the meter's one read when the panel opens.
  * Imports are file paths and every `styled` call takes a string tag (an
  * imported component at module scope blanks the app).
  */
@@ -522,6 +527,14 @@ export function ProtectedChannelPill(props: Props) {
     return pillSeats(api.seatsSnapshot(props.channel.id));
   };
 
+  /** S3: the advert; null with an older bridge, which shows no meter. */
+  const storageFlag = () => {
+    const api = ui();
+    return api && typeof api.protectedFlag === "function"
+      ? api.protectedFlag()
+      : null;
+  };
+
   // S2-D36: the re-securing cause, re-evaluated when its escalation is due.
   // Only while the shield is `resecuring`; a throwing or absent bridge
   // read is "unknown" (no escalation).
@@ -901,6 +914,12 @@ export function ProtectedChannelPill(props: Props) {
                   </PanelAction>
                 </Show>
               </Show>
+              <ProtectedStorageMeter
+                client={client()}
+                channelId={props.channel.id}
+                state={shield()?.state}
+                flag={storageFlag()}
+              />
               <Show when={failureText()}>
                 {(text) => <PanelError role="alert">{text()}</PanelError>}
               </Show>

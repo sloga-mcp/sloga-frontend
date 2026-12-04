@@ -55,12 +55,15 @@ import {
   protectedUiOf,
   structuralShellOf,
   tauriE2eeOffOf,
+  useProtectedShield,
 } from "@revolt/client/useProtectedChannel";
 import { useModals } from "@revolt/modal";
 import { Button } from "@revolt/ui/components/design/Button";
 import { Checkbox } from "@revolt/ui/components/design/Checkbox";
 import { CircularProgress } from "@revolt/ui/components/design/LoadingProgress";
+import { ProtectedStorageMeter } from "@revolt/ui/components/features/protected/ProtectedStorageMeter";
 
+import { ProtectedStorageMembers } from "./ProtectedStorageMembers";
 import {
   SeatList,
   editableSeatIds,
@@ -159,6 +162,10 @@ const REMOVAL_RECHECK_MS = 30_000;
  * failed protect. When the page has no verified state for the channel it
  * asks the bridge for one refresh, once per channel while it is mounted.
  *
+ * S3: the storage meter every seated member has in the channel's panel, with
+ * its own gate and read; under it, on this page alone, each member's part of
+ * it (`ProtectedStorageMembers`, closed until pressed).
+ *
  * Seats come from the bridge's last `GET .../seats` (`seatsSnapshot`).
  * When it has none (the channel isn't protected yet, or the bridge has not
  * opened it) the page reads `GET /channels/:id/seats` itself, read-only.
@@ -180,6 +187,7 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
   const flag = () =>
     ui()?.protectedFlag() ?? { enabled: false, defaultDeviceCap: null };
   const view = () => ui()?.protectedChannels.get(props.channel.id) ?? null;
+  const shield = useProtectedShield(() => props.channel.id);
   const snapshot = () => ui()?.seatsSnapshot(props.channel.id) ?? null;
 
   /**
@@ -1327,6 +1335,19 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
                   </>
                 )}
               </Show>
+
+              <ProtectedStorageMeter
+                client={client()}
+                channelId={props.channel.id}
+                state={shield()?.state}
+                flag={flag()}
+              />
+              <ProtectedStorageMembers
+                channel={props.channel}
+                owner={eligible()}
+                state={shield()?.state}
+                flag={flag()}
+              />
 
               {/* S4: history setting and wipe. Owner only, with the server's
                   history setting on and native's state verified. */}

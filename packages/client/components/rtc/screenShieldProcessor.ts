@@ -36,6 +36,10 @@ const SAMPLE_INTERVAL_MS = 150;
 /** Mosaic cell target: region drawn through a canvas this many times smaller. */
 const MOSAIC_FACTOR = 24;
 
+/** Output cap when painting falls back to requestAnimationFrame (see init):
+ * the fastest screen-share tier's frame rate. */
+const FALLBACK_MAX_FPS = 60;
+
 export class ScreenShieldProcessor {
   name = "screen-shield-processor";
   processedTrack: MediaStreamTrack | undefined;
@@ -91,7 +95,20 @@ export class ScreenShieldProcessor {
     if (!mosaicCtx) throw new Error("screen-shield: no mosaic context");
     this.#mosaicCtx = mosaicCtx;
 
-    const stream = this.#canvas.captureStream(30);
+    // With requestVideoFrameCallback, no frame-rate argument: a new frame is
+    // captured each time the canvas is painted, and `#scheduleFrame` paints
+    // once per SOURCE frame, so the output follows the capture, whose rate
+    // the quality tier already caps with `applyConstraints`. The old fixed
+    // `captureStream(30)` held the "1080p 60FPS" and "Game" tiers at 30 fps
+    // whenever the shield was on, while the menu promised 60.
+    //
+    // The rAF fallback paints on every display refresh (120–144 Hz on some
+    // monitors) whether or not the source has a new frame, so it keeps a
+    // cap — at the highest tier's rate, not the old 30.
+    const stream =
+      "requestVideoFrameCallback" in this.#video
+        ? this.#canvas.captureStream()
+        : this.#canvas.captureStream(FALLBACK_MAX_FPS);
     const track = stream.getVideoTracks()[0];
     if (!track) throw new Error("screen-shield: captureStream yielded no track");
     this.processedTrack = track;

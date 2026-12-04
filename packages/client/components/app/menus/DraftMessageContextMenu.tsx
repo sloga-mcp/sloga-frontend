@@ -2,7 +2,7 @@ import { Trans } from "@lingui-solid/solid/macro";
 import { Show } from "solid-js";
 import type { Channel } from "stoat.js";
 
-import { E2EESendError, useClient } from "@revolt/client";
+import { E2EESendError, useClient, useE2EE } from "@revolt/client";
 import { draftRowActions } from "@revolt/client/encryptedOnlyChat";
 import { dmPeerId } from "@revolt/client/encryptedOnlyGuard";
 import {
@@ -10,6 +10,10 @@ import {
   latchVersion,
   latchedForClient,
 } from "@revolt/client/encryptedOnlyLatch";
+import { canAttach } from "@revolt/client/protectedAttachmentPolicy";
+import { attachRefusalCopy, noticeCopy } from "@revolt/client/protectedCopy";
+import { storageReadingsOf } from "@revolt/client/protectedStorageMeter";
+import { useProtectedShield } from "@revolt/client/useProtectedChannel";
 import { useModals } from "@revolt/modal";
 import { useState } from "@revolt/state";
 import type { UnsentMessage } from "@revolt/state/stores/Draft";
@@ -39,7 +43,9 @@ interface Props {
 export function DraftMessageContextMenu(props: Props) {
   const state = useState();
   const client = useClient();
+  const e2ee = useE2EE();
   const { openModal } = useModals();
+  const protectedShield = useProtectedShield(() => props.channel.id);
 
   // A send refused before it went out (not encrypted, or files waiting for
   // a text message) is cancelled rather than deleted: nobody received it.
@@ -69,9 +75,56 @@ export function DraftMessageContextMenu(props: Props) {
   }
 
   /**
-   * Retry sending the draft message
+   * Why the files a retry would upload are refused on a protected channel, in
+   * the composer's words. Asked before anything is uploaded; the bridge asks
+   * the same again.
+   * @param ids Their IDs
+   * @returns Copy, or undefined when they may go
+   */
+  async function uploadRefusal(ids: string[]): Promise<string | undefined> {
+    const channel = props.channel;
+    const entries = ids.map((id) => state.draft.getFile(id));
+    // As the composer: an earlier try may hold the space it needs
+    const tried = entries.some((entry) => entry.protectedFile !== undefined);
+    const channelState = protectedShield()?.state;
+    const capability =
+      (await e2ee?.protectedAttachmentsAvailable().catch(() => false)) === true;
+
+    const decision = canAttach({
+      channelState,
+      capability,
+      flag: e2ee?.protectedFlag(),
+      flagStripped: client().isProtectedFlagStripped(channel.id),
+      files: entries.map((entry) => entry.file),
+      allowance: tried ? null : storageReadingsOf(client()).fresh(channel.id),
+    });
+    if (!decision.ok) return attachRefusalCopy(decision);
+    return channel.havePermission("UploadFiles")
+      ? undefined
+      : noticeCopy("files_not_permitted");
+  }
+
+  /**
+   * Retry sending the draft message. The files of a protected one are asked
+   * about first; the entry stays as it is when they are refused.
    */
   function retrySend() {
+    const ids = state.draft.filesToUpload(
+      props.channel.id,
+      props.draft.idempotencyKey,
+    );
+    if (!ids.length) return sendAgain();
+
+    void uploadRefusal(ids).then((refused) => {
+      if (refused === undefined) return sendAgain();
+      openModal({ type: "error2", error: new Error(refused) });
+    });
+  }
+
+  /**
+   * Send the draft message again
+   */
+  function sendAgain() {
     const channel = props.channel;
     state.draft.retrySend(
       client(),
@@ -115,9 +168,22 @@ export function DraftMessageContextMenu(props: Props) {
     state.draft.cancelSend(props.channel, props.draft.idempotencyKey);
   }
 
+  /**
+   * A protected message whose files are still uploading: it can be stopped
+   * with nothing sent
+   */
+  const uploading = () =>
+    props.draft.status === "sending" &&
+    state.draft.isUploading(props.draft.idempotencyKey);
+
   return (
-    <Show when={props.draft.status !== "sending"}>
+    <Show when={props.draft.status !== "sending" || uploading()}>
       <ContextMenu>
+        <Show when={uploading()}>
+          <ContextMenuButton icon={MdClose} onClick={deleteMessage} destructive>
+            <Trans>Cancel message</Trans>
+          </ContextMenuButton>
+        </Show>
         <Show
           when={
             props.draft.status === "failed" || props.draft.status === "unsent"
@@ -128,10 +194,13 @@ export function DraftMessageContextMenu(props: Props) {
               <Trans>Send anyway</Trans>
             </ContextMenuButton>
           </Show>
-          <Show when={resend() === "retry"}>
-            <ContextMenuButton icon={MdRefresh} onClick={retrySend}>
-              <Trans>Retry sending</Trans>
-            </ContextMenuButton>
+          {/* Nothing is left that a retry could send */}
+          <Show when={!props.draft.filesLost}>
+            <Show when={resend() === "retry"}>
+              <ContextMenuButton icon={MdRefresh} onClick={retrySend}>
+                <Trans>Retry sending</Trans>
+              </ContextMenuButton>
+            </Show>
           </Show>
           <Show when={props.draft.content}>
             <ContextMenuButton icon={MdContentCopy} onClick={copyText}>

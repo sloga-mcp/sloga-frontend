@@ -195,14 +195,21 @@ function bodyRetryAfterMs(body: unknown): number | null {
  * `left_until_reset`). On an `InSlowmode` 429 the header still describes the
  * request BUCKET, not the slowmode, so the longer of the two is the honest
  * wait; taking the maximum is that rule and is equal to "header first" on
- * every rate-limiter 429. Clamped to `RETRY_AFTER_MAX_MS`.
+ * every rate-limiter 429. Not clamped: a send whose wait is above the
+ * ceiling is refused, never posted early (`SendAction` `rate_limited`).
  */
-export function retryAfterMs(response: TextApiResponse): number | null {
+export function statedWaitMs(response: TextApiResponse): number | null {
   if (response.status !== 429) return null;
   const header = nonNegative(response.resetAfterMs);
   const body = bodyRetryAfterMs(response.body);
   if (header === null && body === null) return null;
-  return Math.min(Math.max(header ?? 0, body ?? 0), RETRY_AFTER_MAX_MS);
+  return Math.min(Math.max(header ?? 0, body ?? 0), Number.MAX_SAFE_INTEGER);
+}
+
+/** `statedWaitMs`, clamped to `RETRY_AFTER_MAX_MS`. */
+export function retryAfterMs(response: TextApiResponse): number | null {
+  const ms = statedWaitMs(response);
+  return ms === null ? null : Math.min(ms, RETRY_AFTER_MAX_MS);
 }
 
 /**
@@ -1256,7 +1263,7 @@ export interface SendTrigger {
   status: number;
   type: string | null;
   reason: string | null;
-  /** The 429 wait (null when none was named or not a 429). */
+  /** The 429 wait, unclamped (null when none was named or not a 429). */
   retryAfterMs: number | null;
 }
 
@@ -1272,6 +1279,8 @@ export interface SendContext {
    * all match (`ownSendRowBinds`); null binds nothing.
    */
   encrypted: unknown;
+  /** S3: the `blob_ids` POSTed with it, in order; empty = no files. */
+  blobIds: readonly string[];
   /**
    * An earlier attempt with THIS stored entry had an unknown outcome
    * (transport error, lost response, 5xx). Every orphan resolved at start
@@ -1280,6 +1289,13 @@ export interface SendContext {
   priorUnknown: boolean;
   /** The one Resecuring retry (re-encrypt under a new cid) is spent. */
   resecureRetried: boolean;
+  /** S3: the one retry after `ProtectedBlobInvalid` is spent. */
+  filesRetried: boolean;
+  /**
+   * S3: THIS cid was answered `ProtectedBlobInvalid` on its first attempt and
+   * no answer under it was lost, so the cid is used up and nothing is stored.
+   */
+  claimMissed: boolean;
   /** Consecutive retries so far (backoff index). */
   failures: number;
 }
@@ -1303,6 +1319,9 @@ export type SendAnswer =
  *   the SAME stored bytes after `delayMs`. Never re-encrypt.
  * - `retry_same`: a 429 (nothing was processed): re-send the SAME stored
  *   bytes after `delayMs`.
+ * - `rate_limited`: a 429 (nothing was processed) that names a wait above
+ *   `RETRY_AFTER_MAX_MS`: refused, with the wait; nothing is posted before
+ *   it is over.
  * - `confirm`: `GET /channels/:id/messages?after=<after>&sort=Latest`
  *   (`&before=<before>` for the next page), then classify the page with
  *   `{kind: "confirm", trigger}`.
@@ -1310,15 +1329,26 @@ export type SendAnswer =
  *   malformed): outcome still unknown, confirm again later, never "absent".
  * - `resecure_retry`: refresh, catch up / commit the pending Remove, then
  *   ONE retry: re-encrypt (new cid), replace the stored entry, send.
- * - `refused`: delete the stored entry, restore the draft, notice.
- *   `clientDefect` (ProtectedFieldRefused): Sentry, never retried.
- * - `maybe_unsent`: a DuplicateNonce whose row is not visible: never
- *   re-encrypt; notice "A message may not have been sent."
+ * - `files_retry` (S3): nothing was stored under this cid, which is used up:
+ *   release the files, upload them again (the same bytes), ONE new envelope
+ *   under a new cid. `clientDefect`: the cid was sent again after its claim
+ *   missed, which this client never does.
+ * - `refused`: the attempt is known not stored: delete the stored entry,
+ *   restore the draft, notice. `clientDefect` (ProtectedFieldRefused):
+ *   Sentry, never retried. Only ever for an answer that proves nothing was
+ *   stored; a 4xx without a `type` (not the server's own) never is.
+ * - `unresolved`: answered by a 4xx without a `type`, and the refetch does
+ *   not show the row: still unknown. The stored entry stays, nothing is sent
+ *   again here; a user's retry re-sends the SAME bytes.
+ * - `maybe_unsent`: possibly delivered, the row is not visible (a
+ *   DuplicateNonce, or any refusal after a lost answer): never sent again
+ *   under this cid or another; notice "A message may not have been sent."
  */
 export type SendAction =
   | { kind: "delivered"; raw: unknown; confirmed: boolean }
   | { kind: "unknown"; delayMs: number }
   | { kind: "retry_same"; delayMs: number }
+  | { kind: "rate_limited"; type: string | null; waitMs: number }
   | {
       kind: "confirm";
       trigger: SendTrigger;
@@ -1327,12 +1357,14 @@ export type SendAction =
     }
   | { kind: "confirm_later"; trigger: SendTrigger; delayMs: number }
   | { kind: "resecure_retry"; reason: string | null }
+  | { kind: "files_retry"; clientDefect: boolean }
   | {
       kind: "refused";
       status: number;
       type: string | null;
       clientDefect: boolean;
     }
+  | { kind: "unresolved" }
   | { kind: "maybe_unsent" };
 
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -1407,6 +1439,11 @@ function sameJson(a: unknown, b: unknown): boolean {
  * user as author, the cid as nonce, and `encrypted` equal to the payload
  * that was POSTed. Anything less is never adopted as the own send (the
  * server could otherwise bind the stored send to any message id).
+ *
+ * S3: a send with files also needs the row's `blob_ids` equal to the POSTed
+ * list, order included: with another list native would show the message's
+ * files as unavailable. Such a row is not adopted, so the send ends
+ * `maybe_unsent` and the row shows as any received one.
  */
 export function ownSendRowBinds(raw: unknown, ctx: SendContext): boolean {
   return (
@@ -1418,7 +1455,8 @@ export function ownSendRowBinds(raw: unknown, ctx: SendContext): boolean {
     raw.nonce === ctx.cid &&
     isRecord(ctx.encrypted) &&
     isRecord(raw.encrypted) &&
-    sameJson(raw.encrypted, ctx.encrypted)
+    sameJson(raw.encrypted, ctx.encrypted) &&
+    (ctx.blobIds.length === 0 || sameJson(raw.blob_ids, ctx.blobIds))
   );
 }
 
@@ -1427,28 +1465,60 @@ function triggerOf(response: TextApiResponse): SendTrigger {
     status: response.status,
     type: errorTypeOf(response.body),
     reason: reasonOf(response.body),
-    retryAfterMs: retryAfterMs(response),
+    retryAfterMs: statedWaitMs(response),
   };
 }
 
 /**
- * A non-2xx 4xx whose attempt is KNOWN not to have landed (no earlier
- * unknown outcome, or the confirm refetch found no row).
+ * A 4xx without a `type`, other than a 429: a proxy's answer, not the
+ * server's, so it says nothing about what was stored. The limiter's own 429
+ * has no type either, and it answers before anything is processed.
  */
-function afterKnownFailure(
-  trigger: SendTrigger,
-  ctx: SendContext,
-  confirmed: boolean,
-): SendAction {
+function isUntypedRefusal(trigger: SendTrigger): boolean {
+  return (
+    trigger.type === null && is4xx(trigger.status) && trigger.status !== 429
+  );
+}
+
+/**
+ * A non-2xx 4xx with no earlier answer under this cid lost. Its attempt is
+ * KNOWN not to have landed, except for a DuplicateNonce ("possibly
+ * delivered") and an untyped refusal (unknown): those are confirmed first.
+ */
+function afterKnownFailure(trigger: SendTrigger, ctx: SendContext): SendAction {
   if (trigger.status === 429) {
+    const waitMs = trigger.retryAfterMs;
+    if (waitMs !== null && waitMs > RETRY_AFTER_MAX_MS) {
+      return { kind: "rate_limited", type: trigger.type, waitMs };
+    }
     return {
       kind: "retry_same",
-      delayMs: trigger.retryAfterMs ?? publishBackoffMs(ctx.failures),
+      delayMs: waitMs ?? publishBackoffMs(ctx.failures),
     };
   }
-  if (trigger.type === "DuplicateNonce") {
+  if (isUntypedRefusal(trigger)) return startConfirm(trigger, ctx);
+  // Design 9.2, `DuplicateNonce` after a claim miss: "NOT possibly delivered
+  // ...: the claim miss used the cid up and stored nothing (3.10). Handled
+  // as the row before this one (a NEW cid)"; a client defect.
+  const usedUp = trigger.type === "DuplicateNonce" && ctx.claimMissed;
+  if (trigger.type === "DuplicateNonce" && !usedUp) {
     // "Possibly delivered": confirm, never re-encrypt under a new cid.
-    return confirmed ? { kind: "maybe_unsent" } : startConfirm(trigger, ctx);
+    return startConfirm(trigger, ctx);
+  }
+  if (trigger.type === "ProtectedBlobInvalid" || usedUp) {
+    // Design 9.2, `ProtectedBlobInvalid`: "ONLY on the first attempt under
+    // that cid, its answer received: nothing was stored ... sends a NEW
+    // envelope under a NEW cid, once; if that is refused too: These files
+    // couldn't be sent."
+    if (ctx.blobIds.length > 0 && !ctx.filesRetried) {
+      return { kind: "files_retry", clientDefect: usedUp };
+    }
+    return {
+      kind: "refused",
+      status: usedUp ? 400 : trigger.status,
+      type: "ProtectedBlobInvalid",
+      clientDefect: usedUp,
+    };
   }
   // W4d X#5: `not_member` is never retried here: re-encrypting for a group
   // the DS says this device is not in cannot land. Refused; the manager
@@ -1477,10 +1547,13 @@ function startConfirm(trigger: SendTrigger, ctx: SendContext): SendAction {
 /**
  * Classify one protected-send answer or confirm page (D10).
  *
- * Unknown-outcome rule [PA#3]: after an attempt whose outcome is unknown,
- * ANY later non-2xx answer (DuplicateNonce, ProtectedChannelResecuring,
- * 429, other 4xx) first confirms by refetch. Found: delivered. Absent: the
- * attempt failed, and only then is the answer acted on.
+ * Unknown-outcome rule [PA#3], narrowed by design 9.2 (#376): after an
+ * attempt whose answer was lost, ANY later refusal under that cid
+ * (DuplicateNonce, ProtectedBlobInvalid, Resecuring, 429, other 4xx) speaks
+ * of the attempt it answers, not of the lost one, so it is "possibly
+ * delivered": confirm by refetch. Found: delivered. Absent: the message may
+ * have been stored and deleted since, so "the bridge never posts it again on
+ * its own, under this cid or a new one".
  */
 export function classifySendAnswer(
   answer: SendAnswer,
@@ -1504,7 +1577,7 @@ export function classifySendAnswer(
       }
       const trigger = triggerOf(response);
       if (ctx.priorUnknown) return startConfirm(trigger, ctx);
-      return afterKnownFailure(trigger, ctx, false);
+      return afterKnownFailure(trigger, ctx);
     }
     case "confirm_transport_error":
       return {
@@ -1538,8 +1611,10 @@ export function classifySendAnswer(
           return { kind: "confirm", trigger, after, before: oldest };
         }
       }
-      // Absent: the attempt failed. Act on the answer that triggered this.
-      return afterKnownFailure(trigger, ctx, true);
+      // Absent is not "failed": never act on the answer that led here.
+      return {
+        kind: isUntypedRefusal(trigger) ? "unresolved" : "maybe_unsent",
+      };
     }
   }
 }

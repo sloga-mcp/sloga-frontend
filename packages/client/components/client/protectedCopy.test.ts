@@ -33,6 +33,10 @@
  *   only when the caller says history is visible; a count shows only as a
  *   whole number; the S1 strings are the ones C0 had.
  *
+ * - S3 (lane F1b): every file notice, refusal and file state has its text;
+ *   the ones that share a text do so on purpose; a 429 names its wait rounded
+ *   up; a limit shows only when it is known; no byte count but the limit.
+ *
  * `@lingui/core/macro` only runs inside the build, so a module hook swaps it
  * for a stand-in `t` that fills in the values. The asserted text is the
  * source text with its values (the msgid once placeholders are named), not a
@@ -45,6 +49,10 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
 
+import type {
+  ProtectedAttachRefusal,
+  ProtectedFileState,
+} from "./protectedAttachmentPolicy.ts";
 import type { ClientReasonWithCopy } from "./protectedCopy.ts";
 import type {
   RemovalReasonCarrier,
@@ -103,13 +111,16 @@ registerHooks({
 const {
   CLIENT_REASONS_WITH_COPY,
   REMOVED_NAMES_LISTED_MAX,
+  attachRefusalCopy,
   auditActionLabel,
   auditCopy,
   backupNoteCopy,
   backupTextCopy,
   clientReasonCopy,
+  composerCopy,
   dividerCopy,
   errorUiCopy,
+  fileStateCopy,
   markerCopy,
   messageCopy,
   noticeCopy,
@@ -118,6 +129,7 @@ const {
   reasonProblemCopy,
   reasonTooLongCopy,
   removalReasonHintCopy,
+  retryAfterCopy,
   rowNoteCopy,
   rowStateCopy,
   settingsCopy,
@@ -1573,4 +1585,207 @@ test("S4 copy: a kind this build does not know reads the fail-closed line", () =
     auditCopy("later_action" as never, { actor: "Ann", channel: "general" }),
     "Ann performed an action",
   );
+});
+
+// ------------------------------------------------- S3 channel files (F1b) --
+
+const LIMITS = { maxSize: 20_971_520, maxCount: 5 };
+const refusal = (reason: ProtectedAttachRefusal, over = {}) =>
+  attachRefusalCopy({ reason, ...LIMITS, ...over });
+
+/** Every file notice and its text (`max` null). */
+const FILE_NOTICES = {
+  files_send_failed: "These files couldn't be sent. Try again.",
+  files_too_long:
+    "This message is too long to send with these files. Shorten it or remove a file.",
+  files_unavailable: "Files in protected channels are unavailable right now.",
+  files_not_on_device: "Files aren't available on this device yet.",
+  files_too_many: "This message has too many files. Remove some and try again.",
+  files_not_permitted:
+    "You don't have permission to send files in this channel.",
+  files_retry_later: "Too many requests. Try again later.",
+  storage_full: "This channel's file storage is full.",
+  storage_share_full: "You've used your share of this channel's file storage.",
+  file_too_large: "This file is too large.",
+  file_empty: "This file is empty.",
+  upload_stopped: "Upload stopped.",
+  uploads_frozen: "Files can't be sent while this channel is frozen.",
+  downloads_frozen: "Downloads are paused while this channel is frozen.",
+  file_unavailable: "Sloga's servers no longer have this file.",
+  file_limit_today:
+    "Today's download limit for this file is reached. Try again tomorrow.",
+  file_load_failed: "This file couldn't be loaded.",
+} as const;
+
+/** Every refusal and its text. `Record`: a new reason fails tsc here. */
+const REFUSALS: Record<ProtectedAttachRefusal, string> = {
+  flag_stripped:
+    "The server stopped marking this channel as protected. This device still treats it as a protected channel and won't send unencrypted messages here.",
+  unverified: CATCH_ALL,
+  flag_off: "Files can't be sent in protected channels yet.",
+  frozen: FILE_NOTICES.uploads_frozen,
+  not_seated:
+    "You don't have a seat in this protected channel. Ask the owner for a seat.",
+  capacity: "This device can't open this channel yet.",
+  not_available: "Not available on this device",
+  resecuring: "Re-securing this channel\u2026",
+  capability_missing: "Files aren't available on this device yet.",
+  capability_unknown:
+    "Checking whether files are available on this device\u2026",
+  too_many: "You can send up to 5 files in one message here.",
+  empty: FILE_NOTICES.file_empty,
+  too_big: "This file is too large. The limit is 20.97 MB.",
+  storage_full: FILE_NOTICES.storage_full,
+  share_full: FILE_NOTICES.storage_share_full,
+};
+
+/** Every file state and its line. */
+const FILE_STATES: Record<ProtectedFileState, string | null> = {
+  ready: null,
+  pending: "Not downloaded yet.",
+  unavailable: "This file isn't available right now.",
+  unsupported: "Update Sloga to open this file.",
+  too_large: "This file is too large for this version of Sloga.",
+  malformed: "This file is damaged and can't be opened.",
+  conflict:
+    "This file doesn't match the one first sent with this message, so it wasn't opened.",
+  failed: FILE_NOTICES.file_load_failed,
+  downloading: "Downloading\u2026",
+  limited: FILE_NOTICES.file_limit_today,
+  type_unsupported: "This file type can't be shown here.",
+  not_ready: "Files can't be downloaded in this channel right now.",
+  downloads_frozen: FILE_NOTICES.downloads_frozen,
+  deleted: "Files were deleted from Sloga's servers.",
+};
+
+test("S3 notices: each file notice has its own text", () => {
+  for (const [kind, text] of Object.entries(FILE_NOTICES)) {
+    assert.equal(noticeCopy(kind as keyof typeof FILE_NOTICES), text, kind);
+  }
+  const texts = Object.values(FILE_NOTICES);
+  assert.equal(new Set(texts).size, texts.length);
+});
+
+test("S3 refusals: every reason has its text, and the limits it names", () => {
+  for (const [reason, text] of Object.entries(REFUSALS)) {
+    assert.equal(refusal(reason as ProtectedAttachRefusal), text, reason);
+  }
+  const texts = Object.values(REFUSALS);
+  assert.equal(new Set(texts).size, texts.length);
+  assert.equal(
+    refusal("too_many", { maxCount: 1 }),
+    "You can send 1 file in one message here.",
+  );
+  assert.equal(
+    noticeCopy("files_too_many", 3),
+    refusal("too_many", { maxCount: 3 }),
+  );
+  assert.equal(
+    refusal("too_big", { maxSize: 5_000_000 }),
+    "This file is too large. The limit is 5 MB.",
+  );
+  // the composer's existing refusal is the flag-off one
+  assert.equal(composerCopy.filesRefused(), REFUSALS.flag_off);
+  // a device that can't yet is never told that verification failed
+  for (const r of ["capability_missing", "capability_unknown"] as const) {
+    assert.doesNotMatch(refusal(r), /verif|wrong/i);
+  }
+});
+
+test("S3 file states: every state has its line; only a ready file has none", () => {
+  for (const [state, text] of Object.entries(FILE_STATES)) {
+    assert.equal(fileStateCopy(state as ProtectedFileState), text, state);
+  }
+  const texts = Object.values(FILE_STATES);
+  assert.equal(new Set(texts).size, texts.length);
+  assert.equal(texts.filter((x) => x === null).length, 1);
+  // Only the server's own 404 says it lost a file, only a deleted tank that
+  // it deleted one: never a limit, a verdict without a cause, or a wait.
+  for (const [state, text] of Object.entries(FILE_STATES)) {
+    if (state === "deleted") continue;
+    assert.doesNotMatch(text ?? "", /server|delet|no longer/i, state);
+  }
+  assert.doesNotMatch(FILE_NOTICES.file_limit_today, /server|delet|no longer/i);
+});
+
+test("S3 429: the wait is named, rounded up, and never without a number it has", () => {
+  const cases: [number | null, string][] = [
+    [1, "Try again in 1 second."],
+    [2, "Try again in 2 seconds."],
+    [45, "Try again in 45 seconds."],
+    [119, "Try again in 119 seconds."],
+    [120, "Try again in 2 minutes."],
+    [121, "Try again in 3 minutes."],
+    [7140, "Try again in 119 minutes."],
+    [7141, "Try again in 2 hours."],
+    [7200, "Try again in 2 hours."],
+    [7201, "Try again in 3 hours."],
+    [86_400, "Try again in 24 hours."],
+  ];
+  for (const [seconds, text] of cases) {
+    assert.equal(retryAfterCopy(seconds), text);
+    assert.equal(noticeCopy("files_retry_later", seconds), text);
+  }
+  for (const bad of [null, 0, -1, 1.5, Number.NaN, Infinity]) {
+    assert.equal(retryAfterCopy(bad), FILE_NOTICES.files_retry_later);
+  }
+});
+
+test("S3 end to end: a server answer reads its line through errorUiCopy", () => {
+  const copy = (
+    type: string,
+    body: object,
+    op: "send" | "upload" | "download",
+  ) =>
+    errorUiCopy(
+      protectedNoticeForError(
+        { source: "server", status: 400, type, body: { type, ...body } },
+        { op, files: true },
+      ),
+    );
+  assert.equal(
+    copy("ProtectedBlobInvalid", {}, "send"),
+    "These files couldn't be sent. Try again.",
+  );
+  assert.equal(
+    copy("InSlowmode", { retry_after: 30 }, "download"),
+    "Try again in 30 seconds.",
+  );
+  assert.equal(
+    copy("FileTooLarge", { max: 20_971_852 }, "upload"),
+    "This file is too large. The limit is 20.97 MB.",
+  );
+  assert.equal(
+    copy("ProtTankFrozen", {}, "download"),
+    FILE_NOTICES.downloads_frozen,
+  );
+  for (const reason of ["files_send_failed", "upload_stopped"] as const) {
+    const failure = { source: "client", reason };
+    assert.equal(
+      errorUiCopy(protectedNoticeForError(failure, { op: "send" })),
+      FILE_NOTICES[reason],
+    );
+  }
+});
+
+test("S3 copy: no id, placeholder, dash or byte count; an unknown kind fails closed", () => {
+  const all = [
+    ...Object.values(FILE_NOTICES),
+    ...Object.values(REFUSALS),
+    ...Object.values(FILE_STATES).filter((x) => x !== null),
+  ];
+  for (const text of all) {
+    assert.match(text, /^[\x20-\x7e\u2026]+$/, text);
+    assert.doesNotMatch(text, /[{}$!]|undefined|null|NaN|\[object/, text);
+    assert.doesNotMatch(text, /\d{4,}/, text);
+    assert.equal(text, text.trim());
+  }
+  assert.equal(refusal("later" as never), FILE_NOTICES.files_unavailable);
+  assert.equal(fileStateCopy("later" as never), FILE_STATES.failed);
+  for (const bad of [null, 0, -1, Number.NaN]) {
+    assert.equal(
+      noticeCopy("file_too_large", bad),
+      FILE_NOTICES.file_too_large,
+    );
+  }
 });
