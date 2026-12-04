@@ -539,6 +539,12 @@ export type Modals =
          */
         messageId?: string;
         idx?: number;
+        /**
+         * For a file the bridge does not list (a protected channel's):
+         * whether its message is gone. Read reactively by the viewer, which
+         * closes itself once this answers true.
+         */
+        gone?: () => boolean;
       };
     }
   | {

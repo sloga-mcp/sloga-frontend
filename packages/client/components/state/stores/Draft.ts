@@ -1433,13 +1433,17 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     // A file picked for a protected channel takes no path below, should the
     // channel ever stop reading as protected
     if (draft.files?.some((id) => this.fileCache[id]?.protectedFor)) {
-      return this.refuseUnqueued(
-        channel.id,
-        draft,
-        new StoatSdk.ProtectedFieldRefusedClient("protectedFiles"),
-        existingDraft,
-        retryOf,
-      );
+      const error = new StoatSdk.ProtectedFieldRefusedClient("protectedFiles");
+      // A retried entry shows the protected notice, not the error's name
+      if (retryOf) {
+        this.markProtectedFailed(channel.id, retryOf, error, true, {
+          hadFiles: true,
+          filesPosted: false,
+          wasPosted: false,
+        });
+        throw error;
+      }
+      return this.refuseUnqueued(channel.id, draft, error, existingDraft);
     }
 
     // The files half of a split first send (its text already went out) is
