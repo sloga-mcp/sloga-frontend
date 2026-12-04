@@ -1230,6 +1230,50 @@ class Voice {
    */
   screenShareSurface: Accessor<string | undefined>;
 
+  /**
+   * The quality tier the live web/desktop screen share is running at, or
+   * `undefined` when there is none to change: no share, a share still in the
+   * OS picker, or the Android native leg (its own tier table, and a second
+   * SFU participant this class does not re-encode). Gated on `screenshare()`
+   * so a stale name can never outlive the share it describes.
+   */
+  screenShareQualityName: Accessor<ScreenShareQualityName | undefined>;
+  #setScreenShareQualityName: Setter<ScreenShareQualityName | undefined>;
+
+  /**
+   * The current web/desktop share, held for mid-share quality switches.
+   * `track` is the published share (what the encoder sees); `source` is the
+   * RAW getDisplayMedia track, captured before the privacy shield can wrap
+   * it — constraints must land on the capture, not on the shield's canvas
+   * stream, or a tier change would only move the bitrate. `qualities` is the
+   * tier table this share was offered, so a switch can never pick a tier the
+   * start dialog would not have.
+   */
+  #liveShare:
+    | {
+        track: LocalVideoTrack;
+        source: MediaStreamTrack;
+        qualities: Partial<Record<ScreenShareQualityName, ScreenShareQuality>>;
+        /**
+         * The last tier ASKED for, set when an apply is queued (the name
+         * signal only moves once one finishes). What a shield attach/detach
+         * re-applies, since `stopProcessor` restores the capture's
+         * start-time constraints.
+         */
+        requested: ScreenShareQualityName;
+      }
+    | undefined;
+  /** Serialises quality applies so two quick picks cannot interleave. */
+  #shareQualityQueue: Promise<void> = Promise.resolve();
+  /**
+   * Each screen-share track's RAW capture, kept apart from `#liveShare`
+   * because it must outlive `#clearLiveShare`: with the shield on, the
+   * track's `mediaStreamTrack` is a canvas stream that stays live after the
+   * shared window closes, and the stop path clears `#liveShare` before a
+   * republish in flight gets to ask whether the capture ended.
+   */
+  #shareSources = new WeakMap<LocalTrack, MediaStreamTrack>();
+
   fullscreen: Accessor<boolean>;
   #setFullscreen: Setter<boolean>;
 
@@ -2786,6 +2830,13 @@ class Voice {
     const [screenshare, setScreenshare] = createSignal(false);
     this.screenshare = screenshare;
     this.#setScreenshare = setScreenshare;
+
+    const [shareQualityName, setShareQualityName] = createSignal<
+      ScreenShareQualityName | undefined
+    >();
+    this.screenShareQualityName = () =>
+      screenshare() ? shareQualityName() : undefined;
+    this.#setScreenShareQualityName = setShareQualityName;
 
     this.screenShareSurface = () => {
       // Both reads are the reactive dependencies — see the field's doc.
@@ -4721,6 +4772,7 @@ class Voice {
       this.#setState("CONNECTING");
       this.#setVideo(false);
       this.#setScreenshare(false);
+      this.#clearLiveShare();
     });
 
     /**
@@ -6376,6 +6428,7 @@ class Voice {
       this.whisper.reset();
       this.#setIncomingWhisperFrom(undefined);
       this.#screenShield = undefined;
+      this.#clearLiveShare();
       // Ends the capture surface and releases every held key and button. A
       // controller who leaves the call while holding Ctrl must not leave it
       // held down on someone else's machine — the sharer's native watchdog
@@ -7748,8 +7801,20 @@ class Voice {
             const pub = room.localParticipant.trackPublications.get(sid);
             const track = pub?.track;
             if (!pub || !track) continue;
+            if (this.#captureEnded(track)) continue;
             await room.localParticipant.unpublishTrack(track, false);
             if (this.room() !== room) return;
+            // Re-checked AFTER the unpublish: a shared window closed during
+            // that round trip has already run the stop path (livekit's own
+            // `ended` hook went with the unpublish; ours on the track did
+            // not), and republishing the dead track would leave viewers a
+            // frozen tile while the sharer's UI says they are not sharing.
+            if (this.#captureEnded(track)) {
+              // Unpublished with stop=false above, so nothing else will
+              // release it (or its shield processor).
+              track.stop();
+              continue;
+            }
             await room.localParticipant.publishTrack(track, pub.options);
           }
         } finally {
@@ -8915,10 +8980,25 @@ class Voice {
       } else if (!want && this.#screenShield) {
         await track.stopProcessor();
         this.#screenShield = undefined;
+      } else {
+        return;
       }
     } catch (error) {
       console.error("screen shield sync failed", error);
       this.#screenShield = undefined;
+    }
+    // Re-apply the tier last ASKED for, queued behind any apply in flight.
+    // livekit's `stopProcessor` re-applies the capture's START-time
+    // constraints, and the start dialog fires this sync and its quality pick
+    // together, unordered — so unticking the shield while picking 1440p
+    // could land the reset last and put the capture back on the start tier
+    // under a 1440p checkmark. An attach needs it too: the shield's fresh
+    // canvas track carries no content hint.
+    const share = this.#liveShare;
+    const quality =
+      share && share.track === track && share.qualities[share.requested];
+    if (share && quality) {
+      void this.#queueScreenShareQuality(share.track, share.source, quality);
     }
   }
 
@@ -10842,6 +10922,184 @@ class Voice {
   }
 
   /**
+   * The tiers the live web/desktop share can switch between, in the same
+   * order the start dialog lists them. Empty when there is no such share.
+   */
+  screenShareQualityOptions(): {
+    name: ScreenShareQualityName;
+    fullName: string;
+  }[] {
+    if (!this.screenShareQualityName()) return [];
+    const qualities = this.#liveShare?.qualities ?? {};
+    return (Object.keys(qualities) as ScreenShareQualityName[]).map((name) => ({
+      name,
+      fullName: qualities[name]!.fullName,
+    }));
+  }
+
+  /**
+   * Change the quality of the screen share that is already running, without
+   * stopping it: capture resolution/framerate, content hint, RTP bitrate cap
+   * and degradation preference all move to the new tier. Not persisted — the
+   * stored default stays whatever the start dialog / settings say, exactly as
+   * picking a tier in the start dialog without "Don't ask me again" behaves.
+   *
+   * One thing a mid-share switch cannot change is the simulcast layer COUNT
+   * (fixed at publish); see the Game tier's note in
+   * `getEnabledScreenShareQualities`.
+   */
+  async setScreenShareQuality(name: ScreenShareQualityName) {
+    const share = this.#liveShare;
+    if (!share || !this.screenshare()) return;
+    const quality = share.qualities[name];
+    if (!quality) return;
+    await this.#queueScreenShareQuality(share.track, share.source, quality);
+  }
+
+  /**
+   * Whether a local track's CAPTURE has ended. `mediaStreamTrack` alone is
+   * not enough for a shielded screen share: it is the shield's canvas stream,
+   * which keeps running after the shared window closes — the raw capture held
+   * in `#liveShare` is the one that ends.
+   */
+  #captureEnded(track: LocalTrack) {
+    // Screen sources only. A mic or camera whose device ended is livekit's
+    // to recover (its device fallback restarts the track), and skipping one
+    // here would drop it from the call while the UI still shows it on.
+    if (
+      track.source !== Track.Source.ScreenShare &&
+      track.source !== Track.Source.ScreenShareAudio
+    ) {
+      return false;
+    }
+    const raw = this.#shareSources.get(track) ?? track.mediaStreamTrack;
+    return raw.readyState === "ended";
+  }
+
+  /** Drop the live-share handle; the share it described is gone. */
+  #clearLiveShare() {
+    this.#liveShare = undefined;
+    this.#setScreenShareQualityName(undefined);
+  }
+
+  /**
+   * Run `#applyScreenShareQuality` behind any apply already in flight, so two
+   * quick picks land in order instead of interleaving their constraint and
+   * sender writes.
+   */
+  #queueScreenShareQuality(
+    shareTrack: LocalVideoTrack,
+    source: MediaStreamTrack,
+    quality: ScreenShareQuality,
+  ) {
+    if (this.#liveShare?.track === shareTrack) {
+      this.#liveShare.requested = quality.name;
+    }
+    // `.catch` first: the apply is written never to reject, but one that did
+    // must not leave the queue rejected and silently skip every later pick.
+    const run = this.#shareQualityQueue
+      .catch(() => undefined)
+      .then(() => this.#applyScreenShareQuality(shareTrack, source, quality));
+    this.#shareQualityQueue = run;
+    return run;
+  }
+
+  /**
+   * Move a live share to `quality`. Never throws: a constraint the capture
+   * rejects is reported through `onErr` and leaves the previous tier (and the
+   * switcher's checkmark) in place.
+   */
+  async #applyScreenShareQuality(
+    shareTrack: LocalVideoTrack,
+    source: MediaStreamTrack,
+    quality: ScreenShareQuality,
+  ) {
+    // The share may have ended (or been replaced) while this apply waited in
+    // the queue; touching a stopped track would only throw.
+    if (source.readyState === "ended") return;
+    try {
+      // On the RAW capture, not `shareTrack.mediaStreamTrack`: with the
+      // privacy shield on, that getter is the shield's canvas stream, and the
+      // canvas follows the source's size — so this is what actually changes
+      // the resolution the encoder receives.
+      await source.applyConstraints({
+        frameRate: { max: quality.resolution.frameRate },
+        width:
+          quality.resolution.width === 0
+            ? undefined
+            : { max: quality.resolution.width },
+        height:
+          quality.resolution.width === 0
+            ? undefined
+            : { max: quality.resolution.height },
+      });
+    } catch (error) {
+      // A snackbar, not `onErr`: Chrome's OverconstrainedError usually has
+      // an empty message, so the raw exception reads as a blank error modal.
+      console.warn("could not change screen-share quality", error);
+      // Fall back to the tier that IS applied, unless a newer pick has
+      // already replaced this request — so a shield toggle does not retry a
+      // tier the capture just rejected.
+      const share = this.#liveShare;
+      if (share?.track === shareTrack && share.requested === quality.name) {
+        share.requested = this.screenShareQualityName() ?? share.requested;
+      }
+      const notice = t`Couldn't change stream quality`;
+      if (this.#snackbar) {
+        this.#snackbar.show({
+          message: notice,
+          autoCloseDelay: 6000,
+          closeable: true,
+        });
+      } else {
+        this.onErr(new Error(notice));
+      }
+      return;
+    }
+    // The hint belongs on the track the ENCODER reads — the shield's output
+    // while one is attached, the raw capture otherwise. Set on both, so it is
+    // already right if the shield is switched off after this.
+    source.contentHint = quality.contentHint;
+    shareTrack.mediaStreamTrack.contentHint = quality.contentHint;
+    // Re-cap the publish bitrate to the picked tier. applyConstraints above
+    // only changes the captured resolution/framerate; the RTP sender keeps
+    // whatever maxBitrate was set at publish time, so a 720p->1440p switch
+    // would otherwise stay starved (or, going the other way, keep an
+    // over-large cap). Best-effort — a failure just leaves the publish-time
+    // cap in place.
+    await this.#applyScreenShareEncoding(shareTrack, quality);
+    // Tiers disagree about what to protect, so this has to move with the
+    // tier rather than being set once at publish. Best-effort: a failure just
+    // leaves the previous preference in place.
+    await shareTrack
+      .setDegradationPreference(quality.degradationPreference)
+      .catch(() => undefined);
+    // Carry the tier into the publication's options. A reconnect or E2EE
+    // republish (`republishAllTracks`) publishes again from `pub.options`,
+    // which still hold the START tier's encoding — without this the sender
+    // would quietly drop back to the old bitrate/framerate cap while the
+    // switcher kept showing the new tier.
+    const pub = this.room()?.localParticipant.getTrackPublication(
+      Track.Source.ScreenShare,
+    );
+    if (pub && pub.track === shareTrack) {
+      pub.options = {
+        ...pub.options,
+        screenShareEncoding: {
+          maxBitrate: quality.maxBitrateKbps * 1000,
+          maxFramerate: quality.resolution.frameRate,
+        },
+        degradationPreference: quality.degradationPreference,
+      };
+    }
+    // Only if this is still the share we were asked about: a stop + restart
+    // while the apply was in flight already set the new share's own tier.
+    if (this.#liveShare?.track === shareTrack) {
+      this.#setScreenShareQualityName(quality.name);
+    }
+  }
+
+  /**
    * Cap the live screen-share sender's bitrate/framerate to the given quality
    * tier via RTCRtpSender.setParameters. Needed when the picker changes quality
    * after the track is already published — setScreenShareEnabled's encoding is
@@ -11156,6 +11414,7 @@ class Voice {
       // The track's stop() already tore the processor down; just drop the
       // handle so the next share starts from a clean slate.
       this.#screenShield = undefined;
+      this.#clearLiveShare();
 
       this.#setScreenshare(room.localParticipant.isScreenShareEnabled);
 
@@ -11324,6 +11583,21 @@ class Voice {
           const shareTrack = localTrack.videoTrack;
           if (!shareTrack)
             throw new Error("screen share published without a video track");
+          // The RAW capture, read before the privacy shield below can wrap
+          // it: once a processor is attached, `mediaStreamTrack` returns the
+          // shield's canvas stream, and constraints applied there leave the
+          // actual capture resolution untouched.
+          const shareSource = shareTrack.mediaStreamTrack;
+          // Held for the in-call quality switcher, so the tier can be changed
+          // without ending the share.
+          this.#liveShare = {
+            track: shareTrack,
+            source: shareSource,
+            qualities,
+            requested: initialQuality.name,
+          };
+          this.#shareSources.set(shareTrack, shareSource);
+          this.#setScreenShareQualityName(initialQuality.name);
           // The consent decision, made HERE (its inputs are all in hand) so
           // the hold is set before the first await below: a 1->0 edge
           // landing during `setProcessor(shield)` or `screenAudioSupported`
@@ -11398,7 +11672,22 @@ class Voice {
           // This event is only fired if the screen share is ended by closing the window being streamed.
           // This catches the ending and disables screen sharing on our side. If this weren't here,
           // livekit would still share stream audio after closing the window being streamed.
-          localTrack.on("ended", () => {
+          //
+          // 🔴 On the TRACK, not the publication. The publication only
+          // relays the track's `ended`, and livekit detaches that relay in
+          // `setTrack(undefined)` on every unpublish — so after any republish
+          // (reconnect, E2EE flip, declaration seam) a listener on `localTrack`
+          // never fired again. Closing the shared window then left livekit to
+          // unpublish on its own while `screenshare()` stayed true: the share
+          // button stuck on "Stop sharing" for a share that no longer existed.
+          // The track object survives republishes, and livekit drops its own
+          // `ended` hook in `stop()`, so a deliberate stop cannot fire this.
+          shareTrack.on("ended", () => {
+            // Never let a late event START a share: `toggleScreenshare` with
+            // `screenshare()` false is the start branch. And only for the share
+            // this listener was attached to.
+            if (!this.screenshare()) return;
+            if (this.#liveShare?.track !== shareTrack) return;
             this.toggleScreenshare();
             const oldAudioTrack = room.localParticipant.getTrackPublication(
               Track.Source.ScreenShareAudio,
@@ -11547,32 +11836,14 @@ class Voice {
             // track was cleared) and the guard that used to wrap this body
             // silently skipped ALL of it -- the constraints, the hint, the
             // encoding, AND the audio-untick unpublish below, so declined
-            // system audio kept streaming.
-            await shareTrack.mediaStreamTrack.applyConstraints({
-              frameRate: { max: quality.resolution.frameRate },
-              width:
-                quality.resolution.width === 0
-                  ? undefined
-                  : { max: quality.resolution.width },
-              height:
-                quality.resolution.width === 0
-                  ? undefined
-                  : { max: quality.resolution.height },
-            });
-            shareTrack.mediaStreamTrack.contentHint = quality.contentHint;
-            // Re-cap the publish bitrate to the picked tier. applyConstraints
-            // above only changes the captured resolution/framerate; the RTP
-            // sender keeps whatever maxBitrate was set at publish time, so a
-            // 720p->1440p switch would otherwise stay starved (or, going the
-            // other way, keep an over-large cap). Best-effort — a failure
-            // just leaves the publish-time cap in place.
-            await this.#applyScreenShareEncoding(shareTrack, quality);
-            // Tiers disagree about what to protect, so this has to move with
-            // the tier rather than being set once at publish. Best-effort:
-            // a failure just leaves the previous preference in place.
-            await shareTrack
-              .setDegradationPreference(quality.degradationPreference)
-              .catch(() => undefined);
+            // system audio kept streaming. The same apply the in-call quality
+            // switcher uses; it never throws, so a rejected constraint can no
+            // longer skip the audio untick below.
+            await this.#queueScreenShareQuality(
+              shareTrack,
+              shareSource,
+              quality,
+            );
             if (!audio && audioTrack) {
               // 🔴 Branch on PROVENANCE, not on liveness. `suppressPickerAudio`
               // is the same platform decision that chose the capture path for
@@ -11661,6 +11932,7 @@ class Voice {
                 // for the length of the unpublish.
                 this.#consentHeld.delete(shareTrack);
                 if (audioTrack) this.#consentHeld.delete(audioTrack);
+                this.#clearLiveShare();
                 this.#setScreenshare(
                   room.localParticipant.isScreenShareEnabled,
                 );

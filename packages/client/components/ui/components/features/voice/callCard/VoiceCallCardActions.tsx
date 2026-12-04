@@ -14,6 +14,7 @@ import { VoiceCaptionsButton } from "./VoiceCaptionsButton";
 import { VoiceDeviceSelector } from "./VoiceDeviceSelector";
 import { VoiceGiveControlButton } from "./VoiceGiveControlButton";
 import { VoiceRecordButton } from "./VoiceRecordButton";
+import { VoiceScreenShareQualityButton } from "./VoiceScreenShareQualityButton";
 import { VoiceSoundboardButton } from "./VoiceSoundboardButton";
 import { VoiceStatsOverlay } from "./VoiceStatsOverlay";
 import { VoiceTranscribeButton } from "./VoiceTranscribeButton";
@@ -42,7 +43,8 @@ export function VoiceCallCardActions(props: { size: "xs" | "sm" }) {
     nativeScreenShareAvailable();
 
   // The docked bar keeps only the everyday controls visible — mic, camera,
-  // camera settings, share (plus give-control while sharing), record, hang up.
+  // camera settings, share (plus stream quality and give-control while
+  // sharing), record, hang up.
   // Everything else starts hidden behind the More button and shows in a
   // floating panel while it is toggled open. Not persisted: every call starts
   // folded, which keeps the bar predictable and the panel one press away.
@@ -177,6 +179,12 @@ export function VoiceCallCardActions(props: { size: "xs" | "sm" }) {
           `CONFIGURATION.ENABLE_VIDEO`, a native command probe, and an
           actually-live screenshare, so it simply is not there on a shell
           that cannot do it. */}
+      {/* Stream quality: beside the share it changes, and only while a share
+          is live (the component gates itself), so switching tier never means
+          stopping the share. */}
+      <Show when={!compact()}>
+        <VoiceScreenShareQualityButton size={props.size} />
+      </Show>
       <Show when={!compact()}>
         <VoiceGiveControlButton size={props.size} />
       </Show>
