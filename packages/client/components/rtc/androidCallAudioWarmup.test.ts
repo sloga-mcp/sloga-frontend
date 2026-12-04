@@ -62,6 +62,8 @@ function fakeStream() {
 /** Let promise callbacks run. */
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
+const HELD = () => Promise.resolve(true);
+
 const ON = {
   platform: "android",
   enabled: true,
@@ -87,15 +89,57 @@ test("a join opens the microphone only unmuted, undeafened, outside AFK", () => 
   assert.equal(joinWillOpenMic({ ...open, afk: true }), false);
 });
 
-test("the capture always asks for echo cancellation and never for video", () => {
-  assert.deepEqual(callAudioWarmupConstraints(), {
-    audio: { echoCancellation: true },
+test("the capture asks for exactly the call's own microphone settings", () => {
+  // Every processing flag is stated, never left to a browser default: the
+  // call's microphone shares this capture's source and inherits its setup.
+  assert.deepEqual(callAudioWarmupConstraints({}), {
+    audio: {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+    },
     video: false,
   });
-  assert.deepEqual(callAudioWarmupConstraints({ exact: "mic-1" }), {
-    audio: { deviceId: { exact: "mic-1" }, echoCancellation: true },
-    video: false,
-  });
+  assert.deepEqual(
+    callAudioWarmupConstraints({
+      deviceId: { exact: "mic-1" },
+      echoCancellation: true,
+      noiseSuppression: false,
+      autoGainControl: true,
+    }),
+    {
+      audio: {
+        deviceId: { exact: "mic-1" },
+        echoCancellation: true,
+        noiseSuppression: false,
+        autoGainControl: true,
+      },
+      video: false,
+    },
+  );
+});
+
+test("without the microphone permission nothing is opened", async () => {
+  const clock = fakeClock();
+  let asked = 0;
+  for (const held of [
+    () => Promise.resolve(false),
+    () => Promise.reject(new Error("not implemented")),
+  ]) {
+    const result = await openCallAudioWarmup({
+      micPermissionHeld: held,
+      getUserMedia: async () => {
+        asked++;
+        return fakeStream().stream;
+      },
+      capture: {},
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+    });
+    assert.equal(result, undefined);
+  }
+  assert.equal(asked, 0, "getUserMedia would raise the permission prompt");
+  assert.equal(clock.pending(), 0);
 });
 
 test("an opened capture is handed over only after the settle wait", async () => {
@@ -104,6 +148,8 @@ test("an opened capture is handed over only after the settle wait", async () => 
   let result: CallAudioWarmup | undefined | "pending" = "pending";
   void openCallAudioWarmup({
     getUserMedia: async () => stream,
+    micPermissionHeld: HELD,
+    capture: {},
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
   }).then((value) => (result = value));
@@ -130,13 +176,19 @@ test("a capture nobody releases is stopped at the hold bound", async () => {
   const { stream, stops } = fakeStream();
   const opened = openCallAudioWarmup({
     getUserMedia: async () => stream,
+    micPermissionHeld: HELD,
+    capture: {},
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
   });
   await tick();
   clock.advance(CALL_AUDIO_WARMUP_SETTLE_MS);
   assert.notEqual(await opened, undefined);
-  clock.advance(CALL_AUDIO_WARMUP_HOLD_BOUND_MS - CALL_AUDIO_WARMUP_SETTLE_MS);
+  clock.advance(
+    CALL_AUDIO_WARMUP_HOLD_BOUND_MS - CALL_AUDIO_WARMUP_SETTLE_MS - 1,
+  );
+  assert.equal(stops(), 0, "held right up to the bound");
+  clock.advance(1);
   assert.equal(stops(), 1);
 });
 
@@ -146,9 +198,12 @@ test("a capture that opens too late is given up on, then stopped", async () => {
   let open!: (stream: WarmupStream) => void;
   const opened = openCallAudioWarmup({
     getUserMedia: () => new Promise((resolve) => (open = resolve)),
+    micPermissionHeld: HELD,
+    capture: {},
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
   });
+  await tick(); // the permission answer, then getUserMedia is asked
   clock.advance(CALL_AUDIO_WARMUP_OPEN_BOUND_MS);
   assert.equal(
     await opened,
@@ -166,6 +221,8 @@ test("a refused or throwing capture reads as no warm-up", async () => {
   const clock = fakeClock();
   const rejected = await openCallAudioWarmup({
     getUserMedia: () => Promise.reject(new Error("NotAllowedError")),
+    micPermissionHeld: HELD,
+    capture: {},
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
   });
@@ -175,6 +232,8 @@ test("a refused or throwing capture reads as no warm-up", async () => {
     getUserMedia: () => {
       throw new Error("no mediaDevices");
     },
+    micPermissionHeld: HELD,
+    capture: {},
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
   });
@@ -205,6 +264,19 @@ test("W1 the warm-up is awaited before the call's AudioContext is built", () => 
   assert.match(gateBlock, /platform: Capacitor\.getPlatform\(\)/);
   assert.match(gateBlock, /enabled: this\.#settings\.separateCallVolume/);
   assert.match(gateBlock, /webAudioMix,/);
+
+  // The capture is opened with the call's own settings and only when the
+  // native shell says the microphone permission is already held.
+  const call = STATE.slice(open, context);
+  assert.match(call, /VoiceCallServiceNative\.holdsMicrophone\(\)\.then\(/);
+  assert.match(
+    call,
+    /\(answer\) => answer\?\.granted === true,\s*\(\) => false,/,
+  );
+  assert.match(
+    call,
+    /capture: \{\s*deviceId: audioInputDevice,\s*echoCancellation: this\.#settings\.echoCancellation,\s*noiseSuppression: this\.#settings\.noiseSupression === "browser",\s*autoGainControl: this\.#settings\.autoGainControl,\s*\},/,
+  );
   assert.match(
     gateBlock,
     /wantMic: joinWillOpenMic\(\{\s*afk: isAfkChannel\(channel\.server\?\.afkChannelId, channel\.id\),\s*deafened: this\.#settings\.deafen,\s*micOn: this\.#settings\.micOn,\s*\}\),/,

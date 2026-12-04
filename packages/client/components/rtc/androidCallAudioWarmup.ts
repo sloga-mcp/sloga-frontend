@@ -16,7 +16,9 @@
  * drop out of call mode in between. The capture is never published and never
  * leaves this module: its only job is to exist.
  *
- * It runs only when the person is joining with the microphone on. Someone who
+ * It runs only when the app already holds the microphone permission (it
+ * never raises the prompt itself) and the person is joining with the
+ * microphone on. Someone who
  * joins muted gets no capture (it would light the phone's microphone
  * indicator for a muted person) and the call stays a media output, as before.
  *
@@ -70,10 +72,30 @@ export type WarmupStream = {
   getTracks(): { stop(): void }[];
 };
 
-export type CallAudioWarmupDeps = {
-  getUserMedia(constraints: MediaStreamConstraints): Promise<WarmupStream>;
-  /** The call's microphone choice, as `audioCaptureDefaults.deviceId` has it. */
+/**
+ * The call's own microphone settings, exactly as the Room's
+ * `audioCaptureDefaults` has them. The warm-up must ask for the same ones:
+ * Chromium shares one capture source per device, and a second capture is
+ * held to the processing the first one configured, so a warm-up with other
+ * settings would change what the call's microphone sends for the whole call.
+ */
+export type CallCaptureSettings = {
   deviceId?: ConstrainDOMString;
+  echoCancellation?: boolean;
+  noiseSuppression?: boolean;
+  autoGainControl?: boolean;
+};
+
+export type CallAudioWarmupDeps = {
+  /**
+   * Whether the app already holds the microphone permission. The warm-up
+   * never asks for it: a prompt raised here would still be open when the
+   * call's own microphone request arrives, and the two would collide.
+   * Any doubt (an older app without the check, a failed call) is `false`.
+   */
+  micPermissionHeld(): Promise<boolean>;
+  getUserMedia(constraints: MediaStreamConstraints): Promise<WarmupStream>;
+  capture: CallCaptureSettings;
   setTimeout(callback: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
 };
@@ -105,17 +127,20 @@ export const CALL_AUDIO_WARMUP_SETTLE_MS = 200;
 export const CALL_AUDIO_WARMUP_HOLD_BOUND_MS = 20_000;
 
 /**
- * The warm-up capture's constraints. Echo cancellation is always asked for:
- * a capture with every kind of processing off does not put Chromium in call
- * mode, whatever the person's own microphone settings are.
+ * The warm-up capture's constraints: the call's own, with nothing added and
+ * nothing left to a browser default (see `CallCaptureSettings`). A person
+ * who turned every kind of processing off may get no call mode from it;
+ * their call then stays a media output, as it was.
  */
 export function callAudioWarmupConstraints(
-  deviceId?: ConstrainDOMString,
+  capture: CallCaptureSettings,
 ): MediaStreamConstraints {
   return {
     audio: {
-      ...(deviceId === undefined ? {} : { deviceId }),
-      echoCancellation: true,
+      ...(capture.deviceId === undefined ? {} : { deviceId: capture.deviceId }),
+      echoCancellation: capture.echoCancellation === true,
+      noiseSuppression: capture.noiseSuppression === true,
+      autoGainControl: capture.autoGainControl === true,
     },
     video: false,
   };
@@ -158,7 +183,11 @@ export function openCallAudioWarmup(
 
     let capture: Promise<WarmupStream>;
     try {
-      capture = deps.getUserMedia(callAudioWarmupConstraints(deps.deviceId));
+      capture = deps.micPermissionHeld().then((held) => {
+        // Not held, or the join already stopped waiting: open nothing.
+        if (!held || settled) throw new Error("no warm-up");
+        return deps.getUserMedia(callAudioWarmupConstraints(deps.capture));
+      });
     } catch {
       deps.clearTimeout(openTimer);
       settle(undefined);

@@ -74,9 +74,12 @@ const IOS_WEBKIT = isScriptTransformEngine(Capacitor.getPlatform());
  */
 const VoiceCallServiceNative =
   Capacitor.getPlatform() === "android"
-    ? registerPlugin<{ start(): Promise<void>; stop(): Promise<void> }>(
-        "VoiceCallService",
-      )
+    ? registerPlugin<{
+        start(): Promise<void>;
+        stop(): Promise<void>;
+        /** Whether RECORD_AUDIO is held now. Never prompts. */
+        holdsMicrophone(): Promise<{ granted: boolean }>;
+      }>("VoiceCallService")
     : undefined;
 
 /**
@@ -4542,9 +4545,22 @@ class Voice {
       })
     ) {
       warmup = await openCallAudioWarmup({
+        micPermissionHeld: () =>
+          VoiceCallServiceNative
+            ? VoiceCallServiceNative.holdsMicrophone().then(
+                (answer) => answer?.granted === true,
+                () => false,
+              )
+            : Promise.resolve(false),
         getUserMedia: (constraints) =>
           navigator.mediaDevices.getUserMedia(constraints),
-        deviceId: audioInputDevice,
+        // The same four values `audioCaptureDefaults` gets below.
+        capture: {
+          deviceId: audioInputDevice,
+          echoCancellation: this.#settings.echoCancellation,
+          noiseSuppression: this.#settings.noiseSupression === "browser",
+          autoGainControl: this.#settings.autoGainControl,
+        },
         setTimeout: (callback, ms) => setTimeout(callback, ms),
         clearTimeout: (handle) =>
           clearTimeout(handle as ReturnType<typeof setTimeout>),
