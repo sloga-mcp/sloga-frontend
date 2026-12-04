@@ -52,9 +52,9 @@ import {
   useClientLifecycle,
 } from "@revolt/client";
 import { AndroidBackWorker } from "@revolt/client/AndroidBackWorker";
-import { DeepLinkWorker } from "@revolt/client/DeepLinkWorker";
 import { AppLockGate } from "@revolt/client/AppLockGate";
 import { State } from "@revolt/client/Controller";
+import { DeepLinkWorker } from "@revolt/client/DeepLinkWorker";
 import { initAppLock } from "@revolt/client/appLock";
 import { IS_OVERLAY_WINDOW, IS_POPOUT_WINDOW } from "@revolt/client/popout";
 import { SLIM_ROOT, slimRedirectFor } from "@revolt/client/slimRoutePolicy";

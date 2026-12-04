@@ -19,7 +19,13 @@ import {
 } from "./inviteLinks.ts";
 
 test("INVITE_CODE_RE: 1-64 ASCII letters or digits, nothing else", () => {
-  for (const code of ["Ab3dEf9h", "x", "a".repeat(64), "ABCDEFGH", "12345678"]) {
+  for (const code of [
+    "Ab3dEf9h",
+    "x",
+    "a".repeat(64),
+    "ABCDEFGH",
+    "12345678",
+  ]) {
     assert.ok(INVITE_CODE_RE.test(code), code);
   }
   for (const code of [
@@ -45,8 +51,14 @@ test("INVITE_CODE_RE: 1-64 ASCII letters or digits, nothing else", () => {
 });
 
 test("inviteCodeFromInput: full links, stt.gg links and bare codes", () => {
-  assert.equal(inviteCodeFromInput("https://app.sloga.gg/invite/Ab3dEf9h"), "Ab3dEf9h");
-  assert.equal(inviteCodeFromInput("app.sloga.gg/invite/Ab3dEf9h/"), "Ab3dEf9h");
+  assert.equal(
+    inviteCodeFromInput("https://app.sloga.gg/invite/Ab3dEf9h"),
+    "Ab3dEf9h",
+  );
+  assert.equal(
+    inviteCodeFromInput("app.sloga.gg/invite/Ab3dEf9h/"),
+    "Ab3dEf9h",
+  );
   assert.equal(inviteCodeFromInput("https://stt.gg/Ab3dEf9h"), "Ab3dEf9h");
   assert.equal(inviteCodeFromInput("  Ab3dEf9h \n"), "Ab3dEf9h");
   assert.equal(inviteCodeFromInput("Ab3dEf9h"), "Ab3dEf9h");
@@ -73,7 +85,8 @@ const UA = {
   windows:
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
   mac: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15",
-  linux: "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0",
+  linux:
+    "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0",
   android:
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
   androidTablet:
@@ -115,9 +128,18 @@ test("offerOpenInApp: desktop web pages only, never inside a Sloga app", () => {
   assert.equal(offerOpenInApp({ ...web, protocol: "tauri:" }), false);
   assert.equal(offerOpenInApp({ ...web, protocol: "file:" }), false);
   // Phones and tablets: no handler yet
-  assert.equal(offerOpenInApp({ ...web, userAgent: UA.android, maxTouchPoints: 5 }), false);
-  assert.equal(offerOpenInApp({ ...web, userAgent: UA.iphone, maxTouchPoints: 5 }), false);
-  assert.equal(offerOpenInApp({ ...web, userAgent: UA.mac, maxTouchPoints: 5 }), false);
+  assert.equal(
+    offerOpenInApp({ ...web, userAgent: UA.android, maxTouchPoints: 5 }),
+    false,
+  );
+  assert.equal(
+    offerOpenInApp({ ...web, userAgent: UA.iphone, maxTouchPoints: 5 }),
+    false,
+  );
+  assert.equal(
+    offerOpenInApp({ ...web, userAgent: UA.mac, maxTouchPoints: 5 }),
+    false,
+  );
   // A Stoat build has no Sloga app to open
   assert.equal(offerOpenInApp({ ...web, isStoat: true }), false);
 });
@@ -125,20 +147,32 @@ test("offerOpenInApp: desktop web pages only, never inside a Sloga app", () => {
 test("isInAppLink: the public app origin counts as in-app in the shells", () => {
   const shell = ["app://bundle", "https://app.sloga.gg"];
   const link = (href: string) => new URL(href);
-  assert.equal(isInAppLink(link("https://app.sloga.gg/invite/Ab3dEf9h"), shell), true);
   assert.equal(
-    isInAppLink(link("https://app.sloga.gg/server/01ARZ3NDEKTSV4RRFFQ69G5FAV"), shell),
+    isInAppLink(link("https://app.sloga.gg/invite/Ab3dEf9h"), shell),
+    true,
+  );
+  assert.equal(
+    isInAppLink(
+      link("https://app.sloga.gg/server/01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+      shell,
+    ),
     true,
   );
   // Electron registers app: as a standard scheme, so the renderer's URL
   // gives it a real origin; node's URL does not ("null"), hence the literal.
   assert.equal(
-    isInAppLink({ origin: "app://bundle", pathname: "/invite/Ab3dEf9h" }, shell),
+    isInAppLink(
+      { origin: "app://bundle", pathname: "/invite/Ab3dEf9h" },
+      shell,
+    ),
     true,
   );
   assert.equal(isInAppLink(link("https://app.sloga.gg/friends"), shell), true);
   assert.equal(
-    isInAppLink(link("https://app.sloga.gg/discover/server/01ARZ3NDEKTSV4RRFFQ69G5FAV"), shell),
+    isInAppLink(
+      link("https://app.sloga.gg/discover/server/01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+      shell,
+    ),
     true,
   );
   // Same host, not an app route: stays a normal link (a file, the API, an
@@ -157,15 +191,30 @@ test("isInAppLink: the public app origin counts as in-app in the shells", () => 
     "/invitefoo",
     "/friends-popout",
   ]) {
-    assert.equal(isInAppLink(link(`https://app.sloga.gg${path}`), shell), false, path);
+    assert.equal(
+      isInAppLink(link(`https://app.sloga.gg${path}`), shell),
+      false,
+      path,
+    );
   }
   // Other hosts never count, look-alikes included.
-  assert.equal(isInAppLink(link("https://evil.example/invite/Ab3dEf9h"), shell), false);
-  assert.equal(isInAppLink(link("https://app.sloga.gg.evil.example/invite/x"), shell), false);
-  assert.equal(isInAppLink(link("http://app.sloga.gg/invite/Ab3dEf9h"), shell), false);
+  assert.equal(
+    isInAppLink(link("https://evil.example/invite/Ab3dEf9h"), shell),
+    false,
+  );
+  assert.equal(
+    isInAppLink(link("https://app.sloga.gg.evil.example/invite/x"), shell),
+    false,
+  );
+  assert.equal(
+    isInAppLink(link("http://app.sloga.gg/invite/Ab3dEf9h"), shell),
+    false,
+  );
   // Web: only the page's own origin was passed, unchanged behavior.
   assert.equal(
-    isInAppLink(link("https://app.sloga.gg/invite/Ab3dEf9h"), ["https://app.sloga.gg"]),
+    isInAppLink(link("https://app.sloga.gg/invite/Ab3dEf9h"), [
+      "https://app.sloga.gg",
+    ]),
     true,
   );
   assert.equal(
