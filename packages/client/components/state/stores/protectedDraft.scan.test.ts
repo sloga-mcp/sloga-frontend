@@ -403,7 +403,7 @@ describe("protected Draft source scans", () => {
     }
     assert.match(
       SEND_DRAFT().slice(guard),
-      /^[^{]*\{\s*const error = new StoatSdk\.ProtectedFieldRefusedClient\("protectedFiles"\);\s*const posted = leftover.filesPosted === true;\s*if \(retryOf\) \{\s*this\.markProtectedFailed\([^;]*\);\s*\}\s*throw error;\s*\}/,
+      /^[^{]*\{\s*const error = new StoatSdk\.ProtectedFieldRefusedClient\("protectedFiles"\);\s*const posted = leftover\.filesPosted === true;\s*if \(retryOf\) \{\s*this\.markProtectedFailed\([^;]*\);\s*\}\s*throw error;\s*\}/,
     );
   });
 
