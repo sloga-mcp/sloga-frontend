@@ -13,8 +13,6 @@ import { CONFIGURATION, insecureUniqueId } from "@revolt/common";
 import { State } from "..";
 // Pure modules, by relative path: the @revolt/client barrel would cycle, and
 // the Draft specs load this file under plain node
-import type { PreparedProtectedFile } from "../../client/protectedAttachmentBridge.ts";
-import { ProtectedAttachmentRefused } from "../../client/protectedAttachmentBridge.ts";
 import type { E2EESendOptions } from "../../client/e2eeEphemeral.ts";
 import {
   attachE2EESendOptions,
@@ -23,6 +21,8 @@ import {
   newMid,
   refusedSendError,
 } from "../../client/e2eeEphemeral.ts";
+import type { PreparedProtectedFile } from "../../client/protectedAttachmentBridge.ts";
+import { ProtectedAttachmentRefused } from "../../client/protectedAttachmentBridge.ts";
 import { isProtectedSendError } from "../../client/protectedSendError.ts";
 import type { ProtectedNoticeKind } from "../../client/protectedShield.ts";
 import { protectedNoticeForError } from "../../client/protectedShield.ts";
