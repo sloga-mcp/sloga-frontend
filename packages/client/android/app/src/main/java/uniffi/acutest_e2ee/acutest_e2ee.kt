@@ -998,6 +998,30 @@ internal open class UniffiVTableCallbackInterfaceTextConfirm(
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -1184,6 +1208,30 @@ fun uniffi_acutest_e2ee_checksum_method_e2eeengine_store_owner(
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_sweep(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_admit(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_attach(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_budget(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_capability(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_ciphertext(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_expected_len(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_fetch_target(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_meta(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_open_for_render(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_prepare(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_release(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_store(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_unavailable(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_authority_sign(
 ): Short
@@ -1467,6 +1515,30 @@ fun uniffi_acutest_e2ee_fn_method_e2eeengine_store_owner(`ptr`: Pointer,uniffi_o
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_sweep(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_admit(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_attach(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_budget(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_capability(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_ciphertext(`ptr`: Pointer,`channelId`: RustBuffer.ByValue,`localId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_expected_len(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_fetch_target(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_meta(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_open_for_render(`ptr`: Pointer,`channelId`: RustBuffer.ByValue,`messageId`: RustBuffer.ByValue,`idx`: Int,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_prepare(`ptr`: Pointer,`channelId`: RustBuffer.ByValue,`name`: RustBuffer.ByValue,`mime`: RustBuffer.ByValue,`plaintext`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_release(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_store(`ptr`: Pointer,`channelId`: RustBuffer.ByValue,`messageId`: RustBuffer.ByValue,`idx`: Int,`bytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_unavailable(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_authority_sign(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,`confirm`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -1920,6 +1992,42 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_admit() != 58626.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_attach() != 51905.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_budget() != 1430.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_capability() != 58119.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_ciphertext() != 26269.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_expected_len() != 61654.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_fetch_target() != 63292.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_meta() != 7960.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_open_for_render() != 46506.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_prepare() != 15756.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_release() != 42760.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_store() != 41426.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_attachment_unavailable() != 31079.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_authority_sign() != 34284.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1932,10 +2040,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_commit_won() != 9933.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_decrypt() != 13479.toShort()) {
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_decrypt() != 13311.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_encrypt() != 53138.toShort()) {
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_encrypt() != 20495.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_group_create() != 65309.toShort()) {
@@ -3215,6 +3323,94 @@ public interface E2eeEngineInterface {
     fun `textAdmit`(`argsJson`: kotlin.String): kotlin.String
     
     /**
+     * `e2ee_text_attachment_attach`: JSON `null`. Records the blob id of an
+     * uploaded file; a later one replaces it while no send carries the
+     * file. Never provisions.
+     */
+    fun `textAttachmentAttach`(`argsJson`: kotlin.String): kotlin.String
+    
+    /**
+     * `e2ee_text_attachment_budget`: JSON `null` when these files fit one
+     * message with `text` and `replies`. Asked before any upload. Never
+     * provisions.
+     */
+    fun `textAttachmentBudget`(`argsJson`: kotlin.String): kotlin.String
+    
+    /**
+     * `e2ee_text_attachment_capability`: JSON `1`, the version of the
+     * channel attachment surface. An older APK has no such method, which
+     * the webview reads as "not available". Touches no engine and no file.
+     */
+    fun `textAttachmentCapability`(): kotlin.String
+    
+    /**
+     * The ciphertext of a prepared, unsent file of `channel_id`, for the
+     * NATIVE uploader (its length is `ciphertextSize` of the prepare).
+     */
+    fun `textAttachmentCiphertext`(`channelId`: kotlin.String, `localId`: kotlin.String): kotlin.ByteArray
+    
+    /**
+     * `e2ee_text_attachment_expected_len`: the exact ciphertext length of a
+     * received `pending` file, as a JSON number: the bound of the plugin's
+     * read. Never provisions.
+     */
+    fun `textAttachmentExpectedLen`(`argsJson`: kotlin.String): kotlin.String
+    
+    /**
+     * `e2ee_text_attachment_fetch_target`: the server blob id of a
+     * received `pending` file, as a JSON string, from its signed ref. Never
+     * provisions.
+     */
+    fun `textAttachmentFetchTarget`(`argsJson`: kotlin.String): kotlin.String
+    
+    /**
+     * `e2ee_text_attachment_meta`: JSON `FileMeta[]`, the files of a
+     * channel message (no key, ref or digest). Never provisions.
+     */
+    fun `textAttachmentMeta`(`argsJson`: kotlin.String): kotlin.String
+    
+    /**
+     * Decrypt a received file for the WebView interceptor
+     * (`/_e2ee-att/c/{channel}/{message}/{idx}`), as
+     * [`Self::open_attachment_for_render`] does for DMs: the bytes and the
+     * SAFE mime, digest re-verified by core on every open. No store is
+     * `attachment_unavailable`, never a store-creating open.
+     */
+    fun `textAttachmentOpenForRender`(`channelId`: kotlin.String, `messageId`: kotlin.String, `idx`: kotlin.UInt): AttachmentContent
+    
+    /**
+     * `e2ee_text_attachment_prepare`: encrypt one file of a message being
+     * composed. JSON `ChannelPrepared` (`localId`, `size`,
+     * `ciphertextSize`; no key, no digest). Over the channel cap is
+     * `invalid_argument{plaintext}`, before the engine is touched.
+     */
+    fun `textAttachmentPrepare`(`channelId`: kotlin.String, `name`: kotlin.String, `mime`: kotlin.String, `plaintext`: kotlin.ByteArray): kotlin.String
+    
+    /**
+     * `e2ee_text_attachment_release`: JSON number, how many files of the
+     * send `cid` are unsent again. For a send the server is known not to
+     * have stored; a cid bound to a message is `invalid_argument{cid}`.
+     * Never provisions.
+     */
+    fun `textAttachmentRelease`(`argsJson`: kotlin.String): kotlin.String
+    
+    /**
+     * `e2ee_text_attachment_store`: fetched ciphertext of a received
+     * `pending` file. JSON `FileMeta`. Longer than the signed file is
+     * `invalid_argument{ciphertext}`, not counted as a re-fetch; any other
+     * wrong body is core's to refuse and count (exact length and digest,
+     * before anything is persisted).
+     */
+    fun `textAttachmentStore`(`channelId`: kotlin.String, `messageId`: kotlin.String, `idx`: kotlin.UInt, `bytes`: kotlin.ByteArray): kotlin.String
+    
+    /**
+     * `e2ee_text_attachment_unavailable`: the server answered 404 or 410
+     * for a received file. JSON `FileMeta`. Counted against core's daily
+     * re-fetch limit on this device's clock. Never provisions.
+     */
+    fun `textAttachmentUnavailable`(`argsJson`: kotlin.String): kotlin.String
+    
+    /**
      * `e2ee_text_authority_sign`: JSON `SignedAuthority`. ALWAYS asks
      * `confirm` (core's authority dialog: every named device with this
      * device's verification record, every dropped one). Persists nothing:
@@ -3245,12 +3441,15 @@ public interface E2eeEngineInterface {
     
     /**
      * `e2ee_text_decrypt`: JSON `TextDecrypted`. `encrypted` is the raw
-     * message field, parsed in core. Never provisions.
+     * message field, parsed in core; `blobIds` the message's outer file
+     * list (absent: none). Never provisions.
      */
     fun `textDecrypt`(`argsJson`: kotlin.String): kotlin.String
     
     /**
-     * `e2ee_text_encrypt`: JSON `TextEncrypted`. Never provisions.
+     * `e2ee_text_encrypt`: JSON `TextEncrypted`. `attachments` are the
+     * prepared, uploaded local ids of the message's files (absent: none).
+     * Never provisions.
      */
     fun `textEncrypt`(`argsJson`: kotlin.String): kotlin.String
     
@@ -5164,6 +5363,225 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
 
     
     /**
+     * `e2ee_text_attachment_attach`: JSON `null`. Records the blob id of an
+     * uploaded file; a later one replaces it while no send carries the
+     * file. Never provisions.
+     */
+    @Throws(E2eeException::class)override fun `textAttachmentAttach`(`argsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_attach(
+        it, FfiConverterString.lower(`argsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * `e2ee_text_attachment_budget`: JSON `null` when these files fit one
+     * message with `text` and `replies`. Asked before any upload. Never
+     * provisions.
+     */
+    @Throws(E2eeException::class)override fun `textAttachmentBudget`(`argsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_budget(
+        it, FfiConverterString.lower(`argsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * `e2ee_text_attachment_capability`: JSON `1`, the version of the
+     * channel attachment surface. An older APK has no such method, which
+     * the webview reads as "not available". Touches no engine and no file.
+     */override fun `textAttachmentCapability`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_capability(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * The ciphertext of a prepared, unsent file of `channel_id`, for the
+     * NATIVE uploader (its length is `ciphertextSize` of the prepare).
+     */
+    @Throws(E2eeException::class)override fun `textAttachmentCiphertext`(`channelId`: kotlin.String, `localId`: kotlin.String): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_ciphertext(
+        it, FfiConverterString.lower(`channelId`),FfiConverterString.lower(`localId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * `e2ee_text_attachment_expected_len`: the exact ciphertext length of a
+     * received `pending` file, as a JSON number: the bound of the plugin's
+     * read. Never provisions.
+     */
+    @Throws(E2eeException::class)override fun `textAttachmentExpectedLen`(`argsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_expected_len(
+        it, FfiConverterString.lower(`argsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * `e2ee_text_attachment_fetch_target`: the server blob id of a
+     * received `pending` file, as a JSON string, from its signed ref. Never
+     * provisions.
+     */
+    @Throws(E2eeException::class)override fun `textAttachmentFetchTarget`(`argsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_fetch_target(
+        it, FfiConverterString.lower(`argsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * `e2ee_text_attachment_meta`: JSON `FileMeta[]`, the files of a
+     * channel message (no key, ref or digest). Never provisions.
+     */
+    @Throws(E2eeException::class)override fun `textAttachmentMeta`(`argsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_meta(
+        it, FfiConverterString.lower(`argsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Decrypt a received file for the WebView interceptor
+     * (`/_e2ee-att/c/{channel}/{message}/{idx}`), as
+     * [`Self::open_attachment_for_render`] does for DMs: the bytes and the
+     * SAFE mime, digest re-verified by core on every open. No store is
+     * `attachment_unavailable`, never a store-creating open.
+     */
+    @Throws(E2eeException::class)override fun `textAttachmentOpenForRender`(`channelId`: kotlin.String, `messageId`: kotlin.String, `idx`: kotlin.UInt): AttachmentContent {
+            return FfiConverterTypeAttachmentContent.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_open_for_render(
+        it, FfiConverterString.lower(`channelId`),FfiConverterString.lower(`messageId`),FfiConverterUInt.lower(`idx`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * `e2ee_text_attachment_prepare`: encrypt one file of a message being
+     * composed. JSON `ChannelPrepared` (`localId`, `size`,
+     * `ciphertextSize`; no key, no digest). Over the channel cap is
+     * `invalid_argument{plaintext}`, before the engine is touched.
+     */
+    @Throws(E2eeException::class)override fun `textAttachmentPrepare`(`channelId`: kotlin.String, `name`: kotlin.String, `mime`: kotlin.String, `plaintext`: kotlin.ByteArray): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_prepare(
+        it, FfiConverterString.lower(`channelId`),FfiConverterString.lower(`name`),FfiConverterString.lower(`mime`),FfiConverterByteArray.lower(`plaintext`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * `e2ee_text_attachment_release`: JSON number, how many files of the
+     * send `cid` are unsent again. For a send the server is known not to
+     * have stored; a cid bound to a message is `invalid_argument{cid}`.
+     * Never provisions.
+     */
+    @Throws(E2eeException::class)override fun `textAttachmentRelease`(`argsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_release(
+        it, FfiConverterString.lower(`argsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * `e2ee_text_attachment_store`: fetched ciphertext of a received
+     * `pending` file. JSON `FileMeta`. Longer than the signed file is
+     * `invalid_argument{ciphertext}`, not counted as a re-fetch; any other
+     * wrong body is core's to refuse and count (exact length and digest,
+     * before anything is persisted).
+     */
+    @Throws(E2eeException::class)override fun `textAttachmentStore`(`channelId`: kotlin.String, `messageId`: kotlin.String, `idx`: kotlin.UInt, `bytes`: kotlin.ByteArray): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_store(
+        it, FfiConverterString.lower(`channelId`),FfiConverterString.lower(`messageId`),FfiConverterUInt.lower(`idx`),FfiConverterByteArray.lower(`bytes`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * `e2ee_text_attachment_unavailable`: the server answered 404 or 410
+     * for a received file. JSON `FileMeta`. Counted against core's daily
+     * re-fetch limit on this device's clock. Never provisions.
+     */
+    @Throws(E2eeException::class)override fun `textAttachmentUnavailable`(`argsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_attachment_unavailable(
+        it, FfiConverterString.lower(`argsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * `e2ee_text_authority_sign`: JSON `SignedAuthority`. ALWAYS asks
      * `confirm` (core's authority dialog: every named device with this
      * device's verification record, every dropped one). Persists nothing:
@@ -5237,7 +5655,8 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
     
     /**
      * `e2ee_text_decrypt`: JSON `TextDecrypted`. `encrypted` is the raw
-     * message field, parsed in core. Never provisions.
+     * message field, parsed in core; `blobIds` the message's outer file
+     * list (absent: none). Never provisions.
      */
     @Throws(E2eeException::class)override fun `textDecrypt`(`argsJson`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
@@ -5253,7 +5672,9 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
 
     
     /**
-     * `e2ee_text_encrypt`: JSON `TextEncrypted`. Never provisions.
+     * `e2ee_text_encrypt`: JSON `TextEncrypted`. `attachments` are the
+     * prepared, uploaded local ids of the message's files (absent: none).
+     * Never provisions.
      */
     @Throws(E2eeException::class)override fun `textEncrypt`(`argsJson`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(

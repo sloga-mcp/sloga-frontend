@@ -2652,6 +2652,10 @@ msgstr "Contested items"
 msgid "Continue"
 msgstr "Continue"
 
+#: components/app/interface/settings/channel/protected/ProtectedStorageMembers.tsx
+msgid "Storage by member"
+msgstr "Storage by member"
+
 #: components/app/interface/settings/channel/protected/SeatList.tsx
 #: components/modal/modals/ProtectedSeatPicker.tsx
 msgid "Released seats"
@@ -4077,6 +4081,62 @@ msgstr "This request could not be found."
 #: components/modal/modals/TakedownQueue.tsx
 msgid "Too many requests. Try again later."
 msgstr "Too many requests. Try again later."
+
+#: components/client/protectedCopy.ts
+msgid "Try again in 1 second."
+msgstr "Try again in 1 second."
+
+#: components/client/protectedCopy.ts
+msgid "Try again in {seconds} seconds."
+msgstr "Try again in {seconds} seconds."
+
+#: components/client/protectedCopy.ts
+msgid "Try again in {minutes} minutes."
+msgstr "Try again in {minutes} minutes."
+
+#: components/client/protectedCopy.ts
+msgid "Try again in {hours} hours."
+msgstr "Try again in {hours} hours."
+
+#: components/client/protectedCopy.ts
+msgid "Checking whether files are available on this device…"
+msgstr "Checking whether files are available on this device…"
+
+#: components/client/protectedCopy.ts
+msgid "Not downloaded yet."
+msgstr "Not downloaded yet."
+
+#: components/client/protectedCopy.ts
+msgid "This file isn't available right now."
+msgstr "This file isn't available right now."
+
+#: components/client/protectedCopy.ts
+msgid "Update Sloga to open this file."
+msgstr "Update Sloga to open this file."
+
+#: components/client/protectedCopy.ts
+msgid "This file is too large for this version of Sloga."
+msgstr "This file is too large for this version of Sloga."
+
+#: components/client/protectedCopy.ts
+msgid "This file is damaged and can't be opened."
+msgstr "This file is damaged and can't be opened."
+
+#: components/client/protectedCopy.ts
+msgid "This file doesn't match the one first sent with this message, so it wasn't opened."
+msgstr "This file doesn't match the one first sent with this message, so it wasn't opened."
+
+#: components/client/protectedCopy.ts
+msgid "Downloading…"
+msgstr "Downloading…"
+
+#: components/client/protectedCopy.ts
+msgid "This file type can't be shown here."
+msgstr "This file type can't be shown here."
+
+#: components/client/protectedCopy.ts
+msgid "Files can't be downloaded in this channel right now."
+msgstr "Files can't be downloaded in this channel right now."
 
 #: components/modal/modals/TakedownQueue.tsx
 msgid "Nothing was removed. The copy count may have changed, or there was nothing left to remove. Reload the request and try again, or remove one target at a time."
@@ -8508,6 +8568,10 @@ msgid "Files can't be sent in protected channels yet."
 msgstr "Files can't be sent in protected channels yet."
 
 #: components/client/protectedCopy.ts
+msgid "Files aren't available on this device yet."
+msgstr "Files aren't available on this device yet."
+
+#: components/client/protectedCopy.ts
 msgid "Decrypting…"
 msgstr "Decrypting…"
 
@@ -11030,6 +11094,14 @@ msgstr "This server's launch goals couldn't be loaded. Try again in a moment."
 msgid "This couldn't be loaded. Try again in a moment."
 msgstr "This couldn't be loaded. Try again in a moment."
 
+#: components/app/interface/settings/channel/protected/ProtectedStorageMembers.tsx
+msgid "No files are stored in this channel."
+msgstr "No files are stored in this channel."
+
+#: components/app/interface/settings/channel/protected/ProtectedStorageMembers.tsx
+msgid "Showing the top 100"
+msgstr "Showing the top 100"
+
 #: components/app/interface/settings/channel/protected/ProtTankSettings.tsx
 #: components/modal/modals/ProtectedTank.tsx
 msgid "This channel's funding couldn't be loaded. Try again in a moment."
@@ -11254,6 +11326,14 @@ msgstr "Start with Computer"
 #: components/ui/components/features/profiles/ProfileStatus.tsx
 msgid "Status"
 msgstr "Status"
+
+#: components/ui/components/features/protected/ProtectedStorageMeter.tsx
+msgid "{used} of {total} used"
+msgstr "{used} of {total} used"
+
+#: components/ui/components/features/protected/ProtectedStorageMeter.tsx
+msgid "File storage"
+msgstr "File storage"
 
 #: components/ui/components/features/voice/callCard/VoiceCallDowngradeBanner.tsx
 msgid "Stay unencrypted"
@@ -12098,6 +12178,24 @@ msgstr "This reason can't be used. Check it and try again."
 #: components/client/protectedCopy.ts
 msgid "This channel's group couldn't be re-created right now. Try again later."
 msgstr "This channel's group couldn't be re-created right now. Try again later."
+
+#: components/client/protectedCopy.ts
+#: components/i18n/errors.ts
+msgid "These files couldn't be sent. Try again."
+msgstr "These files couldn't be sent. Try again."
+
+#: components/client/protectedCopy.ts
+msgid "This message is too long to send with these files. Shorten it or remove a file."
+msgstr "This message is too long to send with these files. Shorten it or remove a file."
+
+#: components/client/protectedCopy.ts
+msgid "This message has too many files. Remove some and try again."
+msgstr "This message has too many files. Remove some and try again."
+
+#: components/client/protectedCopy.ts
+#: components/i18n/errors.ts
+msgid "You don't have permission to send files in this channel."
+msgstr "You don't have permission to send files in this channel."
 
 #: components/client/protectedCopy.ts
 msgid "Your signing devices were changed from another device. If you didn't do this, secure your account."
@@ -13310,6 +13408,14 @@ msgstr "This feature is currently disabled."
 msgid "This file is empty."
 msgstr "This file is empty."
 
+#: components/client/protectedCopy.ts
+msgid "You can send 1 file in one message here."
+msgstr "You can send 1 file in one message here."
+
+#: components/client/protectedCopy.ts
+msgid "You can send up to {max} files in one message here."
+msgstr "You can send up to {max} files in one message here."
+
 #: components/i18n/errors.ts
 msgid "This file is too large (up to {maxMB} MB)."
 msgstr "This file is too large (up to {maxMB} MB)."
@@ -13317,6 +13423,49 @@ msgstr "This file is too large (up to {maxMB} MB)."
 #: components/i18n/errors.ts
 msgid "This file is too large."
 msgstr "This file is too large."
+
+#: components/client/protectedCopy.ts
+msgid "This file is too large. The limit is {limit}."
+msgstr "This file is too large. The limit is {limit}."
+
+#: components/client/protectedCopy.ts
+#: components/i18n/errors.ts
+msgid "This channel's file storage is full."
+msgstr "This channel's file storage is full."
+
+#: components/client/protectedCopy.ts
+#: components/i18n/errors.ts
+msgid "You've used your share of this channel's file storage."
+msgstr "You've used your share of this channel's file storage."
+
+#: components/client/protectedCopy.ts
+msgid "Upload stopped."
+msgstr "Upload stopped."
+
+#: components/client/protectedCopy.ts
+msgid "Downloads are paused while this channel is frozen."
+msgstr "Downloads are paused while this channel is frozen."
+
+#: components/client/protectedCopy.ts
+msgid "Files can't be sent while this channel is frozen."
+msgstr "Files can't be sent while this channel is frozen."
+
+#: components/client/protectedCopy.ts
+msgid "Today's download limit for this file is reached. Try again tomorrow."
+msgstr "Today's download limit for this file is reached. Try again tomorrow."
+
+#: components/client/protectedCopy.ts
+msgid "Sloga's servers no longer have this file."
+msgstr "Sloga's servers no longer have this file."
+
+#: components/client/protectedCopy.ts
+msgid "This file couldn't be loaded."
+msgstr "This file couldn't be loaded."
+
+#: components/client/protectedCopy.ts
+#: components/i18n/errors.ts
+msgid "Files in protected channels are unavailable right now."
+msgstr "Files in protected channels are unavailable right now."
 
 #: components/i18n/errors.ts
 msgid "This file type is not allowed."
@@ -14362,6 +14511,22 @@ msgstr "Unpin message"
 msgid "Unsent message"
 msgstr "Unsent message"
 
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "{name} was uploaded"
+msgstr "{name} was uploaded"
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "{name} was not uploaded"
+msgstr "{name} was not uploaded"
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "This message has files that can no longer be shown here."
+msgstr "This message has files that can no longer be shown here."
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "This message can't be sent. Its files are no longer on this device."
+msgstr "This message can't be sent. Its files are no longer on this device."
+
 #: components/app/interface/channels/text/E2EEMarkerRow.tsx
 msgid "This message was deleted."
 msgstr "This message was deleted."
@@ -14417,6 +14582,10 @@ msgstr "Upload Sticker"
 #: src/interface/ServerEvents.tsx
 msgid "Uploading…"
 msgstr "Uploading…"
+
+#: components/client/protectedCopy.ts
+msgid "Files were deleted from Sloga's servers."
+msgstr "Files were deleted from Sloga's servers."
 
 #: components/app/interface/settings/server/Overview.tsx
 msgid "US East"
@@ -14646,6 +14815,18 @@ msgstr "View threads"
 #: components/app/interface/channels/text/PollMessage.tsx
 msgid "View votes"
 msgstr "View votes"
+
+#: components/app/interface/channels/text/ProtectedAttachment.tsx
+msgid "Try to download {file} again"
+msgstr "Try to download {file} again"
+
+#: components/app/interface/channels/text/ProtectedAttachment.tsx
+msgid "Download {file}"
+msgstr "Download {file}"
+
+#: components/app/interface/channels/text/ProtectedAttachment.tsx
+msgid "Save {file}"
+msgstr "Save {file}"
 
 #: components/ui/components/features/messaging/bars/JumpToBottom.tsx
 msgid "Viewing older messages"

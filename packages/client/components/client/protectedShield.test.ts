@@ -30,6 +30,10 @@ import { test } from "node:test";
 
 import type { ProtTankStage } from "stoat.js";
 
+import type {
+  ProtectedAttachmentFailureCode,
+  ProtectedAttachmentRefusedReason,
+} from "./protectedAttachmentBridge.ts";
 import {
   type AndroidProbe,
   type FlagState,
@@ -65,6 +69,7 @@ import {
   PROTECTED_SHIELD_STATES,
   protectedActionsBlocked,
   protectedNoticeForError,
+  protectedRetryAfterMs,
   protTankRefusalLatched,
   protTankRefusalRecheckInMs,
   REMOVED_USERS_MAX,
@@ -2767,6 +2772,9 @@ test("D17 transport and client failures", () => {
       "client_outdated",
       "invalid_reason",
       "create_predecessor_unknown",
+      // S3: the bridge's own file failures
+      "files_send_failed",
+      "upload_stopped",
     ],
   );
   for (const reason of PROTECTED_CLIENT_REASONS) {
@@ -3039,6 +3047,9 @@ test("S4 server types: ProtectHistoryMoved and HistoryLinkExists are recognised,
       "ProtectHistoryMoved",
       "HistoryLinkExists",
       "ProtTankFrozen",
+      "ProtectedBlobInvalid",
+      "ProtectedStorageFull",
+      "ProtectedStorageShareFull",
     ],
   );
   const listed = PROTECTED_SERVER_ERROR_TYPES as readonly string[];
@@ -3707,5 +3718,505 @@ test("S5b wiring (scan): the shield's tankStage comes from client.protTanks plus
   assert.match(
     src,
     /export function noteProtTankRefusal\([\s\S]*?isProtTankFrozenRefusal\(error\)/,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// S3: channel files
+// ---------------------------------------------------------------------------
+
+const FILE_OPS = ["upload", "download"] as const;
+const fileUi = (err: unknown, op: ProtectedErrorOp, files = true) =>
+  protectedNoticeForError(err, { op, files });
+const server = (
+  type: string | null,
+  body: Record<string, unknown> = {},
+  status = 400,
+) => ({
+  source: "server",
+  status,
+  type,
+  body: type ? { type, ...body } : body,
+});
+
+test("S3 attachments is hidden unless the caller's policy says a literal true", () => {
+  // callers that pass nothing, as before S3
+  assert.equal(protectedActionsBlocked(true, "attachments"), true);
+  assert.equal(protectedActionsBlocked(true, "attachments", {}), true);
+  assert.equal(
+    protectedActionsBlocked(true, "attachments", { attachments: true }),
+    false,
+  );
+  for (const v of [false, undefined, null, 1, "true", {}]) {
+    assert.equal(
+      protectedActionsBlocked(true, "attachments", {
+        attachments: v as boolean,
+      }),
+      true,
+      String(v),
+    );
+  }
+  // off a protected channel it is never hidden, whatever the policy says
+  for (const attachments of [true, false]) {
+    assert.equal(
+      protectedActionsBlocked(false, "attachments", { attachments }),
+      false,
+    );
+  }
+});
+
+test("S3 no other hidden action is opened by it, and no kept one is closed", () => {
+  for (const a of PROTECTED_HIDDEN_ACTIONS) {
+    const want = a !== "attachments";
+    assert.equal(
+      protectedActionsBlocked(true, a, { attachments: true }),
+      want,
+      a,
+    );
+    assert.equal(
+      protectedActionsBlocked(true, a, { attachments: false }),
+      true,
+      a,
+    );
+  }
+  for (const a of ["camera", "gif", "voice_message", "stickers"] as const) {
+    assert.ok(PROTECTED_HIDDEN_ACTIONS.includes(a), a);
+  }
+  for (const a of PROTECTED_KEPT_ACTIONS) {
+    for (const attachments of [true, false]) {
+      assert.equal(protectedActionsBlocked(true, a, { attachments }), false, a);
+    }
+  }
+  // an unknown key or an unknown action opens nothing
+  assert.equal(
+    protectedActionsBlocked(true, "camera", { camera: true } as never),
+    true,
+  );
+  assert.equal(
+    protectedActionsBlocked(true, "launch_rocket" as ProtectedAction, {
+      attachments: true,
+    }),
+    true,
+  );
+});
+
+test("S3 server types: each has its own notice on every op", () => {
+  const want = {
+    ProtectedBlobInvalid: "files_send_failed",
+    ProtectedStorageFull: "storage_full",
+    ProtectedStorageShareFull: "storage_share_full",
+  } as const;
+  for (const [type, notice] of Object.entries(want)) {
+    assert.ok(
+      (PROTECTED_SERVER_ERROR_TYPES as readonly string[]).includes(type),
+    );
+    for (const op of [...OPS, ...FILE_OPS]) {
+      const u = fileUi(server(type, { used: 1, allowance: 2 }, 409), op);
+      wellFormed(u, `${type}/${op}`);
+      assert.equal(brief(u), op === "message" ? "marker:error" : notice, op);
+      assert.equal(u.tag, type);
+      // the bytes are never shown
+      assert.equal(u.kind === "notice" ? u.max : null, null);
+    }
+  }
+  for (const op of [...OPS, ...FILE_OPS]) {
+    assert.equal(
+      brief(
+        fileUi(
+          server("FeatureDisabled", { feature: "protected_attachments" }),
+          op,
+        ),
+      ),
+      op === "message" ? "marker:error" : "files_unavailable",
+      op,
+    );
+  }
+  // the generic types stay out of the list Overview filters on
+  for (const type of ["MissingPermission", "NotFound", "FileTooLarge"]) {
+    assert.ok(
+      !(PROTECTED_SERVER_ERROR_TYPES as readonly string[]).includes(type),
+      type,
+    );
+  }
+});
+
+test("S3 the file routes' generic answers (7.7.14), per direction", () => {
+  const table: [unknown, string, string][] = [
+    [
+      server("MissingPermission", { permission: "SendMessage" }, 403),
+      "files_not_permitted",
+      "file_load_failed",
+    ],
+    [server("ProtTankFrozen", {}, 403), "uploads_frozen", "downloads_frozen"],
+    [server("NotFound", {}, 404), "files_send_failed", "file_unavailable"],
+    [server("FileTooSmall", {}, 422), "file_empty", "file_load_failed"],
+    [server("InternalError", {}, 500), "files_send_failed", "file_load_failed"],
+    [
+      server("NotAuthenticated", {}, 401),
+      "files_send_failed",
+      "file_load_failed",
+    ],
+    [server(null, {}, 416), "files_send_failed", "file_load_failed"],
+    [server("NotSeated", {}, 403), "not_seated", "not_seated"],
+    [
+      server("ProtectedChannelResecuring", { reason: "pending_removal" }, 409),
+      "resecuring",
+      "resecuring",
+    ],
+    [
+      server(
+        "ProtectedChannelResecuring",
+        { reason: "owner_device_lost" },
+        409,
+      ),
+      "owner_device_lost",
+      "owner_device_lost",
+    ],
+    [
+      server("FeatureDisabled", { feature: "e2ee" }),
+      "encryption_unavailable",
+      "encryption_unavailable",
+    ],
+    [{ source: "transport" }, "network_error", "network_error"],
+    [
+      { source: "client", reason: "upload_stopped" },
+      "upload_stopped",
+      "upload_stopped",
+    ],
+    [
+      { source: "client", reason: "later" },
+      "files_send_failed",
+      "file_load_failed",
+    ],
+    [{ source: "martian" }, "files_send_failed", "file_load_failed"],
+    [null, "files_send_failed", "file_load_failed"],
+    [new Error("boom"), "files_send_failed", "file_load_failed"],
+    ["boom", "files_send_failed", "file_load_failed"],
+  ];
+  for (const [err, up, down] of table) {
+    for (const [op, want] of [
+      ["upload", up],
+      ["download", down],
+    ] as const) {
+      const u = fileUi(err, op);
+      wellFormed(u, `${String(err)}/${op}`);
+      assert.equal(brief(u), want, `${JSON.stringify(err)}/${op}`);
+      // a file failure is never the red verification notice
+      assert.notEqual(brief(u), "unverified");
+    }
+  }
+  assert.deepEqual(
+    fileUi(server("FileTooLarge", { max: 20_971_852 }), "upload"),
+    {
+      kind: "notice",
+      notice: "file_too_large",
+      max: 20_971_852,
+      tag: "FileTooLarge",
+    },
+  );
+  for (const max of [undefined, -1, "9", 1.5]) {
+    const u = fileUi(server("FileTooLarge", { max }), "upload");
+    assert.equal(u.kind === "notice" && u.max, null, String(max));
+  }
+  assert.equal(
+    brief(fileUi(server("FileTooLarge", { max: 1 }), "download")),
+    "file_load_failed",
+  );
+});
+
+test("S3 a send: UploadFiles names files, other permissions and a send without files are unchanged", () => {
+  const upload = server(
+    "MissingPermission",
+    { permission: "UploadFiles" },
+    403,
+  );
+  for (const files of [true, false]) {
+    assert.equal(brief(fileUi(upload, "send", files)), "files_not_permitted");
+  }
+  assert.equal(
+    brief(
+      fileUi({ type: "MissingPermission", permission: "UploadFiles" }, "send"),
+    ),
+    "files_not_permitted",
+  );
+  for (const permission of ["SendMessage", "Masquerade", undefined, 7]) {
+    for (const files of [true, false]) {
+      assert.equal(
+        brief(
+          fileUi(server("MissingPermission", { permission }), "send", files),
+        ),
+        "unverified",
+        String(permission),
+      );
+    }
+  }
+  for (const op of ["owner", "action", "channel", "transfer"] as const) {
+    assert.equal(brief(fileUi(upload, op)), "unverified", op);
+  }
+  // `files` means nothing off a send. A send of text that must wait says so
+  // too (the flow hands a 429 up only when the wait is too long to sit out);
+  // it reads no other file rule.
+  const slow = server("InSlowmode", { retry_after: 5 }, 429);
+  for (const err of [slow, server(null, { retry_after: 5_000 }, 429)]) {
+    assert.deepEqual(
+      (({ kind, ...rest }) => [kind, rest.tag])(fileUi(err, "send", false)),
+      ["notice", err === slow ? "InSlowmode" : "429"],
+    );
+    assert.equal(brief(fileUi(err, "send", false)), "files_retry_later");
+  }
+  for (const err of [
+    server("InSlowmode", { retry_after: 5 }, 400),
+    server("Later", { retry_after: 5 }, 429),
+    { type: "InSlowmode", retry_after: 5 },
+    server("NotFound", {}, 404),
+  ]) {
+    assert.equal(brief(fileUi(err, "send", false)), "unverified");
+  }
+  assert.equal(brief(fileUi(slow, "action", true)), "unverified");
+  assert.equal(brief(fileUi(slow, "owner", true)), "resecured_too_often");
+  assert.equal(brief(fileUi(slow, "send", true)), "files_retry_later");
+  // the possibly-delivered answer is untouched by files
+  assert.equal(
+    brief(fileUi(server("DuplicateNonce", {}, 409), "send")),
+    "maybe_unsent",
+  );
+  // a frozen channel takes no text either: the general line
+  assert.equal(
+    brief(fileUi(server("ProtTankFrozen", {}, 403), "send")),
+    "tank_frozen",
+  );
+  // an unmapped refusal of a send with files still fails closed
+  assert.equal(brief(fileUi(server("InvalidOperation"), "send")), "unverified");
+});
+
+test("S3 429: seconds in InSlowmode, milliseconds in the rate limiter's body", () => {
+  const cases: [unknown, number | null][] = [
+    [server("InSlowmode", { retry_after: 32_155 }, 429), 32_155_000],
+    [{ type: "InSlowmode", retry_after: 5 }, 5_000],
+    [server(null, { retry_after: 1_500 }, 429), 1_500],
+    [{ retry_after: 1_500 }, 1_500],
+    [server(null, { retry_after: 0.4 }, 429), 1],
+    // an amount that can't be believed is no amount
+    [server("InSlowmode", { retry_after: 1e12 }, 429), null],
+    [server("InSlowmode", {}, 429), null],
+    [server("InSlowmode", { retry_after: "5" }, 429), null],
+    [server("InSlowmode", { retry_after: -5 }, 429), null],
+    [server("InSlowmode", { retry_after: Number.NaN }, 429), null],
+    [server(null, {}, 429), null],
+    // not a 429 answer
+    [server("NotFound", { retry_after: 5 }, 404), null],
+    [{ source: "native", error: { retry_after: 5 } }, null],
+    [{ source: "transport", retry_after: 5 }, null],
+    [null, null],
+    ["429", null],
+  ];
+  for (const [err, ms] of cases) {
+    assert.equal(protectedRetryAfterMs(err), ms, JSON.stringify(err));
+    assert.equal(protectedRetryAfterMs(new ProtectedSendError(err)), ms);
+  }
+  const retry = (err: unknown, op: ProtectedErrorOp) => {
+    const u = fileUi(err, op);
+    return u.kind === "notice" ? [u.notice, u.max, u.tag] : u.kind;
+  };
+  for (const op of ["upload", "download", "send"] as const) {
+    assert.deepEqual(
+      retry(server("InSlowmode", { retry_after: 32_155 }, 429), op),
+      ["files_retry_later", 32_155, "InSlowmode"],
+      op,
+    );
+    // rounded up, so never sooner than the server said
+    assert.deepEqual(
+      retry(server(null, { retry_after: 1_001 }, 429), op),
+      ["files_retry_later", 2, "429"],
+      op,
+    );
+    assert.deepEqual(
+      retry(server(null, {}, 429), op),
+      ["files_retry_later", null, "429"],
+      op,
+    );
+  }
+});
+
+test("S3 native attachment errors: file copy on a file op, fail closed off one", () => {
+  const table: Record<string, [string, string]> = {
+    attachment_budget_exceeded: ["files_too_long", "file_load_failed"],
+    attachment_scope_mismatch: ["files_send_failed", "file_load_failed"],
+    attachment_busy: ["files_send_failed", "file_load_failed"],
+    attachment_refetch_limit: ["files_send_failed", "file_limit_today"],
+    attachment_unavailable: ["files_send_failed", "file_load_failed"],
+    attachment_digest_mismatch: ["files_send_failed", "file_load_failed"],
+  };
+  for (const [tag, [up, down]] of Object.entries(table)) {
+    for (const err of [native(tag), { source: "native", error: native(tag) }]) {
+      for (const [op, want] of [
+        ["upload", up],
+        ["send", up],
+        ["download", down],
+      ] as const) {
+        const u = fileUi(err, op);
+        wellFormed(u, `${tag}/${op}`);
+        assert.equal(brief(u), want, `${tag}/${op}`);
+        assert.equal(u.tag, tag);
+      }
+      assert.equal(brief(fileUi(err, "send", false)), "unverified", tag);
+      for (const op of OPS) {
+        const u = ui(err, op);
+        assert.equal(
+          brief(u),
+          op === "message" ? "marker:error" : "unverified",
+          `${tag}/${op}`,
+        );
+      }
+    }
+  }
+  // the text plane's own tags keep their meaning while a file moves
+  for (const op of FILE_OPS) {
+    assert.equal(brief(fileUi(native("not_seated"), op)), "not_seated");
+    assert.equal(brief(fileUi(native("declined"), op)), "none");
+  }
+});
+
+test("S3 a message row never reads a file rule", () => {
+  for (const err of [
+    server("InSlowmode", { retry_after: 5 }, 429),
+    server(null, { retry_after: 5 }, 429),
+    server("MissingPermission", { permission: "UploadFiles" }),
+    server("NotFound", {}, 404),
+    native("attachment_unavailable", { state: "failed" }),
+  ]) {
+    assert.equal(brief(fileUi(err, "message")), "marker:error");
+  }
+});
+
+test("S3 the bridge's ProtectedAttachmentError: every code, per direction, by name", () => {
+  // `Record`: a code the bridge adds fails tsc here.
+  const table: Record<ProtectedAttachmentFailureCode, [string, string]> = {
+    storage_full: ["storage_full", "file_load_failed"],
+    share_full: ["storage_share_full", "file_load_failed"],
+    frozen: ["uploads_frozen", "downloads_frozen"],
+    not_found: ["files_send_failed", "file_unavailable"],
+    rate_limited: ["files_retry_later", "files_retry_later"],
+    feature_disabled: ["files_unavailable", "files_unavailable"],
+    missing_permission: ["files_not_permitted", "file_load_failed"],
+    resecuring: ["resecuring", "resecuring"],
+    too_small: ["file_empty", "file_load_failed"],
+    too_large: ["file_too_large", "file_load_failed"],
+    blob_invalid: ["files_send_failed", "file_load_failed"],
+    not_authenticated: ["files_send_failed", "file_load_failed"],
+    server: ["files_send_failed", "file_load_failed"],
+    refused: ["files_send_failed", "file_load_failed"],
+    network: ["network_error", "network_error"],
+    aborted: ["upload_stopped", "none"],
+    not_available: ["files_not_on_device", "files_not_on_device"],
+    budget_exceeded: ["files_too_long", "file_load_failed"],
+    busy: ["files_send_failed", "file_load_failed"],
+    refetch_limit: ["files_send_failed", "file_limit_today"],
+    digest_mismatch: ["files_send_failed", "file_load_failed"],
+    wrong_state: ["files_send_failed", "file_load_failed"],
+    native: ["files_send_failed", "file_load_failed"],
+    not_ready: ["resecuring", "resecuring"],
+  };
+  const error = (failure: unknown) =>
+    Object.assign(new Error("ProtectedAttachmentError"), {
+      name: "ProtectedAttachmentError",
+      failure,
+    });
+  for (const [code, [up, down]] of Object.entries(table)) {
+    for (const [op, want] of [
+      ["upload", up],
+      ["send", up],
+      ["download", down],
+    ] as const) {
+      // `files` is not needed: the class itself says it is a file
+      const u = fileUi(error({ code }), op, false);
+      wellFormed(u, `${code}/${op}`);
+      assert.equal(brief(u), want, `${code}/${op}`);
+      assert.equal(u.tag, code);
+    }
+    assert.equal(brief(fileUi(error({ code }), "message")), "marker:error");
+  }
+  for (const failure of [{ code: "later" }, { code: "toString" }, {}, null]) {
+    assert.equal(brief(fileUi(error(failure), "upload")), "files_send_failed");
+    assert.equal(brief(fileUi(error(failure), "download")), "file_load_failed");
+  }
+  const max = (failure: unknown, op: ProtectedErrorOp) => {
+    const u = fileUi(error(failure), op);
+    return u.kind === "notice" ? [u.notice, u.max] : u.kind;
+  };
+  const wait = (retryAfterMs: unknown) =>
+    max({ code: "rate_limited", retryAfterMs }, "download");
+  assert.deepEqual(wait(32_155_000), ["files_retry_later", 32_155]);
+  assert.deepEqual(wait(1_001), ["files_retry_later", 2]);
+  for (const bad of [0, -1, Number.NaN, Infinity, "5", undefined, 1e15]) {
+    assert.deepEqual(wait(bad), ["files_retry_later", null], String(bad));
+  }
+  assert.deepEqual(max({ code: "too_large", max: 9 }, "upload"), [
+    "file_too_large",
+    9,
+  ]);
+  assert.deepEqual(max({ code: "too_large", max: null }, "upload"), [
+    "file_too_large",
+    null,
+  ]);
+  assert.deepEqual(
+    max({ code: "feature_disabled", feature: "e2ee" }, "upload"),
+    ["encryption_unavailable", null],
+  );
+  assert.deepEqual(
+    max({ code: "resecuring", reason: "owner_device_lost" }, "upload"),
+    ["owner_device_lost", null],
+  );
+});
+
+test("S3 the bridge's ProtectedAttachmentRefused and its client refusals", () => {
+  const table: Record<ProtectedAttachmentRefusedReason, string> = {
+    not_protected: "files_send_failed",
+    flag_stripped: "flag_stripped",
+    not_available: "files_not_on_device",
+    too_many: "files_too_many",
+    unverified: "unverified",
+    flag_off: "files_unavailable",
+    frozen: "uploads_frozen",
+    not_seated: "not_seated",
+    capacity: "capacity_device_cap",
+    resecuring: "resecuring",
+    not_permitted: "files_not_permitted",
+  };
+  const refused = (reason: unknown) =>
+    Object.assign(new Error("ProtectedAttachmentRefused"), {
+      name: "ProtectedAttachmentRefused",
+      reason,
+    });
+  for (const [reason, want] of Object.entries(table)) {
+    for (const op of ["upload", "send"] as const) {
+      assert.equal(brief(fileUi(refused(reason), op)), want, reason);
+    }
+  }
+  for (const bad of ["later", "toString", 7, undefined]) {
+    assert.equal(brief(fileUi(refused(bad), "upload")), "files_send_failed");
+  }
+  for (const reason of [
+    "invalid_files",
+    "files_not_uploaded",
+    "files_unknown",
+  ]) {
+    const err = { source: "client", reason };
+    assert.equal(brief(fileUi(err, "send", false)), "files_send_failed");
+    assert.equal(brief(fileUi(err, "owner")), "unverified");
+  }
+  // a send the user stopped reports nothing; off a send it means nothing
+  const stopped = { source: "client", reason: "send_stopped" };
+  for (const files of [true, false]) {
+    assert.equal(brief(fileUi(stopped, "send", files)), "none");
+  }
+  assert.equal(brief(fileUi(stopped, "owner")), "unverified");
+  assert.equal(brief(fileUi(stopped, "upload")), "files_send_failed");
+  // the name alone is not enough for another error class
+  assert.equal(
+    brief(
+      fileUi({ name: "ProtectedAttachmentErr", failure: {} }, "send", false),
+    ),
+    "unverified",
   );
 });

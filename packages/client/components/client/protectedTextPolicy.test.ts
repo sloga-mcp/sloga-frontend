@@ -94,6 +94,7 @@ import {
   ROSTER_MISMATCH_GRACE_MS,
   signAllowed,
   SIGNER_LEAF_MISSING_BUDGET,
+  statedWaitMs,
   STORED_ADMIT_REASONS,
   storedJoinRequests,
   WELCOME_FETCH_AFTER_MS,
@@ -190,6 +191,18 @@ test("retryAfterMs: null for non-429 and for unusable hints; clamped", () => {
   assert.equal(retryAfterMs(res(429, null, -5)), null);
   assert.equal(retryAfterMs(res(429, null, 1e12)), RETRY_AFTER_MAX_MS);
   assert.ok(RETRY_AFTER_MAX_MS < 2 ** 31);
+});
+
+test("F1-FR L3a statedWaitMs: the wait as stated, never clamped to the ceiling", () => {
+  assert.equal(statedWaitMs(res(429, null, 1e12)), 1e12);
+  assert.equal(
+    statedWaitMs(res(429, { type: "InSlowmode", retry_after: 21_600 }, 900)),
+    21_600_000,
+  );
+  const huge = res(429, { type: "InSlowmode", retry_after: 1e308 });
+  assert.equal(statedWaitMs(huge), Number.MAX_SAFE_INTEGER);
+  assert.equal(statedWaitMs(res(429)), null);
+  assert.equal(statedWaitMs(res(503, null, 900)), null);
 });
 
 test("publishBackoffMs: 250 ms doubling to a 30 s cap, no attempt cap", () => {
@@ -1210,8 +1223,11 @@ const dctx = (over: Partial<SendContext> = {}): SendContext => ({
   channelId: CHAN,
   cid: CID,
   encrypted: ENC,
+  blobIds: [],
   priorUnknown: false,
   resecureRetried: false,
+  filesRetried: false,
+  claimMissed: false,
   failures: 0,
   ...over,
 });
@@ -1224,6 +1240,9 @@ const RESECURING = res(409, {
   reason: "stale_epoch",
 });
 const DUPLICATE = res(409, { type: "DuplicateNonce" });
+const BLOB_INVALID = res(400, { type: "ProtectedBlobInvalid" });
+const BLOB_A = "01JB000000000000000000000A";
+const BLOB_B = "01JB000000000000000000000B";
 
 const msg = (
   id: string,
@@ -1292,7 +1311,11 @@ test("D10: Resecuring with the attempt known failed: ONE re-encrypt retry", () =
   });
 });
 
-test("control: a refusal after an unknown outcome confirms by refetch before any re-encrypt", () => {
+// S3 (design 9.2 / 3.10, #376) changed what these tests pin: after a lost
+// answer a refusal whose row is absent used to be acted on (one re-encrypt, a
+// 429 re-send, a plain refusal); now it is "possibly delivered" and the
+// message is never sent again here.
+test("control: a refusal after an unknown outcome confirms by refetch and never re-encrypts", () => {
   const first = send(RESECURING, { priorUnknown: true });
   assert.equal(first.kind, "confirm");
   if (first.kind !== "confirm") return;
@@ -1305,10 +1328,9 @@ test("control: a refusal after an unknown outcome confirms by refetch before any
     raw: found,
     confirmed: true,
   });
-  // Absent: only now the one re-encrypt retry.
+  // Absent: possibly delivered, no re-encrypt retry.
   assert.deepEqual(confirm(first.trigger, res(200, [])), {
-    kind: "resecure_retry",
-    reason: "stale_epoch",
+    kind: "maybe_unsent",
   });
   // Every other 4xx and a 429 after an unknown outcome confirm first too.
   for (const r of [
@@ -1321,25 +1343,111 @@ test("control: a refusal after an unknown outcome confirms by refetch before any
   }
 });
 
-test("D10: after the confirm finds nothing, the triggering answer is acted on", () => {
-  const prior = { priorUnknown: true };
-  const t429 = send(res(429, null, 900), prior);
-  assert.equal(t429.kind, "confirm");
-  if (t429.kind === "confirm") {
-    assert.deepEqual(confirm(t429.trigger, res(200, [])), {
-      kind: "retry_same",
-      delayMs: 900,
+test("S3 #376: after a lost answer, no refusal whose row is absent is acted on", () => {
+  for (const over of [{}, { blobIds: [BLOB_A] }]) {
+    for (const r of [
+      RESECURING,
+      DUPLICATE,
+      BLOB_INVALID,
+      res(429, null, 900),
+      res(429, { type: "InSlowmode", retry_after: 5 }),
+      res(403, { type: "MissingPermission", permission: "UploadFiles" }),
+      res(400, { type: "FailedValidation" }),
+      res(400, { type: "ProtectedFieldRefused", field: "blob_ids" }),
+      res(409, { type: "SomethingNew" }),
+    ]) {
+      const ctx = { ...over, priorUnknown: true };
+      const first = send(r, ctx);
+      if (first.kind !== "confirm") return assert.fail("expected confirm");
+      assert.deepEqual(confirm(first.trigger, res(200, []), ctx), {
+        kind: "maybe_unsent",
+      });
+      const found = msg("01ROW", SELF.user_id, CID, {
+        blob_ids: over.blobIds,
+      });
+      assert.equal(
+        confirm(first.trigger, res(200, [found]), ctx).kind,
+        "delivered",
+      );
+    }
+  }
+});
+
+test("S3: ProtectedBlobInvalid on a received first answer is one retry under a new cid, then refused", () => {
+  const files = { blobIds: [BLOB_A, BLOB_B] };
+  assert.deepEqual(send(BLOB_INVALID, files), {
+    kind: "files_retry",
+    clientDefect: false,
+  });
+  const refused = {
+    kind: "refused",
+    status: 400,
+    type: "ProtectedBlobInvalid",
+    clientDefect: false,
+  };
+  assert.deepEqual(send(BLOB_INVALID, { ...files, filesRetried: true }), {
+    ...refused,
+  });
+  // A send without files has nothing to upload again.
+  assert.deepEqual(send(BLOB_INVALID), refused);
+  // The Resecuring retry is counted on its own.
+  assert.equal(
+    send(BLOB_INVALID, { ...files, resecureRetried: true }).kind,
+    "files_retry",
+  );
+  assert.equal(
+    send(RESECURING, { ...files, filesRetried: true }).kind,
+    "resecure_retry",
+  );
+});
+
+test("S3: DuplicateNonce under a cid whose claim missed is not possibly delivered, and a client defect", () => {
+  const files = { blobIds: [BLOB_A], claimMissed: true };
+  assert.deepEqual(send(DUPLICATE, files), {
+    kind: "files_retry",
+    clientDefect: true,
+  });
+  assert.deepEqual(send(DUPLICATE, { ...files, filesRetried: true }), {
+    kind: "refused",
+    status: 400,
+    type: "ProtectedBlobInvalid",
+    clientDefect: true,
+  });
+  // With an answer lost under it, it is possibly delivered all the same.
+  assert.equal(
+    send(DUPLICATE, { ...files, priorUnknown: true }).kind,
+    "confirm",
+  );
+  // Without a claim miss: confirmed, as before.
+  assert.equal(send(DUPLICATE, { blobIds: [BLOB_A] }).kind, "confirm");
+});
+
+test("S3: ownSendRowBinds compares blob_ids, order included, when the send has any", () => {
+  const ctx = dctx({ blobIds: [BLOB_A, BLOB_B] });
+  const of = (blob_ids: unknown) =>
+    msg("01ROW", SELF.user_id, CID, { blob_ids });
+  assert.equal(ownSendRowBinds(of([BLOB_A, BLOB_B]), ctx), true);
+  for (const other of [
+    [BLOB_B, BLOB_A],
+    [BLOB_A],
+    [BLOB_A, BLOB_B, BLOB_B],
+    [],
+    undefined,
+    null,
+    `${BLOB_A},${BLOB_B}`,
+    { 0: BLOB_A, 1: BLOB_B, length: 2 },
+  ]) {
+    assert.equal(ownSendRowBinds(of(other), ctx), false, JSON.stringify(other));
+    // Not adopted: unknown as a 2xx, maybe_unsent as a confirm row.
+    assert.deepEqual(send(res(200, of(other)), { blobIds: ctx.blobIds }), {
+      kind: "unknown",
+      delayMs: 250,
     });
   }
-  const t400 = send(res(400, { type: "FailedValidation" }), prior);
-  if (t400.kind === "confirm") {
-    assert.deepEqual(confirm(t400.trigger, res(200, [])), {
-      kind: "refused",
-      status: 400,
-      type: "FailedValidation",
-      clientDefect: false,
-    });
-  } else assert.fail("expected confirm");
+  // A text send binds as before S3, with or without the field.
+  for (const none of [undefined, null, []]) {
+    assert.equal(ownSendRowBinds(of(none), dctx()), true);
+  }
 });
 
 test("control: DuplicateNonce never re-encrypts: confirm, then delivered or maybe_unsent", () => {
@@ -1415,14 +1523,13 @@ test("D10: confirm pages until older; only an own row with nonce === cid counts"
   });
   // A short page is the end: absent.
   assert.deepEqual(confirm(first.trigger, res(200, page), {}, 4), {
-    kind: "resecure_retry",
-    reason: "stale_epoch",
+    kind: "maybe_unsent",
   });
   // A full page that already reaches the window start stops paging.
   const old = [msg(AFTER, OTHER.user_id, "x")];
   assert.equal(
     confirm(first.trigger, res(200, old), {}, 1).kind,
-    "resecure_retry",
+    "maybe_unsent",
   );
 });
 
@@ -1453,6 +1560,67 @@ test("D10: a 429 with the attempt known failed re-sends the same bytes", () => {
     kind: "retry_same",
     delayMs: 2000,
   });
+});
+
+test("control: F1-FR L3a: a 429 that waits longer than the ceiling is refused with its wait, never re-sent early", () => {
+  const max = RETRY_AFTER_MAX_MS;
+  assert.deepEqual(send(res(429, { retry_after: max })), {
+    kind: "retry_same",
+    delayMs: max,
+  });
+  for (const over of [{}, { blobIds: [BLOB_A] }]) {
+    assert.deepEqual(send(res(429, { retry_after: max + 1 }), over), {
+      kind: "rate_limited",
+      type: null,
+      waitMs: max + 1,
+    });
+    assert.deepEqual(
+      send(res(429, { type: "InSlowmode", retry_after: 3600 }, 900), over),
+      { kind: "rate_limited", type: "InSlowmode", waitMs: 3_600_000 },
+    );
+    // The header alone names it too.
+    assert.equal(send(res(429, null, max + 1), over).kind, "rate_limited");
+  }
+  // After a lost answer it is confirmed, as every refusal.
+  const r = res(429, { retry_after: max + 1 });
+  assert.equal(send(r, { priorUnknown: true }).kind, "confirm");
+});
+
+// F1-FR L1: an untyped 4xx used to be `refused`.
+test("control: F1-FR L1: a 4xx without a type, other than 429, is an unknown outcome: confirmed, absent is unresolved", () => {
+  const contexts: Partial<SendContext>[] = [
+    {},
+    { blobIds: [BLOB_A] },
+    { priorUnknown: true },
+    { blobIds: [BLOB_A], priorUnknown: true },
+    { blobIds: [BLOB_A], claimMissed: true },
+  ];
+  for (const over of contexts) {
+    for (const r of [
+      res(400),
+      res(404),
+      res(408),
+      res(413, "<html>"),
+      res(422, { error: { code: 422 } }),
+      res(403, { type: 5 }),
+    ]) {
+      const first = send(r, over);
+      if (first.kind !== "confirm") return assert.fail(JSON.stringify(first));
+      assert.equal(first.after, AFTER);
+      assert.deepEqual(confirm(first.trigger, res(200, []), over), {
+        kind: "unresolved",
+      });
+      const found = msg("01ROW", SELF.user_id, CID, { blob_ids: over.blobIds });
+      assert.equal(
+        confirm(first.trigger, res(200, [found]), over).kind,
+        "delivered",
+      );
+      assert.equal(
+        confirm(first.trigger, res(503), over).kind,
+        "confirm_later",
+      );
+    }
+  }
 });
 
 test("D10: an unparseable cid cannot be confirmed: maybe_unsent, never re-encrypt", () => {
@@ -1527,10 +1695,10 @@ test("W4d X#5 (C-X5b): a send refused not_member is refused at once, never re-en
     type: "ProtectedChannelResecuring",
     clientDefect: false,
   });
-  // After an unknown outcome: confirm first; absent → refused, no retry.
+  // After an unknown outcome: confirm first; absent → possibly delivered.
   const first = send(NOT_MEMBER, { priorUnknown: true });
   if (first.kind !== "confirm") return assert.fail("expected confirm");
-  assert.equal(confirm(first.trigger, res(200, [])).kind, "refused");
+  assert.equal(confirm(first.trigger, res(200, [])).kind, "maybe_unsent");
   // Every other Resecuring reason keeps its one re-encrypt retry.
   assert.equal(send(RESECURING).kind, "resecure_retry");
 });

@@ -75,6 +75,9 @@ const STUBS: Record<string, string> = {
   }`,
   "./draftSendError.ts": real("./draftSendError.ts"),
   "./protectedDraftGuard.ts": real("./protectedDraftGuard.ts"),
+  "../../client/protectedAttachmentBridge.ts": real(
+    "../../client/protectedAttachmentBridge.ts",
+  ),
   "../../client/protectedSendError.ts": real(
     "../../client/protectedSendError.ts",
   ),

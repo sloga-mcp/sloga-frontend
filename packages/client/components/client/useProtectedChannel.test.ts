@@ -682,7 +682,7 @@ describe("S7 D9 notice split wiring (scan)", () => {
   it("the settings page reads structuralShellOf(ui()) for every notice", () => {
     assert.match(
       PAGE,
-      /import \{\s*protectedUiOf,\s*structuralShellOf,\s*tauriE2eeOffOf,\s*\} from "@revolt\/client\/useProtectedChannel";/,
+      /import \{\s*protectedUiOf,\s*structuralShellOf,\s*tauriE2eeOffOf,\s*useProtectedShield,\s*\} from "@revolt\/client\/useProtectedChannel";/,
     );
     assert.match(
       PAGE,

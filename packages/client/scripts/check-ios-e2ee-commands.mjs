@@ -34,7 +34,7 @@
  *                      `.native`, `.call`, `.out` or `.dedicated("m")`, one
  *                      per line; `dedicatedMethods` is one `"m",` per line
  *   G6-table-duplicate a name listed twice (any route)
- *   G6-count           generic 45 / native 2 / call 22 / dedicated 8 / out 35,
+ *   G6-count           generic 45 / native 2 / call 22 / dedicated 8 / out 47,
  *                      each equal to its static <route>Count (all five must
  *                      exist); so outCount also equals the number of `.out`
  *                      lines
@@ -87,8 +87,9 @@
  *                      iOS dedicated method; every dedicated method has an FE
  *                      caller and the FE calls no plugin method iOS lacks
  *                      except for `.out` names (those reject, fail closed)
- *                      and ANDROID_ONLY_PLUGIN_METHODS (textCapability), each
- *                      only while its pinned Android-only guard chain holds
+ *                      and ANDROID_ONLY_PLUGIN_METHODS (textCapability,
+ *                      protectedAttachmentUpload, protectedAttachmentFetch),
+ *                      each only while its pinned Android-only guard holds
  * G7, threads and consent (all files under the Swift sources dir)
  *   G7-gated-case      no dedicated (confirm-gated) name is a case label
  *                      anywhere in E2eePlugin.swift
@@ -650,7 +651,7 @@ const DEDICATED_METHODS = [
   "attachmentUpload",
   "attachmentFetch",
 ];
-const COUNTS = { generic: 45, native: 2, call: 22, dedicated: 8, out: 35 };
+const COUNTS = { generic: 45, native: 2, call: 22, dedicated: 8, out: 47 };
 /** Every route of the table, in the order the counts are reported. */
 const ROUTES = ["generic", "native", "call", "dedicated", "out"];
 
@@ -693,8 +694,51 @@ const CALL_EXPORTS = [
  * An edit anywhere along the chain fails here until the guard is re-proven
  * and the pin updated. A local `getPlatform() === "android"` guard in the
  * wrapper would collapse hops 2-5 into one.
+ *
+ * protectedAttachmentUpload / protectedAttachmentFetch (protected channels
+ * S3: Android's native file transfers) have that local guard, so one hop
+ * each (FILE_TRANSFER_PIN):
+ *   1. the wrapper of the same name is defined once, in CapacitorTransport,
+ *      and is the pinned text in full: refused off Android by its first
+ *      statement, then one plugin call;
+ *   2. the plugin call appears once, inside the wrapper;
+ *   3. e2ee.ts names the method nowhere else but in the plugin type, in
+ *      NativeTransport and as `this.#transport.<method>` (which reaches the
+ *      guarded wrapper), and no string literal holds the name;
+ *   4. `Capacitor` is the named import from "@capacitor/core" and nothing in
+ *      the file declares another one.
  */
-const ANDROID_ONLY_PLUGIN_METHODS = { textCapability: textCapabilityGuard };
+const ANDROID_ONLY_PLUGIN_METHODS = {
+  textCapability: textCapabilityGuard,
+  protectedAttachmentUpload: (fe, cls, calls) =>
+    fileTransferGuard("protectedAttachmentUpload", fe, cls, calls),
+  protectedAttachmentFetch: (fe, cls, calls) =>
+    fileTransferGuard("protectedAttachmentFetch", fe, cls, calls),
+};
+
+/** The whole pinned wrapper (flatTs) of each Android file transfer. */
+const FILE_TRANSFER_PIN = Object.fromEntries(
+  [
+    [
+      "protectedAttachmentUpload",
+      "channelId:string;localId:string;",
+      "NativeUploadAnswer",
+    ],
+    [
+      "protectedAttachmentFetch",
+      "channelId:string;messageId:string;idx:number;",
+      "NativeFetchAnswer",
+    ],
+  ].map(([method, slot, answer]) => [
+    method,
+    `async ${method}(request:{${slot}url:string;authHeader:string;` +
+      `authValue:string;}):Promise<${answer}>{` +
+      'if(Capacitor.getPlatform()!=="android")throw{type:"unavailable"};' +
+      `try{const{json}=await this.#plugin.${method}(request);` +
+      `return JSON.parse(json)as ${answer};}` +
+      "catch(error){this.#rethrow(error);}}",
+  ]),
+);
 
 /** textCapability's guard chain (see ANDROID_ONLY_PLUGIN_METHODS). */
 const TEXT_CAPABILITY_PIN = {
@@ -2679,6 +2723,103 @@ function textCapabilityGuard(fe, cls, calls) {
     why.push(
       'the #protectedPlatformInput() body is not the pinned one (androidProbe must stay null unless Capacitor.getPlatform() is "android")',
     );
+  }
+  return why;
+}
+
+/**
+ * Why CapacitorTransport's `this.#plugin.<method>(` calls of an Android file
+ * transfer are not proven Android-only; an empty list = proven. The rules are
+ * ANDROID_ONLY_PLUGIN_METHODS' doc.
+ */
+function fileTransferGuard(method, fe, cls, calls) {
+  const why = [];
+  const line = (p) => `line ${fe.line(p)}`;
+  const inside = (p, d) => d !== null && d.open < p && p < d.close;
+  const block = (what, re) => {
+    const found = tsMatches(fe, re);
+    if (found.length === 1) {
+      const open = found[0].end - 1;
+      return { open, close: fe.match.get(open) };
+    }
+    why.push(`${what} is defined ${found.length} times, not once`);
+    return null;
+  };
+
+  // 1. The pinned wrapper, whole.
+  let wrapper = null;
+  const defs = tsMatches(
+    fe,
+    new RegExp(String.raw`(?<![\w$#.])async\s+${method}\s*\(`, "g"),
+    cls.open,
+    cls.close,
+  );
+  if (defs.length !== 1) {
+    why.push(`its wrapper is defined ${defs.length} times, not once`);
+  } else {
+    const { at, end } = defs[0];
+    const open = fe.code.indexOf("{", fe.match.get(end - 1));
+    const close = fe.match.get(open);
+    wrapper = { open: at, close };
+    if (flatTs(fe, at, close + 1) !== FILE_TRANSFER_PIN[method]) {
+      why.push("its wrapper is not the pinned one");
+    }
+  }
+
+  // 2. The plugin call, once, in the wrapper.
+  if (calls.length !== 1 || !inside(calls[0], wrapper)) {
+    why.push(
+      `this.#plugin.${method}( must appear once, inside the wrapper (found ${calls.length})`,
+    );
+  }
+
+  // 3. No other way to the plugin method.
+  const type = block(
+    "type E2eeCapacitorPlugin",
+    /(?<![\w$#.])type\s+E2eeCapacitorPlugin\s*=\s*\{/dg,
+  );
+  const transport = block(
+    "interface NativeTransport",
+    /(?<![\w$#.])interface\s+NativeTransport\s*\{/dg,
+  );
+  for (const m of fe.code.matchAll(
+    new RegExp(String.raw`(?<![\w$])${method}(?![\w$])`, "g"),
+  )) {
+    const p = m.index;
+    const through = /(?<![\w$#.])this\s*\.\s*#transport\s*\.\s*$/.test(
+      fe.code.slice(Math.max(0, p - 80), p),
+    );
+    if (
+      !through &&
+      !inside(p, wrapper) &&
+      !inside(p, type) &&
+      !inside(p, transport)
+    ) {
+      why.push(`${method} is named at ${line(p)}, outside its chain`);
+    }
+  }
+  for (const s of fe.strings.values()) {
+    if (s.value.includes(method)) {
+      why.push(`a string literal at ${line(s.start)} names ${method}`);
+    }
+  }
+
+  // 4. `Capacitor` is Capacitor's.
+  const imports = tsMatches(
+    fe,
+    /(?<![\w$#.])import\s*\{[^{}]*(?<![\w$])Capacitor(?![\w$])[^{}]*\}\s*from\s*/dg,
+  );
+  const aliased =
+    /(?<![\w$])(?:as\s+Capacitor|Capacitor\s+as)(?![\w$])/.test(fe.code) ||
+    /(?<![\w$#.])(?:const|let|var|class|function|enum|namespace)\s+Capacitor(?![\w$])/.test(
+      fe.code,
+    );
+  if (
+    imports.length !== 1 ||
+    fe.strings.get(imports[0].end)?.value !== "@capacitor/core" ||
+    aliased
+  ) {
+    why.push('Capacitor is not the one import from "@capacitor/core"');
   }
   return why;
 }

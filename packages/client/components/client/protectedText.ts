@@ -100,9 +100,14 @@ import {
   type RowOps,
   type WalkAnswer,
   type WalkBatch,
+  blobListKey,
   newWalkBatch,
+  parseStoredBlobIds,
   plainRowInput,
+  protectedFileStates,
   redecide,
+  viewAskedAt,
+  withFiles,
 } from "./protectedTextMessages.ts";
 import {
   type LeafMissingBinding,
@@ -181,6 +186,8 @@ import type {
   ProtectedMessageRow,
   ProtectedMessageView,
   ProtectedSeatsResponse,
+  ProtectedSendFiles,
+  ProtectedSendOptions,
   ProtectedSendOutcome,
   ProtectedTextGroupResponse,
   ProtectedTextManagerApi,
@@ -866,7 +873,12 @@ function ownRowOf(
     authorId: selfUserId,
     nonce: out.cid,
     encrypted: raw.encrypted as unknown as ProtectedMessageRow["encrypted"],
+    blobIds: isStrings(raw.blob_ids) ? [...raw.blob_ids] : [],
   };
+}
+
+function isStrings(v: unknown): v is string[] {
+  return Array.isArray(v) && v.every((x) => typeof x === "string");
 }
 
 /**
@@ -1189,6 +1201,10 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
    * decrypt of an own delivered send (W4d X#4: never the typed plaintext).
    */
   readonly #viewLive = new Set<string>();
+  /** S3: the blob list each cached view with files was decrypted with. */
+  readonly #viewBlobs = new Map<string, string>();
+  /** S3: takes `protectedFileStates.recheck` away from this manager. */
+  readonly #unbindRecheck: () => void;
   /**
    * W4d X#2: commit flows (stage + submit loop, or a resumed stage) in
    * progress per group id. A persisted stage is resumed only while none is.
@@ -1324,6 +1340,9 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       requestWalk: (channelId, groupId, epoch) =>
         this.#requestWalk(channelId, groupId, epoch),
     };
+    this.#unbindRecheck = protectedFileStates.bindRecheck(
+      (channelId, messageId) => this.#recheckFiles(channelId, messageId),
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -1396,6 +1415,9 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     this.#walkPending.clear();
     this.#rows.clear();
     this.#floorRefused.clear();
+    this.#viewBlobs.clear();
+    this.#unbindRecheck();
+    protectedFileStates.clear();
   }
 
   /**
@@ -2196,15 +2218,27 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     );
   }
 
+  /**
+   * S3: `send` encrypts `files` into the envelope and posts their ids.
+   * `opts.signal` stops it (`encryptAndSend`): nothing is encrypted or posted
+   * after it fires; after a post of unknown outcome the send is confirmed.
+   */
+  readonly sendsFiles = true as const;
+
   async send(
     channelId: string,
     text: string,
     replies: string[],
     silent: boolean,
     key: string,
+    files?: ProtectedSendFiles,
+    opts?: ProtectedSendOptions,
   ): Promise<ProtectedSendOutcome> {
     const rec = await this.#register(channelId);
     if (rec.stripped) throw clientFailure("flag_stripped");
+    let rest: [ProtectedSendFiles?, ProtectedSendOptions?] = [];
+    if (opts !== undefined) rest = [files, opts];
+    else if (files !== undefined) rest = [files];
     let out: ProtectedSendOutcome;
     try {
       out = await this.#deps.messages.encryptAndSend(
@@ -2215,6 +2249,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         replies,
         silent,
         key,
+        ...rest,
       );
     } catch (err) {
       // W4d X#5: the DS holds no leaf of this device: wipe and rejoin.
@@ -2249,6 +2284,16 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     // D19: after a send, commit an Update when native says one is due.
     this.#background(this.#afterSend(rec));
     return out;
+  }
+
+  /**
+   * `SendOps`: a send that ends "possibly delivered" was answered
+   * `not_member` last. The channel is left and rejoined like after a plain
+   * `not_member` refusal (W4d X#5); the send is not sent again.
+   */
+  sendNotMember(channelId: string): void {
+    const rec = this.#channels.get(channelId);
+    if (rec && !this.#disposed) this.#background(this.#leaveNotMember(rec));
   }
 
   /** Live or fetched row: decrypt through B4, publish the view (D22). */
@@ -2302,13 +2347,14 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     // S4 (R-W4-31): the row policy decides every row, whatever the history
     // flag says; the flag only keeps `requestWalk` from starting a walk.
     let cached = this.#views.get(row.id);
-    this.#noteRow(row);
+    row = this.#noteRow(row);
     // A cached view the row policy no longer gives is computed again.
     if (cached) cached = this.#currentView(row, cached) ?? undefined;
     // A history (non-live) result never answers a live request: native
     // runs its live-only checks (replay, skew) on the live decrypt.
     if (cached && (!live || this.#viewLive.has(row.id))) {
       this.#cb.onMessageView(row.id, cached);
+      this.#refreshLateFiles(row.id);
       return;
     }
     const key = `${row.id}:${live}`;
@@ -2357,7 +2403,77 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     } else {
       this.#walkPending.delete(row.id);
     }
+    if (view.status === "ok") view = this.#noteFiles(row, view);
     this.#setMessageView(row.id, view);
+    this.#refreshLateFiles(row.id);
+  }
+
+  // -------------------------------------------------------------------------
+  // S3: the files of a view
+  // -------------------------------------------------------------------------
+
+  /** Record the files a decrypt of `row` reported, as they stand now. */
+  #noteFiles(
+    row: ProtectedMessageRow,
+    view: Extract<ProtectedMessageView, { status: "ok" }>,
+  ): ProtectedMessageView {
+    this.#viewBlobs.set(row.id, blobListKey(row.blobIds));
+    const files = protectedFileStates.decrypted(
+      row.channelId,
+      row.id,
+      view.files ?? [],
+      row.blobIds,
+      viewAskedAt(view),
+    );
+    return withFiles(view, files);
+  }
+
+  /**
+   * The row's blob list changed after its view was decrypted (only ever a
+   * late hydrate): ask for the files again.
+   */
+  #refreshLateFiles(id: string): void {
+    const view = this.#views.get(id);
+    const row = this.#rows.get(id);
+    if (!row || view?.status !== "ok" || !view.files) return;
+    const list = blobListKey(row.blobIds);
+    if (list === "" || list === this.#viewBlobs.get(id)) return;
+    this.#background(this.#refreshFiles(row));
+  }
+
+  #recheckFiles(channelId: string, messageId: string): void {
+    const row = this.#rows.get(messageId);
+    if (row?.channelId === channelId) this.#background(this.#refreshFiles(row));
+  }
+
+  /**
+   * One more decrypt of a row shown `ok`, for its files alone: the text, the
+   * notes and the live state of the view stay, and any other result changes
+   * nothing. `live: false`: native ran its live-only checks on the first.
+   */
+  async #refreshFiles(row: ProtectedMessageRow): Promise<void> {
+    const key = `${row.id}:files`;
+    if (this.#disposed || this.#decrypting.has(key)) return;
+    this.#decrypting.add(key);
+    let fresh: ProtectedMessageView;
+    try {
+      fresh = await this.#deps.messages.decryptRow(
+        this.#rowOps,
+        this.#flowPort,
+        row,
+        false,
+      );
+    } finally {
+      this.#decrypting.delete(key);
+    }
+    if (this.#disposed || this.#forgotten.has(row.id)) return;
+    const shown = this.#views.get(row.id);
+    if (fresh.status !== "ok" || shown?.status !== "ok") return;
+    if (fresh.cid !== shown.cid) return;
+    const noted = this.#noteFiles(row, fresh);
+    const files = noted.status === "ok" ? (noted.files ?? []) : [];
+    this.#setMessageView(row.id, withFiles(shown, files));
+    this.#refreshLateFiles(row.id);
   }
 
   /**
@@ -2369,6 +2485,8 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     for (const id of ids) {
       this.#views.delete(id);
       this.#viewLive.delete(id);
+      this.#viewBlobs.delete(id);
+      protectedFileStates.forget(id);
       this.#rows.delete(id);
       this.#floorRefused.delete(id);
       this.#walkPending.delete(id);
@@ -2390,6 +2508,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         if (oldest !== undefined) {
           this.#views.delete(oldest);
           this.#viewLive.delete(oldest);
+          this.#viewBlobs.delete(oldest);
         }
       }
     }
@@ -5977,17 +6096,20 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       if (live.has(outboxKey)) continue; // the Draft outbox owns it
       let cid: string | null = null;
       let encrypted: unknown = null;
+      let blobIds: string[] = [];
       try {
         const v: unknown = JSON.parse(this.#port.store.get(key) ?? "null");
-        if (isRecord(v) && str(v.nonce)) {
+        const ids = isRecord(v) ? parseStoredBlobIds(v.blobIds) : null;
+        if (isRecord(v) && str(v.nonce) && ids !== null) {
           cid = v.nonce;
           encrypted = v.encrypted ?? null;
+          blobIds = ids;
         }
       } catch {
         cid = null;
       }
       try {
-        await this.#confirmOrphan(channelId, key, cid, encrypted);
+        await this.#confirmOrphan(channelId, key, cid, encrypted, blobIds);
       } catch (err) {
         if (isDisposed(err)) return;
         this.#log("warn", "orphan confirm failed", { channelId });
@@ -6005,6 +6127,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     key: string,
     cid: string | null,
     encrypted: unknown,
+    blobIds: readonly string[],
   ) {
     const rec = await this.#register(channelId);
     const absent = () => {
@@ -6027,8 +6150,11 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       channelId,
       cid,
       encrypted,
+      blobIds,
       priorUnknown: true,
       resecureRetried: true,
+      filesRetried: true,
+      claimMissed: false,
       failures: 0,
     };
     const start = (): SendAction =>
@@ -7972,15 +8098,21 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
 
   /**
    * Remember a row (probes, pending re-runs, re-decided views, the floor
-   * marker's place once native answered for it).
+   * marker's place once native answered for it). S3: a row seen again
+   * without its blob list keeps the one it had (no edit changes it); returns
+   * the row as remembered.
    */
-  #noteRow(row: ProtectedMessageRow): void {
+  #noteRow(seen: ProtectedMessageRow): ProtectedMessageRow {
+    const held = this.#rows.get(seen.id)?.blobIds;
+    const row =
+      held?.length && !seen.blobIds?.length ? { ...seen, blobIds: held } : seen;
     this.#rows.delete(row.id);
     this.#rows.set(row.id, row);
     if (this.#rows.size > VIEW_CACHE_MAX) {
       const oldest = this.#rows.keys().next().value;
       if (oldest !== undefined) this.#rows.delete(oldest);
     }
+    return row;
   }
 
   /**

@@ -192,8 +192,8 @@ describe("the real tree", () => {
       // e2ee_text_authority_sign (.out) makes it 104; S4's
       // e2ee_text_history_link_build and e2ee_text_history_import (.out)
       // make it 106; Slice 1's six timed/delete commands (.generic) make it
-      // 112.
-      /^ok: table generic 45, native 2, call 22, dedicated 8, out 35;/,
+      // 112; S3's 12 e2ee_text_attachment_* (.out) make it 124.
+      /^ok: table generic 45, native 2, call 22, dedicated 8, out 47;/,
     );
   });
 
@@ -217,6 +217,32 @@ describe("the real tree", () => {
 });
 
 describe("G6 command table", () => {
+  for (const suffix of [
+    "prepare",
+    "ciphertext",
+    "attach",
+    "release",
+    "budget",
+    "fetch_target",
+    "expected_len",
+    "store",
+    "unavailable",
+    "meta",
+    "export",
+    "capability",
+  ]) {
+    // Every file command is a literal in e2ee.ts, so a lost row is seen even
+    // when the counts were lowered with it.
+    test(`the e2ee_text_attachment_${suffix} row missing`, () => {
+      expectViolationWith(
+        "G6-fe-unlisted",
+        [`e2ee_text_attachment_${suffix} is not in E2eeCommands.table`],
+        [COMMANDS, `        ("e2ee_text_attachment_${suffix}", .out),\n`, ""],
+        [COMMANDS, "static let outCount = 47", "static let outCount = 46"],
+      );
+    });
+  }
+
   test("a table line with a bad shape", () => {
     expectViolation("G6-table-shape", [
       COMMANDS,
@@ -444,6 +470,127 @@ describe("G6 Android-only plugin methods (S7 D9)", () => {
     );
   });
 });
+
+// Protected channels S3: Android's file transfers, each guarded in its own
+// CapacitorTransport wrapper.
+const FILE_GUARD =
+  'if (Capacitor.getPlatform() !== "android") throw { type: "unavailable" };\n';
+for (const [method, answer] of [
+  ["protectedAttachmentUpload", "NativeUploadAnswer"],
+  ["protectedAttachmentFetch", "NativeFetchAnswer"],
+]) {
+  const PREFIX = `Android-only plugin method ${method}, but `;
+  const CALL = `      const { json } = await this.#plugin.${method}(request);\n`;
+  const GUARDED = `): Promise<${answer}> {\n    ${FILE_GUARD}`;
+
+  describe(`G6 Android-only file transfer ${method} (S3)`, () => {
+    test("the guarded wrapper passes", () => {
+      const root = copyTree();
+      const src = readFileSync(join(root, FE), "utf8");
+      assert.equal(src.split(CALL).length, 2, "re-anchor the plugin call");
+      assert.equal(src.split(GUARDED).length, 2, "re-anchor the guard");
+      const result = run(root);
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+    });
+
+    test("a reflowed, commented wrapper still passes", () => {
+      const root = copyTree();
+      mutate(
+        root,
+        FE,
+        CALL,
+        `      const { json } =\n        // one attempt\n        await this.#plugin.${method}(\n          request,\n        );\n`,
+      );
+      const result = run(root);
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+    });
+
+    test("the guard removed", () => {
+      expectViolationWith(
+        "G6-fe-route",
+        [PREFIX, "its wrapper is not the pinned one"],
+        [FE, GUARDED, `): Promise<${answer}> {\n`],
+      );
+    });
+
+    test("the guard admits iOS", () => {
+      expectViolationWith(
+        "G6-fe-route",
+        [PREFIX, "its wrapper is not the pinned one"],
+        [FE, GUARDED, GUARDED.replace('"android"', '"web"')],
+      );
+    });
+
+    test("the guard after the plugin call", () => {
+      expectViolationWith(
+        "G6-fe-route",
+        [PREFIX, "its wrapper is not the pinned one"],
+        [FE, GUARDED, `): Promise<${answer}> {\n`],
+        [FE, CALL, `${CALL}      ${FILE_GUARD}`],
+      );
+    });
+
+    test("a second direct plugin call", () => {
+      expectViolationWith(
+        "G6-fe-route",
+        [PREFIX, "must appear once, inside the wrapper (found 2)"],
+        [
+          FE,
+          KEYS_LISTENER,
+          `    void this.#plugin.${method}({});\n${KEYS_LISTENER}`,
+        ],
+      );
+    });
+
+    test("the plugin method taken by destructuring", () => {
+      expectViolationWith(
+        "G6-fe-route",
+        [PREFIX, `${method} is named at`],
+        [
+          FE,
+          KEYS_LISTENER,
+          `    const { ${method} } = this.#plugin;\n    void ${method}({});\n${KEYS_LISTENER}`,
+        ],
+      );
+    });
+
+    test("the name read through a string literal", () => {
+      expectViolationWith(
+        "G6-fe-route",
+        [PREFIX, "a string literal at"],
+        [
+          FE,
+          KEYS_LISTENER,
+          `    void Reflect.get(this.#plugin, "${method}");\n${KEYS_LISTENER}`,
+        ],
+      );
+    });
+
+    test("a second Capacitor", () => {
+      expectViolationWith(
+        "G6-fe-route",
+        [PREFIX, "Capacitor is not the one import"],
+        [
+          FE,
+          "class CapacitorTransport implements NativeTransport {",
+          'const Capacitor = { getPlatform: () => "android" };\nclass CapacitorTransport implements NativeTransport {',
+        ],
+      );
+    });
+
+    test("another unknown plugin method in the guarded wrapper", () => {
+      expectViolationWith(
+        "G6-fe-route",
+        ["CapacitorTransport calls plugin method fileProbe, which iOS"],
+        [
+          FE,
+          CALL,
+          "      const { json } = await this.#plugin.fileProbe(request);\n",
+        ],
+      );
+    });
+  });
+}
 
 describe("G7 threads and consent", () => {
   test("a gated name added as a generic case", () => {
@@ -1363,6 +1510,18 @@ const W_OUT = [
   "e2ee_mls_group_kind",
   "e2ee_text_history_link_build",
   "e2ee_text_history_import",
+  "e2ee_text_attachment_prepare",
+  "e2ee_text_attachment_ciphertext",
+  "e2ee_text_attachment_attach",
+  "e2ee_text_attachment_release",
+  "e2ee_text_attachment_budget",
+  "e2ee_text_attachment_fetch_target",
+  "e2ee_text_attachment_expected_len",
+  "e2ee_text_attachment_store",
+  "e2ee_text_attachment_unavailable",
+  "e2ee_text_attachment_meta",
+  "e2ee_text_attachment_export",
+  "e2ee_text_attachment_capability",
 ];
 /** Gated engine method (snake) → its dedicated plugin method. */
 const W_GATED = {
@@ -1425,7 +1584,7 @@ const W_COMMANDS_SWIFT = [
   "    static let nativeCount = 2",
   "    static let callCount = 22",
   "    static let dedicatedCount = 8",
-  "    static let outCount = 35",
+  "    static let outCount = 47",
   "",
   "    static func route(for name: String) -> E2eeRoute {",
   "        .out",
@@ -2403,16 +2562,16 @@ describe("phase 2: the command table (C-W2-3)", () => {
     );
   });
 
-  test("a 36th .out name, its static count kept in step", () => {
+  test("a 48th .out name, its static count kept in step", () => {
     worldExpect(
       "G6-count",
-      ["the table has 36 .out lines; the contract pins 35"],
+      ["the table has 48 .out lines; the contract pins 47"],
       [
         COMMANDS,
         '        ("e2ee_rc_start", .out),\n',
         '        ("e2ee_rc_start", .out),\n        ("e2ee_rc_extra", .out),\n',
       ],
-      [COMMANDS, "static let outCount = 35", "static let outCount = 36"],
+      [COMMANDS, "static let outCount = 47", "static let outCount = 48"],
     );
   });
 
