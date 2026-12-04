@@ -5,7 +5,10 @@ import { useNavigate } from "@solidjs/router";
 import { useMutation } from "@tanstack/solid-query";
 import { ServerPublicInvite } from "stoat.js";
 
+import { OpenInSlogaApp } from "@revolt/common/OpenInSlogaApp";
 import { Avatar, Dialog, DialogProps, Row } from "@revolt/ui";
+
+import { css } from "styled-system/css";
 
 import { useModals } from "..";
 import { Modals } from "../types";
@@ -81,6 +84,12 @@ export function InviteModal(props: DialogProps & Modals & { type: "invite" }) {
               <br />
               Would you like to join?
             </Trans>
+            {/* Web on a desktop OS only (see OpenInSlogaApp) */}
+            <div class={css({ marginTop: "var(--gap-md)" })}>
+              <OpenInSlogaApp
+                code={(props.invite as ServerPublicInvite).code}
+              />
+            </div>
           </Show>
         </Match>
       </Switch>

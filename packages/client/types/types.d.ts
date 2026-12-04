@@ -107,6 +107,14 @@ declare global {
        * toast replies and opens). Payloads are untrusted until validated.
        * Returns the unsubscribe. */
       onShellToMain?(callback: (message: unknown) => void): () => void;
+      /** Main window only: `sloga://invite/` links (DeepLinkWorker). `take`
+       * pulls the waiting invite code (null when none), which is untrusted
+       * until validated; `onPending` is the shell's poke to pull again and
+       * returns the unsubscribe. */
+      deepLink?: {
+        take(): Promise<unknown>;
+        onPending(callback: () => void): () => void;
+      };
       /** Window frames (main window only; absent on the overlay window and
        * on preloads that predate them). `main` is what the shell built main
        * with: `"inset"` is the macOS hidden-inset title bar, anything else

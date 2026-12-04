@@ -2,13 +2,12 @@ import { createFormControl, createFormGroup } from "solid-forms";
 
 import { Trans, useLingui } from "@lingui-solid/solid/macro";
 
+import { inviteCodeFromInput } from "@revolt/common/lib/inviteLinks";
 import { useNavigate } from "@revolt/routing";
 import { Column, Dialog, DialogProps, Form2, Text } from "@revolt/ui";
 
 import { useModals } from "..";
 import { Modals } from "../types";
-
-const RE_INVITE_URL = /(?:invite|stt.gg)\/([a-z0-9]+)/gi;
 
 /**
  * Modal to join a server
@@ -26,9 +25,8 @@ export function JoinServerModal(
 
   async function onSubmit() {
     try {
-      let code = group.controls.link.value;
-      const match = RE_INVITE_URL.exec(code);
-      if (match) code = match[1];
+      // A full invite link or the bare code
+      const code = inviteCodeFromInput(group.controls.link.value);
 
       // fetch invite and display
       // const invite = await props.client.api.get(`/invites/${code}`);
