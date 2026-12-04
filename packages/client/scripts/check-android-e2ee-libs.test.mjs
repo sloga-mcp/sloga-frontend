@@ -15,7 +15,10 @@
  * regen lands. Likewise the S2 control reads the real S7 .kt (the 37497811
  * regen, no text_authority_sign) from the literal commit 68653961, and the S4
  * control reads the real S2 .kt (the 2872fb61 regen, no history commands) from
- * the literal commit b011e7c7.
+ * the literal commit b011e7c7. Slice 1's control reads the last .kt before
+ * the six timed/delete methods from the literal commit 474800c1 (the Slice 1
+ * frontend base); the three older real .kt files lack those six as well, so
+ * each of them now fails two independent checks.
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -35,6 +38,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   ABIS,
+  EPH_METHODS,
   exportedFunctions,
   KT_REL,
   ktChecksumCount,
@@ -75,6 +79,22 @@ const S3_METHODS = [
 ];
 // Methods one commit's bindings lack, in TEXT_METHODS order.
 const S4_AND_S3 = [...S4_METHODS, ...S3_METHODS].join(" ");
+// The frontend base of Slice 1 (474800c1), carrying the last regen before the
+// six timed/delete methods: its .kt has the whole text plane and none of
+// them. A literal commit, never HEAD (the Slice 1 regen changes HEAD's .kt).
+const PRE_EPH_COMMIT = "474800c1";
+// Slice 1's six methods, typed here by hand from regen-android.sh's
+// EPH_METHODS: dropping one from the script's list must turn a test red.
+const SLICE1_METHODS = [
+  "encrypt_with",
+  "encrypt_group_with",
+  "delete_messages",
+  "delete_for_everyone",
+  "sweep",
+  "newest_message",
+];
+const EPH_STALE =
+  /acutest_e2ee\.kt lacks 6 of 6 timed\/delete methods \(stale bindings\?\): encrypt_with encrypt_group_with delete_messages delete_for_everyone sweep newest_message$/m;
 const COMMIT = "e8939a5bd0209e410e718fee8214d0fdff0559c7";
 const OTHER_COMMIT = "0123456789abcdef0123456789abcdef01234567";
 
@@ -174,9 +194,12 @@ function buildElf({ elfClass, machine, type = 3, symbols }) {
 
 // ---- synthetic bindings --------------------------------------------------
 
-/** A .kt shaped like uniffi's output: the text plane plus a few others. */
-function goodKt({ methods = TEXT_METHODS } = {}) {
-  const all = ["is_provisioned", "enable_group", ...methods];
+/**
+ * A .kt shaped like uniffi's output: the text plane, Slice 1's methods and a
+ * few others.
+ */
+function goodKt({ methods = TEXT_METHODS, eph = EPH_METHODS } = {}) {
+  const all = ["is_provisioned", "enable_group", ...methods, ...eph];
   const lines = [
     "package uniffi.acutest_e2ee",
     "",
@@ -233,7 +256,7 @@ function goodKt({ methods = TEXT_METHODS } = {}) {
 /** What a correct .so exports for `kt`: every bound symbol, as functions. */
 function exportsFor(kt) {
   const names = new Set(ktSymbols(kt));
-  for (const m of TEXT_METHODS) {
+  for (const m of [...TEXT_METHODS, ...EPH_METHODS]) {
     names.add(`uniffi_acutest_e2ee_fn_method_e2eeengine_${m}`);
     names.add(`uniffi_acutest_e2ee_checksum_method_e2eeengine_${m}`);
   }
@@ -607,12 +630,16 @@ describe("negative controls (each must fail)", () => {
     assert.ok(kt.includes("package uniffi.acutest_e2ee"), "a uniffi .kt");
     assert.ok(ktSymbols(kt).length > 100, "it binds the pre-S7 symbol set");
     // Libraries that export everything this .kt binds, and a PROVENANCE that
-    // agrees with every file: only the missing text plane can fail it.
+    // agrees with every file: only the missing text plane and (Slice 1) the
+    // missing timed/delete methods can fail it, each its own check.
     const root = makeTree({ kt });
+    const result = check(root);
     assertFails(
-      check(root),
+      result,
       /acutest_e2ee\.kt lacks 36 of 36 protected-text methods/,
+      2,
     );
+    assert.match(result.stderr, EPH_STALE);
   });
 
   test(`stale .kt: the real S7 bindings at ${S7_COMMIT} (no text_authority_sign)`, () => {
@@ -630,15 +657,18 @@ describe("negative controls (each must fail)", () => {
       ),
       "it carries the S7 text plane",
     );
-    // As above: only the method S2 added can fail it.
+    // As above: only the methods S2 and S4 added, and Slice 1's, can fail it.
     const root = makeTree({ kt });
+    const result = check(root);
     assertFails(
-      check(root),
+      result,
       new RegExp(
         `lacks 15 of 36 protected-text methods .*: text_authority_sign ${S4_AND_S3}$`,
         "m",
       ),
+      2,
     );
+    assert.match(result.stderr, EPH_STALE);
   });
 
   test(`stale .kt: the real S2 bindings at ${S2_COMMIT} (no history commands)`, () => {
@@ -656,15 +686,18 @@ describe("negative controls (each must fail)", () => {
       ),
       "it carries the S2 text plane",
     );
-    // As above: only the methods S4 and S3 added can fail it.
+    // As above: only the methods S4 and S3 added, and Slice 1's, can fail it.
     const root = makeTree({ kt });
+    const result = check(root);
     assertFails(
-      check(root),
+      result,
       new RegExp(
         `lacks 14 of 36 protected-text methods .*: ${S4_AND_S3}$`,
         "m",
       ),
+      2,
     );
+    assert.match(result.stderr, EPH_STALE);
   });
 
   test(`stale .kt: the real S4 bindings at ${S4_COMMIT} (no channel files)`, () => {
@@ -682,16 +715,105 @@ describe("negative controls (each must fail)", () => {
       ),
       "it carries the S4 history commands",
     );
-    // As above: only the 12 methods S3 added can fail it.
+    // As above: only the 12 methods S3 added, and Slice 1's, can fail it.
     const root = makeTree({ kt });
+    const result = check(root);
     assertFails(
-      check(root),
+      result,
       new RegExp(
         `lacks 12 of 36 protected-text methods .*: ${S3_METHODS.join(" ")}$`,
         "m",
       ),
+      2,
     );
+    assert.match(result.stderr, EPH_STALE);
   });
+
+  test(`stale .kt: the real pre-Slice-1 bindings at ${PRE_EPH_COMMIT} (no timed/delete methods)`, () => {
+    const show = spawnSync(
+      "git",
+      ["-C", REPO, "show", `${PRE_EPH_COMMIT}:packages/client/${KT_REL}`],
+      { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+    );
+    assert.equal(show.status, 0, `git show failed: ${show.stderr}`);
+    const kt = show.stdout;
+    assert.ok(kt.includes("package uniffi.acutest_e2ee"), "a uniffi .kt");
+    assert.ok(
+      kt.includes(
+        "lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_history_import()",
+      ),
+      "it carries the whole S4 text plane",
+    );
+    // The S4 text plane is complete, so only S3's 12 channel file methods
+    // and Slice 1's six can fail it, each its own check.
+    const root = makeTree({ kt });
+    const result = check(root);
+    assertFails(
+      result,
+      new RegExp(
+        `lacks 12 of 36 protected-text methods .*: ${S3_METHODS.join(" ")}$`,
+        "m",
+      ),
+      2,
+    );
+    assert.match(result.stderr, EPH_STALE);
+  });
+
+  test("stale .kt: synthetic bindings without the timed/delete methods", () => {
+    assertFails(check(makeTree({ kt: goodKt({ eph: [] }) })), EPH_STALE);
+  });
+
+  test("EPH_METHODS is regen-android.sh's six", () => {
+    assert.deepEqual(EPH_METHODS, SLICE1_METHODS);
+  });
+
+  for (const m of SLICE1_METHODS) {
+    test(`stale .kt: Slice 1's ${m} missing`, () => {
+      const root = makeTree({
+        kt: goodKt({ eph: SLICE1_METHODS.filter((x) => x !== m) }),
+      });
+      assertFails(
+        check(root),
+        new RegExp(`lacks 1 of 6 timed/delete methods .*: ${m}$`, "m"),
+      );
+    });
+
+    test(`missing symbol: a lib without Slice 1's ${m} function`, () => {
+      // The .kt does not name the fn symbol, so only the script's own list
+      // can require it of the library.
+      const fn = `uniffi_acutest_e2ee_fn_method_e2eeengine_${m}`;
+      const kt = goodKt({ eph: SLICE1_METHODS })
+        .split("\n")
+        .filter((line, i, all) => {
+          const decl = (l) => l.startsWith(`    fun ${fn}(`);
+          return !decl(line) && !(i > 0 && decl(all[i - 1]));
+        })
+        .join("\n");
+      assert.ok(!kt.includes(fn), "the .kt no longer binds the function");
+      const root = makeTree({
+        kt,
+        exports: (abi, s) =>
+          abi === "x86_64" ? s.filter((x) => x.name !== fn) : s,
+      });
+      assertFails(
+        check(root),
+        new RegExp(`x86_64.*does not export 1 symbol.*: ${fn}$`, "m"),
+      );
+    });
+
+    test(`missing symbol: a lib without Slice 1's ${m} checksum`, () => {
+      const sum = `uniffi_acutest_e2ee_checksum_method_e2eeengine_${m}`;
+      const root = makeTree({
+        kt: goodKt({ eph: SLICE1_METHODS }),
+        exports: (abi, s) =>
+          abi === "arm64-v8a" ? s.filter((x) => x.name !== sum) : s,
+      });
+      assertFails(
+        check(root),
+        new RegExp(`arm64-v8a.*does not export 1 symbol.*: ${sum}$`, "m"),
+      );
+    });
+  }
 
   test("stale .kt: one text method missing", () => {
     const root = makeTree({

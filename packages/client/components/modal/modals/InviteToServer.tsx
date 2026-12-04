@@ -3,7 +3,9 @@ import { createMemo, createSignal, For } from "solid-js";
 import { Trans, useLingui } from "@lingui-solid/solid/macro";
 
 import { useClient } from "@revolt/client";
+import { attachE2EESendOptions, newMid } from "@revolt/client/e2eeEphemeral";
 import { inviteUrl } from "@revolt/common";
+import { useState } from "@revolt/state";
 import {
   Avatar,
   Checkbox,
@@ -16,6 +18,12 @@ import {
 import { useModals } from "..";
 import { Modals } from "../types";
 
+/** The encryption bridge's refusal of a send as asked, read by shape */
+function timedRefusal(error: unknown): boolean {
+  const { name, kind } = (error ?? {}) as { name?: unknown; kind?: unknown };
+  return name === "E2EESendError" && kind === "refused";
+}
+
 /**
  * Invite one or more friends to a server by DMing them an invite link
  */
@@ -24,6 +32,7 @@ export function InviteToServerModal(
 ) {
   const { t } = useLingui();
   const client = useClient();
+  const state = useState();
   const { showError } = useModals();
 
   const [selected, setSelected] = createSignal<string[]>([]);
@@ -70,13 +79,34 @@ export function InviteToServerModal(
       const invite = await channel.createInvite();
       const link = inviteUrl(invite._id);
 
-      // DM each selected friend the invite link
+      // DM each selected friend the invite link. A disappearing timer picked
+      // in that DM goes with it: an encrypted DM sends it timed or refuses
+      // it (never untimed); a plain DM ignores it and sends as before.
       const selectedIds = selected();
       for (const userId of selectedIds) {
         const user = client().users.get(userId);
         if (!user) continue;
         const dm = await user.openDM();
-        await dm.sendMessage(link);
+        const ttlS = state.draft.draftTimer(dm.id);
+        try {
+          await dm.sendMessage(
+            ttlS === null
+              ? link
+              : attachE2EESendOptions(
+                  { content: link },
+                  { mid: newMid(), ttlS },
+                ),
+          );
+        } catch (err) {
+          if (!timedRefusal(err)) throw err;
+          const name = user.displayName;
+          showError(
+            new Error(
+              t`The invite to ${name} could not be sent with the disappearing timer picked in your chat. Turn off the timer there to send it.`,
+            ),
+          );
+          return;
+        }
       }
 
       props.onClose();

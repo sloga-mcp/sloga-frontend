@@ -34,7 +34,7 @@
  *                      `.native`, `.call`, `.out` or `.dedicated("m")`, one
  *                      per line; `dedicatedMethods` is one `"m",` per line
  *   G6-table-duplicate a name listed twice (any route)
- *   G6-count           generic 39 / native 2 / call 22 / dedicated 8 / out 47,
+ *   G6-count           generic 45 / native 2 / call 22 / dedicated 8 / out 47,
  *                      each equal to its static <route>Count (all five must
  *                      exist); so outCount also equals the number of `.out`
  *                      lines
@@ -62,6 +62,12 @@
  *                      (checked for every method), and the class and its
  *                      protocol export the same methods
  *   G6-generic-arm     each generic arm calls exactly its own engine method
+ *   G6-timed-options   (Slice 1, plan F8) the arms of e2ee_encrypt_with and
+ *                      e2ee_encrypt_group_with pass exactly `optionsJson:
+ *                      args.objectJSON("options")` and name "options" once;
+ *                      the literal "options" appears nowhere else in
+ *                      E2eePlugin.swift (absent, null or a non-object is
+ *                      invalid_argument{options}, never a default)
  *   G6-call-case       runCallPlane's `switch name`, as G6-generic-case, with
  *                      exactly the 22 call names
  *   G6-call-binding    every call name maps to an E2eeEngine method, as
@@ -149,7 +155,7 @@
  *                      e2ee_backup_refresh_if_due arm: it returns a ciphertext
  *                      bundle, not an engine value; RecoverySheet.
  *                      bundleWaitingHook only from `load`)
- *   G8b-event          exactly two page events. (1) "backupBundleWaiting" with
+ *   G8b-event          exactly three page events. (1) "backupBundleWaiting" with
  *                      an EMPTY payload: `notifyListeners(` appears in
  *                      E2eePlugin.swift only in load, inside the `[weak self]
  *                      event, data in` closure handed to
@@ -167,7 +173,30 @@
  *                      "epoch": epoch | NSNumber(value: epoch)])`; the name
  *                      is the constant, declared once as `static let event =
  *                      "callKeysChanged"`, and that literal appears nowhere
- *                      else. No other file calls notifyListeners (the app
+ *                      else. (3) "e2ee-messages-removed" (Slice 1, plan F6:
+ *                      ids of rows the core removed): emitted exactly once,
+ *                      from E2eePlugin's `private func emitMessagesRemoved(_
+ *                      rows: [[String]])`, whose whole body is `if
+ *                      rows.isEmpty { return }` then one
+ *                      `DispatchQueue.main.async { [weak self] in
+ *                      self?.notifyListeners(Self.messagesRemovedEvent,
+ *                      data: ["removed": rows]) }`; messagesRemovedEvent is
+ *                      declared once as `static let` of that literal, which
+ *                      appears nowhere else; emitMessagesRemoved is called
+ *                      exactly once in the sources, in `call`, as the
+ *                      statement `self.emitMessagesRemoved(Self.removedRows(
+ *                      name, json, E2eeCallArgs(call)))` right before `return
+ *                      .json(json)` in the Self.settle closure inside
+ *                      engineWorker.submit, after Self.runGeneric (after the
+ *                      mux: G8b-return keeps a generic arm to its own engine
+ *                      call); removedRows is called only there, and its
+ *                      `switch name` labels exactly e2ee_decrypt,
+ *                      e2ee_delete_for_everyone, e2ee_sweep and
+ *                      e2ee_delete_messages, each once, with a default of
+ *                      `return []` (`removed` in any other result lists
+ *                      devices or user ids), and its only argument read is
+ *                      `args.string("conversation")`, in the delete_messages
+ *                      case. No other file calls notifyListeners (the app
  *                      lock plugin has no event: its page asks, see
  *                      G8e-applock-page);
  *                      triggerJSEvent and the other page-script channels
@@ -532,6 +561,13 @@ const GENERIC = [
   "e2ee_reconcile_devices",
   "e2ee_handle_receipts",
   "e2ee_device_removed",
+  // Slice 1 (encrypted delete and timed disappearing, plan F8).
+  "e2ee_encrypt_with",
+  "e2ee_encrypt_group_with",
+  "e2ee_delete_messages",
+  "e2ee_delete_for_everyone",
+  "e2ee_sweep",
+  "e2ee_newest_message",
   "e2ee_send_mode_group",
   "e2ee_acknowledge_group_plaintext",
   "e2ee_encrypt_group",
@@ -555,6 +591,8 @@ const GENERIC = [
   "e2ee_backup_forget_local",
   "e2ee_backup_rederive_republish",
 ];
+/** The two sends with a REQUIRED `options` object (G6-timed-options). */
+const TIMED_SENDS = ["e2ee_encrypt_with", "e2ee_encrypt_group_with"];
 const NATIVE = ["e2ee_attachment_copy_image", "e2ee_attachment_save"];
 /**
  * The MLS call plane on the `call` mux, run on the CALL worker by
@@ -613,7 +651,7 @@ const DEDICATED_METHODS = [
   "attachmentUpload",
   "attachmentFetch",
 ];
-const COUNTS = { generic: 39, native: 2, call: 22, dedicated: 8, out: 47 };
+const COUNTS = { generic: 45, native: 2, call: 22, dedicated: 8, out: 47 };
 /** Every route of the table, in the order the counts are reported. */
 const ROUTES = ["generic", "native", "call", "dedicated", "out"];
 
@@ -763,6 +801,27 @@ const GATED = {
 const FRAME_KEYS_METHOD = "callFrameKeys";
 const FRAME_KEYS_COMMAND = "e2ee_call_frame_keys";
 const FRAME_KEYS_ARM = `E2eePlugin.runCallPlane[${FRAME_KEYS_COMMAND}]`;
+
+/**
+ * G8b-event (3): rows the core removed (Slice 1, plan F6), posted after the
+ * mux. `commands` are the only results read for them (the w2_mobile_rust
+ * contract: decrypt, delete_for_everyone and sweep carry a top-level
+ * `removed`; delete_messages returns bare ids, paired with `conversation`).
+ */
+const REMOVED_EVENT = {
+  name: "e2ee-messages-removed",
+  constant: "messagesRemovedEvent",
+  emitter: "emitMessagesRemoved",
+  rows: "removedRows",
+  commands: [
+    "e2ee_decrypt",
+    "e2ee_delete_for_everyone",
+    "e2ee_sweep",
+    "e2ee_delete_messages",
+  ],
+  /** The one command whose rows are paired with an argument. */
+  paired: "e2ee_delete_messages",
+};
 
 /** G8b-event: the key-push event (phase 2 C-W2-1). */
 const KEYS_EVENT = {
@@ -3828,7 +3887,9 @@ function checkEvents(swift, plugin, add) {
     plugin.frames.find((f) => f.kind === "func" && f.name === name);
   const load = fn("load");
   const emitter = fn("backupBundleWaitingEmitter");
+  const removedEmitter = fn(REMOVED_EVENT.emitter);
   let relaySites = 0;
+  let removedSites = 0;
   for (const f of swift) {
     for (const m of f.code.matchAll(/\bnotifyListeners\s*\(/g)) {
       const open = m.index + m[0].length - 1;
@@ -3836,6 +3897,15 @@ function checkEvents(swift, plugin, add) {
         relaySites++;
         const why = relayEmitProblem(f, m.index, open);
         if (why) add("G8b-event", f, m.index, why);
+        continue;
+      }
+      // The third event: its emitter's whole body is pinned below.
+      if (
+        f === plugin &&
+        removedEmitter &&
+        funcAt(f, m.index) === removedEmitter
+      ) {
+        removedSites++;
         continue;
       }
       const args = f.code.slice(open, f.match.get(open) + 1);
@@ -3925,6 +3995,8 @@ function checkEvents(swift, plugin, add) {
     );
   }
 
+  checkRemovedEvent(swift, plugin, removedEmitter, removedSites, add);
+
   // The second event, callKeysChanged: one emit site, in the relay.
   if (relaySites !== 1) {
     add(
@@ -3994,6 +4066,244 @@ function checkEvents(swift, plugin, add) {
           `the "${KEYS_EVENT.name}" literal outside ${KEYS_EVENT.type}.event (name the constant)`,
         );
       }
+    }
+  }
+}
+
+/**
+ * G8b-event (3), `e2ee-messages-removed` (Slice 1, plan F6): the emitter, its
+ * constant, its one call site after the mux, and the removedRows reader that
+ * decides which results are read at all (header, G8b-event (3)). `sites` is
+ * the number of notifyListeners inside the emitter.
+ */
+function checkRemovedEvent(swift, plugin, emitter, sites, add) {
+  const R = REMOVED_EVENT;
+  const problem = (at, what, file = plugin) => add("G8b-event", file, at, what);
+  const declared = (name) =>
+    swift.flatMap((f) =>
+      f.frames
+        .filter((fr) => fr.kind === "func" && fr.name === name)
+        .map((fr) => [f, fr]),
+    );
+  const before = (f, at, n = 24) => f.code.slice(Math.max(0, at - n), at);
+  /** Every mention of `name(` in the sources that is not its declaration. */
+  const usesOf = (name) => {
+    const found = [];
+    for (const f of swift) {
+      for (const m of f.code.matchAll(new RegExp(`\\b${name}\\s*\\(`, "g"))) {
+        if (/\bfunc\s+$/.test(before(f, m.index))) continue;
+        found.push([f, m.index, m.index + m[0].length - 1]);
+      }
+    }
+    return found;
+  };
+
+  // The emitter: one declaration, private, one [[String]] parameter, and a
+  // body pinned whole (no other statement, the main-queue hop, a weak
+  // receiver, the constant, and exactly `["removed": rows]`).
+  const emitters = declared(R.emitter);
+  if (!emitter) {
+    problem(null, `func ${R.emitter} not found`);
+  } else {
+    if (emitters.length !== 1) {
+      problem(
+        emitter.declPos,
+        `func ${R.emitter} must be declared once in the sources (found ${emitters.length})`,
+      );
+    }
+    const type = frameAt(plugin, emitter.declPos, (fr) => fr.kind === "type");
+    const head =
+      /^func\s+\w+\s*\(\s*_\s+(\w+)\s*:\s*\[\s*\[\s*String\s*\]\s*\]\s*\)$/.exec(
+        plugin.code.slice(emitter.declPos, emitter.open).trim(),
+      );
+    if (
+      type?.name !== "E2eePlugin" ||
+      !head ||
+      !/\bprivate\s+$/.test(before(plugin, emitter.declPos))
+    ) {
+      problem(
+        emitter.declPos,
+        `${R.emitter} must be declared in E2eePlugin as private func ${R.emitter}(_ rows: [[String]])`,
+      );
+    } else {
+      const p = head[1];
+      const want =
+        `{if${p}.isEmpty{return}DispatchQueue.main.async{[weakself]in` +
+        `self?.notifyListeners(Self.${R.constant},data:["removed":${p}])}}`;
+      if (normalized(plugin, emitter.open, emitter.close + 1) !== want) {
+        problem(
+          emitter.declPos,
+          `${R.emitter}'s body must be exactly: if ${p}.isEmpty { return } DispatchQueue.main.async { [weak self] in self?.notifyListeners(Self.${R.constant}, data: ["removed": ${p}]) }`,
+        );
+      }
+    }
+    if (sites !== 1) {
+      problem(
+        emitter.declPos,
+        `${R.emitter} must hold exactly one notifyListeners (found ${sites})`,
+      );
+    }
+  }
+
+  // The constant, and its literal nowhere else.
+  const constDecls = [
+    ...plugin.code.matchAll(new RegExp(`\\b${R.constant}\\s*=\\s*(?=")`, "g")),
+  ];
+  const lit =
+    constDecls.length === 1
+      ? plugin.strings.get(constDecls[0].index + constDecls[0][0].length)
+      : null;
+  const constOk =
+    !!lit &&
+    !lit.interpolated &&
+    lit.value === R.name &&
+    /\bstatic\s+let\s+$/.test(before(plugin, constDecls[0].index)) &&
+    frameAt(plugin, constDecls[0].index, (fr) => fr.kind === "type")?.name ===
+      "E2eePlugin";
+  if (!constOk) {
+    problem(
+      constDecls[0]?.index ?? null,
+      `${R.constant} must be declared once, in E2eePlugin, as static let ${R.constant} = "${R.name}"`,
+    );
+  }
+  for (const f of swift) {
+    for (const s of f.strings.values()) {
+      if (s.value !== R.name || (constOk && f === plugin && s === lit)) {
+        continue;
+      }
+      problem(
+        s.start,
+        `the "${R.name}" literal outside E2eePlugin.${R.constant} (name the constant)`,
+        f,
+      );
+    }
+  }
+
+  // The one call: after the mux, in the generic route's settle closure.
+  const calls = usesOf(R.emitter);
+  if (calls.length !== 1) {
+    problem(
+      null,
+      `${R.emitter} must be called exactly once in the sources (found ${calls.length})`,
+    );
+  }
+  const statement = `self.${R.emitter}(Self.${R.rows}(name,json,E2eeCallArgs(call)))`;
+  const binding =
+    '{letjson=tryE2eeRuntime.shared.withBackgroundTask("gg.sloga.e2ee.call")' +
+    "{trySelf.runGeneric(name,E2eeCallArgs(call))}";
+  for (const [f, at, open] of calls) {
+    const where = `${R.emitter} is called only in E2eePlugin.call, after the mux`;
+    const self = /\bself\s*\.\s*$/.exec(before(f, at, 12));
+    const settle = frameAt(f, at, (fr) => fr.kind === "closure");
+    const settleCallee = settle ? calleeOf(f, settle) : null;
+    const worker = settle
+      ? ancestors(settle.parent).find((fr) => fr.kind !== "control")
+      : null;
+    const workerCallee =
+      worker?.kind === "closure" ? calleeOf(f, worker) : null;
+    const start = self ? at - self[0].length : at;
+    const close = f.match.get(open);
+    const ok =
+      f === plugin &&
+      funcAt(f, at)?.name === "call" &&
+      !!self &&
+      settleCallee?.name === "settle" &&
+      /\bSelf\s*\.\s*$/.test(before(f, settleCallee.start, 12)) &&
+      workerCallee?.name === "submit" &&
+      /\bE2eeRuntime\s*\.\s*shared\s*\.\s*engineWorker\s*\.\s*$/.test(
+        before(f, workerCallee.start, 48),
+      ) &&
+      normalized(f, start, close + 1) === statement &&
+      normalized(f, settle.open, start) === binding &&
+      normalized(f, close + 1, settle.close + 1) === "return.json(json)}";
+    if (!ok) {
+      problem(
+        at,
+        `${where}: the statement ${statement.replace(/,/g, ", ")} right before return .json(json) in the Self.settle closure of engineWorker.submit, after Self.runGeneric`,
+        f,
+      );
+    }
+  }
+
+  // removedRows: called only from that statement; which results it reads.
+  const rowsUses = usesOf(R.rows);
+  if (rowsUses.length !== 1) {
+    problem(
+      null,
+      `${R.rows} must be called exactly once in the sources, from the ${R.emitter} statement (found ${rowsUses.length})`,
+    );
+  }
+  const rowsFns = declared(R.rows);
+  if (rowsFns.length !== 1 || rowsFns[0][0] !== plugin) {
+    problem(
+      null,
+      `func ${R.rows} must be declared once, in E2eePlugin.swift (found ${rowsFns.length})`,
+    );
+    return;
+  }
+  const rows = rowsFns[0][1];
+  if (
+    !/\bstatic\s+$/.test(before(plugin, rows.declPos)) ||
+    !/^func\s+\w+\s*\(\s*_\s+name\s*:\s*String\s*,\s*_\s+json\s*:\s*String\s*,\s*_\s+args\s*:\s*E2eeCallArgs\s*\)\s*->\s*\[\s*\[\s*String\s*\]\s*\]$/.test(
+      plugin.code.slice(rows.declPos, rows.open).trim(),
+    )
+  ) {
+    problem(
+      rows.declPos,
+      `${R.rows} must be declared static func ${R.rows}(_ name: String, _ json: String, _ args: E2eeCallArgs) -> [[String]]`,
+    );
+  }
+  const sw = switchOn(plugin, rows, "name");
+  if (!sw) {
+    problem(rows.declPos, `${R.rows} has no \`switch name\``);
+    return;
+  }
+  const arms = caseArms(plugin, sw);
+  const labels = [];
+  for (const a of arms) {
+    if (a.kind === "default") {
+      if (normalized(plugin, a.body, a.end) !== "return[]") {
+        problem(a.p, `${R.rows}'s default must be exactly return []`);
+      }
+      continue;
+    }
+    if (!a.literalOnly || a.names.includes(null)) {
+      problem(a.p, `${R.rows} cases must be plain string literals`);
+      continue;
+    }
+    labels.push(...a.names);
+  }
+  if (!arms.some((a) => a.kind === "default")) {
+    problem(sw.open, `${R.rows} switch has no default`);
+  }
+  const want = [...R.commands].sort();
+  const got = [...labels].sort();
+  if (got.join(",") !== want.join(",")) {
+    problem(
+      sw.open,
+      `${R.rows} reads removed rows from [${labels.join(", ")}]; exactly [${R.commands.join(", ")}], each once (removed in any other result lists devices or user ids)`,
+    );
+  }
+  // Its only argument read: the conversation delete_messages' ids pair with.
+  for (const m of plugin.code
+    .slice(rows.open, rows.close)
+    .matchAll(/\bargs\b/g)) {
+    const at = rows.open + m.index;
+    const arm = arms.find((a) => a.p < at && at < a.end);
+    const call = /^args\s*\.\s*string\s*\(/.exec(plugin.code.slice(at));
+    const close = call ? plugin.match.get(at + call[0].length - 1) : null;
+    const ok =
+      arm?.kind === "case" &&
+      arm.names.length === 1 &&
+      arm.names[0] === R.paired &&
+      close !== undefined &&
+      close !== null &&
+      normalized(plugin, at, close + 1) === 'args.string("conversation")';
+    if (!ok) {
+      problem(
+        at,
+        `${R.rows} reads only args.string("conversation"), in the ${R.paired} case`,
+      );
     }
   }
 }
@@ -6150,6 +6460,41 @@ function check(opts) {
         plugin,
         sw.open,
         `nativeJob cases [${got.join(", ")}] must be the native names [${want.join(", ")}]`,
+      );
+    }
+  }
+  // G6-timed-options (Slice 1, plan F8): `options` is read only by the two
+  // timed sends, each exactly `optionsJson: args.objectJSON("options")`
+  // (required, an object, never a default), and named nowhere else in the
+  // plugin.
+  for (const name of TIMED_SENDS) {
+    const a = armNames.get(name);
+    if (!a) continue; // G6-generic-case reports the missing case
+    const text = normalized(plugin, a.body, a.end) ?? "";
+    if (
+      !text.includes('optionsJson:args.objectJSON("options")') ||
+      text.split('"options"').length - 1 !== 1
+    ) {
+      add(
+        "G6-timed-options",
+        plugin,
+        a.p,
+        `case "${name}" must pass optionsJson: args.objectJSON("options") and name "options" nowhere else (required, an object, never defaulted)`,
+      );
+    }
+  }
+  for (const s of plugin.strings.values()) {
+    if (s.value !== "options") continue;
+    const inTimedSend = TIMED_SENDS.some((name) => {
+      const a = armNames.get(name);
+      return a && a.body <= s.start && s.start < a.end;
+    });
+    if (!inTimedSend) {
+      add(
+        "G6-timed-options",
+        plugin,
+        s.start,
+        `"options" read outside ${TIMED_SENDS.join(" and ")}`,
       );
     }
   }

@@ -191,8 +191,9 @@ describe("the real tree", () => {
       // (split_begin/commit/discard) makes it 103; protected channels S2's
       // e2ee_text_authority_sign (.out) makes it 104; S4's
       // e2ee_text_history_link_build and e2ee_text_history_import (.out)
-      // make it 106; S3's 12 e2ee_text_attachment_* (.out) make it 118.
-      /^ok: table generic 39, native 2, call 22, dedicated 8, out 47;/,
+      // make it 106; Slice 1's six timed/delete commands (.generic) make it
+      // 112; S3's 12 e2ee_text_attachment_* (.out) make it 124.
+      /^ok: table generic 45, native 2, call 22, dedicated 8, out 47;/,
     );
   });
 
@@ -261,8 +262,8 @@ describe("G6 command table", () => {
   test("a changed count pin", () => {
     expectViolation("G6-count", [
       COMMANDS,
-      "static let genericCount = 39",
-      "static let genericCount = 40",
+      "static let genericCount = 45",
+      "static let genericCount = 46",
     ]);
   });
 
@@ -1001,6 +1002,186 @@ describe("G8b returns (audit M1)", () => {
   });
 });
 
+// Slice 1 (plan F6/F8): the `e2ee-messages-removed` event, posted after the
+// mux from the four results that carry removed rows and from nothing else.
+const REMOVED_READ =
+  '        case "e2ee_decrypt", "e2ee_delete_for_everyone", "e2ee_sweep":';
+const REMOVED_STATEMENT =
+  "                    self.emitMessagesRemoved(Self.removedRows(name, json, E2eeCallArgs(call)))\n";
+const GENERIC_BINDING =
+  '                    let json = try E2eeRuntime.shared.withBackgroundTask("gg.sloga.e2ee.call") {\n';
+const CALL_PLANE_RETURN =
+  "                        try Self.runCallPlane(name, E2eeCallArgs(call))\n                    }\n                    return .json(json)";
+const REMOVED_HOP =
+  '        DispatchQueue.main.async { [weak self] in\n            self?.notifyListeners(Self.messagesRemovedEvent, data: ["removed": rows])\n        }\n';
+
+describe("G8b-event (3): e2ee-messages-removed (Slice 1)", () => {
+  test("rows read from a command whose `removed` is not message rows", () => {
+    expectViolationWith(
+      "G8b-event",
+      ["removedRows reads removed rows from", "e2ee_group_reconcile"],
+      [
+        PLUGIN,
+        REMOVED_READ,
+        REMOVED_READ.replace(":", ', "e2ee_group_reconcile":'),
+      ],
+    );
+  });
+
+  test("rows read from a send's result", () => {
+    expectViolationWith(
+      "G8b-event",
+      ["removedRows reads removed rows from", "e2ee_encrypt_with"],
+      [
+        PLUGIN,
+        REMOVED_READ,
+        REMOVED_READ.replace(":", ', "e2ee_encrypt_with":'),
+      ],
+    );
+  });
+
+  test("a second emit, from the call plane", () => {
+    const mutation = [
+      PLUGIN,
+      CALL_PLANE_RETURN,
+      CALL_PLANE_RETURN.replace(
+        "                    return .json(json)",
+        "                    self.emitMessagesRemoved(Self.removedRows(name, json, E2eeCallArgs(call)))\n                    return .json(json)",
+      ),
+    ];
+    expectViolationWith(
+      "G8b-event",
+      ["emitMessagesRemoved must be called exactly once", "found 2"],
+      mutation,
+    );
+    expectViolationWith(
+      "G8b-event",
+      ["emitMessagesRemoved is called only in E2eePlugin.call, after the mux"],
+      mutation,
+    );
+  });
+
+  test("the emit moved before the mux", () => {
+    expectViolationWith(
+      "G8b-event",
+      ["emitMessagesRemoved is called only in E2eePlugin.call, after the mux"],
+      [PLUGIN, REMOVED_STATEMENT, ""],
+      [
+        PLUGIN,
+        GENERIC_BINDING,
+        `                    self.emitMessagesRemoved(Self.removedRows(name, "{}", E2eeCallArgs(call)))\n${GENERIC_BINDING}`,
+      ],
+    );
+  });
+
+  test("the emit dropped", () => {
+    expectViolationWith(
+      "G8b-event",
+      ["emitMessagesRemoved must be called exactly once", "found 0"],
+      [PLUGIN, REMOVED_STATEMENT, ""],
+    );
+  });
+
+  test("the emitter posting more than the rows", () => {
+    expectViolationWith(
+      "G8b-event",
+      ["emitMessagesRemoved's body must be exactly"],
+      [
+        PLUGIN,
+        'data: ["removed": rows]',
+        'data: ["removed": rows, "count": rows.count]',
+      ],
+    );
+  });
+
+  test("the emitter without the main-queue hop", () => {
+    expectViolationWith(
+      "G8b-event",
+      ["emitMessagesRemoved's body must be exactly"],
+      [
+        PLUGIN,
+        REMOVED_HOP,
+        '        notifyListeners(Self.messagesRemovedEvent, data: ["removed": rows])\n',
+      ],
+    );
+  });
+
+  test("the event name written at the emit instead of the constant", () => {
+    const mutation = [
+      PLUGIN,
+      "self?.notifyListeners(Self.messagesRemovedEvent,",
+      'self?.notifyListeners("e2ee-messages-removed",',
+    ];
+    expectViolationWith(
+      "G8b-event",
+      ["emitMessagesRemoved's body must be exactly"],
+      mutation,
+    );
+    expectViolationWith(
+      "G8b-event",
+      [
+        'the "e2ee-messages-removed" literal outside E2eePlugin.messagesRemovedEvent',
+      ],
+      mutation,
+    );
+  });
+
+  test("the event renamed", () => {
+    expectViolationWith(
+      "G8b-event",
+      ["messagesRemovedEvent must be declared once"],
+      [
+        PLUGIN,
+        'static let messagesRemovedEvent = "e2ee-messages-removed"',
+        'static let messagesRemovedEvent = "e2eeMessagesRemoved"',
+      ],
+    );
+  });
+
+  test("G6-timed-options: options made optional with a default", () => {
+    const anchor =
+      '                attachments: args.optionalStrings("attachments") ?? [],\n                optionsJson: args.objectJSON("options")\n            )\n        case "e2ee_encrypt_group_with":';
+    expectViolationWith(
+      "G6-timed-options",
+      [
+        'case "e2ee_encrypt_with" must pass optionsJson: args.objectJSON("options")',
+      ],
+      [
+        PLUGIN,
+        anchor,
+        anchor.replace(
+          'args.objectJSON("options")',
+          'args.optionalObjectJSON("options") ?? "{}"',
+        ),
+      ],
+    );
+  });
+
+  test("G6-timed-options: options read by another arm", () => {
+    expectViolationWith(
+      "G6-timed-options",
+      ['"options" read outside e2ee_encrypt_with and e2ee_encrypt_group_with'],
+      [
+        PLUGIN,
+        '            return try engine.sendMode(peerUserId: args.string("peerUserId"))',
+        '            _ = try args.optionalObjectJSON("options")\n            return try engine.sendMode(peerUserId: args.string("peerUserId"))',
+      ],
+    );
+  });
+
+  test("the reader pairing ids with another argument", () => {
+    expectViolationWith(
+      "G8b-event",
+      ['removedRows reads only args.string("conversation")'],
+      [
+        PLUGIN,
+        'try? args.string("conversation")',
+        'try? args.string("peerUserId")',
+      ],
+    );
+  });
+});
+
 // Stage 6 audit MINOR-1 / MINOR-2 mutants (each exits 0 on the dee74233
 // checker).
 const RECOVERY = `${SOURCES}/RecoverySheet.swift`;
@@ -1213,6 +1394,12 @@ const W_GENERIC = [
   "e2ee_reconcile_devices",
   "e2ee_handle_receipts",
   "e2ee_device_removed",
+  "e2ee_encrypt_with",
+  "e2ee_encrypt_group_with",
+  "e2ee_delete_messages",
+  "e2ee_delete_for_everyone",
+  "e2ee_sweep",
+  "e2ee_newest_message",
   "e2ee_send_mode_group",
   "e2ee_acknowledge_group_plaintext",
   "e2ee_encrypt_group",
@@ -1393,7 +1580,7 @@ const W_COMMANDS_SWIFT = [
   ...W_DEDICATED_METHODS.map((m) => `        "${m}",`),
   "    ]",
   "",
-  "    static let genericCount = 39",
+  "    static let genericCount = 45",
   "    static let nativeCount = 2",
   "    static let callCount = 22",
   "    static let dedicatedCount = 8",
@@ -1449,6 +1636,16 @@ const genericArm = (command) => {
       "            }",
       '            try engine.confirmPeerDowngrade(conversationId: args.string("conversationId"), accept: false)',
       '            return "null"',
+    ];
+  }
+  if (
+    command === "e2ee_encrypt_with" ||
+    command === "e2ee_encrypt_group_with"
+  ) {
+    // Slice 1: the timed sends' required options object (G6-timed-options).
+    return [
+      `        case "${command}":`,
+      `            return try engine.${camel(bare(command))}(optionsJson: args.objectJSON("options"))`,
     ];
   }
   if (command === "e2ee_backup_refresh_if_due") {
@@ -1525,6 +1722,31 @@ const W_PLUGIN = [
   "        }",
   "    }",
   "",
+  '    static let messagesRemovedEvent = "e2ee-messages-removed"',
+  "",
+  "    private func emitMessagesRemoved(_ rows: [[String]]) {",
+  "        if rows.isEmpty {",
+  "            return",
+  "        }",
+  "        DispatchQueue.main.async { [weak self] in",
+  '            self?.notifyListeners(Self.messagesRemovedEvent, data: ["removed": rows])',
+  "        }",
+  "    }",
+  "",
+  "    private static func removedRows(_ name: String, _ json: String, _ args: E2eeCallArgs) -> [[String]] {",
+  "        switch name {",
+  '        case "e2ee_decrypt", "e2ee_delete_for_everyone", "e2ee_sweep":',
+  "            return []",
+  '        case "e2ee_delete_messages":',
+  '            guard let conversation = try? args.string("conversation") else {',
+  "                return []",
+  "            }",
+  "            return [[conversation, json]]",
+  "        default:",
+  "            return []",
+  "        }",
+  "    }",
+  "",
   "    @objc func call(_ call: CAPPluginCall) {",
   '        let name = call.getString("__cmd") ?? ""',
   "        switch E2eeCommands.route(for: name) {",
@@ -1532,7 +1754,11 @@ const W_PLUGIN = [
   "            E2eeRuntime.shared.engineWorker.submit {",
   "                dispatchPrecondition(condition: .notOnQueue(.main))",
   "                Self.settle(call) {",
-  "                    .json(try Self.runGeneric(name, E2eeCallArgs(call)))",
+  '                    let json = try E2eeRuntime.shared.withBackgroundTask("gg.sloga.e2ee.call") {',
+  "                        try Self.runGeneric(name, E2eeCallArgs(call))",
+  "                    }",
+  "                    self.emitMessagesRemoved(Self.removedRows(name, json, E2eeCallArgs(call)))",
+  "                    return .json(json)",
   "                }",
   "            }",
   "        case .call:",
@@ -2213,6 +2439,88 @@ describe("fixture world (phase 2 rules, independent of the real tree)", () => {
   });
 });
 
+describe("Slice 1: e2ee-messages-removed in the world (G8b-event (3))", () => {
+  const read =
+    '        case "e2ee_decrypt", "e2ee_delete_for_everyone", "e2ee_sweep":';
+
+  test("the world's emit after the mux is clean", () => {
+    worldClean("G8b-event");
+  });
+
+  test("a reader that drops one of the four commands", () => {
+    worldExpect(
+      "G8b-event",
+      ["removedRows reads removed rows from", "each once"],
+      [
+        PLUGIN,
+        read,
+        '        case "e2ee_decrypt", "e2ee_delete_for_everyone":',
+      ],
+    );
+  });
+
+  test("a reader that adds a command", () => {
+    worldExpect(
+      "G8b-event",
+      ["removedRows reads removed rows from", "e2ee_history"],
+      [PLUGIN, read, read.replace(":", ', "e2ee_history":')],
+    );
+  });
+
+  test("a reader whose default reads something", () => {
+    worldExpect(
+      "G8b-event",
+      ["removedRows's default must be exactly return []"],
+      [
+        PLUGIN,
+        "        default:\n            return []\n        }\n    }\n\n    @objc func call(",
+        "        default:\n            return [[name, json]]\n        }\n    }\n\n    @objc func call(",
+      ],
+    );
+  });
+
+  test("G6-timed-options: the group send's options defaulted", () => {
+    worldExpect(
+      "G6-timed-options",
+      ['case "e2ee_encrypt_group_with" must pass'],
+      [
+        PLUGIN,
+        'return try engine.encryptGroupWith(optionsJson: args.objectJSON("options"))',
+        'return try engine.encryptGroupWith(optionsJson: args.optionalObjectJSON("options") ?? "{}")',
+      ],
+    );
+  });
+
+  test("the emitter not private", () => {
+    worldExpect(
+      "G8b-event",
+      ["must be declared in E2eePlugin as private func emitMessagesRemoved"],
+      [
+        PLUGIN,
+        "    private func emitMessagesRemoved(",
+        "    func emitMessagesRemoved(",
+      ],
+    );
+  });
+
+  test("the emit from the runCallPlane route", () => {
+    worldExpect(
+      "G8b-event",
+      ["emitMessagesRemoved is called only in E2eePlugin.call, after the mux"],
+      [
+        PLUGIN,
+        "                    self.emitMessagesRemoved(Self.removedRows(name, json, E2eeCallArgs(call)))\n",
+        "",
+      ],
+      [
+        PLUGIN,
+        "                    .json(try Self.runCallPlane(name, E2eeCallArgs(call)))\n",
+        '                    self.emitMessagesRemoved(Self.removedRows(name, "[]", E2eeCallArgs(call)))\n                    return .json(try Self.runCallPlane(name, E2eeCallArgs(call)))\n',
+      ],
+    );
+  });
+});
+
 describe("phase 2: the command table (C-W2-3)", () => {
   test("a .call line with a bad shape", () => {
     worldExpect(
@@ -2489,8 +2797,10 @@ describe("phase 2: runCallPlane (C-W2-4)", () => {
       ["runGeneric must be called once"],
       [
         PLUGIN,
-        "                    .json(try Self.runGeneric(name, E2eeCallArgs(call)))\n",
-        "                    E2eeRuntime.shared.callWorker.submit {\n                        _ = try? Self.runGeneric(name, E2eeCallArgs(call))\n                    }\n                    return .empty\n",
+        // The world's generic route has the real tree's shape since Slice 1
+        // (the emit after the mux); the same nesting as before.
+        "                        try Self.runGeneric(name, E2eeCallArgs(call))\n",
+        '                        E2eeRuntime.shared.callWorker.submit {\n                            _ = try? Self.runGeneric(name, E2eeCallArgs(call))\n                        }\n                        return ""\n',
       ],
     );
   });

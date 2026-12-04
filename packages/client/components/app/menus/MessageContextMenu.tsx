@@ -5,6 +5,7 @@ import { File, Message } from "stoat.js";
 import { styled } from "styled-system/jsx";
 
 import { useClient, useE2EE, useUser } from "@revolt/client";
+import { encryptedDeleteChoices } from "@revolt/client/e2eeDeleteMenu";
 import {
   type ProtectedAction,
   protectedActionsBlocked,
@@ -340,6 +341,35 @@ export function MessageContextMenu(props: {
   }
 
   /**
+   * The delete items of an encrypted 1:1 DM row (plan Slice 1). It has no
+   * server copy, so the delete above never applies to it. "Delete for
+   * everyone" needs one's own row and every device of the other person
+   * able to honor it; the hints are reactive and the bridge checks again.
+   */
+  const encryptedDelete = () =>
+    encryptedDeleteChoices({
+      encrypted: isEncrypted(),
+      directMessage: props.message!.channel?.type === "DirectMessage",
+      own: !!props.message!.author?.self,
+      system: !!props.message!.systemMessage,
+      marker: !!e2ee?.rowMarker(props.message!.id),
+      canDeleteForMe: !!e2ee?.canDeleteForMe(props.message!),
+      canDeleteForEveryone: !!e2ee?.canDeleteForEveryone(props.message!),
+    });
+
+  /**
+   * Ask before an encrypted delete. Neither can be undone, so the plain
+   * delete's shift-click shortcut does not apply.
+   */
+  function deleteEncrypted(scope: "me" | "everyone") {
+    openModal({
+      type: "delete_message",
+      message: props.message!,
+      scope,
+    });
+  }
+
+  /**
    * Copy message link to clipboard
    */
   function copyMessageLink() {
@@ -668,6 +698,24 @@ export function MessageContextMenu(props: {
             destructive
           >
             <Trans>Delete message</Trans>
+          </ContextMenuButton>
+        </Show>
+        <Show when={encryptedDelete().forMe}>
+          <ContextMenuButton
+            icon={MdDelete}
+            onClick={() => deleteEncrypted("me")}
+            destructive
+          >
+            <Trans>Delete for me</Trans>
+          </ContextMenuButton>
+        </Show>
+        <Show when={encryptedDelete().forEveryone}>
+          <ContextMenuButton
+            icon={MdDelete}
+            onClick={() => deleteEncrypted("everyone")}
+            destructive
+          >
+            <Trans>Delete for everyone</Trans>
           </ContextMenuButton>
         </Show>
         <Show

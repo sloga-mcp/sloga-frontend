@@ -18,9 +18,15 @@
 //      "edit")`; reply, react and delete unchanged; no GIF/sticker button;
 //  A6  with the protected additions removed, both files are byte-identical
 //      to origin/main 7fde1662 (non-protected behaviour unchanged); the
-//      menu's later "Copy selected text" item is undone the same way;
+//      menu's later "Copy selected text" item is undone the same way, and
+//      so are the encrypted-DM delete items (disappearing messages plan,
+//      Slice 1), byte for byte;
 //  A7  A2's action lists keep/hide what these menus rely on;
-//  A8  no `styled(ImportedComponent, ...)` (blank page at boot).
+//  A8  no `styled(ImportedComponent, ...)` (blank page at boot);
+//  A9  the plain delete blocks are byte-identical to main; the encrypted
+//      delete items sit in their own blocks directly after them (the plain
+//      block's `</Show>` is followed by them, nothing between), carry no
+//      protected gate, and never call the server delete.
 //
 // Run: node --test --conditions=browser \
 //   components/app/menus/protectedActions.scan.test.ts
@@ -275,6 +281,8 @@ test("A4: kept actions carry no protected gate", () => {
     "<Trans>React</Trans>",
     "<Trans>Unpin message</Trans>",
     "<Trans>Delete message</Trans>",
+    "<Trans>Delete for me</Trans>",
+    "<Trans>Delete for everyone</Trans>",
     "<Trans>Mark as unread</Trans>",
     "<Trans>Copy message ID</Trans>",
     "<Trans>Remove all reactions</Trans>",
@@ -316,6 +324,12 @@ test("A5: toolbar hides edit only; no GIF/sticker button", () => {
   for (const icon of ["MdReply", "MdEmojiEmotions", "MdDelete"]) {
     assert.doesNotMatch(toolbarShow(icon), /protected/i, icon);
   }
+  // The second trash icon is the encrypted-DM "Delete for me" (A9)
+  assert.equal(count(TOOLBAR, "<MdDelete "), 2);
+  assert.doesNotMatch(
+    between(TOOLBAR, "<Show when={deleteForMeOffered()}>", "</Show>"),
+    /protected/i,
+  );
   assert.doesNotMatch(
     TOOLBAR,
     /onClickGif|onClickSticker|MdGif|MdSticker|gif_box|"gif"|"stickers"/,
@@ -342,10 +356,106 @@ function normalise(
   return out;
 }
 
+// Re-pinned for the encrypted-DM delete items (disappearing messages plan,
+// Slice 1). Not a protected addition: an encrypted 1:1 DM row had no
+// delete at all (it has no server copy) and now offers "Delete for me"
+// and, on one's own row, "Delete for everyone". The plain delete blocks
+// stay as they were (A9). These additions are undone byte for byte below,
+// so the base hashes still pin main 7fde1662 and any other edit, or any
+// edit to these blocks, still fails A6.
+const MENU_DELETE_IMPORT =
+  'import { encryptedDeleteChoices } from "@revolt/client/e2eeDeleteMenu";\n';
+const MENU_DELETE_HELPERS = `
+  /**
+   * The delete items of an encrypted 1:1 DM row (plan Slice 1). It has no
+   * server copy, so the delete above never applies to it. "Delete for
+   * everyone" needs one's own row and every device of the other person
+   * able to honor it; the hints are reactive and the bridge checks again.
+   */
+  const encryptedDelete = () =>
+    encryptedDeleteChoices({
+      encrypted: isEncrypted(),
+      directMessage: props.message!.channel?.type === "DirectMessage",
+      own: !!props.message!.author?.self,
+      system: !!props.message!.systemMessage,
+      marker: !!e2ee?.rowMarker(props.message!.id),
+      canDeleteForMe: !!e2ee?.canDeleteForMe(props.message!),
+      canDeleteForEveryone: !!e2ee?.canDeleteForEveryone(props.message!),
+    });
+
+  /**
+   * Ask before an encrypted delete. Neither can be undone, so the plain
+   * delete's shift-click shortcut does not apply.
+   */
+  function deleteEncrypted(scope: "me" | "everyone") {
+    openModal({
+      type: "delete_message",
+      message: props.message!,
+      scope,
+    });
+  }
+`;
+const MENU_DELETE_ITEMS = `        <Show when={encryptedDelete().forMe}>
+          <ContextMenuButton
+            icon={MdDelete}
+            onClick={() => deleteEncrypted("me")}
+            destructive
+          >
+            <Trans>Delete for me</Trans>
+          </ContextMenuButton>
+        </Show>
+        <Show when={encryptedDelete().forEveryone}>
+          <ContextMenuButton
+            icon={MdDelete}
+            onClick={() => deleteEncrypted("everyone")}
+            destructive
+          >
+            <Trans>Delete for everyone</Trans>
+          </ContextMenuButton>
+        </Show>
+`;
+const TOOLBAR_DELETE_HELPERS = `
+  /**
+   * An encrypted 1:1 DM row has no server copy, so the delete above never
+   * applies to it. The toolbar offers "Delete for me", always behind its
+   * confirm; "Delete for everyone" is in the message menu.
+   */
+  const deleteForMeOffered = () =>
+    !!message &&
+    encryptedDeleteChoices({
+      encrypted: encrypted(),
+      directMessage: message.channel?.type === "DirectMessage",
+      own: !!message.author?.self,
+      system: !!message.systemMessage,
+      marker: !!e2ee?.rowMarker(message.id),
+      canDeleteForMe: !!e2ee?.canDeleteForMe(message),
+      canDeleteForEveryone: !!e2ee?.canDeleteForEveryone(message),
+    }).forMe;
+
+  /**
+   * Ask before deleting this device's copy; there is no shift-click skip
+   */
+  function deleteForMe() {
+    if (!message || !deleteForMeOffered()) return;
+    openModal({ type: "delete_message", message, scope: "me" });
+  }
+`;
+const TOOLBAR_DELETE_ITEM = `      <Show when={deleteForMeOffered()}>
+        <div class={tool()} onClick={deleteForMe}>
+          <Ripple />
+          <MdDelete {...iconSize(20)} />
+        </div>
+      </Show>
+`;
+
 test("A6: non-protected source is byte-identical to main 7fde1662", () => {
   const menu = normalise(
     MENU,
     [
+      // The encrypted-DM delete items (see MENU_DELETE_HELPERS)
+      [MENU_DELETE_IMPORT, ""],
+      [MENU_DELETE_HELPERS, ""],
+      [MENU_DELETE_ITEMS, ""],
       [
         'import {\n  type ProtectedAction,\n  protectedActionsBlocked,\n} from "@revolt/client/protectedShield";\nimport { useProtectedMessage } from "@revolt/client/useProtectedChannel";\n',
         "",
@@ -394,6 +504,11 @@ test("A6: non-protected source is byte-identical to main 7fde1662", () => {
   const toolbar = normalise(
     TOOLBAR,
     [
+      // The encrypted-DM delete item, first: its import sits inside the
+      // two-line import the protected edit below undoes
+      [MENU_DELETE_IMPORT, ""],
+      [TOOLBAR_DELETE_HELPERS, ""],
+      [TOOLBAR_DELETE_ITEM, ""],
       [
         'import { useClient, useE2EE, useUser } from "@revolt/client";\nimport { protectedActionsBlocked } from "@revolt/client/protectedShield";\n',
         'import { useE2EE, useUser } from "@revolt/client";\n',
@@ -458,4 +573,96 @@ test("A8: no styled(ImportedComponent, ...)", () => {
       assert.match(m[1], /^["']/, `styled(${m[1]}, ...)`);
     }
   }
+});
+
+// ---- A9 ---------------------------------------------------------------------
+
+test("A9: plain delete unchanged; encrypted delete beside it", () => {
+  // The plain (server) delete: the same gate and handler as main
+  assert.equal(
+    showBlock(MENU, "<Trans>Delete message</Trans>"),
+    `<Show
+          when={
+            !props.message!.isEphemeral &&
+            !isEncrypted() &&
+            (props.message!.author?.self ||
+              props.message!.channel?.havePermission("ManageMessages"))
+          }
+        >
+          <ContextMenuButton
+            icon={MdDelete}
+            onClick={deleteMessage}
+            destructive
+          >
+            <Trans>Delete message</Trans>
+          </ContextMenuButton>
+        </Show>`,
+  );
+  assert.equal(count(MENU, "onClick={deleteMessage}"), 1);
+  assert.match(
+    between(TOOLBAR, "function deleteMessage(ev: MouseEvent) {", "\n  }\n"),
+    /^function deleteMessage\(ev: MouseEvent\) \{\n {4}if \(encrypted\(\)\) return;\n/,
+  );
+  assert.equal(
+    between(
+      TOOLBAR,
+      "      <Show\n        when={\n          !encrypted() &&",
+      "</Show>",
+    ),
+    `      <Show
+        when={
+          !encrypted() &&
+          (message?.author?.self ||
+            message?.channel?.havePermission("ManageMessages"))
+        }
+      >
+        <div class={tool()} onClick={deleteMessage}>
+          <Ripple />
+          <MdDelete {...iconSize(20)} />
+        </div>
+      </Show>`,
+  );
+  // The encrypted items open the confirm with their scope, never the
+  // server delete, and are reachable only through their own predicate
+  for (const fn of [
+    between(MENU, "function deleteEncrypted(", "\n  }\n"),
+    between(TOOLBAR, "function deleteForMe() {", "\n  }\n"),
+  ]) {
+    assert.match(fn, /type: "delete_message"/);
+    assert.match(fn, /scope/);
+    assert.doesNotMatch(fn, /\.delete\(|shiftKey/);
+  }
+  assert.equal(count(MENU, 'deleteEncrypted("me")'), 1);
+  assert.equal(count(MENU, 'deleteEncrypted("everyone")'), 1);
+  assert.match(
+    showBlock(MENU, "<Trans>Delete for me</Trans>"),
+    /^<Show when=\{encryptedDelete\(\)\.forMe\}>[\s\S]*deleteEncrypted\("me"\)/,
+  );
+  assert.match(
+    showBlock(MENU, "<Trans>Delete for everyone</Trans>"),
+    /^<Show when=\{encryptedDelete\(\)\.forEveryone\}>[\s\S]*deleteEncrypted\("everyone"\)/,
+  );
+  assert.equal(count(TOOLBAR, "onClick={deleteForMe}"), 1);
+
+  // Right beside the plain delete, nothing between: A6 undoes these blocks
+  // wherever they are, so without this they could move into another
+  // section (or under another gate) with every hash still green
+  const plainMenu = showBlock(MENU, "<Trans>Delete message</Trans>");
+  const menuEnd = MENU.indexOf(plainMenu) + plainMenu.length;
+  assert.equal(
+    MENU.slice(menuEnd, menuEnd + 1 + MENU_DELETE_ITEMS.length),
+    "\n" + MENU_DELETE_ITEMS,
+    "the encrypted menu items follow the plain delete's </Show> directly",
+  );
+  const plainTool = between(
+    TOOLBAR,
+    "      <Show\n        when={\n          !encrypted() &&",
+    "</Show>",
+  );
+  const toolEnd = TOOLBAR.indexOf(plainTool) + plainTool.length;
+  assert.equal(
+    TOOLBAR.slice(toolEnd, toolEnd + 1 + TOOLBAR_DELETE_ITEM.length),
+    "\n" + TOOLBAR_DELETE_ITEM,
+    "the encrypted toolbar item follows the plain trash icon's </Show>",
+  );
 });

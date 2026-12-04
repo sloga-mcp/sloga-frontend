@@ -26,7 +26,10 @@
  *    text_capability and S3's 12 channel file methods (a pre-S7 .kt has none
  *    of them; an S7 .kt lacks S2's text_authority_sign; an S2 .kt lacks S4's
  *    text_history_link_build and text_history_import; an S4 .kt lacks S3's
- *    12 text_attachment_* methods);
+ *    12 text_attachment_* methods), and the six timed/delete methods of
+ *    Slice 1 (EPH_METHODS; every .kt before the Slice 1 regen lacks all
+ *    six), and each .so exports both the method and its checksum function
+ *    for those too;
  *  - no PROVENANCE file sits anywhere under jniLibs/ (the old
  *    build-android.ps1 location), where the APK would package it.
  *
@@ -106,6 +109,18 @@ export const TEXT_METHODS = [
   "text_attachment_unavailable",
   "text_attachment_meta",
   "text_attachment_open_for_render",
+];
+
+// Timed messages and encrypted delete (Slice 1, plan F8), as regen-android.sh
+// lists them (EPH_METHODS): E2eePlugin.kt calls each, so a .kt or .so
+// without them does not compile or fails at load.
+export const EPH_METHODS = [
+  "encrypt_with",
+  "encrypt_group_with",
+  "delete_messages",
+  "delete_for_everyone",
+  "sweep",
+  "newest_message",
 ];
 
 const CONTRACT_VERSION_SYMBOL = "ffi_acutest_e2ee_uniffi_contract_version";
@@ -269,7 +284,17 @@ export function ktChecksumCount(kt) {
 
 /** The TEXT_METHODS the .kt does not both declare and checksum. */
 export function missingTextMethods(kt) {
-  return TEXT_METHODS.filter((m) => {
+  return missingMethods(kt, TEXT_METHODS);
+}
+
+/** The EPH_METHODS the .kt does not both declare and checksum. */
+export function missingEphMethods(kt) {
+  return missingMethods(kt, EPH_METHODS);
+}
+
+/** The `methods` the .kt does not both declare and checksum. */
+function missingMethods(kt, methods) {
+  return methods.filter((m) => {
     // the interface declaration and the override, as regen-android.sh counts
     const declared = kt.split(`fun \`${snakeToCamel(m)}\`(`).length - 1 >= 2;
     const checksummed = kt.includes(
@@ -368,6 +393,12 @@ export function checkAndroidE2eeLibs(root, { expectDesktopCommit } = {}) {
         `${KT_REL} lacks ${missing.length} of ${TEXT_METHODS.length} protected-text methods (stale bindings?): ${missing.join(" ")}`,
       );
     }
+    const missingEph = missingEphMethods(kt);
+    if (missingEph.length > 0) {
+      fail(
+        `${KT_REL} lacks ${missingEph.length} of ${EPH_METHODS.length} timed/delete methods (stale bindings?): ${missingEph.join(" ")}`,
+      );
+    }
     if (!kt.includes(CONTRACT_VERSION_SYMBOL)) {
       fail(`${KT_REL} does not reference ${CONTRACT_VERSION_SYMBOL}`);
     }
@@ -380,9 +411,9 @@ export function checkAndroidE2eeLibs(root, { expectDesktopCommit } = {}) {
   }
 
   // Symbols the .so files must export: everything the .kt binds, plus the
-  // text plane's methods and checksums named explicitly.
+  // text plane's and the timed/delete methods and checksums named explicitly.
   const required = new Set(kt === null ? [] : ktSymbols(kt));
-  for (const m of TEXT_METHODS) {
+  for (const m of [...TEXT_METHODS, ...EPH_METHODS]) {
     required.add(`uniffi_acutest_e2ee_fn_method_e2eeengine_${m}`);
     required.add(`uniffi_acutest_e2ee_checksum_method_e2eeengine_${m}`);
   }

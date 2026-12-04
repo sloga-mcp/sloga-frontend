@@ -39,6 +39,10 @@ import type { E2EEBridge } from "@revolt/client";
 import { E2EESendError, useClient, useE2EE, useSound } from "@revolt/client";
 import { composerE2EEModeFor } from "@revolt/client/e2eeBadge";
 import {
+  oneDeviceLacks,
+  timedSendAvailableOn,
+} from "@revolt/client/e2eeEphemeral";
+import {
   buildPlainWriteInput,
   dmPeerId,
 } from "@revolt/client/encryptedOnlyGuard";
@@ -131,6 +135,14 @@ import { UserSlowmodes } from "stoat.js/lib/events/v1";
 import { createTimedOutUntil } from "../../../lib/timedOut";
 
 import { GameLookupPicker } from "./GameLookupPicker";
+import {
+  type DisappearBlock,
+  type TimedRefusalCopy,
+  armPlainDisappear,
+  disappearGate,
+  dropsChoice,
+  timedRefusalCopy,
+} from "./disappearTimer";
 import {
   type ComposerAction,
   type ComposerNotice,
@@ -659,20 +671,54 @@ export function MessageComposition(props: Props) {
   );
 
   /**
-   * The disappearing-message timer is hidden in encrypted (or blocked, or
-   * peer-downgraded) conversations. It deletes by watching for our own
-   * message to come back and deleting it later from this tab, and that never
-   * takes effect under E2EE: the timer showed as armed while the message
-   * stayed. Hidden until disappearing messages exist for E2EE for real.
+   * The disappearing-message timer (`disappearTimer.ts`). Plain chats keep
+   * the rule they had: hidden in encrypted (or blocked, or peer-downgraded)
+   * conversations and wherever new plaintext is withheld, because the tab
+   * scheduler deletes through the server and never reaches an encrypted
+   * message. An encrypted 1:1 direct message offers it when the native core
+   * can honor a timer there (`timedSendAvailable`), and shows it disabled
+   * with the reason when this app or the other person's cannot. The timer
+   * then rides the draft into the send, and the core sends the message
+   * timed or refuses it, never without the timer. Protected channels never
+   * get it. `disappearModeKnown` is declared before the memo, which reads
+   * it eagerly (see above).
    */
+  const disappearModeKnown = () => {
+    if (!e2ee) return true;
+    if (!e2ee.status.get("state")) return false;
+    const conversation = conversationId();
+    return (
+      conversation === undefined ||
+      e2ee.sendModes.get(conversation) !== undefined
+    );
+  };
+  const disappearGateNow = createMemo(() =>
+    disappearGate({
+      protectedHidden: protectedHides("disappearing_timer"),
+      dm: props.channel.type === "DirectMessage",
+      mode: e2eeMode(),
+      modeKnown: disappearModeKnown(),
+      plaintextBlocked: plaintextFeaturesBlocked(),
+      timed: () => timedSendAvailableOn(e2ee, props.channel),
+    }),
+  );
   const disappearAllowed = createMemo(
     () =>
-      !plaintextFeaturesBlocked() &&
       !protectedHides("disappearing_timer") &&
-      e2eeMode() !== "encrypt" &&
-      e2eeMode() !== "blocked" &&
-      e2eeMode() !== "peer_downgraded",
+      disappearGateNow().kind === "offered",
   );
+
+  /** Who enforces the timer here, where it is offered */
+  const disappearRoute = () => {
+    const gate = disappearGateNow();
+    return gate.kind === "offered" ? gate.route : undefined;
+  };
+
+  /** Why the timer shows disabled here, if it does */
+  const disappearBlocked = (): DisappearBlock | undefined => {
+    const gate = disappearGateNow();
+    return gate.kind === "disabled" ? gate.reason : undefined;
+  };
 
   /**
    * Timelocked messages are sealed ON DEVICE before they ever leave the
@@ -1786,6 +1832,12 @@ export function MessageComposition(props: Props) {
       }
     }
 
+    // A timer is picked where it cannot be carried (the timer shows
+    // disabled): stop before anything touches the draft and show why. The
+    // text stays in the composer; turning the timer off lets it go. The
+    // bridge would refuse the send all the same.
+    if (stopForBlockedTimer()) return;
+
     // This is a plain message, so expand an emoticon it ends on: the editor
     // only expands the ones a space was typed after, and the last thing typed
     // before sending never gets one. Written back to the draft because that is
@@ -1793,6 +1845,16 @@ export function MessageComposition(props: Props) {
     if (typeof useContent !== "string") {
       expandDraftEmoticon(rawContent);
     }
+
+    // A timer picked in an encrypted direct message goes with this message
+    // or stops it. The checks below wait on the native layer, and a pick
+    // dropped meanwhile (the other person's app turned out too old) would
+    // otherwise let the message go without the timer that was showing.
+    const timedChannelId = props.channel.id;
+    const timedAtPress =
+      props.channel.type === "DirectMessage" && e2eeMode() === "encrypt"
+        ? state.draft.draftTimer(timedChannelId)
+        : null;
 
     // E2EE pre-send guard: a blocked conversation (peer identity change
     // pending acceptance) routes to the identity modal instead of a raw
@@ -1873,14 +1935,33 @@ export function MessageComposition(props: Props) {
       }
     }
 
-    // Disappearing-message timer. Re-checked here, not only by hiding the
-    // icon: a timer picked while the conversation was plaintext must not arm
-    // once it has become encrypted. The indicator mode is a cache, and for a
-    // group it stays unset if priming failed, so ask the native layer
-    // authoritatively (only when a timer is set; plain sends skip the
+    // Disappearing-message timer. The choice is on the draft and goes out
+    // with it; in an encrypted direct message the native core enforces it
+    // and sends the message timed or refuses it. The tab scheduler below is
+    // the plain route only. Re-checked here, not only by hiding the icon: a
+    // timer picked while the conversation was plaintext must not arm the
+    // scheduler once it has become encrypted. The indicator mode is a cache,
+    // and for a group it stays unset if priming failed, so ask the native
+    // layer authoritatively (only when a timer is set; plain sends skip the
     // round-trip). An unverifiable mode does not arm, and neither does an
     // "unconfirmed" group: only "plaintext" (or a non-E2EE channel) arms.
-    let timer = disappearAllowed() ? disappearOption().seconds : null;
+    const chosenTimer = state.draft.draftTimer(props.channel.id);
+    if (
+      timedAtPress !== null &&
+      props.channel.id === timedChannelId &&
+      chosenTimer !== timedAtPress
+    ) {
+      // Nothing was taken from the draft: the text stays in the composer
+      openModal({
+        type: "error2",
+        error: timedRefusalText("timer", props.channel),
+      });
+      return;
+    }
+    // Again after the waits: the timer may have turned disabled meanwhile
+    if (props.channel.id === timedChannelId && stopForBlockedTimer()) return;
+    let timer =
+      disappearAllowed() && disappearRoute() === "plain" ? chosenTimer : null;
     if (
       timer !== null &&
       e2ee &&
@@ -1894,29 +1975,43 @@ export function MessageComposition(props: Props) {
       }
     }
 
+    // A group whose mode turned out not to be plain while a timer was
+    // picked: the encrypted path refuses a timer in a group, and a picked
+    // GIF or sticker (sent straight to the channel) would go out with none.
+    // Stop before anything is taken from the draft.
+    if (
+      chosenTimer !== null &&
+      timer === null &&
+      props.channel.type === "Group"
+    ) {
+      openModal({
+        type: "error2",
+        error: timedRefusalText("timer", props.channel),
+      });
+      return;
+    }
+
     stopTyping();
     sound.playSound("messageSent");
     props.onMessageSend?.();
 
-    // Schedule disappearing message deletion
+    // Schedule disappearing message deletion (the plain route only). It
+    // never deletes a message that was ever encrypted: a send that upgrades
+    // on the way carries the timer to the encrypted core instead. Disarmed
+    // when this send fails or is refused, so the next message is not taken.
+    // The client is read once: listening and stopping happen on the same one
+    let disarmTimer: (() => void) | undefined;
     if (timer !== null) {
-      const channelId = props.channel.id;
-      const userId = client()!.user!.id;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const onMsg = (message: any) => {
-        if (message.channelId === channelId && message.authorId === userId) {
-          client().removeListener("messageCreate", onMsg);
-          setTimeout(() => {
-            try {
-              void message.delete().catch(() => undefined);
-            } catch {
-              // Best-effort self-destruct: the message may already be gone.
-            }
-          }, timer * 1000);
-        }
-      };
-      client().on("messageCreate", onMsg);
-      setTimeout(() => client().removeListener("messageCreate", onMsg), 15000);
+      const timerClient = client();
+      disarmTimer = armPlainDisappear<Message>({
+        on: (listener) => timerClient.on("messageCreate", listener),
+        off: (listener) =>
+          timerClient.removeListener("messageCreate", listener),
+        channelId: props.channel.id,
+        userId: timerClient.user!.id,
+        seconds: timer,
+        wasEncrypted: (id) => !!e2ee?.wasEncryptedMessage(id),
+      });
     }
 
     // The channel this send targets, kept for the error routing below
@@ -1952,6 +2047,10 @@ export function MessageComposition(props: Props) {
 
       await state.draft.sendDraft(client(), props.channel);
     } catch (error) {
+      // The send failed or was refused: the plain-chat timer must not take
+      // the next message instead
+      disarmTimer?.();
+
       // Files that wait for a text message: nothing was sent and the draft
       // is back in the composer. Before the E2EESendError branch below,
       // which `first_file` would otherwise reach.
@@ -1987,6 +2086,24 @@ export function MessageComposition(props: Props) {
         return;
       }
 
+      // A timed send the encryption bridge refused as asked: this app or
+      // the other person's cannot carry the timer, or the message was gone
+      // before it went. Nothing was sent, and nothing without the timer.
+      // Our own words: the bridge's message is an English fallback.
+      const timedCopy = timedRefusalCopy(error, chosenTimer !== null);
+      if (timedCopy) {
+        // One device of several lacks it: say so (the refusal names it)
+        const oneDevice = oneDeviceLacks(
+          (error as { deviceIds?: unknown[] }).deviceIds,
+          peer ? e2ee?.peerDeviceCount(peer) : undefined,
+        );
+        openModal({
+          type: "error2",
+          error: timedRefusalText(timedCopy, sendChannel, oneDevice),
+        });
+        return;
+      }
+
       // An encrypt-mode send that could not be delivered is a HARD error —
       // the message was NOT sent in plaintext. Surface it and restore the
       // draft so the user does not lose their text.
@@ -2001,6 +2118,15 @@ export function MessageComposition(props: Props) {
           openModal({
             type: "e2ee_group_plaintext_confirm",
             channelId: sendChannel.id,
+          });
+          return;
+        }
+        // Refused as asked, with no timer involved: the bridge's message is
+        // an English fallback, so our own words
+        if (error.kind === "refused") {
+          openModal({
+            type: "error2",
+            error: t`The message could not be encrypted as asked. Nothing was sent.`,
           });
           return;
         }
@@ -2513,16 +2639,39 @@ export function MessageComposition(props: Props) {
     { label: "5m", seconds: 300 },
     { label: "1h", seconds: 3600 },
   ];
-  const [disappearIdx, setDisappearIdx] = createSignal(0);
+  /**
+   * The picked timer, from this channel's draft (`draftTimer`), so it goes
+   * with the send and stays on its outbox entry. A value that is not one of
+   * the options shows as Off and is reset below, never sent unseen.
+   */
+  const disappearIdx = () => {
+    const seconds = state.draft.draftTimer(props.channel.id);
+    const at = DISAPPEAR_OPTIONS.findIndex((opt) => opt.seconds === seconds);
+    return at < 0 ? 0 : at;
+  };
   const disappearOption = () => DISAPPEAR_OPTIONS[disappearIdx()];
   const [showDisappearMenu, setShowDisappearMenu] = createSignal(false);
+  /** The disabled timer's reason, opened by a tap or Enter on it */
+  const [showBlockedReason, setShowBlockedReason] = createSignal(false);
 
-  // A conversation that turns encrypted drops any timer that was picked, so
-  // it does not quietly come back if the conversation later goes plaintext.
+  // A conversation where the timer is hidden drops any timer that was
+  // picked for it, so it does not quietly come back later: a group that
+  // turned encrypted, a protected channel. While the answer is still
+  // loading the pick stays, and so it does where the timer shows disabled
+  // (the other person's app turned out too old): the next send carries it
+  // and is refused with the reason, never sent without it (`dropsChoice`).
   createEffect(() => {
-    if (!disappearAllowed()) {
-      setDisappearIdx(0);
-      setShowDisappearMenu(false);
+    const gate = disappearGateNow();
+    if (gate.kind !== "offered") setShowDisappearMenu(false);
+    if (gate.kind !== "disabled") setShowBlockedReason(false);
+    const channelId = props.channel.id;
+    const seconds = state.draft.draftTimer(channelId);
+    if (seconds === null) return;
+    if (
+      dropsChoice(gate) ||
+      !DISAPPEAR_OPTIONS.some((opt) => opt.seconds === seconds)
+    ) {
+      state.draft.setDraftTimer(channelId, null);
     }
   });
 
@@ -2530,8 +2679,32 @@ export function MessageComposition(props: Props) {
     setShowDisappearMenu((v) => !v);
   }
 
+  function toggleBlockedReason() {
+    setShowBlockedReason((v) => !v);
+  }
+
+  /** Turn off a timer kept where it cannot be carried (the reason panel) */
+  function turnOffBlockedTimer() {
+    state.draft.setDraftTimer(props.channel.id, null);
+    setShowBlockedReason(false);
+  }
+
+  /**
+   * A send with a timer picked where it cannot be carried (the timer shows
+   * disabled) stops here: the reason opens, with its "Turn off timer", and
+   * nothing is taken from the draft. The bridge stays the enforcer; this
+   * only keeps the text in the composer.
+   * @returns Whether the send stops
+   */
+  function stopForBlockedTimer(): boolean {
+    if (state.draft.draftTimer(props.channel.id) === null) return false;
+    if (!disappearBlocked()) return false;
+    setShowBlockedReason(true);
+    return true;
+  }
+
   function selectDisappear(idx: number) {
-    setDisappearIdx(idx);
+    state.draft.setDraftTimer(props.channel.id, DISAPPEAR_OPTIONS[idx].seconds);
     setShowDisappearMenu(false);
   }
 
@@ -2540,6 +2713,74 @@ export function MessageComposition(props: Props) {
       ? t`Disappearing messages: Off`
       : t`Messages disappear after ${disappearOption().label}`;
   }
+
+  /**
+   * Words for the other person's app being too old for a timer, with their
+   * name where it is known
+   * @param channel Conversation
+   * @param wayOut Also say that turning the timer off sends it
+   * @param oneDevice A refusal named one of their several devices
+   */
+  function peerUpdateText(
+    channel: Channel,
+    wayOut: boolean,
+    oneDevice: boolean,
+  ): string {
+    const name =
+      channel.type === "DirectMessage"
+        ? channel.recipient?.displayName
+        : undefined;
+    if (oneDevice && wayOut) {
+      return name
+        ? t`One of ${name}'s devices needs to update Sloga before timed messages work here. Turn off the timer to send it now.`
+        : t`One of their devices needs to update Sloga before timed messages work here. Turn off the timer to send it now.`;
+    }
+    if (oneDevice) {
+      return name
+        ? t`One of ${name}'s devices needs to update Sloga before timed messages work here.`
+        : t`One of their devices needs to update Sloga before timed messages work here.`;
+    }
+    if (wayOut) {
+      return name
+        ? t`${name} needs to update Sloga before timed messages work here. Turn off the timer to send it now.`
+        : t`Disappearing messages need the latest Sloga on both sides. Turn off the timer to send it now.`;
+    }
+    return name
+      ? t`${name} needs to update Sloga before timed messages work here.`
+      : t`Disappearing messages need the latest Sloga on both sides.`;
+  }
+
+  /**
+   * Words for a timer that cannot be carried, on a refused send. While a
+   * timer is still picked there, the way out is named with them.
+   * @param copy Which words
+   * @param channel Conversation the send was for
+   * @param oneDevice A refusal named one of their several devices
+   */
+  function timedRefusalText(
+    copy: TimedRefusalCopy,
+    channel: Channel,
+    oneDevice = false,
+  ): string {
+    const wayOut = state.draft.draftTimer(channel.id) !== null;
+    switch (copy) {
+      case "peer_update":
+        return peerUpdateText(channel, wayOut, oneDevice);
+      case "device":
+        return wayOut
+          ? t`Timed messages are not available on this device yet. Turn off the timer to send it now.`
+          : t`Timed messages are not available on this device yet.`;
+      case "timer":
+        return t`This message could not be sent with a timer.`;
+    }
+  }
+
+  /** Tooltip of the disabled timer: why it cannot be used here */
+  const disappearBlockedText = () =>
+    timedRefusalText(
+      disappearBlocked() === "peer_lacks" ? "peer_update" : "device",
+      props.channel,
+    );
 
   // Extra composer actions (poll, soft-reserve, stickers, GIF) live in a
   // slide-out tray that stays collapsed until toggled — see actionsEnd
@@ -3004,6 +3245,74 @@ export function MessageComposition(props: Props) {
                                 </span>
                               </Show>
                             </div>
+                          </Tooltip>
+                        </ComposerPopover>
+                      </MessageBox.InlineIcon>
+                    </Show>
+                    {/* An encrypted chat where a timer cannot be carried
+                        yet: shown disabled with the reason, never armed.
+                        Still focusable (aria-disabled, not disabled), so a
+                        tap, Enter or a screen reader reaches the reason; a
+                        timer picked before stays and can be turned off */}
+                    <Show when={disappearBlocked()}>
+                      <MessageBox.InlineIcon>
+                        <ComposerPopover
+                          open={showBlockedReason()}
+                          onDismiss={() => setShowBlockedReason(false)}
+                          panel={
+                            <div
+                              role="status"
+                              style={{
+                                background:
+                                  "var(--md-sys-color-surface-container-high)",
+                                "border-radius": "12px",
+                                padding: "12px 16px",
+                                "max-width": "280px",
+                                "box-shadow": "0 4px 20px rgba(0,0,0,0.4)",
+                                border:
+                                  "1px solid var(--md-sys-color-outline-variant)",
+                                display: "flex",
+                                "flex-direction": "column",
+                                gap: "10px",
+                                "font-size": "0.9em",
+                              }}
+                            >
+                              <span>{disappearBlockedText()}</span>
+                              <Show when={disappearOption().seconds !== null}>
+                                <button
+                                  type="button"
+                                  onClick={turnOffBlockedTimer}
+                                  style={{
+                                    "align-self": "flex-start",
+                                    border: "none",
+                                    background: "transparent",
+                                    color: "var(--md-sys-color-primary)",
+                                    "font-weight": "600",
+                                    padding: "0",
+                                    cursor: "pointer",
+                                  }}
+                                >
+                                  {t`Turn off timer`}
+                                </button>
+                              </Show>
+                            </div>
+                          }
+                        >
+                          <Tooltip
+                            content={disappearBlockedText()}
+                            placement="top"
+                          >
+                            <IconButton
+                              aria-disabled="true"
+                              aria-label={disappearBlockedText()}
+                              onPress={toggleBlockedReason}
+                            >
+                              <Symbol>
+                                {disappearOption().seconds === null
+                                  ? "timer_off"
+                                  : "timer"}
+                              </Symbol>
+                            </IconButton>
                           </Tooltip>
                         </ComposerPopover>
                       </MessageBox.InlineIcon>

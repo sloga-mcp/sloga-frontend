@@ -12,6 +12,7 @@
  * lands or the setting changes.
  */
 import { useLingui } from "@lingui-solid/solid/macro";
+import type { Channel } from "stoat.js";
 import { ulid } from "ulid";
 
 import { tauriInvoke } from "@revolt/common";
@@ -22,6 +23,7 @@ import { streamerModeActive } from "@revolt/state/streamer";
 
 import { useClient } from ".";
 import { routeConversation } from "../chatWindows/openConversation";
+import type { E2EEBridge } from "./e2ee";
 import { DM_PREVIEW_DEFAULT } from "./notificationPreviewPolicy";
 import {
   type ReplyError,
@@ -40,6 +42,7 @@ import {
   showToast,
   toastSupportFor,
 } from "./toastPolicy";
+import { channelsToClearFor } from "./toastRemoval";
 
 export type { ToastRequest, ToastSupport, ToastSurface } from "./toastPolicy";
 
@@ -211,6 +214,11 @@ export function useToastShell(): {
   handleReply(toastId: string, text: string): Promise<void>;
   handleOpen(toastId: string): void;
   clearChannel(channelId: string): void;
+  clearRemovedMessage(
+    messageId: string,
+    channelId: string | undefined,
+    newestNotified: ReadonlyMap<string, string>,
+  ): string[];
 } {
   const state = useState();
   const client = useClient();
@@ -273,6 +281,27 @@ export function useToastShell(): {
   }
 
   /**
+   * Whether a send in `channel` provably goes plain: no encryption on this
+   * device, a channel that is never encrypted, or a direct message / group
+   * whose native send mode is plaintext. Anything not known (pending,
+   * blocked, not loaded) counts as encrypted.
+   * @param channel Conversation
+   */
+  function provablyPlain(channel: Channel): boolean {
+    const e2ee = client()?.e2ee as E2EEBridge | undefined;
+    if (!e2ee?.status.get("state")?.enabled) return true;
+    if (channel.type !== "DirectMessage" && channel.type !== "Group") {
+      return true;
+    }
+    const conversation =
+      channel.type === "Group" ? channel.id : channel.recipient?.id;
+    return (
+      conversation !== undefined &&
+      e2ee.sendModes.get(conversation) === "plaintext"
+    );
+  }
+
+  /**
    * Start sending a reply typed into a toast, if everything that put the
    * reply box up still holds.
    * @returns The send, or null when the reply may not go from the toast
@@ -302,6 +331,17 @@ export function useToastShell(): {
         recipientRelationship: channel.recipient?.relationship,
       });
     if (!channel || !allowed) return null;
+
+    // A disappearing timer is picked in this conversation's composer and
+    // the reply would go encrypted: it carries no timer, so it may not go
+    // from the toast (the card asks the user to open Sloga). A plain chat
+    // replies as it always has.
+    if (
+      state.draft.draftTimer(channel.id) !== null &&
+      !provablyPlain(channel)
+    ) {
+      return null;
+    }
 
     // Straight to the channel, never through Draft: the composer's draft for
     // this conversation is the user's and must not be sent or cleared. The
@@ -376,5 +416,29 @@ export function useToastShell(): {
     host.clearNotifications(channelId);
   }
 
-  return { show, handleReply, handleOpen, clearChannel };
+  /**
+   * A message went away: retire the notifications of each conversation
+   * that shows it (`channelsToClearFor`; the shells clear per
+   * conversation only).
+   * @param messageId The removed message
+   * @param channelId Its conversation, when known
+   * @param newestNotified Per conversation, the newest message notified
+   * @returns The conversations cleared
+   */
+  function clearRemovedMessage(
+    messageId: string,
+    channelId: string | undefined,
+    newestNotified: ReadonlyMap<string, string>,
+  ): string[] {
+    const channels = channelsToClearFor(
+      toasts.values(),
+      newestNotified,
+      messageId,
+      channelId,
+    );
+    for (const channel of channels) clearChannel(channel);
+    return channels;
+  }
+
+  return { show, handleReply, handleOpen, clearChannel, clearRemovedMessage };
 }

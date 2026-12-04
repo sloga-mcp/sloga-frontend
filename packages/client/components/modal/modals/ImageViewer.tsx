@@ -7,6 +7,7 @@ import {
   onCleanup,
   Show,
   Switch,
+  untrack,
 } from "solid-js";
 import { Portal } from "solid-js/web";
 import { Motion, Presence } from "solid-motionone";
@@ -16,6 +17,8 @@ import Panzoom, { PanzoomObject } from "@panzoom/panzoom";
 import { css } from "styled-system/css";
 import { styled } from "styled-system/jsx";
 
+import { viewerFileGone } from "@revolt/app/interface/channels/text/disappearingRow";
+import { type E2EEBridge, useClient } from "@revolt/client";
 import {
   canCopyImageToClipboard,
   Column,
@@ -33,7 +36,19 @@ export function ImageViewerModal(
   props: DialogProps & Modals & { type: "image_viewer" },
 ) {
   const { t } = useLingui();
+  const client = useClient();
   const [ref, setRef] = createSignal<HTMLElement>();
+
+  // An encrypted file whose message went away (deleted, or a timed one ran
+  // out): the bridge no longer lists it, so close. Read here, not from the
+  // row that opened the viewer, so it holds wherever the viewer is drawn
+  // and however long it outlives that row (a chat switch, a chat window
+  // that closed and handed its modals to the main window).
+  createEffect(() => {
+    if (!props.show) return;
+    const e2ee = client()?.e2ee as E2EEBridge | undefined;
+    if (viewerFileGone(e2ee, props.encrypted)) untrack(() => props.onClose());
+  });
 
   /**
    * Outcome of the last copy, shown on the button itself — an error dialog

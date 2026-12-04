@@ -53,6 +53,7 @@ import {
   typography,
 } from "@revolt/ui";
 import { DisplayName } from "@revolt/ui/components/features/DisplayName";
+import { DisappearsIn } from "@revolt/ui/components/features/messaging/elements/DisappearsIn";
 import { Base as ReplyBase } from "@revolt/ui/components/features/messaging/elements/MessageReply";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
@@ -65,6 +66,7 @@ import {
 import { startsWithPackPUA } from "@revolt/markdown/emoji/UnicodeEmoji";
 import { MediaPickerProps } from "@revolt/ui/components/features/messaging/composition/picker/CompositionMediaPicker";
 import { DiceRollMessage, isDiceRollMessage } from "./DiceRollMessage";
+import { E2EEMarkerRow } from "./E2EEMarkerRow";
 import { EditMessage } from "./EditMessage";
 import { EncryptedAttachment } from "./EncryptedAttachment";
 import { ForwardedMessage } from "./ForwardedMessage";
@@ -80,6 +82,7 @@ import {
 } from "./ProtectedMessageMarker";
 import { SoftResMessage, isSoftResMessage } from "./SoftResMessage";
 import { TimelockMessage, isTimelockMessage } from "./TimelockMessage";
+import { encryptedRowExpiry, encryptedRowMarker } from "./disappearingRow";
 import { serverActionsBlocked } from "./e2eeTranscriptTrust";
 import {
   protectedRowBody,
@@ -395,7 +398,27 @@ export function Message(props: Props) {
     return view ? protectedReplyTargets(view.replies, props.message.id) : [];
   };
 
-  return (
+  /**
+   * The "deleted" / "expired" line the core left in this encrypted row's
+   * place (disappearing messages, Slice 1). Read from the native store
+   * through the bridge, for a trusted encrypted row only; the row then
+   * renders as that line and nothing else (see `E2EEMarkerRow`).
+   */
+  const e2eeMarker = () => encryptedRowMarker(e2ee, props.message.id);
+
+  /**
+   * When this encrypted timed row disappears (epoch ms), for its caption.
+   * Undefined on every other row, plain chats included.
+   */
+  const disappearsAt = () => encryptedRowExpiry(e2ee, props.message.id);
+
+  /*
+   * The ordinary row. Written as an accessor rather than inline in the
+   * `return` so a marker line can be rendered INSTEAD of it without moving
+   * any of it: `protectedMessage.scan.test.ts` pins this body's indentation
+   * and hashes its non-protected branches.
+   */
+  const ordinaryRow = () => (
     <MessageContext message={props.message} reactPicker={reactPicker}>
       <MessageContainer
         ref={msgRef}
@@ -815,6 +838,12 @@ export function Message(props: Props) {
             <MessageComponents message={props.message} />
           </Show>
         </Show>
+        {/* Encrypted timed rows only: when the row disappears. Under the
+            files as well as the text, so voice, video, camera and file
+            rows show it the same way */}
+        <Show when={disappearsAt()}>
+          {(at) => <DisappearsIn expiresAt={at()} />}
+        </Show>
         <Show when={!guardedRow() && props.message.isCrossposted}>
           <PublishedChip>
             <Symbol size={14}>campaign</Symbol>
@@ -860,6 +889,20 @@ export function Message(props: Props) {
         </Show>
       </MessageContainer>
     </MessageContext>
+  );
+
+  return (
+    <Show when={e2eeMarker()} fallback={ordinaryRow()}>
+      {(kind) => (
+        <E2EEMarkerRow
+          kind={kind()}
+          id={props.message.id}
+          createdAt={props.message.createdAt}
+          highlight={props.highlight}
+          isLink={props.isLink}
+        />
+      )}
+    </Show>
   );
 }
 

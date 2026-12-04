@@ -291,6 +291,12 @@ export type Modals =
   | {
       type: "delete_message";
       message: Message;
+      /**
+       * An encrypted 1:1 DM row has no server copy: "me" removes this
+       * device's copy, "everyone" retracts one's own message from both
+       * people's devices. Absent: the server delete, as before.
+       */
+      scope?: "me" | "everyone";
     }
   | {
       type: "delete_server";
@@ -526,6 +532,13 @@ export type Modals =
          * rendered at all rather than rendered broken.
          */
         onCopyImage?: () => Promise<void>;
+        /**
+         * The message and attachment index shown, so the viewer closes
+         * itself once the bridge no longer lists the file (the message was
+         * deleted, or a timed one ran out), wherever it is drawn.
+         */
+        messageId?: string;
+        idx?: number;
       };
     }
   | {

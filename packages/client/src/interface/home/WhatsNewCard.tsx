@@ -9,9 +9,9 @@ import { iconSize } from "@revolt/ui";
 
 import MdArrowForward from "@material-design-icons/svg/filled/arrow_forward.svg?component-solid";
 import MdClose from "@material-design-icons/svg/filled/close.svg?component-solid";
-import MdDownload from "@material-design-icons/svg/filled/download.svg?component-solid";
-import MdLock from "@material-design-icons/svg/filled/lock.svg?component-solid";
 import MdSearch from "@material-design-icons/svg/filled/search.svg?component-solid";
+import MdTimer from "@material-design-icons/svg/filled/timer.svg?component-solid";
+import MdTranslate from "@material-design-icons/svg/filled/translate.svg?component-solid";
 
 import pkg from "../../../../../package.json";
 
@@ -21,23 +21,23 @@ import { showWhatsNew, WHATS_NEW_KEY } from "./homeHub";
  * The release these highlights were written for. Update it together with
  * HIGHLIGHTS each release; until both are updated the card stays hidden.
  */
-const HIGHLIGHTS_RELEASE = "0.73";
+const HIGHLIGHTS_RELEASE = "0.74";
 
 const ACCENT = "#3BB8ED";
 
 /** Two or three headline changes, short enough for one line each */
 const HIGHLIGHTS: { icon: () => JSX.Element; text: () => JSX.Element }[] = [
   {
+    icon: () => <MdTranslate {...iconSize(18)} />,
+    text: () => <Trans>Translate messages on your computer (beta)</Trans>,
+  },
+  {
     icon: () => <MdSearch {...iconSize(18)} />,
-    text: () => <Trans>Find any setting with search</Trans>,
+    text: () => <Trans>Search server members</Trans>,
   },
   {
-    icon: () => <MdLock {...iconSize(18)} />,
-    text: () => <Trans>Lock the app on Android and iPhone</Trans>,
-  },
-  {
-    icon: () => <MdDownload {...iconSize(18)} />,
-    text: () => <Trans>Save pictures and videos from chat</Trans>,
+    icon: () => <MdTimer {...iconSize(18)} />,
+    text: () => <Trans>See when big files will be deleted</Trans>,
   },
 ];
 

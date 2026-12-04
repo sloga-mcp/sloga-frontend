@@ -881,6 +881,20 @@ public protocol E2eeEngineProtocol: AnyObject, Sendable {
     func decrypt(envelopeJson: String, selfUserId: String?) throws  -> String
     
     /**
+     * "Delete for everyone" in a 1:1 dm: JSON `DeleteForEveryone` (the
+     * envelopes to submit, the `mids` to pass back if submitting them
+     * fails, and the rows removed here). Refused whole with
+     * `cannot_retract{ids}`. Never provisions (`not_enabled`).
+     */
+    func deleteForEveryone(conversation: String, selfUserId: String, peerBundleJson: String?, selfBundleJson: String?, ids: [String], mids: [String]) throws  -> String
+    
+    /**
+     * "Delete for me": local rows only. JSON array of the ids removed, all
+     * of `conversation`. Never provisions (no store, no rows: `[]`).
+     */
+    func deleteMessages(conversation: String, ids: [String]) throws  -> String
+    
+    /**
      * A bonfire `E2EEDeviceDelete` event. Never provisions.
      */
     func deviceRemoved(userId: String, deviceId: String) throws 
@@ -929,6 +943,22 @@ public protocol E2eeEngineProtocol: AnyObject, Sendable {
      * JSON `EncryptResult` for a group message (audience = pinned roster).
      */
     func encryptGroup(conversationId: String, selfUserId: String, bundlesJson: String?, content: String, attachments: [String]) throws  -> String
+    
+    /**
+     * [`Self::encrypt_group`] with the webview's required options: JSON
+     * `EncryptResult`. A timer is refused (`invalid_argument{eph}`: timed
+     * messages are 1:1 only). Never provisions (`not_enabled`).
+     */
+    func encryptGroupWith(conversationId: String, selfUserId: String, bundlesJson: String?, content: String, attachments: [String], optionsJson: String) throws  -> String
+    
+    /**
+     * [`Self::encrypt`] with the webview's required options (a message id,
+     * and a timer or none): JSON `EncryptResult`. A timed send is refused,
+     * never sent as an ordinary one (`peer_lacks_capability{device_ids}`,
+     * `invalid_argument{eph}` / `{ttl_s}`). Never provisions, unlike
+     * [`Self::encrypt`]: no store answers `not_enabled`.
+     */
+    func encryptWith(peerUserId: String, selfUserId: String, peerBundleJson: String?, selfBundleJson: String?, content: String, attachments: [String], optionsJson: String) throws  -> String
     
     /**
      * Reconcile a group's displayed member list against the pinned
@@ -993,6 +1023,11 @@ public protocol E2eeEngineProtocol: AnyObject, Sendable {
      * `null`.
      */
     func mlsReplenish(userId: String, serverRemaining: UInt64) throws  -> String
+    
+    /**
+     * JSON `NewestRow` of a conversation, or JSON `null`. Never provisions.
+     */
+    func newestMessage(conversation: String) throws  -> String
     
     /**
      * Late-device downgrade notify (no prompt, no local state change).
@@ -1193,6 +1228,13 @@ public protocol E2eeEngineProtocol: AnyObject, Sendable {
      * opens the engine (not the cheap `is_provisioned` class of call).
      */
     func storeOwner() throws  -> String?
+    
+    /**
+     * Remove every expired message: JSON `SweepOutcome` (the rows removed
+     * since the last report, and when to sweep next). Takes no time from
+     * the caller. Never provisions (no store, nothing to sweep).
+     */
+    func sweep() throws  -> String
     
     /**
      * Destroy ALL local E2EE state. BLOCKS on a native dialog (core's
@@ -1879,6 +1921,38 @@ open func decrypt(envelopeJson: String, selfUserId: String?)throws  -> String  {
 }
     
     /**
+     * "Delete for everyone" in a 1:1 dm: JSON `DeleteForEveryone` (the
+     * envelopes to submit, the `mids` to pass back if submitting them
+     * fails, and the rows removed here). Refused whole with
+     * `cannot_retract{ids}`. Never provisions (`not_enabled`).
+     */
+open func deleteForEveryone(conversation: String, selfUserId: String, peerBundleJson: String?, selfBundleJson: String?, ids: [String], mids: [String])throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_delete_for_everyone(self.uniffiClonePointer(),
+        FfiConverterString.lower(conversation),
+        FfiConverterString.lower(selfUserId),
+        FfiConverterOptionString.lower(peerBundleJson),
+        FfiConverterOptionString.lower(selfBundleJson),
+        FfiConverterSequenceString.lower(ids),
+        FfiConverterSequenceString.lower(mids),$0
+    )
+})
+}
+    
+    /**
+     * "Delete for me": local rows only. JSON array of the ids removed, all
+     * of `conversation`. Never provisions (no store, no rows: `[]`).
+     */
+open func deleteMessages(conversation: String, ids: [String])throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_delete_messages(self.uniffiClonePointer(),
+        FfiConverterString.lower(conversation),
+        FfiConverterSequenceString.lower(ids),$0
+    )
+})
+}
+    
+    /**
      * A bonfire `E2EEDeviceDelete` event. Never provisions.
      */
 open func deviceRemoved(userId: String, deviceId: String)throws   {try rustCallWithError(FfiConverterTypeE2eeError_lift) {
@@ -1979,6 +2053,45 @@ open func encryptGroup(conversationId: String, selfUserId: String, bundlesJson: 
         FfiConverterOptionString.lower(bundlesJson),
         FfiConverterString.lower(content),
         FfiConverterSequenceString.lower(attachments),$0
+    )
+})
+}
+    
+    /**
+     * [`Self::encrypt_group`] with the webview's required options: JSON
+     * `EncryptResult`. A timer is refused (`invalid_argument{eph}`: timed
+     * messages are 1:1 only). Never provisions (`not_enabled`).
+     */
+open func encryptGroupWith(conversationId: String, selfUserId: String, bundlesJson: String?, content: String, attachments: [String], optionsJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_encrypt_group_with(self.uniffiClonePointer(),
+        FfiConverterString.lower(conversationId),
+        FfiConverterString.lower(selfUserId),
+        FfiConverterOptionString.lower(bundlesJson),
+        FfiConverterString.lower(content),
+        FfiConverterSequenceString.lower(attachments),
+        FfiConverterString.lower(optionsJson),$0
+    )
+})
+}
+    
+    /**
+     * [`Self::encrypt`] with the webview's required options (a message id,
+     * and a timer or none): JSON `EncryptResult`. A timed send is refused,
+     * never sent as an ordinary one (`peer_lacks_capability{device_ids}`,
+     * `invalid_argument{eph}` / `{ttl_s}`). Never provisions, unlike
+     * [`Self::encrypt`]: no store answers `not_enabled`.
+     */
+open func encryptWith(peerUserId: String, selfUserId: String, peerBundleJson: String?, selfBundleJson: String?, content: String, attachments: [String], optionsJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_encrypt_with(self.uniffiClonePointer(),
+        FfiConverterString.lower(peerUserId),
+        FfiConverterString.lower(selfUserId),
+        FfiConverterOptionString.lower(peerBundleJson),
+        FfiConverterOptionString.lower(selfBundleJson),
+        FfiConverterString.lower(content),
+        FfiConverterSequenceString.lower(attachments),
+        FfiConverterString.lower(optionsJson),$0
     )
 })
 }
@@ -2110,6 +2223,17 @@ open func mlsReplenish(userId: String, serverRemaining: UInt64)throws  -> String
     uniffi_acutest_e2ee_ios_fn_method_e2eeengine_mls_replenish(self.uniffiClonePointer(),
         FfiConverterString.lower(userId),
         FfiConverterUInt64.lower(serverRemaining),$0
+    )
+})
+}
+    
+    /**
+     * JSON `NewestRow` of a conversation, or JSON `null`. Never provisions.
+     */
+open func newestMessage(conversation: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_newest_message(self.uniffiClonePointer(),
+        FfiConverterString.lower(conversation),$0
     )
 })
 }
@@ -2450,6 +2574,18 @@ open func status()throws  -> String  {
 open func storeOwner()throws  -> String?  {
     return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
     uniffi_acutest_e2ee_ios_fn_method_e2eeengine_store_owner(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
+     * Remove every expired message: JSON `SweepOutcome` (the rows removed
+     * since the last report, and when to sweep next). Takes no time from
+     * the caller. Never provisions (no store, nothing to sweep).
+     */
+open func sweep()throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_sweep(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -3770,6 +3906,12 @@ private let initializationResult: InitializationResult = {
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_decrypt() != 41786) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_delete_for_everyone() != 16145) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_delete_messages() != 62886) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_device_removed() != 56039) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3789,6 +3931,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_encrypt_group() != 25062) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_encrypt_group_with() != 26909) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_encrypt_with() != 2712) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_group_reconcile() != 21146) {
@@ -3822,6 +3970,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_mls_replenish() != 23888) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_newest_message() != 57191) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_notify_downgrade() != 21709) {
@@ -3891,6 +4042,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_store_owner() != 27433) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_sweep() != 49541) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_wipe() != 58331) {

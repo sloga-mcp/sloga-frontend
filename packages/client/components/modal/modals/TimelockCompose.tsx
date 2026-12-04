@@ -138,6 +138,16 @@ export function TimelockComposeModal(
 
   async function seal() {
     if (!canSeal()) return;
+    // A disappearing timer is picked in this chat's composer, and a
+    // timelocked message goes out without one: refused, never sent untimed
+    if (state.draft.draftTimer(props.channel.id) !== null) {
+      showError(
+        new Error(
+          t`Turn off the disappearing timer to send a timelocked message.`,
+        ),
+      );
+      return;
+    }
     setPending(true);
     try {
       const content = await encryptTimelockMessage(

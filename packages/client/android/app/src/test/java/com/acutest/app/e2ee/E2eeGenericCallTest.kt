@@ -135,6 +135,140 @@ class E2eeGenericCallTest {
 
         fun count(text: String, needle: String): Int =
             Regex(Regex.escape(needle)).findAll(text).count()
+
+        /** A `when` arm label of `call()`, or the `else` arm. */
+        val ARM_LABEL = Regex("\\n\\s*(\"e2ee_[a-z0-9_]+\"|else)\\s*->")
+
+        /**
+         * The text of [name]'s arm in `call()` (comments blanked): from its label to the
+         * next arm label. Fails unless exactly one arm has that label.
+         */
+        fun arm(name: String): String {
+            val call = code.substring(body("fun call(call: PluginCall)"))
+            val labels = ARM_LABEL.findAll(call).toList()
+            val own = labels.filter { it.groupValues[1] == "\"$name\"" }
+            assertEquals("call() must have exactly one arm for $name", 1, own.size)
+            val next = labels.firstOrNull { it.range.first > own[0].range.first }
+            return call.substring(own[0].range.first, next?.range?.first ?: call.length)
+        }
+
+        /** An expression-bodied declaration: from [signature] to the next blank line. */
+        fun decl(signature: String): String {
+            val at = code.indexOf(signature)
+            assertTrue("declaration '$signature' not found in E2eePlugin.kt", at >= 0)
+            assertEquals("'$signature' is declared more than once", -1, code.indexOf(signature, at + 1))
+            val end = code.indexOf("\n\n", at)
+            return code.substring(at, if (end < 0) code.length else end)
+        }
+
+        /** Slice 1 (plan F8): each new command and the one engine method its arm may call. */
+        val SLICE1_ARMS =
+            listOf(
+                "e2ee_encrypt_with" to "encryptWith",
+                "e2ee_encrypt_group_with" to "encryptGroupWith",
+                "e2ee_delete_messages" to "deleteMessages",
+                "e2ee_delete_for_everyone" to "deleteForEveryone",
+                "e2ee_sweep" to "sweep",
+                "e2ee_newest_message" to "newestMessage",
+            )
+
+        /**
+         * The only arms that may emit `e2ee-messages-removed`, and how each reads its rows
+         * (the w2_mobile_rust contract). `removed` in any other result lists devices or user
+         * ids. Typed here by hand, not read from the plugin.
+         */
+        val REMOVED_ROW_ARMS =
+            mapOf(
+                "e2ee_decrypt" to "emitMessagesRemoved(removedRowsIn(json))",
+                "e2ee_delete_for_everyone" to "emitMessagesRemoved(removedRowsIn(json))",
+                "e2ee_sweep" to "emitMessagesRemoved(removedRowsIn(json))",
+                "e2ee_delete_messages" to "emitMessagesRemoved(removedIdsIn(conversation, json))",
+            )
+    }
+
+    // ---- Slice 1: timed messages and encrypted delete (plan F8) ----
+
+    @Test
+    fun sliceOneCommandsAreGenericArmsThatCallOnlyTheirOwnEngineMethod() {
+        for ((name, method) in SLICE1_ARMS) {
+            assertFalse("$name must not be refused by name", genericCallRefuses(name))
+            val arm = arm(name)
+            assertEquals("$name must call engine.$method( once", 1, count(arm, "engine.$method("))
+            // One engine call and no other: no provisioning (enable), no fallback.
+            assertEquals("$name's arm calls another engine method", 1, count(arm, "engine."))
+            assertEquals("engine.$method( must appear only in its arm", 1, count(code, "engine.$method("))
+        }
+    }
+
+    @Test
+    fun timedSendsReadOptionsOnlyAsARequiredObject() {
+        for (name in listOf("e2ee_encrypt_with", "e2ee_encrypt_group_with")) {
+            val arm = arm(name)
+            assertEquals(
+                "$name must read options exactly once, through objectJson",
+                1,
+                count(arm, "objectJson(call, \"options\")"),
+            )
+            assertEquals("$name names options only there", 1, count(arm, "\"options\""))
+            assertFalse("$name falls back to the plain encrypt", arm.contains("engine.encrypt("))
+            assertFalse("$name falls back to the plain group encrypt", arm.contains("engine.encryptGroup("))
+        }
+        // Nothing else in the plugin reads `options` (no optional twin, no default).
+        assertEquals(2, count(code, "\"options\""))
+        assertEquals(2, count(code, "objectJson(call, \"options\")"))
+        assertFalse("the plain encrypt must not read options", arm("e2ee_encrypt").contains("options"))
+        assertFalse("the plain group encrypt must not read options", arm("e2ee_encrypt_group").contains("options"))
+        // objectJson rejects absent, null and non-objects with the typed error; no default.
+        val reader = decl("private fun objectJson(call: PluginCall, key: String): String")
+        assertTrue(reader.contains("call.getObject(key)?.toString()"))
+        assertTrue(reader.contains("?: throw E2eeException.Failure("))
+        assertTrue(reader.contains("invalid_argument"))
+        assertEquals("objectJson has exactly one fallback, the throw", 1, count(reader, "?:"))
+    }
+
+    @Test
+    fun timedSendsReadAttachmentsStrictlyWhenPresent() {
+        for (name in listOf("e2ee_encrypt_with", "e2ee_encrypt_group_with")) {
+            val arm = arm(name)
+            assertEquals(1, count(arm, "optionalStringList(call, \"attachments\")"))
+            assertFalse("$name reads attachments leniently", arm.contains("toList<String>() ?: emptyList()"))
+        }
+        val reader = decl("private fun optionalStringList(call: PluginCall, key: String): List<String>")
+        assertTrue(reader.contains("if (call.data.isNull(key)) emptyList() else requireStringList(call, key)"))
+    }
+
+    @Test
+    fun deleteCommandsRequireTheirLists() {
+        assertTrue(arm("e2ee_delete_messages").contains("requireStringList(call, \"ids\")"))
+        val everyone = arm("e2ee_delete_for_everyone")
+        assertTrue(everyone.contains("requireStringList(call, \"ids\")"))
+        assertTrue(everyone.contains("requireStringList(call, \"mids\")"))
+    }
+
+    @Test
+    fun removedRowsAreEmittedOnlyFromTheFourCommandsBeforeTheirResolve() {
+        assertEquals("e2ee-messages-removed", MESSAGES_REMOVED_EVENT)
+        val call = code.substring(body("fun call(call: PluginCall)"))
+        assertEquals("one emit per listed arm and none elsewhere in call()", 4, count(call, "emitMessagesRemoved("))
+        // The declaration plus the four calls: nothing outside call() emits it.
+        assertEquals(5, count(code, "emitMessagesRemoved("))
+        for ((name, emit) in REMOVED_ROW_ARMS) {
+            val arm = arm(name)
+            assertEquals("$name must emit exactly '$emit'", 1, count(arm, emit))
+            val at = arm.indexOf(emit)
+            val resolve = arm.indexOf("resolveJson(call, json)")
+            assertTrue("$name must resolve the same json it emitted from", resolve >= 0)
+            assertTrue("$name must emit before its resolve", at < resolve)
+        }
+        assertEquals("removedRowsIn: the declaration and three readers", 4, count(code, "removedRowsIn("))
+        assertEquals("removedIdsIn: the declaration and delete_messages", 2, count(code, "removedIdsIn("))
+        // The event is posted from one place, under the constant's name.
+        val emitter = code.substring(body("private fun emitMessagesRemoved(rows: List<Pair<String, String>>)"))
+        assertTrue(emitter.contains("if (rows.isEmpty()) return"))
+        assertTrue(emitter.contains("payload.put(\"removed\", removed)"))
+        assertEquals(1, count(emitter, "notifyListeners(MESSAGES_REMOVED_EVENT, payload)"))
+        assertEquals(1, count(code, "MESSAGES_REMOVED_EVENT, payload)"))
+        assertEquals("the event literal appears only in the constant", 1, count(source, "\"e2ee-messages-removed\""))
     }
 
     @Test

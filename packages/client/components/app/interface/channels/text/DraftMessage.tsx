@@ -5,13 +5,19 @@ import type { Channel } from "stoat.js";
 import { styled } from "styled-system/jsx";
 
 import { useClient, useUser } from "@revolt/client";
+import { refusedReasonOf } from "@revolt/client/e2eeEphemeral";
 import { refusalErrorOf } from "@revolt/client/encryptedOnlyChat";
 import { noticeCopy } from "@revolt/client/protectedCopy";
 import { useError } from "@revolt/i18n";
 import { Markdown } from "@revolt/markdown";
 import { userInformation } from "@revolt/markdown/users";
 import { useState } from "@revolt/state";
-import type { UnsentMessage } from "@revolt/state/stores/Draft";
+import {
+  type UnsentMessage,
+  DRAFT_DELETED_SEND_ERROR,
+  DRAFT_NOT_RETRYABLE_SEND_ERROR,
+  TIMED_DRAFT_EXPIRED_SEND_ERROR,
+} from "@revolt/state/stores/Draft";
 import {
   DM_PAUSED_SEND_ERROR,
   FIRST_FILE_NEEDS_TEXT_SEND_ERROR,
@@ -62,7 +68,38 @@ export function DraftMessage(props: Props) {
     if (refusal) return errorWords(refusal);
     if (stored === FIRST_FILE_NEEDS_TEXT_SEND_ERROR) return errorWords(stored);
 
+    // A timed or encrypted send refused as asked, stored by its reason
+    const refused = refusedReasonOf(stored);
+    if (refused !== undefined) return refusedText(refused);
+
+    // A message the outbox removed, or will not send again as it is
+    if (stored === TIMED_DRAFT_EXPIRED_SEND_ERROR) {
+      return t`The timer on this disappearing message ran out before it could be sent, so it was removed.`;
+    }
+    if (stored === DRAFT_DELETED_SEND_ERROR) {
+      return t`This message was deleted before it could be sent, so it was removed.`;
+    }
+    if (stored === DRAFT_NOT_RETRYABLE_SEND_ERROR) {
+      return t`This message can't be sent again as it is.`;
+    }
+
     return stored;
+  }
+
+  /**
+   * Words for a send the encrypted path refused (`E2EESendRefusedError`),
+   * by reason: the same three sentences the bridge's English fallback has
+   * @param reason The stored refusal reason
+   */
+  function refusedText(reason: string) {
+    switch (reason) {
+      case "peer_lacks":
+        return t`This person's app can't receive disappearing messages yet. Nothing was sent.`;
+      case "shell_lacks":
+        return t`Update Sloga to send disappearing messages in encrypted chats. Nothing was sent.`;
+      default:
+        return t`The message could not be encrypted as asked. Nothing was sent.`;
+    }
   }
 
   return (

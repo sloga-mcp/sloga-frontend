@@ -58,11 +58,22 @@
 // e2ee_text_history_import, so the text plane is 23 names, all `.out`:
 // 106 = 39 generic + 2 native + 22 call + 8 dedicated + 35 out.
 //
+// Encrypted delete and timed disappearing (Slice 1, plan F8) add six generic
+// names: e2ee_encrypt_with and e2ee_encrypt_group_with (the sends with a
+// REQUIRED, strictly parsed `options` object; the plain sends stay as they
+// are), e2ee_delete_messages, e2ee_delete_for_everyone, e2ee_sweep and
+// e2ee_newest_message. None provisions an engine (the core refuses or
+// answers empty on an unprovisioned store). The grep re-run at FE base
+// 474800c1 plus the Slice 1 frontend yields 123 names: the 112 below, the
+// seven non-commands above, and e2ee_device_shared, e2ee_finish_setup,
+// e2ee_only and e2ee_remove_device, which are not native commands either
+// (none is in e2ee.ts, which G6-fe-unlisted reads). 112 = 45 generic +
+// 2 native + 22 call + 8 dedicated + 35 out.
 // Protected channels S3 adds the 12 e2ee_text_attachment_* file commands
 // (`TEXT_ATTACHMENT_COMMANDS` in protectedTextTypes.ts), all `.out`: iOS
 // never builds the text manager, and CapacitorTransport refuses the two
 // Android file transfers off Android.
-// 118 = 39 generic + 2 native + 22 call + 8 dedicated + 47 out.
+// 124 = 45 generic + 2 native + 22 call + 8 dedicated + 47 out.
 //
 // e2ee_recovery_* (context/create/rotate/restore/finish) are NOT here: no FE
 // file sends them (only the desktop recovery window does). They are unknown
@@ -86,7 +97,7 @@ enum E2eeRoute: Equatable {
 enum E2eeCommands {
     /// Every `e2ee_*` command name the frontend can send, one entry per line.
     static let table: [(name: String, route: E2eeRoute)] = [
-        // Generic (39): `call` mux on the engine worker.
+        // Generic (45): `call` mux on the engine worker.
         // Device lifecycle
         ("e2ee_status", .generic),
         ("e2ee_is_provisioned", .generic),
@@ -108,6 +119,17 @@ enum E2eeCommands {
         ("e2ee_reconcile_devices", .generic),
         ("e2ee_handle_receipts", .generic),
         ("e2ee_device_removed", .generic),
+        // Timed messages and encrypted delete (Slice 1). The two sends take a
+        // required `options` object and never fall back to the plain sends.
+        // decrypt, delete_messages, delete_for_everyone and sweep report the
+        // rows they removed; the plugin posts those as `e2ee-messages-removed`
+        // after the mux.
+        ("e2ee_encrypt_with", .generic),
+        ("e2ee_encrypt_group_with", .generic),
+        ("e2ee_delete_messages", .generic),
+        ("e2ee_delete_for_everyone", .generic),
+        ("e2ee_sweep", .generic),
+        ("e2ee_newest_message", .generic),
         // Group messaging. acknowledge_group_plaintext is the documented
         // no-dialog exception (plan §5): it records consent to send
         // unencrypted to a group this device has no record of, and core
@@ -262,7 +284,7 @@ enum E2eeCommands {
     ]
 
     /// Count pins (G6/G9).
-    static let genericCount = 39
+    static let genericCount = 45
     static let nativeCount = 2
     static let callCount = 22
     static let dedicatedCount = 8

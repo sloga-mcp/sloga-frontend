@@ -143,19 +143,27 @@ const SRC = readFileSync(FILE, "utf8");
  * Re-pinned on the v0.73 batch merge of feat/e2ee-only-tauri-refresh (Tauri
  * back in the backup refresh, sloga-desktop feat/tauri-backup-async): the
  * region is the value above plus only that branch's
- * `NativeTransport.refreshesBackup` doc comment change (main 474800c1 value
- * 26d574ea...).
+ * `NativeTransport.refreshesBackup` doc comment change.
+ *
+ * Re-pinned for timed and deletable encrypted messages
+ * (feat/e2ee-ephemeral, lane fe1; was 26d574ea...): the region gains exactly
+ * the `NativeTransport.subscribeMessagesRemoved` member, its one method in
+ * each of TauriTransport, ElectronTransport and CapacitorTransport, and the
+ * `E2eeCapacitorPlugin.addListener("e2ee-messages-removed")` overload. Only
+ * added lines (`diff` against main 474800c1 removes none).
  *
  * Re-pinned for protected channels S3 (lane F1e), on purpose, for the
- * channel files. Against 474800c1 the region gains exactly:
+ * channel files. On top of that the region gains exactly:
  * - `NativeTransport.protectedAttachmentUpload?` / `...Fetch?` (Android);
  * - two raw-body arms in `ElectronTransport.invoke` (`_prepare`, `_store`);
  * - the same two plugin entries in `E2eeCapacitorPlugin`;
  * - `CapacitorTransport.protectedAttachmentUpload` / `...Fetch`, each refused
  *   off Android before the plugin is named.
+ * The value is that of the merge of S3 (c325e81d...) over main 85e956f6
+ * (04b005b3...): git merged the region by itself, with no conflict in it.
  */
 const TRANSPORT_REGION_SHA256 =
-  "c325e81d4b11fa4d4a9d08f081e948693d6d717e48ce65edd1afef8e4e79f387";
+  "d5a412ea3849804826aeef3972042bb0e008c55258967a3bb305918e88a445bc";
 
 /**
  * S7 D9 / PA-7: the text commands Android signs only after a tap on a native

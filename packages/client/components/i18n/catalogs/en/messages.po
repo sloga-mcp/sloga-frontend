@@ -1345,6 +1345,14 @@ msgstr "Are you sure you want to clear your sessions?"
 msgid "Are you sure you want to delete this?"
 msgstr "Are you sure you want to delete this?"
 
+#: components/modal/modals/DeleteMessage.tsx
+msgid "Delete this message from this device? It stays on the other person's devices and on your other devices."
+msgstr "Delete this message from this device? It stays on the other person's devices and on your other devices."
+
+#: components/modal/modals/DeleteMessage.tsx
+msgid "Delete this message for everyone? Sloga will try to remove it from their devices when they next open the app. They may already have seen or saved it."
+msgstr "Delete this message for everyone? Sloga will try to remove it from their devices when they next open the app. They may already have seen or saved it."
+
 #: components/modal/modals/LinkWarning.tsx
 msgid "Are you sure you want to go to "
 msgstr "Are you sure you want to go to "
@@ -6320,6 +6328,10 @@ msgstr "Scheduled messages are stored unencrypted on the server, so they can't b
 msgid "In a year"
 msgstr "In a year"
 
+#: components/modal/modals/TimelockCompose.tsx
+msgid "Turn off the disappearing timer to send a timelocked message."
+msgstr "Turn off the disappearing timer to send a timelocked message."
+
 #: components/modal/modals/ImportDiscord.tsx
 msgid "In Discord, go to:"
 msgstr "In Discord, go to:"
@@ -7219,6 +7231,50 @@ msgstr "Messages"
 msgid "Messages disappear after {0}"
 msgstr "Messages disappear after {0}"
 
+#: src/interface/channels/text/Composition.tsx
+msgid "One of {name}'s devices needs to update Sloga before timed messages work here. Turn off the timer to send it now."
+msgstr "One of {name}'s devices needs to update Sloga before timed messages work here. Turn off the timer to send it now."
+
+#: src/interface/channels/text/Composition.tsx
+msgid "One of their devices needs to update Sloga before timed messages work here. Turn off the timer to send it now."
+msgstr "One of their devices needs to update Sloga before timed messages work here. Turn off the timer to send it now."
+
+#: src/interface/channels/text/Composition.tsx
+msgid "One of {name}'s devices needs to update Sloga before timed messages work here."
+msgstr "One of {name}'s devices needs to update Sloga before timed messages work here."
+
+#: src/interface/channels/text/Composition.tsx
+msgid "One of their devices needs to update Sloga before timed messages work here."
+msgstr "One of their devices needs to update Sloga before timed messages work here."
+
+#: src/interface/channels/text/Composition.tsx
+msgid "{name} needs to update Sloga before timed messages work here. Turn off the timer to send it now."
+msgstr "{name} needs to update Sloga before timed messages work here. Turn off the timer to send it now."
+
+#: src/interface/channels/text/Composition.tsx
+msgid "Disappearing messages need the latest Sloga on both sides. Turn off the timer to send it now."
+msgstr "Disappearing messages need the latest Sloga on both sides. Turn off the timer to send it now."
+
+#: src/interface/channels/text/Composition.tsx
+msgid "{name} needs to update Sloga before timed messages work here."
+msgstr "{name} needs to update Sloga before timed messages work here."
+
+#: src/interface/channels/text/Composition.tsx
+msgid "Disappearing messages need the latest Sloga on both sides."
+msgstr "Disappearing messages need the latest Sloga on both sides."
+
+#: src/interface/channels/text/Composition.tsx
+msgid "Timed messages are not available on this device yet. Turn off the timer to send it now."
+msgstr "Timed messages are not available on this device yet. Turn off the timer to send it now."
+
+#: src/interface/channels/text/Composition.tsx
+msgid "Timed messages are not available on this device yet."
+msgstr "Timed messages are not available on this device yet."
+
+#: src/interface/channels/text/Composition.tsx
+msgid "This message could not be sent with a timer."
+msgstr "This message could not be sent with a timer."
+
 #: components/app/interface/channels/text/ScheduledMessagesBar.tsx
 msgid "Messages go out around their scheduled time."
 msgstr "Messages go out around their scheduled time."
@@ -7688,6 +7744,10 @@ msgstr "No channels are following yet."
 #: components/modal/modals/InviteToServer.tsx
 msgid "No channels available to create an invite for."
 msgstr "No channels available to create an invite for."
+
+#: components/modal/modals/InviteToServer.tsx
+msgid "The invite to {name} could not be sent with the disappearing timer picked in your chat. Turn off the timer there to send it."
+msgstr "The invite to {name} could not be sent with the disappearing timer picked in your chat. Turn off the timer there to send it."
 
 #: components/modal/modals/ForwardMessage.tsx
 msgid "No channels found"
@@ -9388,6 +9448,16 @@ msgstr "Remove"
 #: components/app/menus/MessageContextMenu.tsx
 msgid "Remove all reactions"
 msgstr "Remove all reactions"
+
+#: components/app/menus/MessageContextMenu.tsx
+#: components/modal/modals/DeleteMessage.tsx
+msgid "Delete for me"
+msgstr "Delete for me"
+
+#: components/app/menus/MessageContextMenu.tsx
+#: components/modal/modals/DeleteMessage.tsx
+msgid "Delete for everyone"
+msgstr "Delete for everyone"
 
 #: components/ui/components/features/messaging/composition/FileCarousel.tsx
 msgid "Remove attachment"
@@ -13426,6 +13496,22 @@ msgstr "This is the start of your conversation."
 msgid "This is the start of your notes."
 msgstr "This is the start of your notes."
 
+#: components/ui/components/features/messaging/elements/DisappearsIn.tsx
+msgid "Disappears in {hours} h {minutes} min"
+msgstr "Disappears in {hours} h {minutes} min"
+
+#: components/ui/components/features/messaging/elements/DisappearsIn.tsx
+msgid "Disappears in {minutes} min {seconds} s"
+msgstr "Disappears in {minutes} min {seconds} s"
+
+#: components/ui/components/features/messaging/elements/DisappearsIn.tsx
+msgid "Disappears in {seconds} s"
+msgstr "Disappears in {seconds} s"
+
+#: components/ui/components/features/messaging/elements/DisappearsIn.tsx
+msgid "Disappearing now"
+msgstr "Disappearing now"
+
 #: components/i18n/errors.ts
 msgid "This isn't an announcement channel."
 msgstr "This isn't an announcement channel."
@@ -13847,16 +13933,16 @@ msgid "Create a server"
 msgstr "Create a server"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Find any setting with search"
-msgstr "Find any setting with search"
+msgid "Translate messages on your computer (beta)"
+msgstr "Translate messages on your computer (beta)"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Lock the app on Android and iPhone"
-msgstr "Lock the app on Android and iPhone"
+msgid "Search server members"
+msgstr "Search server members"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Save pictures and videos from chat"
-msgstr "Save pictures and videos from chat"
+msgid "See when big files will be deleted"
+msgstr "See when big files will be deleted"
 
 #: src/interface/home/WhatsNewCard.tsx
 msgid "New in v{HIGHLIGHTS_RELEASE}"
@@ -14274,6 +14360,10 @@ msgstr "Turn on end-to-end encryption for this group."
 msgid "Looking up…"
 msgstr "Looking up…"
 
+#: src/interface/channels/text/Composition.tsx
+msgid "Turn off timer"
+msgstr "Turn off timer"
+
 #: components/app/interface/settings/user/voice/CameraPreview.tsx
 msgid "Turn on your camera to check it works and preview brightness and background effects."
 msgstr "Turn on your camera to check it works and preview brightness and background effects."
@@ -14428,6 +14518,14 @@ msgstr "This message has files that can no longer be shown here."
 #: components/app/interface/channels/text/DraftMessage.tsx
 msgid "This message can't be sent. Its files are no longer on this device."
 msgstr "This message can't be sent. Its files are no longer on this device."
+
+#: components/app/interface/channels/text/E2EEMarkerRow.tsx
+msgid "This message was deleted."
+msgstr "This message was deleted."
+
+#: components/app/interface/channels/text/E2EEMarkerRow.tsx
+msgid "A message expired before it was shown."
+msgstr "A message expired before it was shown."
 
 #: components/modal/modals/ReportContent.tsx
 msgid "Unsolicited advertising or spam"
@@ -14672,6 +14770,11 @@ msgstr "Encryption was set up on another of your devices. Not you? Remove it in 
 #: components/client/E2EEDeviceToastWorker.tsx
 msgid "Encryption was set up on another of your devices ({sessionName}). Not you? Remove it in Settings > Encryption, change your password, then log out other sessions."
 msgstr "Encryption was set up on another of your devices ({sessionName}). Not you? Remove it in Settings > Encryption, change your password, then log out other sessions."
+
+#: components/client/E2EERetractNoticeWorker.tsx
+#: components/modal/modals/DeleteMessage.tsx
+msgid "Some of these messages can no longer be deleted for everyone."
+msgstr "Some of these messages can no longer be deleted for everyone."
 
 #: components/app/interface/settings/channel/permissions/ChannelPermissionsEditor.tsx
 msgid "View Channel"
@@ -15096,6 +15199,26 @@ msgstr "You can kick the importer bot from your Discord server now — it doesn'
 msgid "You can re-open it later, but it will disappear on both sides."
 msgstr "You can re-open it later, but it will disappear on both sides."
 
+#: components/modal/modals/DeleteMessage.tsx
+msgid "Sloga will try to remove it from their devices when they are online."
+msgstr "Sloga will try to remove it from their devices when they are online."
+
+#: components/modal/modals/DeleteMessage.tsx
+msgid "One of {name}'s devices needs to update Sloga. The message will be deleted for them once it does."
+msgstr "One of {name}'s devices needs to update Sloga. The message will be deleted for them once it does."
+
+#: components/modal/modals/DeleteMessage.tsx
+msgid "One of their devices needs to update Sloga. The message will be deleted for them once it does."
+msgstr "One of their devices needs to update Sloga. The message will be deleted for them once it does."
+
+#: components/modal/modals/DeleteMessage.tsx
+msgid "{name} needs to update Sloga. The message will be deleted for them once they do."
+msgstr "{name} needs to update Sloga. The message will be deleted for them once they do."
+
+#: components/modal/modals/DeleteMessage.tsx
+msgid "The other person needs to update Sloga. The message will be deleted for them once they do."
+msgstr "The other person needs to update Sloga. The message will be deleted for them once they do."
+
 #: src/interface/Home.tsx
 #: src/interface/Home.tsx
 #: components/app/interface/settings/user/Feedback.tsx
@@ -15434,6 +15557,31 @@ msgstr "Your message is too long, please remove some characters and try again."
 #: components/i18n/errors.ts
 msgid "Your messages to people who aren't your friends are paused while our team reviews your account. You can still message your friends."
 msgstr "Your messages to people who aren't your friends are paused while our team reviews your account. You can still message your friends."
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "The timer on this disappearing message ran out before it could be sent, so it was removed."
+msgstr "The timer on this disappearing message ran out before it could be sent, so it was removed."
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "This message was deleted before it could be sent, so it was removed."
+msgstr "This message was deleted before it could be sent, so it was removed."
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "This message can't be sent again as it is."
+msgstr "This message can't be sent again as it is."
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "This person's app can't receive disappearing messages yet. Nothing was sent."
+msgstr "This person's app can't receive disappearing messages yet. Nothing was sent."
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "Update Sloga to send disappearing messages in encrypted chats. Nothing was sent."
+msgstr "Update Sloga to send disappearing messages in encrypted chats. Nothing was sent."
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+#: src/interface/channels/text/Composition.tsx
+msgid "The message could not be encrypted as asked. Nothing was sent."
+msgstr "The message could not be encrypted as asked. Nothing was sent."
 
 #: components/app/interface/settings/user/voice/VoiceProcessingOptions.tsx
 msgid "Your microphone as it is."
