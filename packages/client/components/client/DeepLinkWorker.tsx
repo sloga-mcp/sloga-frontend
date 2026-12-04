@@ -22,8 +22,8 @@ type TauriEventApi = {
  * The desktop shell parses the link, keeps the code, and pokes this window;
  * this pulls the code and goes to `/invite/<code>`, which opens the invite
  * prompt when signed in, and otherwise saves the invite as the post-login
- * destination and shows it on the sign-in page (on a sign-in page already,
- * it only saves the destination). It pulls on mount as well,
+ * destination and shows it on the sign-in landing (on a sign-in page
+ * already, it only saves the destination). It pulls on mount as well,
  * which picks up the link the app was launched with and any poke that came
  * before this listened.
  *
@@ -53,7 +53,9 @@ export function DeepLinkWorker(): JSX.Element | null {
         // Signed out, on a sign-in page: going to the invite would throw away
         // whatever the visitor is in the middle of (a reset or verify link,
         // a passkey recovery, sign-up). Keep it as the post-login
-        // destination instead; the sign-in pages' invite card follows it.
+        // destination instead. The invite card on the landing and sign-up
+        // pages follows it; the other sign-in pages show nothing new, and
+        // the invite opens once signed in.
         if (location.pathname.startsWith("/login")) {
           state.layout.setNextPath(path);
         } else {

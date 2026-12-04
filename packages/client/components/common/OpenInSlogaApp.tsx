@@ -16,7 +16,11 @@ import { appInviteDeepLink, offerOpenInApp } from "./lib/inviteLinks";
  * Renders nothing inside any Sloga app, on phones and tablets (no handler
  * there yet), in a Stoat build, or for a code the apps would refuse.
  */
-export function OpenInSlogaApp(props: { code: string }) {
+export function OpenInSlogaApp(props: {
+  code: string;
+  /** Extra classes for the link, e.g. spacing; only applied when shown */
+  class?: string;
+}) {
   const offered = offerOpenInApp({
     inSlogaApp: isNativeShell() || !!window.slogaShell,
     protocol: window.location.protocol,
@@ -30,12 +34,14 @@ export function OpenInSlogaApp(props: { code: string }) {
       {(href) => (
         <a
           href={href()}
-          class={css({
+          class={`${css({
+            display: "block",
+            width: "fit-content",
             color: "var(--md-sys-color-primary)",
             fontWeight: 600,
             textDecoration: "underline",
             textUnderlineOffset: "3px",
-          })}
+          })} ${props.class ?? ""}`}
         >
           <Trans>Open in the Sloga app</Trans>
         </a>

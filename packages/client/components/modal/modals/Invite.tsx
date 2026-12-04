@@ -84,12 +84,12 @@ export function InviteModal(props: DialogProps & Modals & { type: "invite" }) {
               <br />
               Would you like to join?
             </Trans>
-            {/* Web on a desktop OS only (see OpenInSlogaApp) */}
-            <div class={css({ marginTop: "var(--gap-md)" })}>
-              <OpenInSlogaApp
-                code={(props.invite as ServerPublicInvite).code}
-              />
-            </div>
+            {/* Web on a desktop OS only (see OpenInSlogaApp); the spacing
+                goes with the link, so the apps get no empty gap */}
+            <OpenInSlogaApp
+              code={(props.invite as ServerPublicInvite).code}
+              class={css({ marginTop: "var(--gap-md)" })}
+            />
           </Show>
         </Match>
       </Switch>
