@@ -1,4 +1,10 @@
-import { createEffect, createSignal, on, onCleanup } from "solid-js";
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  on,
+  onCleanup,
+} from "solid-js";
 
 import { Client } from "stoat.js";
 import { ProtocolV1 } from "stoat.js/lib/events/v1";
@@ -28,7 +34,13 @@ export function SyncWorker() {
 
   const state = useState();
   const client = useClient();
-  const { isLoggedIn } = useClientLifecycle();
+  const { isLoggedIn, lifecycle } = useClientLifecycle();
+
+  // A guest account has no synced settings and the server refuses /sync/*
+  // for it, so a guest session never fetches or uploads. The answer comes
+  // from the stored session until the user object arrives. A memo, so the
+  // effects below run again only when the answer changes.
+  const isGuest = createMemo(() => lifecycle.isGuestSession());
 
   // The client of the session whose account the synced stores were checked
   // against; nothing is saved until the current session has been
@@ -37,8 +49,8 @@ export function SyncWorker() {
   // sync REMOTE->LOCAL settings
   createEffect(
     on(
-      () => isLoggedIn(),
-      (isLoggedIn) => {
+      () => [isLoggedIn(), isGuest()] as const,
+      ([isLoggedIn, isGuest]) => {
         if (!isLoggedIn) return;
 
         const current = client();
@@ -67,8 +79,16 @@ export function SyncWorker() {
           return;
         }
 
+        // Guest: stop here. No fetch, no sync events, and with no checked
+        // client the save below stays off as well. The owner check above
+        // is local and still runs, so a guest is not shown the settings of
+        // the account that used this device before.
+        if (isGuest) return;
+
         setChecked(() => current);
-        state.sync.initialSync(current, isCurrent);
+        state.sync.initialSync(current, isCurrent).catch((err) => {
+          console.error("[sync] failed to fetch settings", err);
+        });
 
         /**
          * Handle incoming events
@@ -96,8 +116,11 @@ export function SyncWorker() {
   // cleanup cancels the timer.
   createEffect(
     on(
-      [() => state.sync.shouldSync, isLoggedIn, checked],
-      ([shouldSync, isLoggedIn, checked]) => {
+      [() => state.sync.shouldSync, isLoggedIn, checked, isGuest],
+      ([shouldSync, isLoggedIn, checked, isGuest]) => {
+        // Guest: nothing is ever uploaded
+        if (isGuest) return;
+
         if (
           !shouldSync ||
           !isLoggedIn ||
@@ -108,7 +131,10 @@ export function SyncWorker() {
         }
 
         const timer = setTimeout(() => {
-          if (checked === client()) state.sync.save(checked);
+          if (checked !== client()) return;
+          state.sync.save(checked).catch((err) => {
+            console.error("[sync] failed to save settings", err);
+          });
         }, SAVE_DELAY_MS);
         onCleanup(() => clearTimeout(timer));
       },

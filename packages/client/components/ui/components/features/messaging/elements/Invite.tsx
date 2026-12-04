@@ -9,6 +9,7 @@ import { PublicChannelInvite, ServerPublicInvite } from "stoat.js";
 import { styled } from "styled-system/jsx";
 
 import { useClient } from "@revolt/client";
+import { isGuestUser } from "@revolt/client/guestPolicy";
 import { useModals } from "@revolt/modal";
 import { Avatar, CircularProgress } from "@revolt/ui/components/design";
 // The FILE, not the `floating` barrel: the barrel pulls UserCard and so the
@@ -74,6 +75,11 @@ export function Invite(props: Props) {
     return current.kind === "server" ? current : undefined;
   };
 
+  // A guest account belongs to one server and the API refuses to let it join
+  // another, so the card offers a guest no Join. The server the guest is
+  // already in keeps its "Joined" button, which only opens it.
+  const showButton = (joined: boolean) => joined || !isGuestUser(client().user);
+
   return (
     <Base>
       <Suspense fallback={<Loading />}>
@@ -112,16 +118,18 @@ export function Invite(props: Props) {
                   <Show when={info().establishedAt}>
                     {(at) => <Established at={at()} />}
                   </Show>
-                  <JoinButton
-                    type="button"
-                    data-joined={info().joined ? "" : undefined}
-                    disabled={join.isPending}
-                    onClick={() => join.mutate()}
-                  >
-                    <Show when={info().joined} fallback={<Trans>Join</Trans>}>
-                      <Trans>Joined</Trans>
-                    </Show>
-                  </JoinButton>
+                  <Show when={showButton(info().joined)}>
+                    <JoinButton
+                      type="button"
+                      data-joined={info().joined ? "" : undefined}
+                      disabled={join.isPending}
+                      onClick={() => join.mutate()}
+                    >
+                      <Show when={info().joined} fallback={<Trans>Join</Trans>}>
+                        <Trans>Joined</Trans>
+                      </Show>
+                    </JoinButton>
+                  </Show>
                 </Body>
               </>
             )}

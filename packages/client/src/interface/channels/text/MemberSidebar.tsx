@@ -33,6 +33,7 @@ import {
   UserStatus,
 } from "@revolt/ui";
 import { DisplayName } from "@revolt/ui/components/features/DisplayName";
+import { GuestTag } from "@revolt/ui/components/features/GuestTag";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
 import { createTimedOutUntil } from "../../../lib/timedOut";
@@ -782,6 +783,7 @@ function Member(props: {
                   brand={isSlogaStaff(user().user)}
                 />
               </span>
+              <GuestTag user={user().user} />
               <Show when={liveConnection()}>
                 <span class={livePill()}>
                   <Trans>LIVE</Trans>

@@ -13,7 +13,7 @@ import { Channel, Server, User } from "stoat.js";
 import { cva } from "styled-system/css";
 import { styled } from "styled-system/jsx";
 
-import { allowsDonationLinks } from "@revolt/client";
+import { allowsDonationLinks, useClientLifecycle } from "@revolt/client";
 import { useDevice } from "@revolt/common";
 import { KeybindAction, createKeybind } from "@revolt/keybinds";
 import { useModals } from "@revolt/modal";
@@ -223,6 +223,13 @@ export const ServerList = (props: Props) => {
   const params = useSmartParams();
   const presence = usePresenceText();
   const { openModal } = useModals();
+  const { lifecycle } = useClientLifecycle();
+
+  /**
+   * A guest is tied to one server: the rail keeps the server entries,
+   * Settings, the avatar and the width toggle, and drops the rest
+   */
+  const guest = () => lifecycle.isGuestSession();
 
   /**
    * Unread conversations, read several times per render below; the prop
@@ -277,6 +284,8 @@ export const ServerList = (props: Props) => {
     const nextIndex = currentServerIndex + byOffset;
 
     if (nextIndex === -1) {
+      // A guest has no Home to go to
+      if (guest()) return;
       return navigate("/app");
     }
 
@@ -313,22 +322,24 @@ export const ServerList = (props: Props) => {
   return (
     <ServerListBase expanded={railExpanded()}>
       <div use:invisibleScrollable={{ direction: "y", class: listBase() }}>
-        <Tooltip placement="right" content="Home">
-          <a
-            class={entryContainer({ expanded: railExpanded() })}
-            href="/app"
-            onClick={playHome}
-          >
-            <HomeLogo
-              size={42}
-              playing={homePlaying()}
-              onDone={() => setHomePlaying(false)}
-            />
-            <Show when={railExpanded()}>
-              <RailLabel>Home</RailLabel>
-            </Show>
-          </a>
-        </Tooltip>
+        <Show when={!guest()}>
+          <Tooltip placement="right" content="Home">
+            <a
+              class={entryContainer({ expanded: railExpanded() })}
+              href="/app"
+              onClick={playHome}
+            >
+              <HomeLogo
+                size={42}
+                playing={homePlaying()}
+                onDone={() => setHomePlaying(false)}
+              />
+              <Show when={railExpanded()}>
+                <RailLabel>Home</RailLabel>
+              </Show>
+            </a>
+          </Tooltip>
+        </Show>
         {/* Unread DMs and groups sit right under Home, where they are seen */}
         <For each={unreadConversations().slice(0, 9)}>
           {(conversation) => (
@@ -397,40 +408,42 @@ export const ServerList = (props: Props) => {
             </Show>
           </a>
         </Show>
-        <Tooltip placement="right" content="Friends">
-          <a
-            class={entryContainer({ expanded: railExpanded() })}
-            href="/friends"
-            onClick={(event) =>
-              routeLink(event, (fallback) => routeFriends(state, fallback))
-            }
-          >
-            <Avatar
-              size={42}
-              fallback={<MdGroup />}
-              holepunch={unreadHolepunch(
-                props.pendingFriendRequests,
-                props.pendingFriendRequests > 0,
-                "mention",
-              )}
-              overlay={
-                <Show when={props.pendingFriendRequests > 0}>
-                  {/* A pending request is a call to action, so it keeps the
-                      mention colour rather than the plain unread one. */}
-                  <Unreads.Graphic
-                    count={props.pendingFriendRequests}
-                    tone="mention"
-                    unread
-                  />
-                </Show>
+        <Show when={!guest()}>
+          <Tooltip placement="right" content="Friends">
+            <a
+              class={entryContainer({ expanded: railExpanded() })}
+              href="/friends"
+              onClick={(event) =>
+                routeLink(event, (fallback) => routeFriends(state, fallback))
               }
-              interactive
-            />
-            <Show when={railExpanded()}>
-              <RailLabel>Friends</RailLabel>
-            </Show>
-          </a>
-        </Tooltip>
+            >
+              <Avatar
+                size={42}
+                fallback={<MdGroup />}
+                holepunch={unreadHolepunch(
+                  props.pendingFriendRequests,
+                  props.pendingFriendRequests > 0,
+                  "mention",
+                )}
+                overlay={
+                  <Show when={props.pendingFriendRequests > 0}>
+                    {/* A pending request is a call to action, so it keeps the
+                        mention colour rather than the plain unread one. */}
+                    <Unreads.Graphic
+                      count={props.pendingFriendRequests}
+                      tone="mention"
+                      unread
+                    />
+                  </Show>
+                }
+                interactive
+              />
+              <Show when={railExpanded()}>
+                <RailLabel>Friends</RailLabel>
+              </Show>
+            </a>
+          </Tooltip>
+        </Show>
         <Tooltip placement="right" content="Settings">
           <a
             class={entryContainer({ expanded: railExpanded() })}
@@ -613,31 +626,36 @@ export const ServerList = (props: Props) => {
             </Tooltip>
           )}
         </Draggable>
-        <Tooltip placement="right" content={"Create or join a server"}>
-          <a
-            class={entryContainer({ expanded: railExpanded() })}
-            onClick={() => props.onCreateOrJoinServer()}
-          >
-            <Avatar size={42} fallback={<MdAdd />} />
-            <Show when={railExpanded()}>
-              <RailLabel>Create or join a server</RailLabel>
-            </Show>
-          </a>
-        </Tooltip>
-        <Tooltip placement="right" content={"Find new servers to join"}>
-          <a
-            href={state.layout.getLastActiveDiscoverPath()}
-            class={entryContainer({ expanded: railExpanded() })}
-          >
-            <Avatar size={42} fallback={<MdExplore />} />
-            <Show when={railExpanded()}>
-              <RailLabel>Discover</RailLabel>
-            </Show>
-          </a>
-        </Tooltip>
+        <Show when={!guest()}>
+          <Tooltip placement="right" content={"Create or join a server"}>
+            <a
+              class={entryContainer({ expanded: railExpanded() })}
+              onClick={() => props.onCreateOrJoinServer()}
+            >
+              <Avatar size={42} fallback={<MdAdd />} />
+              <Show when={railExpanded()}>
+                <RailLabel>Create or join a server</RailLabel>
+              </Show>
+            </a>
+          </Tooltip>
+        </Show>
+        <Show when={!guest()}>
+          <Tooltip placement="right" content={"Find new servers to join"}>
+            <a
+              href={state.layout.getLastActiveDiscoverPath()}
+              class={entryContainer({ expanded: railExpanded() })}
+            >
+              <Avatar size={42} fallback={<MdExplore />} />
+              <Show when={railExpanded()}>
+                <RailLabel>Discover</RailLabel>
+              </Show>
+            </a>
+          </Tooltip>
+        </Show>
         {/* Hands out the supporter code, then opens Ko-fi. Hidden in Play and
-            App Store builds, which may not link out to other payment methods. */}
-        <Show when={allowsDonationLinks()}>
+            App Store builds, which may not link out to other payment methods.
+            Hidden for a guest too. */}
+        <Show when={allowsDonationLinks() && !guest()}>
           <Tooltip placement="right" content={"Support Sloga on Ko-fi"}>
             <a
               class={entryContainer({ expanded: railExpanded() })}

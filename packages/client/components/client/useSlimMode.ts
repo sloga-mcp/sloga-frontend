@@ -55,6 +55,9 @@ const SLIM_DEV_OVERRIDE = import.meta.env.DEV ? readSlimDevOverride() : false;
  * `user.privileged` fact that shows the Moderation card on Home). The rules
  * themselves are `resolveSlim` in `slimMode.ts`.
  *
+ * A guest session is never in Slim view, whatever the setting says: the
+ * answer is false and the setting is not read.
+ *
  * Staff is only known once the signed-in user has loaded. Until then the
  * account reads as not staff, so this can be true for a moment on a device
  * whose stored setting is on; it turns false as soon as the user arrives.
@@ -64,12 +67,15 @@ export function useSlimMode(): () => boolean {
   const state = useState();
   const facts = useSlimFacts();
 
-  const slim = createMemo(() =>
-    resolveSlim({
-      ...facts(),
+  const slim = createMemo(() => {
+    const known = facts();
+    if (!known) return false;
+
+    return resolveSlim({
+      ...known,
       setting: state.settings.getValue("appearance:slim_view") === true,
-    }),
-  );
+    });
+  });
 
   return slim;
 }
@@ -81,7 +87,8 @@ export function useSlimMode(): () => boolean {
  * It is `useSlimMode` with the stored setting taken as on: true in the
  * Android and iOS apps (or under the development override) and never for a
  * staff account. The settings row uses it to decide whether to offer the
- * choice; it says nothing about whether Slim view is active.
+ * choice; it says nothing about whether Slim view is active. A guest
+ * session is never offered it.
  *
  * Like `useSlimMode`, it reads an account as not staff until the signed-in
  * user has loaded.
@@ -90,7 +97,12 @@ export function useSlimMode(): () => boolean {
 export function useSlimOffered(): () => boolean {
   const facts = useSlimFacts();
 
-  const offered = createMemo(() => resolveSlim({ ...facts(), setting: true }));
+  const offered = createMemo(() => {
+    const known = facts();
+    if (!known) return false;
+
+    return resolveSlim({ ...known, setting: true });
+  });
 
   return offered;
 }
@@ -100,9 +112,12 @@ export function useSlimOffered(): () => boolean {
  * one place so `useSlimMode` and `useSlimOffered` cannot disagree about the
  * device or the account. Call it in component scope; read the result inside
  * a memo or an effect.
- * @returns Reactive read of the facts
+ *
+ * A guest session has no facts: the read gives `undefined`, and both callers
+ * answer false without asking `resolveSlim`.
+ * @returns Reactive read of the facts, or `undefined` for a guest session
  */
-function useSlimFacts(): () => Omit<SlimInput, "setting"> {
+function useSlimFacts(): () => Omit<SlimInput, "setting"> | undefined {
   const client = useClient();
   const { lifecycle } = useClientLifecycle();
 
@@ -114,6 +129,10 @@ function useSlimFacts(): () => Omit<SlimInput, "setting"> {
     // moves.
     lifecycle.state();
     client()?.ready();
+
+    // A guest never gets Slim view. This is right before the user has
+    // loaded too: until then it reads the flag on the stored session.
+    if (lifecycle.isGuestSession()) return undefined;
 
     return {
       nativeShell: Capacitor.isNativePlatform(),

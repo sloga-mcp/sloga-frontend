@@ -406,8 +406,29 @@ export function NotificationsWorker() {
     });
   });
 
-  const { initNotifications, resyncPushSubscription, retryWebPushOnGesture } =
-    useNotifications();
+  const notifications = useNotifications();
+  const { retryWebPushOnGesture } = notifications;
+
+  /**
+   * A guest session never registers for push and is never asked for
+   * notification permission. Everything below that prompts, subscribes or
+   * uploads a token goes through the two functions under this one check.
+   * Read on every call: the stored session answers before the user has
+   * loaded, the user after.
+   */
+  const pushAllowed = () => !lifecycle.isGuestSession();
+
+  /** The permission prompt and first registration. Nothing for a guest. */
+  const initNotifications = async (): Promise<void> => {
+    if (pushAllowed()) await notifications.initNotifications();
+  };
+
+  /**
+   * The launch re-sync. For a guest it does nothing and reports success, so
+   * no retry is scheduled.
+   */
+  const resyncPushSubscription = async (): Promise<boolean> =>
+    pushAllowed() ? notifications.resyncPushSubscription() : true;
 
   // Post the push preferences again when Slim view, the ring setting or the
   // signed-in user's loaded state changes. `resyncPushPrefs` reads all three

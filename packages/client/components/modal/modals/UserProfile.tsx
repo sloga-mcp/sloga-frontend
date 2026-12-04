@@ -1,12 +1,17 @@
+import { Show } from "solid-js";
+
 import { useQuery } from "@tanstack/solid-query";
 import { styled } from "styled-system/jsx";
 
+import { useClient } from "@revolt/client";
+import { isGuestUser } from "@revolt/client/guestPolicy";
 import {
   Dialog,
   DialogProps,
   Profile,
   isProfilePrivateError,
 } from "@revolt/ui";
+import { GuestTag } from "@revolt/ui/components/features/GuestTag";
 
 import { useModals } from "..";
 import { Modals } from "../types";
@@ -15,10 +20,21 @@ export function UserProfileModal(
   props: DialogProps & Modals & { type: "user_profile" },
 ) {
   const { openModal } = useModals();
+  const client = useClient();
+
+  /**
+   * Whether the full profile may be asked for. The server refuses it to a
+   * guest and refuses everyone the profile of a guest, a guest's own
+   * included, so no request is made and the modal shows what the cached
+   * user has.
+   */
+  const canFetchProfile = () =>
+    !isGuestUser(client().user) && !isGuestUser(props.user);
 
   const query = useQuery(() => ({
     queryKey: ["profile", props.user.id],
     queryFn: () => props.user.fetchProfile(),
+    enabled: canFetchProfile(),
     retry: (failureCount, error) =>
       !isProfilePrivateError(error) && failureCount < 3,
   }));
@@ -51,6 +67,12 @@ export function UserProfileModal(
           }}
         />
 
+        <Show when={isGuestUser(props.user)}>
+          <GuestRow>
+            <GuestTag user={props.user} />
+          </GuestRow>
+        </Show>
+
         <Profile.Actions
           user={props.user}
           member={props.member}
@@ -81,5 +103,14 @@ const Grid = styled("div", {
     gap: "var(--gap-md)",
     padding: "var(--gap-md)",
     gridTemplateColumns: "repeat(3, 1fr)",
+  },
+});
+
+/**
+ * Full-width row for the Guest tag, right under the banner that has the name
+ */
+const GuestRow = styled("div", {
+  base: {
+    gridColumn: "1 / 4",
   },
 });

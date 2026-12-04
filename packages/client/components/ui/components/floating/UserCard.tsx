@@ -4,10 +4,13 @@ import { useQuery } from "@tanstack/solid-query";
 import { cva } from "styled-system/css";
 import { styled } from "styled-system/jsx";
 
+import { useClient } from "@revolt/client";
+import { isGuestUser } from "@revolt/client/guestPolicy";
 import { useDevice } from "@revolt/common";
 import { useModals } from "@revolt/modal";
 
 import { Profile, isProfilePrivateError } from "../features";
+import { GuestTag } from "../features/GuestTag";
 
 /**
  * Base element for the card
@@ -36,9 +39,19 @@ export function UserCard(
 ) {
   const { isMobile } = useDevice();
   const { openModal } = useModals();
+  const client = useClient();
+
+  /**
+   * The server refuses the full profile to a guest viewer and for a guest
+   * target, so the request is not made and the card shows the cached user.
+   */
+  const skipProfile = () =>
+    isGuestUser(client().user) || isGuestUser(props.user);
+
   const query = useQuery(() => ({
     queryKey: ["profile", props.user.id],
     queryFn: () => props.user.fetchProfile(),
+    enabled: !skipProfile(),
     retry: (failureCount, error) =>
       !isProfilePrivateError(error) && failureCount < 3,
   }));
@@ -70,6 +83,13 @@ export function UserCard(
             onClick={openFull}
           />
 
+          {/* the name is drawn inside the banner, so the tag sits under it */}
+          <Show when={isGuestUser(props.user)}>
+            <GuestRow>
+              <GuestTag user={props.user} />
+            </GuestRow>
+          </Show>
+
           <Profile.Actions
             user={props.user}
             member={props.member}
@@ -97,5 +117,15 @@ const Grid = styled("div", {
     gap: "var(--gap-md)",
     padding: "var(--gap-md)",
     gridTemplateColumns: "repeat(2, 1fr)",
+  },
+});
+
+/**
+ * Full-width row for the guest tag, so the pill keeps its own size
+ */
+const GuestRow = styled("div", {
+  base: {
+    display: "flex",
+    gridColumn: "1 / 3",
   },
 });

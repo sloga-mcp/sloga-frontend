@@ -1,4 +1,4 @@
-import { createEffect, onCleanup } from "solid-js";
+import { createEffect, createMemo, onCleanup } from "solid-js";
 
 import { useLingui } from "@lingui-solid/solid/macro";
 import type { Client } from "stoat.js";
@@ -37,7 +37,10 @@ const POLL_INTERVAL_MS = 5000;
  */
 export function DiscordImportWorker() {
   const client = useClient();
-  const { isLoggedIn } = useClientLifecycle();
+  const { isLoggedIn, lifecycle } = useClientLifecycle();
+  // Memoized: isGuestSession() reads the lifecycle state, and the effects
+  // below must not run again on every reconnect, only when the answer flips.
+  const guestSession = createMemo(() => lifecycle.isGuestSession());
   const { openModal, isOpen } = useModals();
   const snackbar = useSnackbar();
   const { t } = useLingui();
@@ -94,6 +97,9 @@ export function DiscordImportWorker() {
   // outlived the last page load.
   createEffect(() => {
     if (!isLoggedIn()) return;
+    // A guest cannot import anything and the server refuses these routes for
+    // a guest session, so make no request and show nothing.
+    if (guestSession()) return;
 
     const currentClient = client();
     if (!currentClient) return;
@@ -204,6 +210,9 @@ export function DiscordImportWorker() {
   // interval can never outlive the job it was polling for.
   createEffect(() => {
     if (!isLoggedIn()) return;
+    // No polling for a guest either: a job left in the store by an account
+    // that used this tab before is not the guest's to read.
+    if (guestSession()) return;
     if (!discordImportInFlight()) return;
 
     const currentClient = client();

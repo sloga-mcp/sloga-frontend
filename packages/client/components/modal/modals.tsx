@@ -69,6 +69,7 @@ import { FollowChannelModal } from "./modals/FollowChannel";
 import { ForwardMessageModal } from "./modals/ForwardMessage";
 import { FriendCategoryModal } from "./modals/FriendCategory";
 import { FriendGroupsModal } from "./modals/FriendGroups";
+import { GuestUpgradeModal } from "./modals/GuestUpgrade";
 import { ImageEditorModal } from "./modals/ImageEditor";
 import { ImageViewerModal } from "./modals/ImageViewer";
 import { ImportDiscordModal } from "./modals/ImportDiscord";
@@ -142,6 +143,8 @@ export function RenderModal(props: ActiveModal & { onClose: () => void }) {
       return <AddBotModal {...modalProps} />;
     case "add_email":
       return <AddEmailModal {...modalProps} />;
+    case "guest_upgrade":
+      return <GuestUpgradeModal {...modalProps} />;
     case "add_friend":
       return <AddFriendModal {...modalProps} />;
     case "ban_member":

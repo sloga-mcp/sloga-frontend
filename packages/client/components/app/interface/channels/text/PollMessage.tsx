@@ -15,6 +15,7 @@ import type { Client, Message, PollData } from "stoat.js";
 import { styled } from "styled-system/jsx";
 
 import { useClient, useE2EE } from "@revolt/client";
+import { isGuestUser } from "@revolt/client/guestPolicy";
 import { useModals } from "@revolt/modal";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
@@ -104,6 +105,10 @@ export function PollMessage(props: Props) {
   const { t } = useLingui();
   const { openModal, showError } = useModals();
 
+  // A guest cannot vote and the server refuses a guest's poll requests, so
+  // for a guest the card is read-only and asks the server for nothing.
+  const guest = () => isGuestUser(client().user);
+
   const definition = () => props.message.poll!;
   const state = () => props.message.pollState;
 
@@ -111,7 +116,9 @@ export function PollMessage(props: Props) {
   const tick = setInterval(() => setNow(Date.now()), 30_000);
   onCleanup(() => clearInterval(tick));
 
-  onMount(() => requestPollState(client(), props.message));
+  onMount(() => {
+    if (!guest()) requestPollState(client(), props.message);
+  });
 
   // Multi-select ballots are staged locally until submitted
   const [staged, setStaged] = createSignal<number[]>([]);
@@ -169,6 +176,7 @@ export function PollMessage(props: Props) {
   };
 
   async function castBallot(answerIds: number[]) {
+    if (guest()) return;
     // Re-checked here: a multi-select ballot staged before the conversation
     // turned encrypted would otherwise still go out through the Vote button
     if (busy() || closed() || expired() || encryptedContext()) return;
@@ -184,6 +192,7 @@ export function PollMessage(props: Props) {
   }
 
   async function retract() {
+    if (guest()) return;
     if (busy() || closed() || expired()) return;
     setBusy(true);
     try {
@@ -197,6 +206,7 @@ export function PollMessage(props: Props) {
   }
 
   function onAnswerClick(id: number) {
+    if (guest()) return;
     if (closed() || expired() || encryptedContext()) return;
 
     if (definition().allow_multiselect) {
@@ -221,7 +231,7 @@ export function PollMessage(props: Props) {
         <Question>{definition().question}</Question>
       </Header>
 
-      <Show when={definition().allow_multiselect && !closed()}>
+      <Show when={definition().allow_multiselect && !closed() && !guest()}>
         <Hint>
           <Trans>Select one or more answers</Trans>
         </Hint>
@@ -238,7 +248,13 @@ export function PollMessage(props: Props) {
             return (
               <Answer
                 type="button"
-                disabled={closed() || expired() || encryptedContext() || busy()}
+                disabled={
+                  guest() ||
+                  closed() ||
+                  expired() ||
+                  encryptedContext() ||
+                  busy()
+                }
                 data-selected={selected() || undefined}
                 onClick={() => onAnswerClick(answer.id)}
               >
@@ -246,7 +262,11 @@ export function PollMessage(props: Props) {
                   <Bar style={{ width: `${percentFor(answer.id)}%` }} />
                 </Show>
                 <AnswerContent>
-                  <Show when={!closed() && !expired() && !encryptedContext()}>
+                  <Show
+                    when={
+                      !guest() && !closed() && !expired() && !encryptedContext()
+                    }
+                  >
                     <SelectMark
                       data-multi={definition().allow_multiselect || undefined}
                       data-selected={selected() || undefined}
@@ -304,7 +324,7 @@ export function PollMessage(props: Props) {
           </FooterInfo>
         </Show>
 
-        <Show when={!showResults() && !encryptedContext()}>
+        <Show when={!showResults() && !encryptedContext() && !guest()}>
           <FooterInfo>
             <Trans>Vote to see results</Trans>
           </FooterInfo>
@@ -314,6 +334,7 @@ export function PollMessage(props: Props) {
 
         <Show
           when={
+            !guest() &&
             definition().allow_multiselect &&
             !hasVoted() &&
             staged().length > 0 &&
@@ -330,13 +351,13 @@ export function PollMessage(props: Props) {
           </FooterAction>
         </Show>
 
-        <Show when={hasVoted() && !closed() && !expired()}>
+        <Show when={!guest() && hasVoted() && !closed() && !expired()}>
           <FooterAction type="button" disabled={busy()} onClick={retract}>
             <Trans>Remove vote</Trans>
           </FooterAction>
         </Show>
 
-        <Show when={canManage()}>
+        <Show when={canManage() && !guest()}>
           <FooterAction
             type="button"
             onClick={() =>

@@ -21,6 +21,7 @@ import type {
 import { styled } from "styled-system/jsx";
 
 import { useClient, useE2EE } from "@revolt/client";
+import { isGuestUser } from "@revolt/client/guestPolicy";
 import { useModals } from "@revolt/modal";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
@@ -125,6 +126,10 @@ export function SoftResMessage(props: Props) {
   const { t } = useLingui();
   const { openModal, showError } = useModals();
 
+  // A guest sees the card as posted: no soft-reserve request is made and
+  // no action button is shown.
+  const guest = () => isGuestUser(client().user);
+
   const state = () => props.message.softresState;
   /**
    * The embedded definition is a creation-time snapshot for cold render
@@ -137,7 +142,9 @@ export function SoftResMessage(props: Props) {
   const tick = setInterval(() => setNow(Date.now()), 30_000);
   onCleanup(() => clearInterval(tick));
 
-  onMount(() => requestSoftResState(client(), props.message));
+  onMount(() => {
+    if (!guest()) requestSoftResState(client(), props.message);
+  });
 
   /**
    * 🔴 Hidden-sheet refetch contract: on hidden sheets the WS events
@@ -150,6 +157,7 @@ export function SoftResMessage(props: Props) {
   let refetchTimer: ReturnType<typeof setTimeout> | undefined;
   const onSheetEvent = (message: Message) => {
     if (message.id !== props.message.id) return;
+    if (guest()) return;
     if (!definition().hidden) return;
     // Coalesce bursts (a raid flipping reserves) into one refetch
     if (refetchTimer) return;
@@ -207,7 +215,10 @@ export function SoftResMessage(props: Props) {
 
   // ----- Catalog lookups (names for raid pills / item chips) ----------------
 
-  const [catalog] = createResource(() => client().fetchSoftResCatalog());
+  const [catalog] = createResource(
+    () => !guest(),
+    () => client().fetchSoftResCatalog(),
+  );
 
   const raidName = (id: string) => {
     for (const edition of catalog()?.editions ?? []) {
@@ -223,7 +234,7 @@ export function SoftResMessage(props: Props) {
    * resolves items render as "#id".
    */
   const [itemIndex] = createResource(
-    () => definition().raids.join(","),
+    () => !guest() && definition().raids.join(","),
     async (key) => {
       const responses = await Promise.all(
         key.split(",").map((raid) => client().fetchSoftResRaidItems(raid)),
@@ -399,14 +410,18 @@ export function SoftResMessage(props: Props) {
       </Show>
 
       <Footer>
-        <FooterInfo>
-          <Symbol size={14}>group</Symbol>{" "}
-          <Trans>{state()?.totalReserves ?? 0} reserved</Trans>
-        </FooterInfo>
+        {/* A guest has no fetched count; show one only once an update
+            brought it */}
+        <Show when={!guest() || state()}>
+          <FooterInfo>
+            <Symbol size={14}>group</Symbol>{" "}
+            <Trans>{state()?.totalReserves ?? 0} reserved</Trans>
+          </FooterInfo>
+        </Show>
 
         <Spacer />
 
-        <Show when={!encryptedContext()}>
+        <Show when={!encryptedContext() && !guest()}>
           <Show when={!locked()}>
             {/* Hydration-gated: the picker seeds from myReserve, and the
                 edit modal PATCHes full state — acting on the stale

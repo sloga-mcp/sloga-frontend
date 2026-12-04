@@ -53,6 +53,7 @@ import {
   typography,
 } from "@revolt/ui";
 import { DisplayName } from "@revolt/ui/components/features/DisplayName";
+import { GuestTag } from "@revolt/ui/components/features/GuestTag";
 import { DisappearsIn } from "@revolt/ui/components/features/messaging/elements/DisappearsIn";
 import { Base as ReplyBase } from "@revolt/ui/components/features/messaging/elements/MessageReply";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
@@ -444,6 +445,7 @@ export function Message(props: Props) {
                 animate={!props.isLink}
               />
             </span>
+            <GuestTag user={props.message.author} />
           </div>
         }
         avatar={

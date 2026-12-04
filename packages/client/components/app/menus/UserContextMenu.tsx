@@ -5,6 +5,7 @@ import type { Channel, Message, ServerMember, User } from "stoat.js";
 
 import { useClient } from "@revolt/client";
 import * as chatShell from "@revolt/client/chatShell";
+import { isGuestUser, socialActionsHidden } from "@revolt/client/guestPolicy";
 import { IS_POPOUT_WINDOW } from "@revolt/client/popout";
 import { type PopoutAction, useUserActions } from "@revolt/client/popoutBridge";
 import { useWindowCtx } from "@revolt/client/windowCtx";
@@ -125,10 +126,20 @@ export function UserContextMenu(props: {
   }
 
   /**
+   * Whether the friend, message, call and block entries are hidden: either
+   * we are a temporary guest or this user is one. Kick, ban, timeout and
+   * the call moderation entries do not read this, so a moderator can still
+   * remove a guest.
+   */
+  const socialHidden = () =>
+    socialActionsHidden(isGuestUser(client().user), isGuestUser(props.user));
+
+  /**
    * Whether we can open a DM with this user
    */
   function canDm() {
     return (
+      !socialHidden() &&
       !props.user.self &&
       props.user.relationship !== "Blocked" &&
       props.user.relationship !== "BlockedOther"
@@ -1127,7 +1138,13 @@ export function UserContextMenu(props: {
       </Show>
       {/* A window booted as the retired web popout never persists friend
           categories, so it cannot edit them (same rule as FriendsList) */}
-      <Show when={props.user.relationship === "Friend" && !IS_POPOUT_WINDOW}>
+      <Show
+        when={
+          !socialHidden() &&
+          props.user.relationship === "Friend" &&
+          !IS_POPOUT_WINDOW
+        }
+      >
         <ContextMenuButton
           icon={MdFolder}
           onClick={() =>
@@ -1169,6 +1186,7 @@ export function UserContextMenu(props: {
       {/* Social: friend requests */}
       <Show
         when={
+          !socialHidden() &&
           !props.user.self &&
           !props.user.bot &&
           (props.user.relationship === "None" ||
@@ -1280,7 +1298,7 @@ export function UserContextMenu(props: {
       {/* Safety: remove friend, block, report */}
       <Show when={!props.user.self}>
         <ContextMenuDivider />
-        <Show when={props.user.relationship === "Friend"}>
+        <Show when={!socialHidden() && props.user.relationship === "Friend"}>
           <ContextMenuButton
             icon={MdPersonRemove}
             onClick={removeFriend}
@@ -1289,12 +1307,12 @@ export function UserContextMenu(props: {
             <Trans>Remove friend</Trans>
           </ContextMenuButton>
         </Show>
-        <Show when={props.user.relationship !== "Blocked"}>
+        <Show when={!socialHidden() && props.user.relationship !== "Blocked"}>
           <ContextMenuButton icon={MdBlock} onClick={blockUser} destructive>
             <Trans>Block user</Trans>
           </ContextMenuButton>
         </Show>
-        <Show when={props.user.relationship === "Blocked"}>
+        <Show when={!socialHidden() && props.user.relationship === "Blocked"}>
           <ContextMenuButton icon={MdAddCircleOutline} onClick={unblockUser}>
             <Trans>Unblock user</Trans>
           </ContextMenuButton>

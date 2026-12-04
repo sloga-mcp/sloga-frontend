@@ -6,6 +6,7 @@ import { styled } from "styled-system/jsx";
 
 import { useClient, useE2EE, useUser } from "@revolt/client";
 import { encryptedDeleteChoices } from "@revolt/client/e2eeDeleteMenu";
+import { isGuestUser } from "@revolt/client/guestPolicy";
 import {
   type ProtectedAction,
   protectedActionsBlocked,
@@ -131,6 +132,12 @@ export function MessageContextMenu(props: {
   const { openModal, showError } = useModals();
 
   /**
+   * Whether the viewer is a temporary guest. A guest gets no Forward,
+   * Publish, Create thread or Pin.
+   */
+  const guest = () => isGuestUser(client().user);
+
+  /**
    * Whether this is a locally-decrypted E2EE message. It never existed on
    * the server, so every action that references its id there (edit,
    * delete, reactions, pins, threads, acks) is a dead end, and an edit or
@@ -191,6 +198,7 @@ export function MessageContextMenu(props: {
    */
   const canForward = () =>
     !hidden("forward") &&
+    !guest() &&
     !props.message!.isEphemeral &&
     !props.message!.systemMessage &&
     !props.message!.isPoll &&
@@ -211,6 +219,7 @@ export function MessageContextMenu(props: {
     const channel = message.channel;
     if (
       hidden("publish") ||
+      guest() ||
       !channel?.isAnnouncement ||
       message.isCrossposted ||
       message.isCrosspost ||
@@ -529,6 +538,7 @@ export function MessageContextMenu(props: {
         <Show
           when={
             !hidden("create_thread") &&
+            !guest() &&
             !props.message!.isEphemeral &&
             !isEncrypted() &&
             props.message!.channel?.type === "TextChannel" &&
@@ -602,6 +612,7 @@ export function MessageContextMenu(props: {
         </Show>
         <Show
           when={
+            !guest() &&
             !props.message!.isEphemeral &&
             !isEncrypted() &&
             (props.message!.channel?.type === "DirectMessage" ||

@@ -6,6 +6,7 @@ import { Server } from "stoat.js";
 
 import { parseProtFeature } from "@revolt/app/interface/settings/user/protWallet";
 import { useClient } from "@revolt/client";
+import { isGuestUser } from "@revolt/client/guestPolicy";
 import { useModals } from "@revolt/modal";
 import { useState } from "@revolt/state";
 import { Column, Text, Time } from "@revolt/ui";
@@ -123,6 +124,14 @@ export function ServerContextMenu(props: { server: Server }) {
   }
 
   /**
+   * A guest has only this server, so leaving it is signing out. Opens the
+   * sign out confirm, which has its own wording for a guest.
+   */
+  function leaveAsGuest() {
+    openModal({ type: "sign_out" });
+  }
+
+  /**
    * Copy server id to clipboard
    */
   function copyId() {
@@ -188,6 +197,21 @@ export function ServerContextMenu(props: { server: Server }) {
     props.server.havePermission("ManageWebhooks") ||
     props.server.havePermission("ViewAuditLog");
 
+  /**
+   * Whether the signed-in user is a temporary guest
+   */
+  const viewerGuest = () => isGuestUser(client().user);
+
+  /**
+   * Whether to show the invite entries (never for a guest)
+   */
+  const canInvite = () => !viewerGuest() && permissionInviteOthers();
+
+  /**
+   * Whether to show the server settings entry (never for a guest)
+   */
+  const canOpenSettings = () => !viewerGuest() && permissionServerSettings();
+
   return (
     <ContextMenu>
       <Show when={props.server.unread}>
@@ -197,118 +221,122 @@ export function ServerContextMenu(props: { server: Server }) {
         <ContextMenuDivider />
       </Show>
 
-      <Show
-        when={!state.notifications.isMuted(props.server)}
-        fallback={
-          <ContextMenuButton
-            onClick={() =>
-              state.notifications.setServerMute(props.server, undefined)
-            }
-            symbol={MdDoNotDisturbOff}
-            _titleCase={false}
-          >
-            <Column gap="none">
-              <Trans>Unmute Server</Trans>
-              <Show
-                when={state.notifications.getServerMute(props.server)?.until}
-              >
-                <Text class="label" size="small">
-                  <Trans>
-                    Muted until{" "}
-                    <Time
-                      format="datetime"
-                      value={
-                        state.notifications.getServerMute(props.server)!.until
-                      }
-                    />
-                  </Trans>
-                </Text>
-              </Show>
-            </Column>
-          </ContextMenuButton>
-        }
-      >
-        <ContextMenuSubMenu
-          onClick={() => state.notifications.setServerMute(props.server, {})}
-          buttonContent={<Trans>Mute Server</Trans>}
-          symbol={MdDoNotDisturbOn}
+      <Show when={!viewerGuest()}>
+        <Show
+          when={!state.notifications.isMuted(props.server)}
+          fallback={
+            <ContextMenuButton
+              onClick={() =>
+                state.notifications.setServerMute(props.server, undefined)
+              }
+              symbol={MdDoNotDisturbOff}
+              _titleCase={false}
+            >
+              <Column gap="none">
+                <Trans>Unmute Server</Trans>
+                <Show
+                  when={state.notifications.getServerMute(props.server)?.until}
+                >
+                  <Text class="label" size="small">
+                    <Trans>
+                      Muted until{" "}
+                      <Time
+                        format="datetime"
+                        value={
+                          state.notifications.getServerMute(props.server)!.until
+                        }
+                      />
+                    </Trans>
+                  </Text>
+                </Show>
+              </Column>
+            </ContextMenuButton>
+          }
         >
-          <For
-            each={
-              [
-                [15, <Trans>For 15 minutes</Trans>],
-                [60, <Trans>For 1 hour</Trans>],
-                [180, <Trans>For 3 hours</Trans>],
-                [480, <Trans>For 8 hours</Trans>],
-                [1440, <Trans>For 24 hours</Trans>],
-                [undefined, <Trans>Until I turn it back on</Trans>],
-              ] as const
+          <ContextMenuSubMenu
+            onClick={() => state.notifications.setServerMute(props.server, {})}
+            buttonContent={<Trans>Mute Server</Trans>}
+            symbol={MdDoNotDisturbOn}
+          >
+            <For
+              each={
+                [
+                  [15, <Trans>For 15 minutes</Trans>],
+                  [60, <Trans>For 1 hour</Trans>],
+                  [180, <Trans>For 3 hours</Trans>],
+                  [480, <Trans>For 8 hours</Trans>],
+                  [1440, <Trans>For 24 hours</Trans>],
+                  [undefined, <Trans>Until I turn it back on</Trans>],
+                ] as const
+              }
+            >
+              {([timeMin, i18n]) => (
+                <ContextMenuButton
+                  onClick={() =>
+                    state.notifications.setServerMute(props.server, {
+                      until: timeMin
+                        ? +dayjs().add(timeMin, "minutes")
+                        : undefined,
+                    })
+                  }
+                  _titleCase={false}
+                >
+                  {i18n}
+                </ContextMenuButton>
+              )}
+            </For>
+          </ContextMenuSubMenu>
+        </Show>
+
+        <ContextMenuSubMenu
+          symbol={MdNotificationSettings}
+          buttonContent={<Trans>Notifications</Trans>}
+        >
+          <ContextMenuButton
+            icon={MdNotificationsActive}
+            onClick={() => state.notifications.setServer(props.server, "all")}
+            actionSymbol={
+              state.notifications.computeForServer(props.server) === "all"
+                ? MdRadioButtonChecked
+                : MdRadioButtonUnchecked
             }
           >
-            {([timeMin, i18n]) => (
-              <ContextMenuButton
-                onClick={() =>
-                  state.notifications.setServerMute(props.server, {
-                    until: timeMin
-                      ? +dayjs().add(timeMin, "minutes")
-                      : undefined,
-                  })
-                }
-                _titleCase={false}
-              >
-                {i18n}
-              </ContextMenuButton>
-            )}
-          </For>
+            <Trans>All Messages</Trans>
+          </ContextMenuButton>
+          <ContextMenuButton
+            icon={MdAlternateEmail}
+            onClick={() =>
+              state.notifications.setServer(props.server, "mention")
+            }
+            actionSymbol={
+              state.notifications.computeForServer(props.server) === "mention"
+                ? MdRadioButtonChecked
+                : MdRadioButtonUnchecked
+            }
+          >
+            <Trans>Mentions Only</Trans>
+          </ContextMenuButton>
+          <ContextMenuButton
+            icon={MdNotificationsOff}
+            onClick={() => state.notifications.setServer(props.server, "none")}
+            actionSymbol={
+              state.notifications.computeForServer(props.server) === "none"
+                ? MdRadioButtonChecked
+                : MdRadioButtonUnchecked
+            }
+          >
+            <Trans>None</Trans>
+          </ContextMenuButton>
         </ContextMenuSubMenu>
+        <ContextMenuDivider />
       </Show>
 
-      <ContextMenuSubMenu
-        symbol={MdNotificationSettings}
-        buttonContent={<Trans>Notifications</Trans>}
-      >
-        <ContextMenuButton
-          icon={MdNotificationsActive}
-          onClick={() => state.notifications.setServer(props.server, "all")}
-          actionSymbol={
-            state.notifications.computeForServer(props.server) === "all"
-              ? MdRadioButtonChecked
-              : MdRadioButtonUnchecked
-          }
-        >
-          <Trans>All Messages</Trans>
-        </ContextMenuButton>
-        <ContextMenuButton
-          icon={MdAlternateEmail}
-          onClick={() => state.notifications.setServer(props.server, "mention")}
-          actionSymbol={
-            state.notifications.computeForServer(props.server) === "mention"
-              ? MdRadioButtonChecked
-              : MdRadioButtonUnchecked
-          }
-        >
-          <Trans>Mentions Only</Trans>
-        </ContextMenuButton>
-        <ContextMenuButton
-          icon={MdNotificationsOff}
-          onClick={() => state.notifications.setServer(props.server, "none")}
-          actionSymbol={
-            state.notifications.computeForServer(props.server) === "none"
-              ? MdRadioButtonChecked
-              : MdRadioButtonUnchecked
-          }
-        >
-          <Trans>None</Trans>
-        </ContextMenuButton>
-      </ContextMenuSubMenu>
-      <ContextMenuDivider />
-
-      <Show when={permissionInviteOthers() && hasFriends()}>
+      <Show when={canInvite() && hasFriends()}>
         <ContextMenuButton icon={MdGroupAdd} onClick={inviteFriend}>
           <Trans>Invite a friend</Trans>
         </ContextMenuButton>
       </Show>
-      <Show when={permissionInviteOthers()}>
+      <Show when={canInvite()}>
         <ContextMenuButton icon={MdPersonAdd} onClick={createInvite}>
           <Trans>Create invite</Trans>
         </ContextMenuButton>
@@ -318,7 +346,7 @@ export function ServerContextMenu(props: { server: Server }) {
           <Trans>Edit your identity</Trans>
         </ContextMenuButton>
       </Show>
-      <Show when={permissionServerSettings()}>
+      <Show when={canOpenSettings()}>
         <ContextMenuButton icon={MdSettings} onClick={openSettings}>
           <Trans>Open server settings</Trans>
         </ContextMenuButton>
@@ -330,9 +358,9 @@ export function ServerContextMenu(props: { server: Server }) {
       </Show>
       <Show
         when={
-          permissionInviteOthers() ||
+          canInvite() ||
           permissionEditIdentity() ||
-          permissionServerSettings() ||
+          canOpenSettings() ||
           protEnabled()
         }
       >
@@ -343,9 +371,18 @@ export function ServerContextMenu(props: { server: Server }) {
         <Trans>Report server</Trans>
       </ContextMenuButton>
       <Show when={!props.server.owner?.self}>
-        <ContextMenuButton icon={MdLogout} onClick={leave} destructive>
-          <Trans>Leave server</Trans>
-        </ContextMenuButton>
+        <Show
+          when={viewerGuest()}
+          fallback={
+            <ContextMenuButton icon={MdLogout} onClick={leave} destructive>
+              <Trans>Leave server</Trans>
+            </ContextMenuButton>
+          }
+        >
+          <ContextMenuButton icon={MdLogout} onClick={leaveAsGuest} destructive>
+            <Trans>Leave as guest</Trans>
+          </ContextMenuButton>
+        </Show>
       </Show>
 
       <Show when={state.settings.getValue("advanced:copy_id")}>

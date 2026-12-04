@@ -128,6 +128,42 @@ class Lifecycle {
   /** Removes the plain write guard's listeners from the current client. */
   #uninstallGuard: (() => void) | undefined;
 
+  /**
+   * The last guest probe that was answered 401, until something clears it.
+   * `entry` is the `#connectionFailures` count of that stay in Disconnected,
+   * which goes up by one each time the client lands there.
+   */
+  #guestProbeStrike:
+    | { client: Client; sessionId: string; entry: number }
+    | undefined;
+
+  /** Set when the server ended a guest session. Not kept across a reload. */
+  readonly guestEnded: Accessor<boolean>;
+  #setGuestEnded: Setter<boolean>;
+
+  /** Hide the "guest pass ended" notice. */
+  readonly dismissGuestEnded = (): void => {
+    this.#setGuestEnded(false);
+  };
+
+  /**
+   * Whether the signed-in session is a temporary guest account. Uses the
+   * user once the client has one, and the stored session flag before that.
+   * Never true while nobody is signed in (Ready, Dispose), even if a stale
+   * saved session still carries the flag.
+   */
+  readonly isGuestSession = (): boolean => {
+    // client.user is a plain field, not a signal. Reading the state makes
+    // callers run again when the user arrives (Connected) and when the
+    // client is replaced.
+    const state = this.state();
+    if (state === State.Ready || state === State.Dispose) return false;
+    const user = this.client.user;
+    return user
+      ? user.guest === true
+      : this.#controller.state.auth.isGuestSession();
+  };
+
   constructor(controller: ClientController) {
     this.#controller = controller;
 
@@ -155,6 +191,10 @@ class Lifecycle {
 
     this.policyAttentionRequired = policyAttentionRequired;
     this.#policyAttentionRequired = setPolicyAttentionRequired;
+
+    const [guestEnded, setGuestEnded] = createSignal(false);
+    this.guestEnded = guestEnded;
+    this.#setGuestEnded = setGuestEnded;
 
     this.client = null!;
     this.dispose();
@@ -200,6 +240,9 @@ class Lifecycle {
       this.#uninstallGuard?.();
       this.#uninstallGuard = undefined;
     }
+
+    // A guest probe strike belongs to the client that is replaced here
+    this.#guestProbeStrike = undefined;
 
     this.client = new Client({
       baseURL: CONFIGURATION.DEFAULT_API_URL,
@@ -331,6 +374,18 @@ class Lifecycle {
         this.#connectionFailures = 0;
         this.#setConnectionFailures(this.#connectionFailures);
 
+        // The session works, so an earlier 401 from the guest probe was not
+        // the session ending
+        this.#guestProbeStrike = undefined;
+
+        // Keep the stored guest flag in step with the account. A guest who
+        // became a full account loses the flag here, after the reload.
+        if (this.client.user) {
+          this.#controller.state.auth.setSessionGuest(
+            this.client.user.guest === true,
+          );
+        }
+
         // A referral code only applies when creating an account, so once
         // signed in a stored one is spent. Checked first so reconnects don't
         // queue a disk write each time.
@@ -385,9 +440,92 @@ class Lifecycle {
               type: TransitionType.Retry,
             });
           }, retryIn * 1e3) as never;
+
+          // Does nothing unless this is a guest session
+          this.#probeGuestSession();
         }
         break;
     }
+  }
+
+  /**
+   * Ask the server whether a guest session that lost its socket still
+   * exists. A guest pass can end (expired, removed, guests turned off) with
+   * nothing but a plain socket close, and the retry loop would then go on
+   * for good. Guests only: any other session makes no request here.
+   *
+   * Runs once each time the client lands in Disconnected. It is the same
+   * request as `#dropSessionIfRevoked`, asked with the stored session's own
+   * token. One 401 is not proof: a server restart or a database blip can
+   * answer 401 once, and ending the pass cannot be undone. The session is
+   * treated as gone (the InvalidSession failure) only on a second 401 in a
+   * row: this stay in Disconnected and the one right before it, for the same
+   * client and stored session. Any other outcome (no answer, a 5xx, a 200)
+   * clears the count and the retry carries on, and so do a successful
+   * connect and a new client. An answer that comes back after the client
+   * left Disconnected is dropped; the next disconnect asks again.
+   */
+  #probeGuestSession() {
+    if (!this.isGuestSession()) return;
+
+    const client = this.client;
+    const { baseURL, headers } = client.api.config;
+    const session = this.#controller.state.auth.getSession();
+    if (
+      session === undefined ||
+      (headers as Record<string, string> | undefined)?.["X-Session-Token"] !==
+        session.token
+    ) {
+      return;
+    }
+
+    const sessionId = session._id;
+    // Which stay in Disconnected this probe belongs to
+    const entry = this.#connectionFailures;
+
+    fetch(`${baseURL}/onboard/hello`, { headers })
+      .then(
+        (response) => response.status,
+        // Swallowed on purpose: a probe that could not be made says nothing
+        // about the session, and the reconnect loop already shows the outage.
+        () => undefined,
+      )
+      .then((status) => {
+        // A late answer: the client, the stored session or the stay in
+        // Disconnected it was asked for is no longer the current one.
+        if (
+          this.client !== client ||
+          this.state() !== State.Disconnected ||
+          this.#connectionFailures !== entry ||
+          this.#controller.state.auth.getSession()?._id !== sessionId
+        ) {
+          return;
+        }
+
+        if (!probeConfirmsRevoked(status)) {
+          this.#guestProbeStrike = undefined;
+          return;
+        }
+
+        const strike = this.#guestProbeStrike;
+        if (
+          strike !== undefined &&
+          strike.client === client &&
+          strike.sessionId === sessionId &&
+          strike.entry === entry - 1
+        ) {
+          // The second 401 in a row
+          this.#guestProbeStrike = undefined;
+          this.transition({
+            type: TransitionType.PermanentFailure,
+            error: "InvalidSession",
+          });
+        } else {
+          // The first 401: remember it and let the retry carry on
+          this.#guestProbeStrike = { client, sessionId, entry };
+        }
+      })
+      .catch(console.error);
   }
 
   /**
@@ -465,6 +603,21 @@ class Lifecycle {
     if (transition.type === TransitionType.DisposeOnly) {
       this.dispose();
       return;
+    }
+
+    // The server ended this session. For a guest that raises the "guest
+    // pass ended" notice. Read before the state machine moves, while the
+    // client and the stored session are still in place. A sign-out by the
+    // user is a Logout transition and never sets it.
+    if (
+      transition.type === TransitionType.PermanentFailure &&
+      transitionEndsSession({
+        kind: "permanent-failure",
+        error: transition.error,
+      })
+    ) {
+      const wasGuest = this.isGuestSession();
+      if (wasGuest) this.#setGuestEnded(true);
     }
 
     if (
@@ -634,6 +787,12 @@ class Lifecycle {
         switch (transition.type) {
           case TransitionType.TemporaryFailure:
             // Already disconnected; repeated failure notifications are harmless.
+            break;
+          // Any permanent failure that arrives while disconnected: the
+          // guest probe (see #probeGuestSession), or one from the socket.
+          case TransitionType.PermanentFailure:
+            this.#permanentError = transition.error;
+            this.#enter(State.Error);
             break;
           case TransitionType.DeviceOffline:
             this.#enter(State.Offline);
@@ -1134,12 +1293,14 @@ export default class ClientController {
    * stored is an error here, never a silent return.
    * @param session Login response
    * @param friendly_name Session name the response was asked for with
+   * @param opts `guest: true` marks the stored session as a guest session
    * @throws {SessionInUseError} When this page cannot take a new session
    */
   async completeLogin(
     session: API.ResponseLogin,
     modals: ModalControllerExtended,
     friendly_name?: string,
+    opts?: { guest?: boolean },
   ) {
     // Before anything is written. A disabled account is still reported.
     if (
@@ -1152,7 +1313,13 @@ export default class ClientController {
     // The SDK client kept this session when the server answered
     const stored = await this.storeKept(session, async () => {
       this.state.auth.setRemember(true);
-      return this.completeLoginResponse(session, modals, friendly_name);
+      return this.completeLoginResponse(
+        session,
+        modals,
+        friendly_name,
+        true,
+        opts?.guest === true,
+      );
     });
 
     if (!stored) {
@@ -1171,6 +1338,7 @@ export default class ClientController {
     modals: ModalControllerExtended,
     friendly_name?: string,
     mfaPrompt = true,
+    guest = false,
   ): Promise<boolean> {
     // Prompt for MFA verification if necessary
     if (session.result === "MFA") {
@@ -1250,7 +1418,12 @@ export default class ClientController {
       token: session.token,
       userId: session.user_id,
       valid: false,
+      // Only a guest join sets this
+      ...(guest ? { guest: true } : {}),
     };
+
+    // A new sign-in makes an old "guest pass ended" notice stale
+    this.lifecycle.dismissGuestEnded();
 
     this.state.auth.setSession(createdSession);
     this.lifecycle.transition({

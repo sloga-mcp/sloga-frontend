@@ -12,7 +12,8 @@ import type { Channel } from "stoat.js";
 
 import { styled } from "styled-system/jsx";
 
-import { useClient } from "@revolt/client";
+import { useClient, useClientLifecycle } from "@revolt/client";
+import { isGuestUser } from "@revolt/client/guestPolicy";
 import { useTime } from "@revolt/i18n";
 import { useModals } from "@revolt/modal";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
@@ -31,28 +32,41 @@ interface Props {
  * mount and kept live by the `scheduledMessage*` events feeding
  * `client.scheduledMessages`. Failures surface via an error modal from
  * the client-level event hook.
+ *
+ * A guest account cannot schedule messages, so for a guest the bar shows
+ * nothing and sends no request. The bar is mounted from more than one
+ * place, which is why the check lives here and not in the parents.
  */
 export function ScheduledMessagesBar(props: Props) {
   const { t } = useLingui();
   const client = useClient();
+  const { lifecycle } = useClientLifecycle();
   const dayjs = useTime();
   const { showError } = useModals();
 
   const [expanded, setExpanded] = createSignal(false);
+
+  // The server refuses every scheduled message route for a guest.
+  // Memoized: isGuestSession() reads the lifecycle state, and the fetch
+  // below must run again only when the answer flips, not on every
+  // reconnect. The stored session flag covers the time before the user
+  // object exists.
+  const guest = createMemo(
+    () => lifecycle.isGuestSession() || isGuestUser(client().user),
+  );
 
   // Refetch per channel (TextChannel is NOT remounted on channel switch,
   // so onMount would only ever run for the first channel opened).
   // Author-scoped server-side; refreshes rows that fired or were
   // cancelled while this client was away.
   createEffect(
-    on(
-      () => props.channel.id,
-      () => {
-        props.channel.fetchScheduledMessages().catch(() => {
-          /* pending list is best-effort; scheduling itself still works */
-        });
-      },
-    ),
+    on([() => props.channel.id, guest], ([, isGuest]) => {
+      if (isGuest) return;
+
+      props.channel.fetchScheduledMessages().catch(() => {
+        /* pending list is best-effort; scheduling itself still works */
+      });
+    }),
   );
 
   const rows = createMemo(() =>
@@ -72,7 +86,7 @@ export function ScheduledMessagesBar(props: Props) {
   }
 
   return (
-    <Show when={rows().length > 0}>
+    <Show when={!guest() && rows().length > 0}>
       <Bar>
         <Summary type="button" onClick={() => setExpanded((value) => !value)}>
           <Symbol size={16}>schedule_send</Symbol>

@@ -10238,6 +10238,9 @@ class Voice {
    */
   #startIdleWatch(room: Room, channel: Channel, gen: number): void {
     this.#stopIdleWatch();
+    // A guest runs no idle watch: the server refuses the AFK beacon for a
+    // guest account, so the timer would only send requests that fail.
+    if (this.getClient()?.user?.guest) return;
     this.#idleLastActivityAt = performance.now();
     const onSpeakers = (speakers: { identity: string }[]) => {
       if (speakers.some((p) => p.identity === room.localParticipant.identity))

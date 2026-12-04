@@ -7,6 +7,7 @@ import { styled } from "styled-system/jsx";
 
 import { Message } from "@revolt/app";
 import { useClient } from "@revolt/client";
+import { isGuestUser } from "@revolt/client/guestPolicy";
 import { searchCopy } from "@revolt/client/protectedCopy";
 import { Button, CircularProgress, Row, Text } from "@revolt/ui";
 
@@ -32,22 +33,31 @@ export function TextSearchSidebar(props: {
     props.query.query !== undefined &&
     client().isProtectedChannel(props.channel.id);
 
+  /**
+   * A guest cannot search, and the server refuses the route. The buttons
+   * that open this sidebar are hidden for a guest; this is the second
+   * check, so no request is sent and no result is shown.
+   */
+  const isGuest = () => isGuestUser(client().user);
+
   const query = useQuery(() => ({
     queryKey: ["search", props.channel.id, props.query, sort()],
     enabled: !protectedTextQuery(),
     queryFn: () =>
       protectedTextQuery()
         ? Promise.resolve([])
-        : props.channel
-            .searchWithUsers(
-              props.query.sort
-                ? props.query
-                : {
-                    ...props.query,
-                    sort: sort(),
-                  },
-            )
-            .then((result) => result.messages),
+        : isGuest()
+          ? Promise.resolve([])
+          : props.channel
+              .searchWithUsers(
+                props.query.sort
+                  ? props.query
+                  : {
+                      ...props.query,
+                      sort: sort(),
+                    },
+              )
+              .then((result) => result.messages),
   }));
 
   return (
@@ -77,25 +87,27 @@ export function TextSearchSidebar(props: {
           </Button>
         </Row>
       </Show>
-      <Show
-        when={!protectedTextQuery()}
-        fallback={
-          <ProtectedSearchNotice data-protected-search-notice>
-            <Text class="body" size="medium">
-              {searchCopy.textSearchUnavailable()}
-            </Text>
-          </ProtectedSearchNotice>
-        }
-      >
-        <Suspense fallback={<CircularProgress />}>
-          <For each={query.data}>
-            {(message) => (
-              <a href={message.path}>
-                <Message message={message} isLink />
-              </a>
-            )}
-          </For>
-        </Suspense>
+      <Show when={!isGuest()}>
+        <Show
+          when={!protectedTextQuery()}
+          fallback={
+            <ProtectedSearchNotice data-protected-search-notice>
+              <Text class="body" size="medium">
+                {searchCopy.textSearchUnavailable()}
+              </Text>
+            </ProtectedSearchNotice>
+          }
+        >
+          <Suspense fallback={<CircularProgress />}>
+            <For each={query.data}>
+              {(message) => (
+                <a href={message.path}>
+                  <Message message={message} isLink />
+                </a>
+              )}
+            </For>
+          </Suspense>
+        </Show>
       </Show>
     </>
   );

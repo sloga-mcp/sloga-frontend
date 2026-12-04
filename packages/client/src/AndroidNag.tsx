@@ -1,5 +1,5 @@
 import { Trans } from "@lingui-solid/solid/macro";
-import { distributionChannel } from "@revolt/client";
+import { distributionChannel, useClientLifecycle } from "@revolt/client";
 import { useState } from "@revolt/state";
 import { Button, Text } from "@revolt/ui";
 import { Show, createSignal } from "solid-js";
@@ -48,6 +48,7 @@ const isEligibleOrigin = () => {
  */
 export function AndroidNag() {
   const state = useState();
+  const { lifecycle } = useClientLifecycle();
 
   const [dismissedThisSession, setDismissedThisSession] = createSignal(false);
 
@@ -59,6 +60,9 @@ export function AndroidNag() {
     // https://localhost, which isEligibleOrigin() accepts, so without this
     // the banner would nag people inside the app to install the app.
     distributionChannel() === "web" &&
+    // A guest account only works in the browser, so a signed-in guest is
+    // never asked to install the app.
+    !lifecycle.isGuestSession() &&
     isAndroid() &&
     isEligibleOrigin() &&
     !dismissedThisSession() &&

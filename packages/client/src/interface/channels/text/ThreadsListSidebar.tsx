@@ -13,6 +13,7 @@ import { Channel, HydratedChannel } from "stoat.js";
 import { styled } from "styled-system/jsx";
 
 import { useClient } from "@revolt/client";
+import { isGuestUser } from "@revolt/client/guestPolicy";
 import { protectedActionsBlocked } from "@revolt/client/protectedShield";
 import {
   cachedChannels,
@@ -31,9 +32,15 @@ export function ThreadsListSidebar(props: { channel: Channel }) {
   const { openModal } = useModals();
   const [archived, setArchived] = createSignal(false);
 
+  // A guest cannot open threads, so the list is never requested for one
+  const guest = () => isGuestUser(client().user);
+
   const query = useQuery(() => ({
     queryKey: threadsQueryKey(props.channel.id, archived()),
-    queryFn: () => props.channel.fetchThreads({ archived: archived() }),
+    queryFn: () =>
+      guest()
+        ? Promise.resolve<Channel[]>([])
+        : props.channel.fetchThreads({ archived: archived() }),
   }));
 
   // Keep the list live: new threads and archive transitions arrive as
@@ -101,13 +108,16 @@ export function ThreadsListSidebar(props: { channel: Channel }) {
       </Row>
 
       {/* A thread title is server plaintext: no thread on a protected or
-          pinned channel (plan D11; the SDK refuses as a second key) */}
+          pinned channel (plan D11; the SDK refuses as a second key).
+          Threads are closed to guests, so a guest gets no button either */}
       <Show
         when={
           !protectedActionsBlocked(
             client().isProtectedChannel(props.channel.id),
             "create_thread",
-          ) && props.channel.havePermission("SendMessage")
+          ) &&
+          props.channel.havePermission("SendMessage") &&
+          !guest()
         }
       >
         <Button

@@ -5,6 +5,8 @@ import { ServerMember, User } from "stoat.js";
 import { styled } from "styled-system/jsx";
 
 import { UserContextMenu } from "@revolt/app";
+import { useClient } from "@revolt/client";
+import { isGuestUser, socialActionsHidden } from "@revolt/client/guestPolicy";
 import { useUserActions } from "@revolt/client/popoutBridge";
 import { CONFIGURATION } from "@revolt/common";
 import { useModals } from "@revolt/modal";
@@ -32,6 +34,18 @@ export function ProfileActions(props: {
   // In the friends popout these forward to the main window instead of
   // navigating (the popout bounces every other route) or starting a call here
   const actions = useUserActions();
+  const client = useClient();
+
+  /**
+   * Whether the friend, message and call buttons are left out: a guest has
+   * no friends or DMs, and nobody can add or message a guest
+   */
+  function socialHidden() {
+    return socialActionsHidden(
+      isGuestUser(client().user),
+      isGuestUser(props.user),
+    );
+  }
 
   /**
    * Open direct message channel
@@ -62,6 +76,7 @@ export function ProfileActions(props: {
    */
   function canDm() {
     return (
+      !socialHidden() &&
       !props.user.self &&
       props.user.relationship !== "Blocked" &&
       props.user.relationship !== "BlockedOther"
@@ -89,10 +104,16 @@ export function ProfileActions(props: {
 
   return (
     <Actions width={props.width}>
-      <Show when={props.user.relationship === "None" && !props.user.bot}>
+      <Show
+        when={
+          !socialHidden() &&
+          props.user.relationship === "None" &&
+          !props.user.bot
+        }
+      >
         <Button onPress={() => props.user.addFriend()}>Add Friend</Button>
       </Show>
-      <Show when={props.user.relationship === "Incoming"}>
+      <Show when={!socialHidden() && props.user.relationship === "Incoming"}>
         <Show when={props.user.relationshipNote}>
           <RequestNote>“{props.user.relationshipNote}”</RequestNote>
         </Show>
@@ -103,7 +124,7 @@ export function ProfileActions(props: {
           <MdCancel />
         </IconButton>
       </Show>
-      <Show when={props.user.relationship === "Outgoing"}>
+      <Show when={!socialHidden() && props.user.relationship === "Outgoing"}>
         <Button onPress={() => props.user.removeFriend()}>
           Cancel friend request
         </Button>
@@ -130,7 +151,7 @@ export function ProfileActions(props: {
         </Show>
       </Show>
 
-      <Show when={props.user.self && !props.member}>
+      <Show when={props.user.self && !props.member && !isGuestUser(props.user)}>
         <Button onPress={openEditProfile}>
           <Trans>Edit profile</Trans>
         </Button>

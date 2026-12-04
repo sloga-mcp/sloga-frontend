@@ -1,4 +1,4 @@
-import { Show, createResource } from "solid-js";
+import { Show, createEffect, createResource } from "solid-js";
 
 import { Trans } from "@lingui-solid/solid/macro";
 import { Server } from "stoat.js";
@@ -9,6 +9,8 @@ import {
   nativeE2EEAvailable,
   useClient,
 } from "@revolt/client";
+import { isGuestUser } from "@revolt/client/guestPolicy";
+import { guestSettingsPageAllowed } from "@revolt/client/guestRoutePolicy";
 import { fetchStreamingFlags } from "@revolt/client/streamConnections";
 import { useSlimMode } from "@revolt/client/useSlimMode";
 import { CONFIGURATION, tauriInvoke } from "@revolt/common";
@@ -21,6 +23,7 @@ import { streamerModeActive } from "@revolt/state/streamer";
 import {
   ColouredText,
   Column,
+  OverflowingText,
   SupportSlogaIcon,
   Text,
   iconSize,
@@ -46,7 +49,13 @@ import MdWorkspacePremium from "@material-design-icons/svg/outlined/workspace_pr
 
 import pkg from "../../../../../../package.json";
 
-import { SettingsConfiguration } from ".";
+import { SettingsConfiguration, SettingsList } from ".";
+import {
+  SidebarButton,
+  SidebarButtonContent,
+  SidebarButtonTitle,
+} from "./_layout/SidebarButton";
+import { useSettingsNavigation } from "./Settings";
 import { AccountCard, BackCard } from "./user/_AccountCard";
 import { MyAccount } from "./user/Account";
 import AdvancedSettings from "./user/Advanced";
@@ -74,6 +83,53 @@ import { Supporter } from "./user/Supporter";
 import { OverlaySettingsPage } from "./user/voice/OverlaySettings";
 import { VideoSettings } from "./user/voice/VideoSettings";
 import { VoiceSettings } from "./user/voice/VoiceSettings";
+
+/** The page a guest gets when the one asked for is not open to guests. */
+const GUEST_FALLBACK_PAGE = "appearance";
+
+/**
+ * The `hidden` an entry or section was written with: a plain value or a
+ * getter. Read again on every call, so a getter stays live.
+ */
+function writtenHidden(target: { hidden?: boolean }): () => boolean {
+  const own = Object.getOwnPropertyDescriptor(target, "hidden");
+  return () => !!(own?.get ? own.get.call(target) : own?.value);
+}
+
+/**
+ * Hide every entry a guest does not keep, and every section left with
+ * nothing in it. Each `hidden` is replaced by a getter that also asks the one
+ * it was written with, so the other rules still apply and the sidebar follows
+ * `guest()` while settings is open. An entry added later is hidden from
+ * guests until guestRoutePolicy.ts lists its id.
+ */
+function hideFromGuests(
+  guest: () => boolean,
+  list: SettingsList<{ server: Server }>,
+): SettingsList<{ server: Server }> {
+  for (const category of list.entries) {
+    for (const entry of category.entries) {
+      const written = writtenHidden(entry);
+      Object.defineProperty(entry, "hidden", {
+        configurable: true,
+        enumerable: true,
+        get: () =>
+          (guest() && !guestSettingsPageAllowed(entry.id ?? "")) || written(),
+      });
+    }
+
+    const written = writtenHidden(category);
+    Object.defineProperty(category, "hidden", {
+      configurable: true,
+      enumerable: true,
+      get: () =>
+        written() ||
+        (guest() && category.entries.every((entry) => entry.hidden)),
+    });
+  }
+
+  return list;
+}
 
 const Config: SettingsConfiguration<{ server: Server }> = {
   searchIndex: userSettingsSearchIndex,
@@ -103,6 +159,14 @@ const Config: SettingsConfiguration<{ server: Server }> = {
   render(props, context) {
     const id = props.page();
     const client = useClient();
+
+    // A guest only gets the pages guestRoutePolicy.ts lists, however the id
+    // got here (a link into settings, a button on another page). Checked
+    // before anything is looked up by id. The effect in list() then moves the
+    // guest on to a page they keep.
+    if (isGuestUser(client().user) && !guestSettingsPageAllowed(id ?? "")) {
+      return null;
+    }
 
     if (id?.startsWith("bots/")) {
       const bot = client().bots.get(id.substring("bots/".length))!;
@@ -182,6 +246,22 @@ const Config: SettingsConfiguration<{ server: Server }> = {
     const { pop, openModal } = useModals();
     const client = useClient();
     const state = useState();
+    const { page, navigate } = useSettingsNavigation();
+
+    // A temporary guest account keeps only the pages guestRoutePolicy.ts
+    // lists. Only ever read inside a getter, an effect or JSX, so the sidebar
+    // follows it and the list is not rebuilt.
+    const guest = () => isGuestUser(client().user);
+
+    // Settings opened on a page a guest does not keep (a link into settings,
+    // a button on another page): go to one they do keep. render() shows
+    // nothing for such a page in the meantime.
+    createEffect(() => {
+      const current = page();
+      if (guest() && current && !guestSettingsPageAllowed(current)) {
+        navigate(GUEST_FALLBACK_PAGE);
+      }
+    });
 
     // Slim view (beta) shows chats only, so some rows below hide while it is
     // on. Called once here, where the other hooks are: the settings shell
@@ -203,12 +283,28 @@ const Config: SettingsConfiguration<{ server: Server }> = {
           !streamingFlags()?.youtube &&
           !streamingFlags()?.kick));
 
-    return {
+    return hideFromGuests(guest, {
       context: null!,
       prepend: (
         <Column gap="s">
           <BackCard onClose={onClose} />
-          <AccountCard />
+          {/* A guest has no account page to open. The card at the top
+              offers a full account instead. */}
+          <Show when={guest()} fallback={<AccountCard />}>
+            <SidebarButton
+              noDrawer
+              onClick={() => openModal({ type: "guest_upgrade" })}
+            >
+              <SidebarButtonTitle>
+                <Symbol size={20}>person_add</Symbol>
+                <SidebarButtonContent>
+                  <OverflowingText>
+                    <Trans>Create your account</Trans>
+                  </OverflowingText>
+                </SidebarButtonContent>
+              </SidebarButtonTitle>
+            </SidebarButton>
+          </Show>
           <div />
         </Column>
       ),
@@ -601,7 +697,7 @@ const Config: SettingsConfiguration<{ server: Server }> = {
           ],
         },
       ],
-    };
+    });
   },
 };
 

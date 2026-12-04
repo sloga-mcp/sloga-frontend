@@ -9,6 +9,17 @@ export type Session = {
   token: string;
   userId: string;
   valid: boolean;
+
+  /**
+   * True when this saved session belongs to a temporary guest account.
+   *
+   * Before the websocket is ready the client has no user object, yet settings
+   * sync and the patch notes prompt already run. This flag lets them skip for
+   * a guest, and lets an expired guest see "your guest pass ended" instead of
+   * a generic sign-out. It is a local hint only: it is never sent to the
+   * server and what a guest may do is decided there.
+   */
+  guest?: boolean;
 };
 
 export type TypeAuth = {
@@ -89,7 +100,7 @@ export class Auth extends AbstractStore<"auth", TypeAuth> {
    */
   clean(input: Partial<TypeAuth>): TypeAuth {
     const remember = input.remember !== false;
-    let session;
+    let session: Session | undefined;
     if (typeof input.session === "object") {
       if (
         typeof input.session._id === "string" &&
@@ -103,6 +114,13 @@ export class Auth extends AbstractStore<"auth", TypeAuth> {
           userId: input.session.userId,
           valid: true,
         };
+
+        // Kept only when it is exactly true, and the key is left out
+        // otherwise, so junk in storage never marks a normal session as a
+        // guest and a normal session is written back as it was.
+        if (input.session.guest === true) {
+          session.guest = true;
+        }
       }
     }
 
@@ -126,6 +144,13 @@ export class Auth extends AbstractStore<"auth", TypeAuth> {
    */
   setSession(session: Session) {
     this.set("session", session);
+
+    // The store merges into a session that is already there, so a guest flag
+    // left by an earlier session is taken off unless this one carries it.
+    if (session.guest !== true && this.get().session?.guest !== undefined) {
+      this.set("session", "guest", undefined!);
+    }
+
     try {
       sessionStorage.setItem(ACTIVE_MARKER, "1");
     } catch {
@@ -155,5 +180,30 @@ export class Auth extends AbstractStore<"auth", TypeAuth> {
     if (session && !session.valid) {
       this.set("session", "valid", true);
     }
+  }
+
+  /**
+   * Whether the stored session belongs to a temporary guest account.
+   * @returns False when no session is stored
+   */
+  isGuestSession(): boolean {
+    return this.get().session?.guest === true;
+  }
+
+  /**
+   * Mark the stored session as a guest session, or take the mark off.
+   * Nothing else on the session changes. Does nothing when no session is
+   * stored.
+   * @param guest Whether the session belongs to a guest account
+   */
+  setSessionGuest(guest: boolean): void {
+    const session = this.get().session;
+    if (!session) return;
+
+    // Already as asked: nothing to write
+    if (guest ? session.guest === true : session.guest === undefined) return;
+
+    // Writing undefined removes the key
+    this.set("session", "guest", guest ? true : undefined!);
   }
 }

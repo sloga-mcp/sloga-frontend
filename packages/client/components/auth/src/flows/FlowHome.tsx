@@ -7,7 +7,12 @@ import { TransitionType } from "@revolt/client/Controller";
 import { Navigate } from "@revolt/routing";
 import { Button, Column } from "@revolt/ui";
 
-import { ContinueWithGoogle, PendingInviteCard } from "./InviteLanding";
+import { GuestEnded } from "./GuestEnded";
+import {
+  ContinueWithGoogle,
+  PendingInviteCard,
+  PendingInviteGuestEntry,
+} from "./InviteLanding";
 import { LogoStory } from "./LogoStory";
 
 import { useState } from "@revolt/state";
@@ -84,11 +89,17 @@ export default function FlowHome() {
                   </div>
                 </Column>
               </a>
+              {/* Shows only when the pending invite takes guests */}
+              <PendingInviteGuestEntry />
             </Column>
           </Column>
         </>
       }
     >
+      {/* First, so an ended guest pass wins over the logged out notice */}
+      <Match when={lifecycle.guestEnded()}>
+        <GuestEnded reason="ended" />
+      </Match>
       <Match when={isError()}>
         <Switch fallback={"an unknown error occurred"}>
           <Match when={lifecycle.permanentError === "InvalidSession"}>
