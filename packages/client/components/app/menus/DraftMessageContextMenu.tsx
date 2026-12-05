@@ -115,10 +115,19 @@ export function DraftMessageContextMenu(props: Props) {
     );
     if (!ids.length) return sendAgain();
 
-    void uploadRefusal(ids).then((refused) => {
-      if (refused === undefined) return sendAgain();
-      openModal({ type: "error2", error: new Error(refused) });
-    });
+    uploadRefusal(ids).then(
+      (refused) => {
+        if (refused === undefined) return sendAgain();
+        openModal({ type: "error2", error: new Error(refused) });
+      },
+      // The question itself failed: nothing was sent and the entry stays
+      // failed, so say so rather than do nothing
+      () =>
+        openModal({
+          type: "error2",
+          error: new Error(noticeCopy("files_unavailable")),
+        }),
+    );
   }
 
   /**
