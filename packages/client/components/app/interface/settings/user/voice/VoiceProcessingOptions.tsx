@@ -1,5 +1,6 @@
 import { createSignal, Show } from "solid-js";
 
+import { Capacitor } from "@capacitor/core";
 import { Trans, useLingui } from "@lingui-solid/solid/macro";
 
 import { tauriInvoke } from "@revolt/common";
@@ -441,6 +442,34 @@ export function VoiceProcessingOptions() {
             }
           >
             <Trans>Leveling Strength</Trans>
+          </CategoryButton>
+        </Show>
+        {/* Android app only: on every other platform the store value is
+            ignored, so the row would be a switch that does nothing. */}
+        <Show when={Capacitor.getPlatform() === "android"}>
+          <CategoryButton
+            icon="blank"
+            action={<Checkbox checked={voice.separateCallVolume} />}
+            onClick={() =>
+              (voice.separateCallVolume = !voice.separateCallVolume)
+            }
+            description={
+              <Column gap="sm">
+                <Trans>
+                  Gives calls their own volume, so turning down a video or a
+                  game does not turn down the call. Bluetooth headphones may
+                  switch to lower-quality call sound.
+                </Trans>
+                <Text class="label">
+                  <Trans>
+                    Takes effect when you next join a call, and only when you
+                    join with your microphone on.
+                  </Trans>
+                </Text>
+              </Column>
+            }
+          >
+            <Trans>Separate Call Volume</Trans>
           </CategoryButton>
         </Show>
       </CategoryButton.Group>

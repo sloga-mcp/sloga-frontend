@@ -274,6 +274,16 @@ export interface TypeVoice extends TypeVoiceOverlay {
   webAudioMix: boolean;
 
   /**
+   * Android app only: play a call as call sound, with its own volume,
+   * instead of following the phone's media volume
+   * (rtc/androidCallAudioWarmup.ts). OFF by default: call sound can move
+   * Bluetooth headphones to their lower-quality hands-free mode. Read once
+   * per call, at join, and it needs `webAudioMix` and a join with the
+   * microphone on. Ignored on every other platform.
+   */
+  separateCallVolume: boolean;
+
+  /**
    * Level incoming voices automatically (receive-side slow AGC + limiter,
    * rtc/audioNormalizer.ts). OFF by default for v1 — it changes how every
    * call sounds and its echo pressure is unmeasured. Applies to microphone
@@ -385,6 +395,7 @@ export class Voice extends AbstractStore<"voice", TypeVoice> {
       // Inert — the accessor always reports true (media E2EE is mandatory).
       e2eeCallsEnabled: true,
       webAudioMix: true,
+      separateCallVolume: false,
       audioNormalization: false,
       audioNormalizationStrength: NORMALIZER_DEFAULT_STRENGTH,
       joinVoiceOnDoubleClick: true,
@@ -513,6 +524,10 @@ export class Voice extends AbstractStore<"voice", TypeVoice> {
 
     if (typeof input.webAudioMix === "boolean") {
       data.webAudioMix = input.webAudioMix;
+    }
+
+    if (typeof input.separateCallVolume === "boolean") {
+      data.separateCallVolume = input.separateCallVolume;
     }
 
     if (typeof input.audioNormalization === "boolean") {
@@ -1269,6 +1284,18 @@ export class Voice extends AbstractStore<"voice", TypeVoice> {
 
   set webAudioMix(value: boolean) {
     this.set("webAudioMix", value);
+  }
+
+  /**
+   * Android app: give calls their own volume (see `TypeVoice`). Read once
+   * per call, at join; changing it mid-call does nothing until the next join.
+   */
+  get separateCallVolume(): boolean {
+    return this.get().separateCallVolume;
+  }
+
+  set separateCallVolume(value: boolean) {
+    this.set("separateCallVolume", value);
   }
 
   /**

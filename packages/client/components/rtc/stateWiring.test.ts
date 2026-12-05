@@ -2995,9 +2995,11 @@ test("source pin (W3 R5): the iOS call audio bracket is live with the call and e
     "VoiceCallService, Android only",
     `const VoiceCallServiceNative =
       Capacitor.getPlatform() === "android"
-        ? registerPlugin<{ start(): Promise<void>; stop(): Promise<void> }>(
-            "VoiceCallService",
-          )
+        ? registerPlugin<{
+            start(): Promise<void>;
+            stop(): Promise<void>;
+            holdsMicrophone(): Promise<{ granted: boolean }>;
+          }>("VoiceCallService")
         : undefined;`,
   );
   assertWired(

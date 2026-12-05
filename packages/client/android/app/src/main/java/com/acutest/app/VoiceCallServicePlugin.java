@@ -3,6 +3,7 @@ package com.acutest.app;
 import android.content.Intent;
 import android.os.Build;
 
+import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
@@ -43,6 +44,18 @@ public class VoiceCallServicePlugin extends Plugin {
     private boolean holdsPermission(String permission) {
         return androidx.core.content.ContextCompat.checkSelfPermission(getContext(), permission)
                 == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+
+    /**
+     * Answers { granted }: whether the app holds the microphone permission
+     * right now. Only reads it and never asks, so the web layer can decide
+     * something before a call without raising a prompt.
+     */
+    @PluginMethod
+    public void holdsMicrophone(PluginCall call) {
+        JSObject answer = new JSObject();
+        answer.put("granted", holdsPermission(android.Manifest.permission.RECORD_AUDIO));
+        call.resolve(answer);
     }
 
     @PluginMethod

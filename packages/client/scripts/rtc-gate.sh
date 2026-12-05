@@ -335,6 +335,7 @@ EXPECTED=(
   # then 105 -> 118 for the screen unpublish that keeps its transceiver, the
   # leg's participant listener, the audio source's sender check, and the
   # compile gate's JVM test table.
+  "components/rtc/androidCallAudioWarmup.test.ts 12 0"
   "components/rtc/androidLegStartPolicy.test.ts 118 0"
   "components/rtc/androidScreenShareTiers.test.ts 3 0"
   # Android screen-share audio (slice 4, wave 3a): the tile's share-audio
@@ -660,6 +661,8 @@ SPECS=(components/rtc/mls*.test.ts components/rtc/rosterReconcile.test.ts
   # leg's start policy and share tiers. Without these literals both run nowhere.
   components/rtc/androidLegStartPolicy.test.ts
   components/rtc/androidScreenShareTiers.test.ts
+  # Same: the Android "Separate call volume" warm-up and its state.tsx wiring.
+  components/rtc/androidCallAudioWarmup.test.ts
   # NOT matched by any glob either: the share-audio badge's spec (slice 4).
   # Without this literal it runs nowhere and its EXPECTED row trips "never
   # ran".
@@ -886,6 +889,8 @@ FILES=(components/rtc/mlsCallSession.ts components/rtc/mlsCallModePolicy.ts
   # file at a time (measured in the leg plan's wave 2, over waves 1a/1b).
   components/rtc/androidLegStartPolicy.ts
   components/rtc/androidLegStartPolicy.test.ts
+  components/rtc/androidCallAudioWarmup.ts
+  components/rtc/androidCallAudioWarmup.test.ts
   components/rtc/androidScreenShare.ts
   components/rtc/androidScreenShareTiers.ts
   components/rtc/androidScreenShareTiers.test.ts

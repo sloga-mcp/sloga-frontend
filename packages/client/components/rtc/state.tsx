@@ -74,9 +74,12 @@ const IOS_WEBKIT = isScriptTransformEngine(Capacitor.getPlatform());
  */
 const VoiceCallServiceNative =
   Capacitor.getPlatform() === "android"
-    ? registerPlugin<{ start(): Promise<void>; stop(): Promise<void> }>(
-        "VoiceCallService",
-      )
+    ? registerPlugin<{
+        start(): Promise<void>;
+        stop(): Promise<void>;
+        /** Whether RECORD_AUDIO is held now. Never prompts. */
+        holdsMicrophone(): Promise<{ granted: boolean }>;
+      }>("VoiceCallService")
     : undefined;
 
 /**
@@ -222,6 +225,12 @@ import {
   publishToggleRefusal,
   voicePublishPermission,
 } from "./afkPolicy";
+import {
+  type CallAudioWarmup,
+  joinWillOpenMic,
+  openCallAudioWarmup,
+  wantsCallAudioWarmup,
+} from "./androidCallAudioWarmup";
 import {
   type LegAudioNotice,
   type LegStopNotice,
@@ -1638,6 +1647,18 @@ class Voice {
    * connect. Undefined when the mix kill-switch is off or no call is up.
    */
   #callAudioContext: AudioContext | undefined;
+  /**
+   * The Android "Separate call volume" warm-up capture of the join that built
+   * `#callAudioContext` (`androidCallAudioWarmup.ts`). Released with that
+   * context; the join that opened it also releases it once its own
+   * microphone step settles. Undefined almost always.
+   */
+  #callAudioWarmup: CallAudioWarmup | undefined;
+  /** Stop the held warm-up capture, if any. Safe to call at any time. */
+  #releaseCallAudioWarmup() {
+    this.#callAudioWarmup?.release();
+    this.#callAudioWarmup = undefined;
+  }
   /**
    * The MLS control-plane session for this call (slice 6.4). Constructed once
    * the device-qualified identity is proven; drives create-or-join, admission,
@@ -4504,13 +4525,62 @@ class Voice {
       this.#settings.webAudioMix &&
       localStorage.getItem(DISABLE_WEB_AUDIO_MIX_KEY) !== "1";
 
+    // "Separate call volume" (Android app, off by default): the microphone is
+    // opened for a moment BEFORE the context below is built, because the
+    // WebView makes an audio output a call output only while a capture is
+    // open (see `androidCallAudioWarmup.ts`). Skipped when the join will not
+    // open the microphone: a muted person's microphone stays closed. The
+    // plan is read off the `channel` being joined, not `this.channel()`.
+    let warmup: CallAudioWarmup | undefined;
+    if (
+      wantsCallAudioWarmup({
+        platform: Capacitor.getPlatform(),
+        enabled: this.#settings.separateCallVolume,
+        webAudioMix,
+        wantMic: joinWillOpenMic({
+          afk: isAfkChannel(channel.server?.afkChannelId, channel.id),
+          deafened: this.#settings.deafen,
+          micOn: this.#settings.micOn,
+        }),
+      })
+    ) {
+      warmup = await openCallAudioWarmup({
+        micPermissionHeld: () =>
+          VoiceCallServiceNative
+            ? VoiceCallServiceNative.holdsMicrophone().then(
+                (answer) => answer?.granted === true,
+                () => false,
+              )
+            : Promise.resolve(false),
+        getUserMedia: (constraints) =>
+          navigator.mediaDevices.getUserMedia(constraints),
+        // The same four values `audioCaptureDefaults` gets below.
+        capture: {
+          deviceId: audioInputDevice,
+          echoCancellation: this.#settings.echoCancellation,
+          noiseSuppression: this.#settings.noiseSupression === "browser",
+          autoGainControl: this.#settings.autoGainControl,
+        },
+        setTimeout: (callback, ms) => setTimeout(callback, ms),
+        clearTimeout: (handle) =>
+          clearTimeout(handle as ReturnType<typeof setTimeout>),
+      });
+      if (gen !== this.#connectGen) {
+        warmup?.release();
+        return false;
+      }
+    }
+
     // Our context, not the SDK's (see the field's doc). A superseded connect
     // attempt dies at its next generation check without reaching teardown, so
     // the incoming attempt closes its predecessor's context here — closing a
-    // context under a doomed attempt is safe, no audio has flowed yet.
+    // context under a doomed attempt is safe, no audio has flowed yet. The
+    // predecessor's warm-up capture goes the same way.
+    this.#releaseCallAudioWarmup();
     void this.#callAudioContext?.close().catch(() => undefined);
     const callAudioContext = webAudioMix ? new AudioContext() : undefined;
     this.#callAudioContext = callAudioContext;
+    this.#callAudioWarmup = warmup;
 
     const e2eeRoom = !!(
       e2eeCapable &&
@@ -4969,7 +5039,12 @@ class Voice {
               if (isPermissionDeniedError(error))
                 this.#reportCaptureDenied("microphone");
             }
-          });
+          })
+          // The call's own microphone is live now (or is not coming), so the
+          // warm-up capture has done its job. This attempt's own capture, off
+          // the local: the field may already hold a later join's.
+          .finally(() => warmup?.release());
+      else warmup?.release();
       if (forceCameraOff) room.localParticipant.setCameraEnabled(false);
       // Shares already live when we joined: seeded silently, so they get the
       // end chime but no start chime.
@@ -6490,6 +6565,8 @@ class Voice {
       // audio for the rest of the session. ABOVE the room guard on purpose:
       // if connect() threw between creating the context and #setRoom, the
       // error path lands here with no room and the context must still die.
+      // The warm-up capture that came with it goes first, for the same reason.
+      this.#releaseCallAudioWarmup();
       void this.#callAudioContext?.close().catch(() => undefined);
       this.#callAudioContext = undefined;
 
