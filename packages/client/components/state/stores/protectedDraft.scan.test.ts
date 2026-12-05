@@ -218,7 +218,7 @@ describe("protected Draft source scans", () => {
     }
     assert.match(
       SEND_DRAFT().slice(guard),
-      /^[^{]*\{\s*return this\.refuseUnqueued\(/,
+      /^[^{]*\{\s*const error = new StoatSdk\.ProtectedFieldRefusedClient\("protectedFiles"\);\s*if \(retryOf\) \{\s*this\.markProtectedFailed\([^;]*\);\s*throw error;\s*\}\s*return this\.refuseUnqueued\(channel\.id, draft, error, existingDraft\);\s*\}/,
     );
     // Encrypting a file marks it as well, and an edited file keeps the mark
     assert.match(

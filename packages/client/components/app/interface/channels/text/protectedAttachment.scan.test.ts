@@ -276,7 +276,7 @@ test("A4: Save shows behind canSave only", () => {
   // F1m: the viewer opens on every shell, with a save only with a save.
   assert.match(
     squash(CODE),
-    /onClick=\{\(\) => \{ openModal\(\{ type: "image_viewer", encrypted: \{ url: src\(\), filename: name\(\), humanReadableSize: humanSize\(\), onSave: canSave\(\) \? \(\) => void save\(\) : undefined, \}, \}\); \}\}/,
+    /onClick=\{\(\) => \{ const messages = client\(\)\.messages; const messageId = props\.messageId; openModal\(\{ type: "image_viewer", encrypted: \{ url: src\(\), filename: name\(\), humanReadableSize: humanSize\(\), onSave: canSave\(\) \? \(\) => void save\(\) : undefined, gone: messages\.has\(messageId\) \? \(\) => !messages\.has\(messageId\) : undefined, \}, \}\); \}\}/,
   );
   // ...and it has no save button without one: the download glyph of an
   // encrypted picture is in exactly the Show over its onSave.

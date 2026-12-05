@@ -49,7 +49,11 @@ export function ImageViewerModal(
   createEffect(() => {
     if (!props.show) return;
     const e2ee = client()?.e2ee as E2EEBridge | undefined;
-    if (viewerFileGone(e2ee, props.encrypted)) untrack(() => props.onClose());
+    if (
+      viewerFileGone(e2ee, props.encrypted) ||
+      props.encrypted?.gone?.() === true
+    )
+      untrack(() => props.onClose());
   });
 
   // Opened from a message row: close once that message is deleted, on the

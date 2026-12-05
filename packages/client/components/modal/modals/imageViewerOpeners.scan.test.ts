@@ -60,8 +60,8 @@ const ROW_OPENERS: { rel: string; source: string; opens: number }[] = [
  * profile's avatar and banner (no message), and the encrypted attachment
  * (closed by the bridge's listing, `viewerFileGone`, through
  * `encrypted.messageId`), and the protected attachment (protected channels
- * never carry a timer; it passes no message id, so a deleted protected
- * message does not close an open viewer).
+ * never carry a timer; it passes no message id and closes the viewer through
+ * `encrypted.gone`, read from the message cache, checked below).
  */
 const OTHER_OPENERS: Record<string, number> = {
   "components/modal/modals/UserProfile.tsx": 2,
@@ -120,6 +120,14 @@ test("every viewer open in the client is a known opener", () => {
   for (const row of ROW_OPENERS) expected[row.rel] = row.opens;
   // A new opener must be classified here: a message row passes its id
   assert.deepEqual(found, expected);
+  // The protected attachment's open hands the viewer its `gone` check
+  const protectedRel =
+    "components/app/interface/channels/text/ProtectedAttachment.tsx";
+  for (const open of opens(
+    readFileSync(join(CLIENT_ROOT, protectedRel), "utf8"),
+  )) {
+    assert.ok(squash(open).includes("gone:"), protectedRel);
+  }
 });
 
 test("every message-row opener passes the row's message id", () => {
@@ -177,10 +185,12 @@ test("the viewer closes itself when its message is deleted", () => {
     ),
     "the viewer's delete effect",
   );
-  // The encrypted path is unchanged
+  // The encrypted path: the bridge's listing, or a protected file's `gone`
   assert.ok(
     viewer.includes(
-      "if(viewerFileGone(e2ee,props.encrypted))untrack(()=>props.onClose());",
+      "if(viewerFileGone(e2ee,props.encrypted)||" +
+        "props.encrypted?.gone?.()===true)untrack(()=>props.onClose());",
     ),
+    "the viewer's encrypted and protected close",
   );
 });

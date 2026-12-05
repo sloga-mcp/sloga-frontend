@@ -18,7 +18,7 @@ import { Message } from "stoat.js";
 import { css } from "styled-system/css";
 import { styled } from "styled-system/jsx";
 
-import type { E2EEBridge } from "@revolt/client";
+import { type E2EEBridge, useClient } from "@revolt/client";
 import { protectedFileState } from "@revolt/client/protectedAttachmentPolicy";
 import { fileStateCopy, noticeCopy } from "@revolt/client/protectedCopy";
 import { protectedNoticeForError } from "@revolt/client/protectedShield";
@@ -173,6 +173,7 @@ function ProtectedAttachment(props: {
 }) {
   const { t } = useLingui();
   const { openModal, showError } = useModals();
+  const client = useClient();
   const { reactPicker } = useMessage();
 
   const [host, setHost] = createSignal<HTMLDivElement>();
@@ -517,6 +518,10 @@ function ProtectedAttachment(props: {
                 src={src()}
                 onError={previewFailed}
                 onClick={() => {
+                  // The viewer closes once the message is gone (deleted,
+                  // taken down), however long it outlives this row
+                  const messages = client().messages;
+                  const messageId = props.messageId;
                   openModal({
                     type: "image_viewer",
                     encrypted: {
@@ -525,6 +530,9 @@ function ProtectedAttachment(props: {
                       humanReadableSize: humanSize(),
                       // without one the viewer has no save button
                       onSave: canSave() ? () => void save() : undefined,
+                      gone: messages.has(messageId)
+                        ? () => !messages.has(messageId)
+                        : undefined,
                     },
                   });
                 }}

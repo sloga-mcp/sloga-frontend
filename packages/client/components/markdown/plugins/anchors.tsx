@@ -5,6 +5,8 @@ import { cva } from "styled-system/css";
 
 import { MessageContextMenu, useMessage } from "@revolt/app";
 import { useClient } from "@revolt/client";
+import { appOrigin } from "@revolt/common";
+import { isInAppLink } from "@revolt/common/lib/inviteLinks";
 import { useModals } from "@revolt/modal";
 import { paramsFromPathname } from "@revolt/routing";
 import { useState } from "@revolt/state";
@@ -46,13 +48,15 @@ const internalLink = cva({
   },
 });
 
+/**
+ * Whether a link opens inside the app. `appOrigin()` is listed beside the
+ * page's own origin for the desktop shells: there the page runs on
+ * `app://bundle` or `tauri.localhost`, so a shared `https://app.sloga.gg`
+ * invite or channel link would otherwise go to the browser. On the web the
+ * two origins are the same.
+ */
 function inAppScope(link: URL): boolean {
-  return (
-    [location.origin].includes(link.origin) &&
-    /\/(app|home|pwa|dev|invite|bot|friends|server|channel)\/?/.test(
-      link.pathname,
-    )
-  );
+  return isInAppLink(link, [location.origin, appOrigin()]);
 }
 
 export function RenderAnchor(

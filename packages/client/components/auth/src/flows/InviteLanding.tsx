@@ -6,6 +6,7 @@ import { PublicChannelInvite, ServerPublicInvite } from "stoat.js";
 import { useClient } from "@revolt/client";
 import { useSlimMode } from "@revolt/client/useSlimMode";
 import { CONFIGURATION } from "@revolt/common";
+import { OpenInSlogaApp } from "@revolt/common/OpenInSlogaApp";
 import { isNativeShell } from "@revolt/common/lib/appOrigin";
 import { useState } from "@revolt/state";
 import { Avatar, Button, Column, Text } from "@revolt/ui";
@@ -94,6 +95,8 @@ export function PendingInviteCard() {
                 {" · "}
                 <Trans>Invited by {inviter()}</Trans>
               </Text>
+              {/* Web on a desktop OS only (see OpenInSlogaApp) */}
+              <OpenInSlogaApp code={server().code} />
             </Column>
           </div>
         );

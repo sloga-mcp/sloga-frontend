@@ -54,6 +54,7 @@ import {
 import { AndroidBackWorker } from "@revolt/client/AndroidBackWorker";
 import { AppLockGate } from "@revolt/client/AppLockGate";
 import { State } from "@revolt/client/Controller";
+import { DeepLinkWorker } from "@revolt/client/DeepLinkWorker";
 import { initAppLock } from "@revolt/client/appLock";
 import { IS_OVERLAY_WINDOW, IS_POPOUT_WINDOW } from "@revolt/client/popout";
 import { SLIM_ROOT, slimRedirectFor } from "@revolt/client/slimRoutePolicy";
@@ -473,6 +474,14 @@ function MountContext(props: { children?: JSX.Element }) {
                         the login screen did before any of this existed.
                         Inert everywhere but the Android shell. */}
                     <AndroidBackWorker />
+                    {/* `sloga://invite/` links from the desktop shells. Here,
+                        not in `Interface`, so a link clicked while signed
+                        out still lands (on the sign-in page, with the
+                        invite shown). Main window only: the overlay returned
+                        above, and the friends popout is not main. */}
+                    <Show when={!IS_POPOUT_WINDOW}>
+                      <DeepLinkWorker />
+                    </Show>
                     <AndroidNag />
                     <FileDropGuard />
                     <ContextMenuGuard />
