@@ -868,6 +868,14 @@ public protocol E2eeEngineProtocol: AnyObject, Sendable {
     func confirmPeerDowngrade(conversationId: String, accept: Bool) throws 
     
     /**
+     * After a receipt POST was accepted: the row ids THAT build returned.
+     * JSON `ConfirmReceipts` (`{"moved": bool}`). Each pointer moves
+     * forward only, to its own named row. Never provisions (no store:
+     * `{"moved":false}`).
+     */
+    func confirmReceipts(conversation: String, deliveredTo: String?, openedTo: String?) throws  -> String
+    
+    /**
      * JSON `ConversationState`. Never provisions.
      */
     func conversationState(peerUserId: String) throws  -> String
@@ -1163,6 +1171,16 @@ public protocol E2eeEngineProtocol: AnyObject, Sendable {
      * JSON `SendMode` for a GROUP conversation. Never provisions.
      */
     func sendModeGroup(conversationId: String) throws  -> String
+    
+    /**
+     * Build a message-status receipt for the 1:1 dm with `conversation`:
+     * JSON `SendReceipts` (`payload` to post to `/e2ee/messages/control`,
+     * or `null` when there is nothing to send, plus the LOCAL row ids the
+     * payload names). `delivered_to` / `opened_to` are local ids of incoming
+     * rows; `resend` repeats only what this device confirmed. Every call
+     * builds afresh. Never provisions (`not_enabled`).
+     */
+    func sendReceipts(conversation: String, selfUserId: String, deliveredTo: String?, openedTo: String?, resend: Bool) throws  -> String
     
     /**
      * Decrypt one attachment for the `e2ee-att://` scheme handler: bytes
@@ -1895,6 +1913,22 @@ open func confirmPeerDowngrade(conversationId: String, accept: Bool)throws   {tr
 }
     
     /**
+     * After a receipt POST was accepted: the row ids THAT build returned.
+     * JSON `ConfirmReceipts` (`{"moved": bool}`). Each pointer moves
+     * forward only, to its own named row. Never provisions (no store:
+     * `{"moved":false}`).
+     */
+open func confirmReceipts(conversation: String, deliveredTo: String?, openedTo: String?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_confirm_receipts(self.uniffiClonePointer(),
+        FfiConverterString.lower(conversation),
+        FfiConverterOptionString.lower(deliveredTo),
+        FfiConverterOptionString.lower(openedTo),$0
+    )
+})
+}
+    
+    /**
      * JSON `ConversationState`. Never provisions.
      */
 open func conversationState(peerUserId: String)throws  -> String  {
@@ -2471,6 +2505,26 @@ open func sendModeGroup(conversationId: String)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
     uniffi_acutest_e2ee_ios_fn_method_e2eeengine_send_mode_group(self.uniffiClonePointer(),
         FfiConverterString.lower(conversationId),$0
+    )
+})
+}
+    
+    /**
+     * Build a message-status receipt for the 1:1 dm with `conversation`:
+     * JSON `SendReceipts` (`payload` to post to `/e2ee/messages/control`,
+     * or `null` when there is nothing to send, plus the LOCAL row ids the
+     * payload names). `delivered_to` / `opened_to` are local ids of incoming
+     * rows; `resend` repeats only what this device confirmed. Every call
+     * builds afresh. Never provisions (`not_enabled`).
+     */
+open func sendReceipts(conversation: String, selfUserId: String, deliveredTo: String?, openedTo: String?, resend: Bool)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_send_receipts(self.uniffiClonePointer(),
+        FfiConverterString.lower(conversation),
+        FfiConverterString.lower(selfUserId),
+        FfiConverterOptionString.lower(deliveredTo),
+        FfiConverterOptionString.lower(openedTo),
+        FfiConverterBool.lower(resend),$0
     )
 })
 }
@@ -3900,6 +3954,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_confirm_peer_downgrade() != 17608) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_confirm_receipts() != 42761) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_conversation_state() != 22322) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4021,6 +4078,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_send_mode_group() != 12022) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_send_receipts() != 19965) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_serve_attachment_for_render() != 7515) {

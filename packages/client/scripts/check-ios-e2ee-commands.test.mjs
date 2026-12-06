@@ -193,9 +193,9 @@ describe("the real tree", () => {
       // e2ee_text_history_link_build and e2ee_text_history_import (.out)
       // make it 106; Slice 1's six timed/delete commands (.generic) make it
       // 112; S3's 12 e2ee_text_attachment_* (.out) make it 124; Slice 3's
-      // two receipt commands (.out until the xcframework has them) make it
-      // 126.
-      /^ok: table generic 45, native 2, call 22, dedicated 8, out 49;/,
+      // two receipt commands make it 126, generic since the cf28c8c
+      // xcframework (they were .out before it).
+      /^ok: table generic 47, native 2, call 22, dedicated 8, out 47;/,
     );
   });
 
@@ -240,43 +240,159 @@ describe("G6 command table", () => {
         "G6-fe-unlisted",
         [`e2ee_text_attachment_${suffix} is not in E2eeCommands.table`],
         [COMMANDS, `        ("e2ee_text_attachment_${suffix}", .out),\n`, ""],
-        [COMMANDS, "static let outCount = 49", "static let outCount = 48"],
+        [COMMANDS, "static let outCount = 47", "static let outCount = 46"],
       );
     });
   }
 
-  // Slice 3: e2ee.ts does not name the receipt commands yet, so once the
-  // counts follow a lost or misspelt row only G6-receipt-route sees it.
+  // Slice 3: the cf28c8c bindings export both receipt methods, so both rows
+  // must be generic. A lost or misspelt row is seen even with the counts
+  // moved along with it, whether or not e2ee.ts names the command yet.
   for (const name of ["e2ee_send_receipts", "e2ee_confirm_receipts"]) {
     test(`the ${name} row missing, its count lowered with it`, () => {
       expectViolationWith(
         "G6-receipt-route",
-        [`${name} must be .out`, "is missing"],
-        [COMMANDS, `        ("${name}", .out),\n`, ""],
-        [COMMANDS, "static let outCount = 49", "static let outCount = 48"],
+        [`${name} must be .generic (the bindings export`, "is missing"],
+        [COMMANDS, `        ("${name}", .generic),\n`, ""],
+        [
+          COMMANDS,
+          "static let genericCount = 47",
+          "static let genericCount = 46",
+        ],
       );
     });
 
     test(`the ${name} row misspelt`, () => {
       expectViolationWith(
         "G6-receipt-route",
-        [`${name} must be .out`, "is missing"],
+        [`${name} must be .generic`, "is missing"],
         [
           COMMANDS,
-          `("${name}", .out),`,
-          `("${name.replace("receipts", "receipt")}", .out),`,
+          `("${name}", .generic),`,
+          `("${name.replace("receipts", "receipt")}", .generic),`,
         ],
       );
     });
 
-    test(`the ${name} row routed generic before the bindings have it`, () => {
+    test(`the ${name} row left .out although the bindings have it`, () => {
       expectViolationWith(
         "G6-receipt-route",
-        [`${name} must be .out (the bindings do not export`, "is .generic"],
-        [COMMANDS, `("${name}", .out),`, `("${name}", .generic),`],
+        [`${name} must be .generic (the bindings export`, "is .out"],
+        [COMMANDS, `("${name}", .generic),`, `("${name}", .out),`],
+        [
+          COMMANDS,
+          "static let genericCount = 47",
+          "static let genericCount = 46",
+        ],
+        [COMMANDS, "static let outCount = 47", "static let outCount = 48"],
       );
     });
   }
+
+  // Slice 3: each receipt arm is pinned whole (G6-receipt-args). Every
+  // mutant below compiles against the real bindings.
+  const SEND_ARM =
+    '                deliveredTo: args.optionalString("deliveredTo"),\n                openedTo: args.optionalString("openedTo"),\n                resend: args.bool("resend")\n';
+  const CONFIRM_ARM =
+    '            return try engine.confirmReceipts(\n                conversation: args.string("conversation"),\n                deliveredTo: args.optionalString("deliveredTo"),\n                openedTo: args.optionalString("openedTo")\n';
+  const receiptArgs = (name, search, replacement) =>
+    expectViolationWith(
+      "G6-receipt-args",
+      [`case "${name}" must be exactly`],
+      [PLUGIN, search, replacement],
+    );
+
+  test("G6-receipt-args: the send arm's pointers swapped", () => {
+    receiptArgs(
+      "e2ee_send_receipts",
+      SEND_ARM,
+      SEND_ARM.replace('("deliveredTo")', "(<D>)")
+        .replace('("openedTo")', '("deliveredTo")')
+        .replace("(<D>)", '("openedTo")'),
+    );
+  });
+
+  test("G6-receipt-args: the confirm arm's pointers swapped", () => {
+    receiptArgs(
+      "e2ee_confirm_receipts",
+      CONFIRM_ARM,
+      CONFIRM_ARM.replace('("deliveredTo")', "(<D>)")
+        .replace('("openedTo")', '("deliveredTo")')
+        .replace("(<D>)", '("openedTo")'),
+    );
+  });
+
+  test("G6-receipt-args: resend defaulted", () => {
+    receiptArgs(
+      "e2ee_send_receipts",
+      SEND_ARM,
+      SEND_ARM.replace(
+        'args.bool("resend")',
+        'args.optionalBool("resend") ?? false',
+      ),
+    );
+  });
+
+  test("G6-receipt-args: resend forced", () => {
+    receiptArgs(
+      "e2ee_send_receipts",
+      SEND_ARM,
+      SEND_ARM.replace('args.bool("resend")', "true"),
+    );
+  });
+
+  test("G6-receipt-args: a pointer read leniently", () => {
+    receiptArgs(
+      "e2ee_confirm_receipts",
+      CONFIRM_ARM,
+      CONFIRM_ARM.replace(
+        'args.optionalString("openedTo")',
+        'try? args.optionalString("openedTo")',
+      ),
+    );
+  });
+
+  test("G6-receipt-args: a pointer under its snake_case key", () => {
+    receiptArgs(
+      "e2ee_send_receipts",
+      SEND_ARM,
+      SEND_ARM.replace('("deliveredTo")', '("delivered_to")'),
+    );
+  });
+
+  test("G6-receipt-args: a pointer made required", () => {
+    receiptArgs(
+      "e2ee_confirm_receipts",
+      CONFIRM_ARM,
+      CONFIRM_ARM.replace(
+        'args.optionalString("deliveredTo")',
+        'args.string("deliveredTo")',
+      ),
+    );
+  });
+
+  test("G6-receipt-args: a statement ahead of the build", () => {
+    receiptArgs(
+      "e2ee_send_receipts",
+      '        case "e2ee_send_receipts":\n',
+      '        case "e2ee_send_receipts":\n            _ = try args.optionalBool("resend")\n',
+    );
+  });
+
+  test("G6-receipt-args: a comment inside the arm is not a change", () => {
+    const root = copyTree();
+    mutate(
+      root,
+      PLUGIN,
+      SEND_ARM,
+      SEND_ARM.replace(
+        "                resend:",
+        "                // required, never defaulted\n                resend:",
+      ),
+    );
+    const result = run(root);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  });
 
   test("a table line with a bad shape", () => {
     expectViolation("G6-table-shape", [
@@ -297,8 +413,8 @@ describe("G6 command table", () => {
   test("a changed count pin", () => {
     expectViolation("G6-count", [
       COMMANDS,
-      "static let genericCount = 45",
-      "static let genericCount = 46",
+      "static let genericCount = 47",
+      "static let genericCount = 48",
     ]);
   });
 
@@ -1435,6 +1551,8 @@ const W_GENERIC = [
   "e2ee_delete_for_everyone",
   "e2ee_sweep",
   "e2ee_newest_message",
+  "e2ee_send_receipts",
+  "e2ee_confirm_receipts",
   "e2ee_send_mode_group",
   "e2ee_acknowledge_group_plaintext",
   "e2ee_encrypt_group",
@@ -1557,8 +1675,6 @@ const W_OUT = [
   "e2ee_text_attachment_meta",
   "e2ee_text_attachment_export",
   "e2ee_text_attachment_capability",
-  "e2ee_send_receipts",
-  "e2ee_confirm_receipts",
 ];
 /** Gated engine method (snake) → its dedicated plugin method. */
 const W_GATED = {
@@ -1617,11 +1733,11 @@ const W_COMMANDS_SWIFT = [
   ...W_DEDICATED_METHODS.map((m) => `        "${m}",`),
   "    ]",
   "",
-  "    static let genericCount = 45",
+  "    static let genericCount = 47",
   "    static let nativeCount = 2",
   "    static let callCount = 22",
   "    static let dedicatedCount = 8",
-  "    static let outCount = 49",
+  "    static let outCount = 47",
   "",
   "    static func route(for name: String) -> E2eeRoute {",
   "        .out",
@@ -1683,6 +1799,29 @@ const genericArm = (command) => {
     return [
       `        case "${command}":`,
       `            return try engine.${camel(bare(command))}(optionsJson: args.objectJSON("options"))`,
+    ];
+  }
+  if (command === "e2ee_send_receipts") {
+    // Slice 3: the pinned arm (G6-receipt-args).
+    return [
+      `        case "${command}":`,
+      "            return try engine.sendReceipts(",
+      '                conversation: args.string("conversation"),',
+      '                selfUserId: args.string("selfUserId"),',
+      '                deliveredTo: args.optionalString("deliveredTo"),',
+      '                openedTo: args.optionalString("openedTo"),',
+      '                resend: args.bool("resend")',
+      "            )",
+    ];
+  }
+  if (command === "e2ee_confirm_receipts") {
+    return [
+      `        case "${command}":`,
+      "            return try engine.confirmReceipts(",
+      '                conversation: args.string("conversation"),',
+      '                deliveredTo: args.optionalString("deliveredTo"),',
+      '                openedTo: args.optionalString("openedTo")',
+      "            )",
     ];
   }
   if (command === "e2ee_backup_refresh_if_due") {
@@ -2599,16 +2738,16 @@ describe("phase 2: the command table (C-W2-3)", () => {
     );
   });
 
-  test("a 50th .out name, its static count kept in step", () => {
+  test("a 48th .out name, its static count kept in step", () => {
     worldExpect(
       "G6-count",
-      ["the table has 50 .out lines; the contract pins 49"],
+      ["the table has 48 .out lines; the contract pins 47"],
       [
         COMMANDS,
         '        ("e2ee_rc_start", .out),\n',
         '        ("e2ee_rc_start", .out),\n        ("e2ee_rc_extra", .out),\n',
       ],
-      [COMMANDS, "static let outCount = 49", "static let outCount = 50"],
+      [COMMANDS, "static let outCount = 47", "static let outCount = 48"],
     );
   });
 
@@ -2689,43 +2828,70 @@ describe("phase 2: the command table (C-W2-3)", () => {
   });
 });
 
-describe("Slice 3: the receipt commands follow the bindings (G6-receipt-route)", () => {
-  const PROTOCOL =
-    "public protocol E2eeEngineProtocol: AnyObject, Sendable {\n";
-  const ANCHOR = "open func callFrameKeys()throws";
-  /** The bindings as a regeneration with the core's `snake` method leaves them. */
-  const regenerated = (snake) => [
-    [
-      BINDINGS,
-      PROTOCOL,
-      `${PROTOCOL}    func ${camel(snake)}() throws -> String\n`,
-    ],
-    [BINDINGS, ANCHOR, `${bindingMethod(snake)}\n${ANCHOR}`],
+describe("Slice 3: the receipt commands follow the bindings (G6-receipt-route, G6-receipt-args)", () => {
+  /** The bindings as they were before the cf28c8c regeneration. */
+  const stale = (snake) => [
+    [BINDINGS, `    func ${camel(snake)}() throws -> String\n`, ""],
+    [BINDINGS, bindingMethod(snake), ""],
   ];
 
-  test("the world's two .out rows, bindings without the methods, are clean", () => {
+  test("the world's two generic rows, bindings with the methods, are clean", () => {
     worldClean("G6-receipt-route");
+    worldClean("G6-receipt-args");
   });
 
   for (const name of ["e2ee_send_receipts", "e2ee_confirm_receipts"]) {
-    test(`bindings regenerated with ${name}'s method, the row left .out`, () => {
+    const method = `E2eeEngine.${camel(bare(name))}`;
+    test(`bindings with ${name}'s method, the row left .out`, () => {
       worldExpect(
         "G6-receipt-route",
-        [
-          `${name} must be .generic (the bindings export E2eeEngine.${camel(bare(name))}), is .out`,
-        ],
-        ...regenerated(bare(name)),
+        [`${name} must be .generic (the bindings export ${method}), is .out`],
+        [COMMANDS, `("${name}", .generic),`, `("${name}", .out),`],
       );
     });
 
-    test(`bindings regenerated with ${name}'s method, the row routed .generic`, () => {
-      worldClean("G6-receipt-route", ...regenerated(bare(name)), [
+    test(`bindings without ${name}'s method, the row routed .generic`, () => {
+      worldExpect(
+        "G6-receipt-route",
+        [
+          `${name} must be .out (the bindings do not export ${method}), is .generic`,
+        ],
+        ...stale(bare(name)),
+      );
+    });
+
+    test(`bindings without ${name}'s method, the row .out (before the regeneration)`, () => {
+      worldClean("G6-receipt-route", ...stale(bare(name)), [
         COMMANDS,
-        `("${name}", .out),`,
         `("${name}", .generic),`,
+        `("${name}", .out),`,
       ]);
     });
   }
+
+  test("G6-receipt-args: the send arm's pointers swapped", () => {
+    worldExpect(
+      "G6-receipt-args",
+      ['case "e2ee_send_receipts" must be exactly'],
+      [
+        PLUGIN,
+        'deliveredTo: args.optionalString("deliveredTo"),\n                openedTo: args.optionalString("openedTo"),\n                resend:',
+        'deliveredTo: args.optionalString("openedTo"),\n                openedTo: args.optionalString("deliveredTo"),\n                resend:',
+      ],
+    );
+  });
+
+  test("G6-receipt-args: the confirm arm's opened pointer dropped", () => {
+    worldExpect(
+      "G6-receipt-args",
+      ['case "e2ee_confirm_receipts" must be exactly'],
+      [
+        PLUGIN,
+        '                openedTo: args.optionalString("openedTo")\n            )',
+        "                openedTo: nil\n            )",
+      ],
+    );
+  });
 });
 
 describe("phase 2: the bindings' call-plane surface (G8a-export)", () => {

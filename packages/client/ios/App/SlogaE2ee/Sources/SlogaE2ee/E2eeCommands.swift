@@ -76,13 +76,12 @@
 // 124 = 45 generic + 2 native + 22 call + 8 dedicated + 47 out.
 //
 // Encrypted message status (Slice 3, plan F8) adds e2ee_send_receipts and
-// e2ee_confirm_receipts. The committed xcframework (PROVENANCE.txt,
-// desktop 1557f9c3) predates the core that has them, so both are `.out`
-// until it is regenerated: `call` rejects invalid_argument{field:"name"},
-// which the frontend reads as an unknown command, and this core advertises
-// no receipt capability, so no peer addresses a receipt to it. The
-// regeneration routes both `.generic`, with their arms and tests, together.
-// 126 = 45 generic + 2 native + 22 call + 8 dedicated + 49 out.
+// e2ee_confirm_receipts. They were `.out` while the committed xcframework
+// predated the core that has them; the xcframework regenerated from desktop
+// cf28c8c (PROVENANCE.txt) exports both, so both are generic: no dialog,
+// and neither provisions an engine (the core answers not_enabled or
+// {"moved":false} on an unprovisioned store).
+// 126 = 47 generic + 2 native + 22 call + 8 dedicated + 47 out.
 //
 // e2ee_recovery_* (context/create/rotate/restore/finish) are NOT here: no FE
 // file sends them (only the desktop recovery window does). They are unknown
@@ -106,7 +105,7 @@ enum E2eeRoute: Equatable {
 enum E2eeCommands {
     /// Every `e2ee_*` command name the frontend can send, one entry per line.
     static let table: [(name: String, route: E2eeRoute)] = [
-        // Generic (45): `call` mux on the engine worker.
+        // Generic (47): `call` mux on the engine worker.
         // Device lifecycle
         ("e2ee_status", .generic),
         ("e2ee_is_provisioned", .generic),
@@ -139,6 +138,11 @@ enum E2eeCommands {
         ("e2ee_delete_for_everyone", .generic),
         ("e2ee_sweep", .generic),
         ("e2ee_newest_message", .generic),
+        // Encrypted message status (Slice 3). Every send builds afresh;
+        // confirm moves the pointers only to the rows that build returned.
+        // Neither reports removed rows.
+        ("e2ee_send_receipts", .generic),
+        ("e2ee_confirm_receipts", .generic),
         // Group messaging. acknowledge_group_plaintext is the documented
         // no-dialog exception (plan §5): it records consent to send
         // unencrypted to a group this device has no record of, and core
@@ -217,8 +221,7 @@ enum E2eeCommands {
         ("e2ee_call_confirm_downgrade", .dedicated("callConfirmDowngrade")),
         ("e2ee_split_begin", .dedicated("splitBegin")),
 
-        // Out (49): desktop-only, or not in this xcframework yet. `call`
-        // rejects invalid_argument{field:"name"}.
+        // Out (47): desktop-only. `call` rejects invalid_argument{field:"name"}.
         // Desktop binary attachment path (iOS moves ciphertext natively)
         ("e2ee_attachment_ciphertext", .out),
         ("e2ee_attachment_store", .out),
@@ -273,11 +276,6 @@ enum E2eeCommands {
         ("e2ee_text_attachment_meta", .out),
         ("e2ee_text_attachment_export", .out),
         ("e2ee_text_attachment_capability", .out),
-        // Encrypted message status (Slice 3): `.generic` once the
-        // xcframework is regenerated with send_receipts / confirm_receipts;
-        // until then iOS builds and confirms no receipt.
-        ("e2ee_send_receipts", .out),
-        ("e2ee_confirm_receipts", .out),
     ]
 
     /// The dedicated plugin methods (D5), in this order, `call` excluded.
@@ -299,13 +297,12 @@ enum E2eeCommands {
     ]
 
     /// Count pins (G6/G9).
-    static let genericCount = 45
+    static let genericCount = 47
     static let nativeCount = 2
     static let callCount = 22
     static let dedicatedCount = 8
-    /// FE names in the table that iOS refuses (desktop-only, or not in this
-    /// xcframework yet); tests pin it with the others.
-    static let outCount = 49
+    /// Desktop-only FE names in the table; tests pin it with the others.
+    static let outCount = 47
 
     // Built once. A duplicate name keeps its FIRST entry rather than
     // trapping: a crash here would be reachable from any webview message,

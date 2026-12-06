@@ -580,7 +580,7 @@ private extension E2eePlugin {
     }
 
     /// The generic commands, on the engine worker. The case labels are
-    /// exactly the 45 generic names of E2eeCommands: a confirm-gated
+    /// exactly the 47 generic names of E2eeCommands: a confirm-gated
     /// command here would run without its own thread, and a native-only
     /// engine method here would hand a recovery code or plaintext to the
     /// webview (G8), so neither kind ever appears. JSON text from the core
@@ -693,6 +693,26 @@ private extension E2eePlugin {
             return try engine.sweep()
         case "e2ee_newest_message":
             return try engine.newestMessage(conversation: args.string("conversation"))
+        case "e2ee_send_receipts":
+            // A pointer is a row id or absent/null (nil); any other type is
+            // invalid_argument. `resend` is a required JSON boolean, never
+            // defaulted. The core builds afresh on every call and never
+            // provisions (no store: not_enabled).
+            return try engine.sendReceipts(
+                conversation: args.string("conversation"),
+                selfUserId: args.string("selfUserId"),
+                deliveredTo: args.optionalString("deliveredTo"),
+                openedTo: args.optionalString("openedTo"),
+                resend: args.bool("resend")
+            )
+        case "e2ee_confirm_receipts":
+            // The row ids the build returned, after the POST's 2xx. Never
+            // provisions (no store: {"moved":false}).
+            return try engine.confirmReceipts(
+                conversation: args.string("conversation"),
+                deliveredTo: args.optionalString("deliveredTo"),
+                openedTo: args.optionalString("openedTo")
+            )
         case "e2ee_send_mode_group":
             return try engine.sendModeGroup(conversationId: args.string("conversationId"))
         case "e2ee_acknowledge_group_plaintext":

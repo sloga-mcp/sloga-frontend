@@ -1,6 +1,6 @@
-desktop_sha: 1557f9c3f15fbe6f0baaa09f8e000c81b825fbce
+desktop_sha: cf28c8cc9eaccae1d585782b51550781f83104b6
 desktop_branch: HEAD
-built_utc: 2026-12-02T05:00:45Z
+built_utc: 2026-12-06T13:31:43Z
 rustc: rustc 1.98.1 (48a229cea 2026-09-01)
 rustc_host: aarch64-apple-darwin
 cargo: cargo 1.98.1 (797e8a9bc 2026-08-05)
@@ -9,15 +9,15 @@ xcode: Xcode 27.2 / Build version 27B52
 iphoneos_deployment_target: 15.0
 lto: fat (cargo rustc --crate-type staticlib)
 slice.aarch64-apple-ios.path: AcutestE2ee.xcframework/ios-arm64/libacutest_e2ee_ios.a
-slice.aarch64-apple-ios.sha256: 9952711d0deab543b9a27e04981b02f71f4f76372088f777451f2b94a72f5617
-slice.aarch64-apple-ios.bytes: 7479344
+slice.aarch64-apple-ios.sha256: db697d7fda60d2a192ecfdcf5ef8ef9d0da7433daa61626d8a0e51f013cba838
+slice.aarch64-apple-ios.bytes: 7577920
 slice.aarch64-apple-ios-sim.path: AcutestE2ee.xcframework/ios-arm64-simulator/libacutest_e2ee_ios.a
-slice.aarch64-apple-ios-sim.sha256: 3e1843d65deb87a30097adbfddc4671a193f288fa7362c51dd1703be3d14fd92
-slice.aarch64-apple-ios-sim.bytes: 7503384
-bindings.swift.sha256: 28e7c14944ff6645049f086b90c3cdb54a2dfecef1bb222cb7ae8a01b09807b1
-bindings.header.sha256: dff4b88f19f532844d313b060edd29ed43e1ace59c046435ca5580e97f782b85
+slice.aarch64-apple-ios-sim.sha256: 9b6ab606ef55da6cabeaca2ffb6d81dfff675bc66491f97325d8fd69aa2e9a65
+slice.aarch64-apple-ios-sim.bytes: 7602152
+bindings.swift.sha256: 6ecc5e068abc7092f9327bc7126956eb5e3824bd2213928a0279acbb8e697ee4
+bindings.header.sha256: 15c66442f4af8298fad6f9ccd0b015afd9acc11d5a50daba2b6d480f9dd432d4
 bindings.modulemap.sha256: 235a03a92c3a35b97da1197a87e91dcdfda1fe34a6c1aee8983443254ecdaa85
-xcframework.info_plist.sha256: d2194137377b02a359ab88bb5a4a2c13ffc4a4b79399592abf8e5beff33bdf6e
+xcframework.info_plist.sha256: 3b5f7707b70a89a3db6804c16fae07f59ffe92ba68de13260bb2d1b9f0d41a0e
 regen_rule: bindings and binary are regenerated together from desktop_sha; never hand-edit
 rustc_cfg.acutest_e2ee_ios.aarch64-apple-ios: none
 rustc_cfg.acutest_e2ee_core.aarch64-apple-ios: feature="ios-keychain-protector"

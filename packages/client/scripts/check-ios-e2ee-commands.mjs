@@ -34,7 +34,7 @@
  *                      `.native`, `.call`, `.out` or `.dedicated("m")`, one
  *                      per line; `dedicatedMethods` is one `"m",` per line
  *   G6-table-duplicate a name listed twice (any route)
- *   G6-count           generic 45 / native 2 / call 22 / dedicated 8 / out 49,
+ *   G6-count           generic 47 / native 2 / call 22 / dedicated 8 / out 47,
  *                      each equal to its static <route>Count (all five must
  *                      exist); so outCount also equals the number of `.out`
  *                      lines
@@ -73,9 +73,17 @@
  *                      while the bindings export no engine method for it
  *                      (`call` rejects invalid_argument{name}, which the
  *                      frontend reads as an unknown command), `.generic`
- *                      once they do (the xcframework regeneration routes
- *                      both, with their arms). A lost or misspelt row is
- *                      seen even with the counts moved along with it
+ *                      once they do (the cf28c8c xcframework does, so both
+ *                      are generic). A lost or misspelt row is seen even
+ *                      with the counts moved along with it
+ *   G6-receipt-args    (Slice 3) each receipt arm is exactly its one engine
+ *                      call with the pinned readers (RECEIPT_ARMS: camelCase
+ *                      keys; `conversation`/`selfUserId` args.string, each
+ *                      pointer args.optionalString of its OWN key, `resend`
+ *                      args.bool), whitespace and comments aside: the two
+ *                      pointers are both String?, so a swap compiles, and a
+ *                      lenient reader, a default, a gate or a second
+ *                      statement would change what the frontend's call means
  *   G6-call-case       runCallPlane's `switch name`, as G6-generic-case, with
  *                      exactly the 22 call names
  *   G6-call-binding    every call name maps to an E2eeEngine method, as
@@ -576,6 +584,9 @@ const GENERIC = [
   "e2ee_delete_for_everyone",
   "e2ee_sweep",
   "e2ee_newest_message",
+  // Slice 3 (encrypted message status, plan F8).
+  "e2ee_send_receipts",
+  "e2ee_confirm_receipts",
   "e2ee_send_mode_group",
   "e2ee_acknowledge_group_plaintext",
   "e2ee_encrypt_group",
@@ -603,6 +614,17 @@ const GENERIC = [
 const TIMED_SENDS = ["e2ee_encrypt_with", "e2ee_encrypt_group_with"];
 /** Slice 3's receipt commands (G6-receipt-route). */
 const RECEIPT_COMMANDS = ["e2ee_send_receipts", "e2ee_confirm_receipts"];
+/**
+ * Each receipt arm's whole body, whitespace and comments dropped
+ * (G6-receipt-args). The keys are the Android arm's: camelCase, a pointer
+ * a string or absent/null, `resend` a required JSON boolean.
+ */
+const RECEIPT_ARMS = {
+  e2ee_send_receipts:
+    'returntryengine.sendReceipts(conversation:args.string("conversation"),selfUserId:args.string("selfUserId"),deliveredTo:args.optionalString("deliveredTo"),openedTo:args.optionalString("openedTo"),resend:args.bool("resend"))',
+  e2ee_confirm_receipts:
+    'returntryengine.confirmReceipts(conversation:args.string("conversation"),deliveredTo:args.optionalString("deliveredTo"),openedTo:args.optionalString("openedTo"))',
+};
 const NATIVE = ["e2ee_attachment_copy_image", "e2ee_attachment_save"];
 /**
  * The MLS call plane on the `call` mux, run on the CALL worker by
@@ -661,7 +683,7 @@ const DEDICATED_METHODS = [
   "attachmentUpload",
   "attachmentFetch",
 ];
-const COUNTS = { generic: 45, native: 2, call: 22, dedicated: 8, out: 49 };
+const COUNTS = { generic: 47, native: 2, call: 22, dedicated: 8, out: 47 };
 /** Every route of the table, in the order the counts are reported. */
 const ROUTES = ["generic", "native", "call", "dedicated", "out"];
 
@@ -6321,8 +6343,9 @@ function check(opts) {
     }
   }
   // G6-receipt-route (Slice 3, plan F8): each receipt command is a table
-  // line, `.out` exactly while the bindings lack its engine method. e2ee.ts
-  // does not name them yet, so G6-fe-unlisted cannot see a lost row.
+  // line, `.out` exactly while the bindings lack its engine method. It also
+  // sees a lost row while e2ee.ts does not name the commands (before F7),
+  // which G6-fe-unlisted cannot.
   for (const name of RECEIPT_COMMANDS) {
     const e = table.get(name);
     const exported = Boolean(targetOf(name));
@@ -6521,6 +6544,21 @@ function check(opts) {
         plugin,
         s.start,
         `"options" read outside ${TIMED_SENDS.join(" and ")}`,
+      );
+    }
+  }
+  // G6-receipt-args (Slice 3): each receipt arm is exactly its pinned text.
+  // Both pointers are String?, so a swapped key compiles; this is where it
+  // is caught.
+  for (const [name, want] of Object.entries(RECEIPT_ARMS)) {
+    const a = armNames.get(name);
+    if (!a) continue; // G6-generic-case reports the missing case
+    if (normalized(plugin, a.body, a.end) !== want) {
+      add(
+        "G6-receipt-args",
+        plugin,
+        a.p,
+        `case "${name}" must be exactly \`${want}\` (whitespace and comments aside): camelCase keys, each pointer read by args.optionalString of its own key, resend by args.bool, nothing else`,
       );
     }
   }
