@@ -765,6 +765,36 @@ class E2eePlugin : Plugin() {
                 }
                 "e2ee_newest_message" ->
                     resolveJson(call, engine.newestMessage(requireString(call, "conversation")))
+                // ---- Message status receipts (Slice 3, plan F8) ----
+                // Arguments go through as they came: the two pointers are
+                // optional strings (absent or JSON null is null; any other
+                // non-string is invalid_argument, never a quiet null) and
+                // `resend` is a required boolean with no default. Nothing is
+                // decided here: who may receive a receipt, the pointer rules,
+                // the resend floor and the padding are the core's, and
+                // neither command provisions a store (the Rust crate answers
+                // not_enabled and {"moved":false} on an unprovisioned one).
+                // Neither result reports removed rows, so neither emits.
+                "e2ee_send_receipts" ->
+                    resolveJson(
+                        call,
+                        engine.sendReceipts(
+                            requireString(call, "conversation"),
+                            requireString(call, "selfUserId"),
+                            optionalString(call, "deliveredTo"),
+                            optionalString(call, "openedTo"),
+                            requireBoolean(call, "resend"),
+                        ),
+                    )
+                "e2ee_confirm_receipts" ->
+                    resolveJson(
+                        call,
+                        engine.confirmReceipts(
+                            requireString(call, "conversation"),
+                            optionalString(call, "deliveredTo"),
+                            optionalString(call, "openedTo"),
+                        ),
+                    )
                 "e2ee_attachment_prepare" ->
                     resolveJson(
                         call,
@@ -1382,6 +1412,25 @@ class E2eePlugin : Plugin() {
      */
     private fun optionalStringList(call: PluginCall, key: String): List<String> =
         if (call.data.isNull(key)) emptyList() else requireStringList(call, key)
+
+    /**
+     * An OPTIONAL string: absent or JSON null is null; present, it goes
+     * through [requireString], so a number, boolean, array or object is
+     * invalid_argument rather than null (`call.getString` alone answers null
+     * for any non-string, which would quietly drop a receipt pointer, or let
+     * through a resend the core would refuse for naming one).
+     */
+    private fun optionalString(call: PluginCall, key: String): String? =
+        if (call.data.isNull(key)) null else requireString(call, key)
+
+    /**
+     * A REQUIRED boolean: absent, JSON null or anything but a JSON boolean is
+     * invalid_argument, never a default (the desktop command's `bool` has
+     * none either).
+     */
+    private fun requireBoolean(call: PluginCall, key: String): Boolean =
+        call.getBoolean(key)
+            ?: throw E2eeException.Failure("{\"type\":\"invalid_argument\",\"field\":\"$key\"}")
 
     /**
      * Destroy ALL local E2EE state — behind a BLOCKING NATIVE dialog.

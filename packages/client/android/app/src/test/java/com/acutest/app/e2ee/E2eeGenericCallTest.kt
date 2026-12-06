@@ -1,5 +1,7 @@
 package com.acutest.app.e2ee
 
+import com.getcapacitor.JSObject
+import com.getcapacitor.PluginCall
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -184,6 +186,34 @@ class E2eeGenericCallTest {
                 "e2ee_sweep" to "emitMessagesRemoved(removedRowsIn(json))",
                 "e2ee_delete_messages" to "emitMessagesRemoved(removedIdsIn(conversation, json))",
             )
+
+        /**
+         * Slice 3 (plan F8, message status): each receipt command, the one engine method its
+         * arm may call, and that whole arm with all whitespace removed. Typed here by hand, not
+         * read from the plugin. The arguments go to the engine in the Rust order (`conversation`,
+         * `self_user_id`, `delivered_to`, `opened_to`, `resend`): the two pointers are
+         * `String?` alike, so a swap would compile. The pointers go through the strict optional
+         * reader, `resend` through the required one, and nothing else is in the arm: no gate, no
+         * default, no emit, no other engine call.
+         */
+        val RECEIPT_ARMS =
+            listOf(
+                Triple(
+                    "e2ee_send_receipts",
+                    "sendReceipts",
+                    "\"e2ee_send_receipts\"->resolveJson(call,engine.sendReceipts(" +
+                        "requireString(call,\"conversation\"),requireString(call,\"selfUserId\")," +
+                        "optionalString(call,\"deliveredTo\"),optionalString(call,\"openedTo\")," +
+                        "requireBoolean(call,\"resend\"),),)",
+                ),
+                Triple(
+                    "e2ee_confirm_receipts",
+                    "confirmReceipts",
+                    "\"e2ee_confirm_receipts\"->resolveJson(call,engine.confirmReceipts(" +
+                        "requireString(call,\"conversation\"),optionalString(call,\"deliveredTo\")," +
+                        "optionalString(call,\"openedTo\"),),)",
+                ),
+            )
     }
 
     // ---- Slice 1: timed messages and encrypted delete (plan F8) ----
@@ -269,6 +299,73 @@ class E2eeGenericCallTest {
         assertEquals(1, count(emitter, "notifyListeners(MESSAGES_REMOVED_EVENT, payload)"))
         assertEquals(1, count(code, "MESSAGES_REMOVED_EVENT, payload)"))
         assertEquals("the event literal appears only in the constant", 1, count(source, "\"e2ee-messages-removed\""))
+    }
+
+    // ---- Slice 3: message status receipts (plan F8) ----
+
+    @Test
+    fun receiptCommandsAreGenericArmsThatCallOnlyTheirOwnEngineMethod() {
+        for ((name, method, _) in RECEIPT_ARMS) {
+            assertFalse("$name must not be refused by name", genericCallRefuses(name))
+            val arm = arm(name)
+            assertEquals("$name must call engine.$method( once", 1, count(arm, "engine.$method("))
+            // One engine call and no other: no provisioning (enable), no fallback.
+            assertEquals("$name's arm calls another engine method", 1, count(arm, "engine."))
+            assertEquals("engine.$method( must appear only in its arm", 1, count(code, "engine.$method("))
+        }
+    }
+
+    @Test
+    fun receiptArmsPassTheirArgumentsThroughAndDecideNothing() {
+        for ((name, _, pinned) in RECEIPT_ARMS) {
+            val arm = arm(name).replace(Regex("\\s+"), "")
+            assertEquals("$name's arm is not the pinned pass-through", pinned, arm)
+        }
+    }
+
+    @Test
+    fun receiptArgumentReadersAreStrict() {
+        val optional = decl("private fun optionalString(call: PluginCall, key: String): String?")
+        assertTrue(optional.contains("if (call.data.isNull(key)) null else requireString(call, key)"))
+        val bool = decl("private fun requireBoolean(call: PluginCall, key: String): Boolean")
+        assertTrue(bool.contains("call.getBoolean(key)"))
+        assertTrue(bool.contains("?: throw E2eeException.Failure("))
+        assertTrue(bool.contains("invalid_argument"))
+        assertEquals("requireBoolean has exactly one fallback, the throw", 1, count(bool, "?:"))
+        // The optional reader defers to requireString, which throws on null.
+        val string = decl("private fun requireString(call: PluginCall, key: String): String")
+        assertTrue(string.contains("call.getString(key) ?: throw E2eeException.Failure("))
+    }
+
+    /**
+     * What the two readers above are built on, by calling Capacitor itself: JSON null and an
+     * absent key are both `isNull` (so both read as no pointer); a present non-string is not
+     * `isNull` and `getString` answers null for it (so `optionalString` reaches requireString's
+     * throw rather than a quiet null); `getBoolean` answers null for anything but a JSON
+     * boolean (so `requireBoolean` throws rather than defaulting).
+     */
+    @Test
+    fun capacitorReadersBehaveAsTheReceiptReadersAssume() {
+        val data =
+            JSObject(
+                "{\"text\":\"01J\",\"nil\":null,\"number\":5,\"flag\":true,\"no\":false," +
+                    "\"word\":\"true\",\"list\":[\"a\"],\"object\":{}}",
+            )
+        val call = PluginCall(null, "E2ee", "1", "call", data)
+        assertTrue(call.data.isNull("absent"))
+        assertTrue(call.data.isNull("nil"))
+        for (present in listOf("text", "number", "flag", "word", "list", "object")) {
+            assertFalse("$present is present", call.data.isNull(present))
+        }
+        assertEquals("01J", call.getString("text"))
+        for (notString in listOf("number", "flag", "list", "object", "nil", "absent")) {
+            assertNull("getString($notString) must be null", call.getString(notString))
+        }
+        assertEquals(true, call.getBoolean("flag"))
+        assertEquals(false, call.getBoolean("no"))
+        for (notBoolean in listOf("word", "number", "text", "list", "object", "nil", "absent")) {
+            assertNull("getBoolean($notBoolean) must be null", call.getBoolean(notBoolean))
+        }
     }
 
     @Test

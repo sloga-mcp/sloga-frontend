@@ -1022,6 +1022,10 @@ internal open class UniffiVTableCallbackInterfaceTextConfirm(
 
 
 
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -1072,6 +1076,8 @@ fun uniffi_acutest_e2ee_checksum_method_e2eeengine_backup_rotate(
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_backup_status(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_confirm_peer_downgrade(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_confirm_receipts(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_conversation_state(
 ): Short
@@ -1192,6 +1198,8 @@ fun uniffi_acutest_e2ee_checksum_method_e2eeengine_safety_number(
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_send_mode(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_send_mode_group(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_send_receipts(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_sign_claim(
 ): Short
@@ -1380,6 +1388,8 @@ fun uniffi_acutest_e2ee_fn_method_e2eeengine_backup_status(`ptr`: Pointer,uniffi
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_confirm_peer_downgrade(`ptr`: Pointer,`conversationId`: RustBuffer.ByValue,`accept`: Byte,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_confirm_receipts(`ptr`: Pointer,`conversation`: RustBuffer.ByValue,`deliveredTo`: RustBuffer.ByValue,`openedTo`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_conversation_state(`ptr`: Pointer,`peerUserId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_decrypt(`ptr`: Pointer,`envelopeJson`: RustBuffer.ByValue,`selfUserId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1499,6 +1509,8 @@ fun uniffi_acutest_e2ee_fn_method_e2eeengine_safety_number(`ptr`: Pointer,`selfU
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_send_mode(`ptr`: Pointer,`peerUserId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_send_mode_group(`ptr`: Pointer,`conversationId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_send_receipts(`ptr`: Pointer,`conversation`: RustBuffer.ByValue,`selfUserId`: RustBuffer.ByValue,`deliveredTo`: RustBuffer.ByValue,`openedTo`: RustBuffer.ByValue,`resend`: Byte,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_sign_claim(`ptr`: Pointer,`sessionId`: RustBuffer.ByValue,`nonce`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -1788,7 +1800,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_confirm_peer_downgrade() != 40636.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_conversation_state() != 51294.toShort()) {
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_confirm_receipts() != 44428.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_conversation_state() != 20495.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_decrypt() != 556.toShort()) {
@@ -1833,7 +1848,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_group_state() != 32663.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_handle_receipts() != 39596.toShort()) {
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_handle_receipts() != 56749.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_history() != 42752.toShort()) {
@@ -1966,6 +1981,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_send_mode_group() != 32275.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_send_receipts() != 58025.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_sign_claim() != 48068.toShort()) {
@@ -2683,9 +2701,22 @@ public interface E2eeEngineInterface {
     fun `confirmPeerDowngrade`(`conversationId`: kotlin.String, `accept`: kotlin.Boolean)
     
     /**
-     * JSON `ConversationState`.
-     * Never-provision fast path: fresh-store answer — no pins, no sticky
-     * state (HIGH-1 belt).
+     * After a receipt POST was accepted: the `delivered_to` / `opened_to`
+     * row ids THAT [`Self::send_receipts`] call returned (null for an
+     * absent one). JSON `ConfirmReceipts` (`{moved: bool}`). Each pointer
+     * moves forward only, to its own named row; a row that is gone names
+     * nothing. Never provisions: no store has nothing to confirm
+     * (`{"moved":false}`).
+     */
+    fun `confirmReceipts`(`conversation`: kotlin.String, `deliveredTo`: kotlin.String?, `openedTo`: kotlin.String?): kotlin.String
+    
+    /**
+     * JSON `ConversationState`, including the message status fields
+     * (`status_delivered_to`, `status_opened_to`, `peer_status_capable`,
+     * `status_receipt_seen`) exactly as core serializes them.
+     * Never-provision fast path: core's fresh-store answer
+     * (`ConversationState::unprovisioned`) — no pins, no sticky state, no
+     * status (HIGH-1 belt).
      */
     fun `conversationState`(`peerUserId`: kotlin.String): kotlin.String
     
@@ -2830,7 +2861,12 @@ public interface E2eeEngineInterface {
     
     /**
      * Apply JSON `POST /e2ee/messages` receipts; returns the JSON array of
-     * revoked device ids.
+     * revoked device ids. Same never-provision fast path as
+     * `device_removed`, mirroring the desktop `ShellEngine::handle_receipts`:
+     * the webview applies these after every 2xx send POST, and
+     * message-status receipts are posted without user action, so a POST in
+     * flight across a wipe must not resurrect the store. No store means no
+     * pins and no sessions: nothing to revoke, the empty array.
      */
     fun `handleReceipts`(`receiptsJson`: kotlin.String): kotlin.String
     
@@ -3237,6 +3273,20 @@ public interface E2eeEngineInterface {
      * never-provisioned fast path.
      */
     fun `sendModeGroup`(`conversationId`: kotlin.String): kotlin.String
+    
+    /**
+     * Build a receipt for a 1:1 encrypted dm: JSON `SendReceipts`
+     * (`{payload: SendMessagesPayload | null, delivered_to?, opened_to?}`).
+     * `delivered_to` / `opened_to` are LOCAL row ids of incoming rows (null
+     * when absent); `resend` is required and has no default (with `true`
+     * the pointers must be null). Every call builds a new payload: post it
+     * once, and retry by calling again, never by re-posting it. The row ids
+     * returned are what [`Self::confirm_receipts`] takes after the POST was
+     * accepted. Fires from a timer and the chat being looked at, never from
+     * a user action that opts in, so it never provisions: no store answers
+     * `not_enabled`.
+     */
+    fun `sendReceipts`(`conversation`: kotlin.String, `selfUserId`: kotlin.String, `deliveredTo`: kotlin.String?, `openedTo`: kotlin.String?, `resend`: kotlin.Boolean): kotlin.String
     
     /**
      * Signature (base64) over the bonfire device-claim challenge.
@@ -3987,9 +4037,33 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
 
     
     /**
-     * JSON `ConversationState`.
-     * Never-provision fast path: fresh-store answer — no pins, no sticky
-     * state (HIGH-1 belt).
+     * After a receipt POST was accepted: the `delivered_to` / `opened_to`
+     * row ids THAT [`Self::send_receipts`] call returned (null for an
+     * absent one). JSON `ConfirmReceipts` (`{moved: bool}`). Each pointer
+     * moves forward only, to its own named row; a row that is gone names
+     * nothing. Never provisions: no store has nothing to confirm
+     * (`{"moved":false}`).
+     */
+    @Throws(E2eeException::class)override fun `confirmReceipts`(`conversation`: kotlin.String, `deliveredTo`: kotlin.String?, `openedTo`: kotlin.String?): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_confirm_receipts(
+        it, FfiConverterString.lower(`conversation`),FfiConverterOptionalString.lower(`deliveredTo`),FfiConverterOptionalString.lower(`openedTo`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * JSON `ConversationState`, including the message status fields
+     * (`status_delivered_to`, `status_opened_to`, `peer_status_capable`,
+     * `status_receipt_seen`) exactly as core serializes them.
+     * Never-provision fast path: core's fresh-store answer
+     * (`ConversationState::unprovisioned`) — no pins, no sticky state, no
+     * status (HIGH-1 belt).
      */
     @Throws(E2eeException::class)override fun `conversationState`(`peerUserId`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
@@ -4298,7 +4372,12 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
     
     /**
      * Apply JSON `POST /e2ee/messages` receipts; returns the JSON array of
-     * revoked device ids.
+     * revoked device ids. Same never-provision fast path as
+     * `device_removed`, mirroring the desktop `ShellEngine::handle_receipts`:
+     * the webview applies these after every 2xx send POST, and
+     * message-status receipts are posted without user action, so a POST in
+     * flight across a wipe must not resurrect the store. No store means no
+     * pins and no sessions: nothing to revoke, the empty array.
      */
     @Throws(E2eeException::class)override fun `handleReceipts`(`receiptsJson`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
@@ -5185,6 +5264,31 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
     uniffiRustCallWithError(E2eeException) { _status ->
     UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_send_mode_group(
         it, FfiConverterString.lower(`conversationId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Build a receipt for a 1:1 encrypted dm: JSON `SendReceipts`
+     * (`{payload: SendMessagesPayload | null, delivered_to?, opened_to?}`).
+     * `delivered_to` / `opened_to` are LOCAL row ids of incoming rows (null
+     * when absent); `resend` is required and has no default (with `true`
+     * the pointers must be null). Every call builds a new payload: post it
+     * once, and retry by calling again, never by re-posting it. The row ids
+     * returned are what [`Self::confirm_receipts`] takes after the POST was
+     * accepted. Fires from a timer and the chat being looked at, never from
+     * a user action that opts in, so it never provisions: no store answers
+     * `not_enabled`.
+     */
+    @Throws(E2eeException::class)override fun `sendReceipts`(`conversation`: kotlin.String, `selfUserId`: kotlin.String, `deliveredTo`: kotlin.String?, `openedTo`: kotlin.String?, `resend`: kotlin.Boolean): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_send_receipts(
+        it, FfiConverterString.lower(`conversation`),FfiConverterString.lower(`selfUserId`),FfiConverterOptionalString.lower(`deliveredTo`),FfiConverterOptionalString.lower(`openedTo`),FfiConverterBoolean.lower(`resend`),_status)
 }
     }
     )

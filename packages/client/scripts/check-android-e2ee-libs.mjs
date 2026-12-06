@@ -28,8 +28,9 @@
  *    text_history_link_build and text_history_import; an S4 .kt lacks S3's
  *    12 text_attachment_* methods), and the six timed/delete methods of
  *    Slice 1 (EPH_METHODS; every .kt before the Slice 1 regen lacks all
- *    six), and each .so exports both the method and its checksum function
- *    for those too;
+ *    six) and the two message status methods of Slice 3 (RECEIPT_METHODS;
+ *    every .kt before the Slice 3 regen lacks both), and each .so exports
+ *    both the method and its checksum function for those too;
  *  - no PROVENANCE file sits anywhere under jniLibs/ (the old
  *    build-android.ps1 location), where the APK would package it.
  *
@@ -122,6 +123,11 @@ export const EPH_METHODS = [
   "sweep",
   "newest_message",
 ];
+
+// Message status receipts (Slice 3, plan F8): E2eePlugin.kt calls both, so a
+// .kt or .so without them does not compile or fails at load. regen-android.sh
+// checks the same two names as its STATUS_METHODS list; keep them in step.
+export const RECEIPT_METHODS = ["send_receipts", "confirm_receipts"];
 
 const CONTRACT_VERSION_SYMBOL = "ffi_acutest_e2ee_uniffi_contract_version";
 // Every native symbol the bindings bind by name.
@@ -292,6 +298,11 @@ export function missingEphMethods(kt) {
   return missingMethods(kt, EPH_METHODS);
 }
 
+/** The RECEIPT_METHODS the .kt does not both declare and checksum. */
+export function missingReceiptMethods(kt) {
+  return missingMethods(kt, RECEIPT_METHODS);
+}
+
 /** The `methods` the .kt does not both declare and checksum. */
 function missingMethods(kt, methods) {
   return methods.filter((m) => {
@@ -399,6 +410,12 @@ export function checkAndroidE2eeLibs(root, { expectDesktopCommit } = {}) {
         `${KT_REL} lacks ${missingEph.length} of ${EPH_METHODS.length} timed/delete methods (stale bindings?): ${missingEph.join(" ")}`,
       );
     }
+    const missingReceipts = missingReceiptMethods(kt);
+    if (missingReceipts.length > 0) {
+      fail(
+        `${KT_REL} lacks ${missingReceipts.length} of ${RECEIPT_METHODS.length} message status methods (stale bindings?): ${missingReceipts.join(" ")}`,
+      );
+    }
     if (!kt.includes(CONTRACT_VERSION_SYMBOL)) {
       fail(`${KT_REL} does not reference ${CONTRACT_VERSION_SYMBOL}`);
     }
@@ -411,9 +428,10 @@ export function checkAndroidE2eeLibs(root, { expectDesktopCommit } = {}) {
   }
 
   // Symbols the .so files must export: everything the .kt binds, plus the
-  // text plane's and the timed/delete methods and checksums named explicitly.
+  // text plane's, the timed/delete and the message status methods and
+  // checksums named explicitly.
   const required = new Set(kt === null ? [] : ktSymbols(kt));
-  for (const m of [...TEXT_METHODS, ...EPH_METHODS]) {
+  for (const m of [...TEXT_METHODS, ...EPH_METHODS, ...RECEIPT_METHODS]) {
     required.add(`uniffi_acutest_e2ee_fn_method_e2eeengine_${m}`);
     required.add(`uniffi_acutest_e2ee_checksum_method_e2eeengine_${m}`);
   }
