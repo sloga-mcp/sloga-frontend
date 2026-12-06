@@ -127,21 +127,21 @@ export function useDirectMessageStatus(opts: {
    * @param channelId The conversation
    * @param shownUpTo The newest message the view showed at the final
    *   measurement. It bounds both sides. When it is undefined (not named),
-   *   the plain side is not called and the encrypted side uses its own bound.
+   *   neither side is called: with no argument the plain side would report
+   *   the channel's last message and the encrypted side the newest row in
+   *   its cache, and neither is known to be on screen.
    */
   function noteOpened(channelId: string, shownUpTo: string | undefined) {
     const channel = untrack(opts.channel);
     if (channel.id !== channelId || channel.type !== "DirectMessage") return;
+    if (shownUpTo === undefined) return;
 
     // Plain side: stoat.js answers only for a DM proven plain, and reports
-    // no further than the bound. Never called without one: no argument
-    // would report the channel's last message, which may not be on screen
-    if (shownUpTo !== undefined) {
-      try {
-        channel.noteOpened(shownUpTo);
-      } catch (error) {
-        console.warn("[status] opened (plain) failed", channelId, error);
-      }
+    // no further than the bound
+    try {
+      channel.noteOpened(shownUpTo);
+    } catch (error) {
+      console.warn("[status] opened (plain) failed", channelId, error);
     }
 
     // Encrypted side: the E2EE layer answers only when its own gate is on

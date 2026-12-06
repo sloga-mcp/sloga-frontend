@@ -478,7 +478,9 @@ export function Message(props: Props) {
    * the DM's combined answer is on; a row this page ever knew as encrypted
    * gets neither. My setting is checked here as well: the server's "off"
    * broadcast is capped and never replayed, so a stale `enabled` entry must
-   * not outlive the switch on this side.
+   * not outlive the switch on this side. No mark either until the partner
+   * has reported at least once (a pointer is set): an app that cannot
+   * report, such as an older one, would otherwise leave "Sent" forever.
    */
   const statusState = createMemo((): MessageStatusState | undefined => {
     if (!statusRow() || statusSendOpen()) return undefined;
@@ -488,6 +490,12 @@ export function Message(props: Props) {
     if (client().user?.messageStatusSetting !== true) return undefined;
     const pointers = client().channelStatus.get(props.message.channelId);
     if (pointers?.enabled !== true) return undefined;
+    if (
+      typeof pointers.deliveredTo !== "string" &&
+      typeof pointers.openedTo !== "string"
+    ) {
+      return undefined;
+    }
     return statusOf(props.message.id, pointers);
   });
 

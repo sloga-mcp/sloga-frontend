@@ -292,7 +292,30 @@ test("MS3: a plain row needs the feature and enabled === true", () => {
       `enabled ${String(enabled)}`,
     );
   }
-  assert.equal(run({ entry: { enabled: true } }).value, "sent");
+  // Enabled, but the partner has never reported (an older app): no mark,
+  // not a "Sent" that never moves.
+  assert.equal(run({ entry: { enabled: true } }).value, undefined);
+  for (const p of [null, 0, 1, {}]) {
+    assert.equal(
+      run({ entry: { enabled: true, deliveredTo: p, openedTo: p } }).value,
+      undefined,
+      `pointer ${JSON.stringify(p)}`,
+    );
+  }
+  // One pointer is enough; a newer row of mine is then "sent".
+  assert.equal(
+    run({ messageId: id(8), entry: { enabled: true, deliveredTo: id(7) } })
+      .value,
+    "sent",
+  );
+  assert.equal(
+    run({ messageId: id(8), entry: { enabled: true, openedTo: id(6) } }).value,
+    "sent",
+  );
+  assert.equal(
+    run({ messageId: id(6), entry: { enabled: true, openedTo: id(6) } }).value,
+    "opened",
+  );
 });
 
 test("MS3: a row this page knew as encrypted gets no plain mark", () => {

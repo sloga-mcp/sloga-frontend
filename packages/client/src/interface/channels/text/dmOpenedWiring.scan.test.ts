@@ -156,11 +156,16 @@ test("W1 the hook builds the moment from every live input and re-checks before r
   assert.equal(count(hook, "noteOpened(channelId"), 2); // declaration + call
   assert.equal(count(hook, "noteOpened(channelId, shownUpTo);"), 1);
 
-  // The plain side gets the same bound, and is not called without one (no
-  // argument would report the last message, which may not be on screen)
-  assert.match(
-    hook,
-    /if \(shownUpTo !== undefined\) \{\s*try \{\s*channel\.noteOpened\(shownUpTo\);/,
+  // Neither side is called without a bound (no argument would report the
+  // last message, or the newest cached row, which may not be on screen):
+  // the early return comes before both calls
+  const report = bodyOf(hook, /function noteOpened\(channelId: string/);
+  const noBound = report.indexOf("if (shownUpTo === undefined) return;");
+  assert.ok(noBound >= 0, "no early return without a bound");
+  assert.ok(
+    noBound < report.indexOf("channel.noteOpened(shownUpTo);") &&
+      noBound < report.indexOf("e2ee.noteOpened(conversation, shownUpTo);"),
+    "a side is called before the bound is checked",
   );
   assert.equal(count(hook, "channel.noteOpened("), 1);
 
