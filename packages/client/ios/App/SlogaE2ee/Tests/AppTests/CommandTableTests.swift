@@ -25,6 +25,13 @@
 // object of the two timed sends, and sweep / newest_message among the reads
 // that never provision were added here. They compile only against bindings
 // regenerated with those methods (desktop 1557f9c or later).
+//
+// Slice 3 (encrypted message status, plan F8): e2ee_send_receipts and
+// e2ee_confirm_receipts are `.out` until the xcframework is regenerated with
+// them (the committed bindings have neither method, so no engine reference
+// can compile here yet). They are pinned by name, by count and by their
+// refusal through `call`. The regeneration moves them to contractGeneric,
+// with references, like contractSliceOne.
 //   - The surface Capacitor resolves: JS name, method list, selectors.
 //   - Behaviour through a real CAPPluginCall, invoked the way Capacitor's
 //     handleJSCall does (`perform(selector, with:)` on a serial queue):
@@ -114,6 +121,13 @@ private let contractSliceOne: [String] = [
     "e2ee_delete_for_everyone",
     "e2ee_sweep",
     "e2ee_newest_message",
+]
+
+/// Slice 3 (plan F8): the two receipt commands, hand-typed from the plan.
+/// `.out` until the xcframework has them; then generic, like contractSliceOne.
+private let contractSliceThreeOut: [String] = [
+    "e2ee_send_receipts",
+    "e2ee_confirm_receipts",
 ]
 
 private let contractNative: [String] = [
@@ -512,11 +526,12 @@ final class CommandTableTests: XCTestCase {
         XCTAssertEqual(native.count, 2)
         XCTAssertEqual(call.count, pin(22, wrong: 23))
         XCTAssertEqual(dedicated.count, 8)
-        XCTAssertEqual(out.count, 47)
+        XCTAssertEqual(out.count, 49)
         XCTAssertEqual(out.count, E2eeCommands.outCount)
         // Protected S4 appended the two history names and S3 the twelve file
         // commands; iOS never builds the text manager, so all stay `.out`.
-        XCTAssertEqual(Array(out.suffix(14)), [
+        // Slice 3's two receipt commands come after them (below).
+        XCTAssertEqual(Array(out.dropLast(2).suffix(14)), [
             "e2ee_text_history_link_build",
             "e2ee_text_history_import",
             "e2ee_text_attachment_prepare",
@@ -532,13 +547,16 @@ final class CommandTableTests: XCTestCase {
             "e2ee_text_attachment_export",
             "e2ee_text_attachment_capability",
         ])
+        // Slice 3 appended the receipt commands last, `.out` until the
+        // xcframework has them.
+        XCTAssertEqual(Array(out.suffix(2)), contractSliceThreeOut)
         XCTAssertEqual(E2eeCommands.genericCount, 45)
         XCTAssertEqual(E2eeCommands.nativeCount, 2)
         XCTAssertEqual(E2eeCommands.callCount, pin(22, wrong: 0))
         XCTAssertEqual(E2eeCommands.dedicatedCount, 8)
-        XCTAssertEqual(E2eeCommands.outCount, 47)
-        XCTAssertEqual(E2eeCommands.table.count, 45 + 2 + 22 + 8 + 47)
-        XCTAssertEqual(E2eeCommands.table.count, 124)
+        XCTAssertEqual(E2eeCommands.outCount, 49)
+        XCTAssertEqual(E2eeCommands.table.count, 45 + 2 + 22 + 8 + 49)
+        XCTAssertEqual(E2eeCommands.table.count, 126)
     }
 
     func testEveryNameIsAnE2eeCommandName() {
@@ -793,6 +811,36 @@ final class CommandTableTests: XCTestCase {
             assertInvalidArgument(result, field: "name", inline: true, name.debugDescription)
         }
         assertNoDialog(since: baseline, "OUT and unknown names sent through call")
+    }
+
+    /// Slice 3 (plan F8): the receipt commands are LISTED `.out` (not merely
+    /// unknown) while the bindings lack both engine methods, and `call`
+    /// refuses each by name before any hand-off, even with well-formed
+    /// arguments, so the refusal is the route's and nothing is built or
+    /// confirmed on iOS.
+    func testSliceThreeReceiptCommandsAreOutUntilTheBindingsHaveThem() {
+        XCTAssertEqual(contractSliceThreeOut.count, 2)
+        XCTAssertEqual(duplicates(contractSliceThreeOut), [])
+        XCTAssertTrue(Set(contractSliceThreeOut).isDisjoint(with: contractGeneric))
+        XCTAssertTrue(Set(contractSliceThreeOut).isDisjoint(with: contractCall))
+        XCTAssertTrue(Set(contractSliceThreeOut).isDisjoint(with: contractDedicated.keys))
+
+        let out = Set(tableNames { $0 == .out })
+        for name in contractSliceThreeOut {
+            XCTAssertTrue(out.contains(name), "\(name) is a table line")
+            XCTAssertEqual(E2eeCommands.route(for: name), pin(.out, wrong: .generic), name)
+        }
+
+        let baseline = topIdentity()
+        let cases: [[String: Any]] = [
+            ["__cmd": "e2ee_send_receipts", "conversation": peerId, "selfUserId": selfId, "deliveredTo": NSNull(), "openedTo": NSNull(), "resend": true],
+            ["__cmd": "e2ee_confirm_receipts", "conversation": peerId, "deliveredTo": NSNull(), "openedTo": NSNull()],
+        ]
+        for options in cases {
+            let result = invoke("call", options)
+            assertInvalidArgument(result, field: "name", inline: true, "\(options)")
+        }
+        assertNoDialog(since: baseline, "receipt commands sent through call")
     }
 
     func testPeerDowngradeAcceptThroughCallIsRefused() {

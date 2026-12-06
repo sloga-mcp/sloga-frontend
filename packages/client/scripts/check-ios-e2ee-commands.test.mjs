@@ -192,8 +192,10 @@ describe("the real tree", () => {
       // e2ee_text_authority_sign (.out) makes it 104; S4's
       // e2ee_text_history_link_build and e2ee_text_history_import (.out)
       // make it 106; Slice 1's six timed/delete commands (.generic) make it
-      // 112; S3's 12 e2ee_text_attachment_* (.out) make it 124.
-      /^ok: table generic 45, native 2, call 22, dedicated 8, out 47;/,
+      // 112; S3's 12 e2ee_text_attachment_* (.out) make it 124; Slice 3's
+      // two receipt commands (.out until the xcframework has them) make it
+      // 126.
+      /^ok: table generic 45, native 2, call 22, dedicated 8, out 49;/,
     );
   });
 
@@ -238,7 +240,40 @@ describe("G6 command table", () => {
         "G6-fe-unlisted",
         [`e2ee_text_attachment_${suffix} is not in E2eeCommands.table`],
         [COMMANDS, `        ("e2ee_text_attachment_${suffix}", .out),\n`, ""],
-        [COMMANDS, "static let outCount = 47", "static let outCount = 46"],
+        [COMMANDS, "static let outCount = 49", "static let outCount = 48"],
+      );
+    });
+  }
+
+  // Slice 3: e2ee.ts does not name the receipt commands yet, so once the
+  // counts follow a lost or misspelt row only G6-receipt-route sees it.
+  for (const name of ["e2ee_send_receipts", "e2ee_confirm_receipts"]) {
+    test(`the ${name} row missing, its count lowered with it`, () => {
+      expectViolationWith(
+        "G6-receipt-route",
+        [`${name} must be .out`, "is missing"],
+        [COMMANDS, `        ("${name}", .out),\n`, ""],
+        [COMMANDS, "static let outCount = 49", "static let outCount = 48"],
+      );
+    });
+
+    test(`the ${name} row misspelt`, () => {
+      expectViolationWith(
+        "G6-receipt-route",
+        [`${name} must be .out`, "is missing"],
+        [
+          COMMANDS,
+          `("${name}", .out),`,
+          `("${name.replace("receipts", "receipt")}", .out),`,
+        ],
+      );
+    });
+
+    test(`the ${name} row routed generic before the bindings have it`, () => {
+      expectViolationWith(
+        "G6-receipt-route",
+        [`${name} must be .out (the bindings do not export`, "is .generic"],
+        [COMMANDS, `("${name}", .out),`, `("${name}", .generic),`],
       );
     });
   }
@@ -1522,6 +1557,8 @@ const W_OUT = [
   "e2ee_text_attachment_meta",
   "e2ee_text_attachment_export",
   "e2ee_text_attachment_capability",
+  "e2ee_send_receipts",
+  "e2ee_confirm_receipts",
 ];
 /** Gated engine method (snake) → its dedicated plugin method. */
 const W_GATED = {
@@ -1584,7 +1621,7 @@ const W_COMMANDS_SWIFT = [
   "    static let nativeCount = 2",
   "    static let callCount = 22",
   "    static let dedicatedCount = 8",
-  "    static let outCount = 47",
+  "    static let outCount = 49",
   "",
   "    static func route(for name: String) -> E2eeRoute {",
   "        .out",
@@ -2562,16 +2599,16 @@ describe("phase 2: the command table (C-W2-3)", () => {
     );
   });
 
-  test("a 48th .out name, its static count kept in step", () => {
+  test("a 50th .out name, its static count kept in step", () => {
     worldExpect(
       "G6-count",
-      ["the table has 48 .out lines; the contract pins 47"],
+      ["the table has 50 .out lines; the contract pins 49"],
       [
         COMMANDS,
         '        ("e2ee_rc_start", .out),\n',
         '        ("e2ee_rc_start", .out),\n        ("e2ee_rc_extra", .out),\n',
       ],
-      [COMMANDS, "static let outCount = 47", "static let outCount = 48"],
+      [COMMANDS, "static let outCount = 49", "static let outCount = 50"],
     );
   });
 
@@ -2650,6 +2687,45 @@ describe("phase 2: the command table (C-W2-3)", () => {
       ],
     );
   });
+});
+
+describe("Slice 3: the receipt commands follow the bindings (G6-receipt-route)", () => {
+  const PROTOCOL =
+    "public protocol E2eeEngineProtocol: AnyObject, Sendable {\n";
+  const ANCHOR = "open func callFrameKeys()throws";
+  /** The bindings as a regeneration with the core's `snake` method leaves them. */
+  const regenerated = (snake) => [
+    [
+      BINDINGS,
+      PROTOCOL,
+      `${PROTOCOL}    func ${camel(snake)}() throws -> String\n`,
+    ],
+    [BINDINGS, ANCHOR, `${bindingMethod(snake)}\n${ANCHOR}`],
+  ];
+
+  test("the world's two .out rows, bindings without the methods, are clean", () => {
+    worldClean("G6-receipt-route");
+  });
+
+  for (const name of ["e2ee_send_receipts", "e2ee_confirm_receipts"]) {
+    test(`bindings regenerated with ${name}'s method, the row left .out`, () => {
+      worldExpect(
+        "G6-receipt-route",
+        [
+          `${name} must be .generic (the bindings export E2eeEngine.${camel(bare(name))}), is .out`,
+        ],
+        ...regenerated(bare(name)),
+      );
+    });
+
+    test(`bindings regenerated with ${name}'s method, the row routed .generic`, () => {
+      worldClean("G6-receipt-route", ...regenerated(bare(name)), [
+        COMMANDS,
+        `("${name}", .out),`,
+        `("${name}", .generic),`,
+      ]);
+    });
+  }
 });
 
 describe("phase 2: the bindings' call-plane surface (G8a-export)", () => {

@@ -34,7 +34,7 @@
  *                      `.native`, `.call`, `.out` or `.dedicated("m")`, one
  *                      per line; `dedicatedMethods` is one `"m",` per line
  *   G6-table-duplicate a name listed twice (any route)
- *   G6-count           generic 45 / native 2 / call 22 / dedicated 8 / out 47,
+ *   G6-count           generic 45 / native 2 / call 22 / dedicated 8 / out 49,
  *                      each equal to its static <route>Count (all five must
  *                      exist); so outCount also equals the number of `.out`
  *                      lines
@@ -68,6 +68,14 @@
  *                      the literal "options" appears nowhere else in
  *                      E2eePlugin.swift (absent, null or a non-object is
  *                      invalid_argument{options}, never a default)
+ *   G6-receipt-route   (Slice 3, plan F8) e2ee_send_receipts and
+ *                      e2ee_confirm_receipts are each a table line: `.out`
+ *                      while the bindings export no engine method for it
+ *                      (`call` rejects invalid_argument{name}, which the
+ *                      frontend reads as an unknown command), `.generic`
+ *                      once they do (the xcframework regeneration routes
+ *                      both, with their arms). A lost or misspelt row is
+ *                      seen even with the counts moved along with it
  *   G6-call-case       runCallPlane's `switch name`, as G6-generic-case, with
  *                      exactly the 22 call names
  *   G6-call-binding    every call name maps to an E2eeEngine method, as
@@ -593,6 +601,8 @@ const GENERIC = [
 ];
 /** The two sends with a REQUIRED `options` object (G6-timed-options). */
 const TIMED_SENDS = ["e2ee_encrypt_with", "e2ee_encrypt_group_with"];
+/** Slice 3's receipt commands (G6-receipt-route). */
+const RECEIPT_COMMANDS = ["e2ee_send_receipts", "e2ee_confirm_receipts"];
 const NATIVE = ["e2ee_attachment_copy_image", "e2ee_attachment_save"];
 /**
  * The MLS call plane on the `call` mux, run on the CALL worker by
@@ -651,7 +661,7 @@ const DEDICATED_METHODS = [
   "attachmentUpload",
   "attachmentFetch",
 ];
-const COUNTS = { generic: 45, native: 2, call: 22, dedicated: 8, out: 47 };
+const COUNTS = { generic: 45, native: 2, call: 22, dedicated: 8, out: 49 };
 /** Every route of the table, in the order the counts are reported. */
 const ROUTES = ["generic", "native", "call", "dedicated", "out"];
 
@@ -6307,6 +6317,22 @@ function check(opts) {
         bindings,
         m.p,
         `E2eeEngine.${m.name} is neither a generic target, a gated method nor a listed native-only method`,
+      );
+    }
+  }
+  // G6-receipt-route (Slice 3, plan F8): each receipt command is a table
+  // line, `.out` exactly while the bindings lack its engine method. e2ee.ts
+  // does not name them yet, so G6-fe-unlisted cannot see a lost row.
+  for (const name of RECEIPT_COMMANDS) {
+    const e = table.get(name);
+    const exported = Boolean(targetOf(name));
+    const want = exported ? "generic" : "out";
+    if (!e || e.route !== want) {
+      add(
+        "G6-receipt-route",
+        commands,
+        e ? e.p : null,
+        `${name} must be .${want} (the bindings ${exported ? "export" : "do not export"} E2eeEngine.${lowerCamel(name.slice("e2ee_".length))}), is ${e ? `.${e.route}` : "missing"}`,
       );
     }
   }
