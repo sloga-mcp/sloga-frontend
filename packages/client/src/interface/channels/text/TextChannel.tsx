@@ -15,6 +15,7 @@ import { decodeTime, ulid } from "ulid";
 
 import { DraftMessages, Messages, ScheduledMessagesBar } from "@revolt/app";
 import { TranslationPackHint } from "@revolt/app/interface/channels/text/TranslationPackHint";
+import type { NewestOnScreenCheck } from "@revolt/app/interface/channels/text/newestOnScreen";
 import { useClient } from "@revolt/client";
 import { appLocked } from "@revolt/client/appLock";
 import { useProtectedChannelOpen } from "@revolt/client/useProtectedChannel";
@@ -48,6 +49,7 @@ import { MemberSidebar } from "./MemberSidebar";
 import { ProtBanner } from "./ProtBanner";
 import { TextSearchSidebar } from "./TextSearchSidebar";
 import { ThreadsListSidebar } from "./ThreadsListSidebar";
+import { useDirectMessageStatus } from "./useDirectMessageStatus";
 
 /**
  * State of the channel sidebar
@@ -265,6 +267,37 @@ export function TextChannel(props: ChannelPageProps) {
     }
   });
 
+  // Which channel has its newest message on screen in the list (Messages).
+  // Only a 1:1 DM measures, and only while the server offers message
+  // status; any other list is never measured.
+  const statusList = () =>
+    props.channel.type === "DirectMessage" && client().messageStatusSupported();
+  const [newestOnScreen, setNewestOnScreen] = createSignal<string>();
+  createEffect(() => {
+    if (!statusList()) setNewestOnScreen(undefined);
+  });
+  let recheckNewest: (() => NewestOnScreenCheck) | undefined;
+
+  // Message status (1:1 DMs): opened at the moment the conversation is
+  // seen, muted ones included, and the status kept fresh while it is open.
+  // On a phone the conversation is on screen only while the drawer has
+  // settled on it (the drawer is undefined at wider layouts), and a side
+  // column (search, pins, threads) open there covers it entirely.
+  useDirectMessageStatus({
+    channel: () => props.channel,
+    atEnd,
+    newestOnScreen,
+    recheckNewestOnScreen: () => recheckNewest?.(),
+    chatVisible: () => {
+      const drawer = state.appDrawer();
+      return !drawer || drawer.state === SlideState.SHOWN;
+    },
+    sidePanelCovering: () =>
+      !!state.appDrawer() && sidebarState().state !== "default",
+    win: window,
+    doc: document,
+  });
+
   return (
     <>
       <Header placement="primary">
@@ -409,6 +442,10 @@ export function TextChannel(props: ChannelPageProps) {
             clearHighlightedMessage={() => navigate(".")}
             jumpToBottomRef={(ref) => (jumpToBottomRef = ref)}
             atEnd={[atEnd, setEnd]}
+            onNewestOnScreen={
+              statusList() ? (id) => setNewestOnScreen(id) : undefined
+            }
+            newestOnScreenCheckRef={(check) => (recheckNewest = check)}
           />
 
           <ScheduledMessagesBar channel={props.channel} />

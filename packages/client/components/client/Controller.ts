@@ -192,6 +192,9 @@ class Lifecycle {
       this.client.off("policyChanges", this.onPolicyChanges);
       this.client.off("error", this.onError);
       this.client.on("error", () => {}); // suppress stale unhandled errors
+      // The app drops a client without `logout()`: no delivered report,
+      // retry or status read of the old one may outlive it (message status)
+      this.client.stopMessageStatus();
       // The E2EE bridge's iOS plugin listener outlives the client; a stale
       // bridge must never take a recovery bundle for the new one (IE Stage 6).
       if (this.client.e2ee instanceof E2EEBridge) {

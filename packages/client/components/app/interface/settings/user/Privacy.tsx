@@ -22,6 +22,7 @@ import {
   setAppLockTimeout,
 } from "@revolt/client/appLock";
 import { type AppLockTimeout, readCode } from "@revolt/client/appLockPolicy";
+import type { E2EEBridge } from "@revolt/client/e2ee";
 import { latchedForClient } from "@revolt/client/encryptedOnlyLatch";
 import { useModals } from "@revolt/modal";
 import { useOnlyAdvert } from "@revolt/modal/modals/EncryptedOnlyOnboarding";
@@ -49,10 +50,15 @@ import { Symbol } from "@revolt/ui/components/utils/Symbol";
  * to Streamer Mode / Encryption in the sidebar.
  */
 export function PrivacySettings() {
+  const client = useClient();
+
   return (
     <Column gap="lg">
       <ProfileVisibility />
       <ActivitySharing />
+      <Show when={client().messageStatusSupported()}>
+        <MessageStatusSetting />
+      </Show>
       <EncryptedOnlyStatus />
       <Show when={appLockAvailable()}>
         <AppLockSettings />
@@ -209,6 +215,76 @@ function ActivitySharing() {
         }
       >
         <Trans>Share Game Activity</Trans>
+      </CategoryButton>
+    </CategoryButton.Group>
+  );
+}
+
+/**
+ * Message status: delivered and opened marks in 1:1 direct messages. The
+ * server combines both people's settings, so turning it off hides the marks
+ * for both sides of every DM. Only shown while the server offers it.
+ *
+ * Saves on change. The switch shows the new value straight away; a failed
+ * save drops it, so the switch goes back to the account's stored value.
+ *
+ * The E2EE bridge is told too, so encrypted receipts follow this device's
+ * choice before the server's echo arrives: off before the request (and it
+ * stays off if the request fails), on only after the server took it.
+ */
+function MessageStatusSetting() {
+  const client = useClient();
+  const { t } = useLingui();
+  const snackbar = useSnackbar();
+  const [saving, setSaving] = createSignal(false);
+  // The value being saved, shown until the save settles
+  const [pending, setPending] = createSignal<boolean>();
+
+  // Missing on the user object means on
+  const enabled = () =>
+    pending() ?? client().user?.messageStatusSetting !== false;
+
+  // Read when used: the client (and its bridge) can change while open
+  const e2ee = () => client().e2ee as E2EEBridge | undefined;
+
+  async function toggle() {
+    const user = client().user;
+    if (!user || saving()) return;
+
+    const next = !enabled();
+    setSaving(true);
+    setPending(next);
+    // Never less private than asked: off holds even if the save fails
+    if (!next) e2ee()?.noteOwnMessageStatusSetting(false);
+    try {
+      // `edit()` hydrates the reply, which carries the stored privacy
+      await user.edit({ privacy: { message_status: next } });
+      if (next) e2ee()?.noteOwnMessageStatusSetting(true);
+    } catch {
+      snackbar.show({
+        message: t`Could not update message status, try again.`,
+      });
+    } finally {
+      setPending(undefined);
+      setSaving(false);
+    }
+  }
+
+  return (
+    <CategoryButton.Group>
+      <CategoryButton
+        action={<Checkbox checked={enabled()} disabled={saving()} />}
+        disabled={saving()}
+        onClick={() => void toggle()}
+        icon={<Symbol>done_all</Symbol>}
+        description={
+          <Trans>
+            Show when messages are delivered and opened in direct messages. If
+            either of you turns this off, neither of you sees it.
+          </Trans>
+        }
+      >
+        <Trans>Message status</Trans>
       </CategoryButton>
     </CategoryButton.Group>
   );

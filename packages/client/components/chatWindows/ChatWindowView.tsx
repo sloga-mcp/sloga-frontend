@@ -19,6 +19,7 @@ import {
   ScheduledMessagesBar,
   UserContextMenu,
 } from "@revolt/app";
+import type { NewestOnScreenCheck } from "@revolt/app/interface/channels/text/newestOnScreen";
 import { FriendContextMenu } from "@revolt/app/menus/FriendContextMenu";
 import { useClient } from "@revolt/client";
 import * as chatShell from "@revolt/client/chatShell";
@@ -44,6 +45,7 @@ import { DisplayName } from "@revolt/ui/components/features/DisplayName";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
 import { MessageComposition } from "../../src/interface/channels/text/Composition";
+import { useDirectMessageStatus } from "../../src/interface/channels/text/useDirectMessageStatus";
 
 import { chatWindows, moveTab } from "./chatWindowsStore";
 
@@ -116,6 +118,30 @@ export function ChatWindowView(props: { channel: Channel; windowId: string }) {
     }
   });
 
+  // Message status (1:1 DMs), as TextChannel, judged by THIS window's focus
+  // and visibility. The host mounts only the active tab, so a mounted view
+  // is on screen; a minimized window reads as a hidden document. A chat
+  // window has no phone drawer or side column. The list reports per channel,
+  // so a tab swap without a remount never carries the old answer over.
+  // Only a 1:1 DM measures, and only while the server offers status.
+  const statusList = () =>
+    props.channel.type === "DirectMessage" && client().messageStatusSupported();
+  const [newestOnScreen, setNewestOnScreen] = createSignal<string>();
+  createEffect(() => {
+    if (!statusList()) setNewestOnScreen(undefined);
+  });
+  let recheckNewest: (() => NewestOnScreenCheck) | undefined;
+  useDirectMessageStatus({
+    channel: () => props.channel,
+    atEnd,
+    newestOnScreen,
+    recheckNewestOnScreen: () => recheckNewest?.(),
+    chatVisible: () => true,
+    sidePanelCovering: () => false,
+    win,
+    doc: ctx.doc,
+  });
+
   return (
     <div class={column()}>
       <ChatWindowHeader channel={props.channel} windowId={props.windowId} />
@@ -139,6 +165,10 @@ export function ChatWindowView(props: { channel: Channel; windowId: string }) {
         clearHighlightedMessage={() => void 0}
         jumpToBottomRef={(ref) => (jumpToBottomRef = ref)}
         atEnd={[atEnd, setEnd]}
+        onNewestOnScreen={
+          statusList() ? (id) => setNewestOnScreen(id) : undefined
+        }
+        newestOnScreenCheckRef={(check) => (recheckNewest = check)}
       />
       <ScheduledMessagesBar channel={props.channel} />
       <MessageComposition

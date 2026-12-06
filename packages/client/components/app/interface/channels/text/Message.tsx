@@ -23,6 +23,10 @@ import { styled } from "styled-system/jsx";
 import { decodeTime } from "ulid";
 
 import { useClient, useE2EE } from "@revolt/client";
+import {
+  type MessageStatusState,
+  statusOf,
+} from "@revolt/client/messageStatus";
 import { rowNoteCopy, rowStateCopy } from "@revolt/client/protectedCopy";
 import {
   type RowNote,
@@ -56,6 +60,7 @@ import {
 import { DisplayName } from "@revolt/ui/components/features/DisplayName";
 import { DisappearsIn } from "@revolt/ui/components/features/messaging/elements/DisappearsIn";
 import { Base as ReplyBase } from "@revolt/ui/components/features/messaging/elements/MessageReply";
+import { MessageStatus } from "@revolt/ui/components/features/messaging/elements/MessageStatus";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
 import { MessageContextMenu } from "../../../menus/MessageContextMenu";
@@ -423,6 +428,77 @@ export function Message(props: Props) {
       protectedRow: protectedRow(),
     });
 
+  /**
+   * Whether this row may carry a status mark (Sent / Delivered / Opened):
+   * my own message in a 1:1 direct message. Never a group, a server
+   * channel or saved notes, and never a system message.
+   */
+  const statusRow = () =>
+    !props.message.systemMessage &&
+    props.message.authorId !== undefined &&
+    props.message.authorId === client().user?.id &&
+    props.message.channel?.type === "DirectMessage";
+
+  /**
+   * Whether my send of this row is still in the outbox: sending, unsent or
+   * failed (a sent entry is removed). An encrypted row is matched by its
+   * sender-made `mid` from the native meta (its row id is the store's, not
+   * the entry's), a server row by the entry's key as its nonce. The outbox
+   * outlives a reload, so this also covers a send that failed before one.
+   * Such a row shows no mark: it may never have reached the peer.
+   */
+  const statusSendOpen = () => {
+    const nonce = props.message.nonce;
+    const mid = e2ee?.messageMeta.get(props.message.id)?.mid;
+    return state.draft
+      .getPendingMessages(props.message.channelId)
+      .some(
+        (entry) =>
+          (mid !== undefined && entry.mid === mid) ||
+          (nonce !== undefined && entry.idempotencyKey === nonce),
+      );
+  };
+
+  /**
+   * The native status of a trusted encrypted row, asked of the bridge only
+   * for a row that may carry a mark. A memo, so the row holds one accessor
+   * instead of asking the bridge on every read.
+   */
+  const encryptedStatus = createMemo(() =>
+    e2ee && statusRow() && isEncrypted()
+      ? e2ee.messageStatus(props.message.id)
+      : undefined,
+  );
+
+  /**
+   * The mark this row shows, if any. An encrypted row takes the native
+   * status only, and shows nothing without one: never the partner's server
+   * pointers, even when they are there. A server row takes those pointers
+   * only while the server offers message status, my own setting is on and
+   * the DM's combined answer is on; a row this page ever knew as encrypted
+   * gets neither. My setting is checked here as well: the server's "off"
+   * broadcast is capped and never replayed, so a stale `enabled` entry must
+   * not outlive the switch on this side.
+   */
+  const statusState = createMemo((): MessageStatusState | undefined => {
+    if (!statusRow() || statusSendOpen()) return undefined;
+    if (isEncrypted()) return encryptedStatus()?.();
+    if (e2ee?.wasEncryptedMessage(props.message.id)) return undefined;
+    if (!client().messageStatusSupported()) return undefined;
+    if (client().user?.messageStatusSetting !== true) return undefined;
+    const pointers = client().channelStatus.get(props.message.channelId);
+    if (pointers?.enabled !== true) return undefined;
+    return statusOf(props.message.id, pointers);
+  });
+
+  /** The mark itself, built again only when its state changes. */
+  const statusMark = createMemo(() => {
+    const mark = statusState();
+    return mark ? (
+      <MessageStatus state={mark} encrypted={isEncrypted()} />
+    ) : undefined;
+  });
+
   /*
    * The ordinary row. Written as an accessor rather than inline in the
    * `return` so a marker line can be rendered INSTEAD of it without moving
@@ -489,6 +565,7 @@ export function Message(props: Props) {
         editing={props.editing}
         isLink={props.isLink}
         ephemeral={props.message.isEphemeral}
+        status={statusMark()}
         tail={props.tail || state.settings.getValue("appearance:compact_mode")}
         header={
           <>

@@ -28,6 +28,7 @@
  */
 import { Capacitor, registerPlugin } from "@capacitor/core";
 import { ReactiveMap } from "@solid-primitives/map";
+import type { Accessor } from "solid-js";
 import { ulid } from "ulid";
 
 import type {
@@ -156,6 +157,7 @@ import {
   MLS_REQUEST_DEADLINE_MS,
   settleCallRosterReconcile,
 } from "./e2eeRatelimitPolicy";
+import { createReceiptScheduler } from "./e2eeReceipts.ts";
 import {
   type DeleteForEveryoneResult,
   type RetractNotice,
@@ -795,6 +797,8 @@ type HistoryRow = {
   eph?: boolean;
   /** When a timed row disappears, Unix ms */
   expires_at?: number | null;
+  /** Message status of an own row with a mid (Slice 3); absent = none */
+  status?: "delivered" | "opened" | null;
 };
 
 type DecryptOutcome =
@@ -846,6 +850,185 @@ type EncryptResult = {
   /** Present exactly when the message was sent as a timed one (Unix ms) */
   expires_at?: number;
 };
+
+// ---- Message status (Slice 3): encrypted receipts -------------------------
+
+/** The encrypted status mark of an own row in a 1:1 DM. */
+export type EncryptedMessageStatus = "sent" | "delivered" | "opened";
+
+/** Where receipt payloads go: never the ordinary route, never a plain PUT. */
+const RECEIPT_ROUTE = "/e2ee/messages/control";
+
+/** A delivered receipt waits this long after the last incoming decrypt. */
+const RECEIPT_DELIVERED_DELAY_MS = 1_500;
+
+/** At most one resend per conversation in this window (C2 FIX ROUND). */
+const RECEIPT_RESEND_FLOOR_MS = 30_000;
+
+/** A conversation-state read older than this is read again before a send. */
+const RECEIPT_VIEW_MAX_AGE_MS = 60_000;
+
+/** History rows read per page when looking for the newest incoming one. */
+const RECEIPT_HISTORY_PAGE = 100;
+
+/** The same-origin channel windows re-read a conversation's status on. */
+const STATUS_CHANNEL_NAME = "sloga-e2ee-status";
+
+/** A status pointer: a local row, compared by (created_at, id) (A-M6). */
+type ReceiptPointer = { id: string; created_at: number };
+
+/** What the core says about a 1:1 DM's message status. */
+type ReceiptView = {
+  delivered?: ReceiptPointer;
+  opened?: ReceiptPointer;
+  /** Bit 2 on some active device of the peer (D1) */
+  capable: boolean;
+  /** An authenticated receipt from the peer was applied here (A-m6) */
+  seen: boolean;
+  /** When this was read, Unix ms */
+  at: number;
+};
+
+/** `e2ee_send_receipts`' answer: a payload, and the rows it names. */
+type BuiltReceipts = {
+  payload: { envelopes?: unknown } | null;
+  delivered_to?: unknown;
+  opened_to?: unknown;
+};
+
+function receiptPointerOf(value: unknown): ReceiptPointer | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const { id, created_at } = value as { id?: unknown; created_at?: unknown };
+  return typeof id === "string" &&
+    id !== "" &&
+    typeof created_at === "number" &&
+    Number.isFinite(created_at)
+    ? { id, created_at }
+    : undefined;
+}
+
+/**
+ * The status half of `e2ee_conversation_state`, read defensively: a field
+ * that is missing or malformed reads as "no pointer" / false, which shows
+ * no mark and sends no receipt.
+ */
+function receiptViewOf(state: unknown, at: number): ReceiptView {
+  const fields = (typeof state === "object" && state !== null ? state : {}) as {
+    status_delivered_to?: unknown;
+    status_opened_to?: unknown;
+    peer_status_capable?: unknown;
+    status_receipt_seen?: unknown;
+  };
+  const delivered = receiptPointerOf(fields.status_delivered_to);
+  const opened = receiptPointerOf(fields.status_opened_to);
+  return {
+    ...(delivered ? { delivered } : {}),
+    ...(opened ? { opened } : {}),
+    capable: fields.peer_status_capable === true,
+    seen: fields.status_receipt_seen === true,
+    at,
+  };
+}
+
+/** A local row's place in its chat: `(created_at, id)` order (A-M6). */
+type RowPosition = { id: string; createdAt: number };
+
+/** Whether `a` comes after `b` in local row order. */
+function rowAfter(a: RowPosition, b: RowPosition): boolean {
+  return (
+    a.createdAt > b.createdAt || (a.createdAt === b.createdAt && a.id > b.id)
+  );
+}
+
+/** Whether a pointer covers a row, by local row order (A-M6). */
+function pointerCovers(
+  pointer: ReceiptPointer | undefined,
+  row: { id: string; createdAt: number },
+): boolean {
+  if (!pointer) return false;
+  return (
+    row.createdAt < pointer.created_at ||
+    (row.createdAt === pointer.created_at && row.id <= pointer.id)
+  );
+}
+
+/**
+ * Whether the server queued a receipt payload for EVERY device of the peer
+ * it was built for (C2 FIX ROUND, re-review MINOR-2): at least one envelope
+ * to the peer, and a `Queued` reply for each of them. Envelopes to own
+ * devices count neither way. Anything else is not confirmed: the next build
+ * or the reconnect resend covers it.
+ */
+function queuedForEveryPeerDevice(
+  payload: { envelopes?: unknown },
+  receipts: unknown,
+  peer: string,
+): boolean {
+  if (!Array.isArray(payload.envelopes) || !Array.isArray(receipts)) {
+    return false;
+  }
+  const devices = payload.envelopes.flatMap((envelope) => {
+    const shape = envelope as {
+      recipient_user_id?: unknown;
+      recipient_device_id?: unknown;
+    } | null;
+    return shape?.recipient_user_id === peer &&
+      typeof shape.recipient_device_id === "string"
+      ? [shape.recipient_device_id]
+      : [];
+  });
+  if (devices.length === 0) return false;
+  return devices.every((device) =>
+    receipts.some((receipt) => {
+      const shape = receipt as {
+        recipient_user_id?: unknown;
+        recipient_device_id?: unknown;
+        status?: unknown;
+      } | null;
+      return (
+        shape?.recipient_user_id === peer &&
+        shape.recipient_device_id === device &&
+        shape.status === "Queued"
+      );
+    }),
+  );
+}
+
+/**
+ * What a refusal of `e2ee_send_receipts` / `e2ee_confirm_receipts` means.
+ * `off`: receipts stop for the rest of this page and are never retried. A
+ * shell without the command (Tauri's "not found", Electron's
+ * `invalid_argument{command}`, Android and iOS `invalid_argument{name}`: an
+ * iOS build older than the one routing both as generic), and every malformed
+ * argument: Tauri rejects one with a plain string, Electron with
+ * `invalid_argument{args}`, Android with `invalid_argument{<camelKey>}`, the
+ * core with its own field. `stop`: the core says this is not an encrypted
+ * DM here; stop for that conversation. `skip`: this one is not sent (a
+ * downgrade, a changed identity, a busy store); the next trigger tries.
+ */
+function receiptRefusal(
+  command: string,
+  error: unknown,
+): "off" | "stop" | "skip" {
+  if (isUnknownCommand(command, error)) return "off";
+  if (typeof error === "string") return "off";
+  if (!isTypedError(error) || error.type !== "invalid_argument") return "skip";
+  if (error.field === "conversation") return "stop";
+  if (error.field === "downgrade_pending") return "skip";
+  return "off";
+}
+
+/**
+ * What a failed receipt POST means. `no_route`: a server without the
+ * control route (404, 405); every failed POST still moved the ratchet, so
+ * receipts stop for the page. `retry`: not taken (no answer, 429, 5xx);
+ * owed to the resend. `drop`: refused (any other 4xx); nothing to settle.
+ */
+function receiptPostFailure(error: unknown): "no_route" | "retry" | "drop" {
+  if (!(error instanceof E2EEApiError)) return "retry";
+  if (error.status === 404 || error.status === 405) return "no_route";
+  return error.status === 429 || error.status >= 500 ? "retry" : "drop";
+}
 
 /** User-facing error for encrypt-mode failures (never falls back) */
 export class E2EESendError extends Error {
@@ -2834,12 +3017,19 @@ export class E2EEBridge implements E2EEAdapter {
       this.#clearClaimRetry();
       // A (re)connect may follow any amount of missed device traffic
       this.#invalidateProof();
+      // No DM is plain to message status until this connect's seed ran,
+      // and no combined answer is trusted until read on this connect
+      this.#resetPlain();
+      this.#resetStatusConnect();
       void this.#runStartup();
     });
     // The courier's view only (see `#socketDown`): `#claimAccepted` itself
     // keeps its meaning for the group proof on every shell.
     client.on("disconnected", () => {
       this.#socketDown = true;
+      // stoat.js's Ready pass runs before the next `ready` reaches here
+      this.#resetPlain();
+      this.#resetStatusConnect();
     });
     client.on("channelGroupJoin", (channel, user) =>
       this.#onGroupJoin(channel, user.id),
@@ -3248,6 +3438,8 @@ export class E2EEBridge implements E2EEAdapter {
         if (this.#client.user?.e2eeEnabled) {
           this.restoreAvailable.set("state", true);
         }
+        // Message status: no store, so nothing here is encrypted
+        this.#plainSettledUnprovisioned();
         return;
       }
 
@@ -3311,7 +3503,15 @@ export class E2EEBridge implements E2EEAdapter {
           !this.storeOwnedByAnotherAccount.has("state") &&
           !this.deviceOwnedElsewhere.has("state")
         ) {
-          void this.#seedConversationOrder(++this.#seedGeneration);
+          const generation = ++this.#seedGeneration;
+          // The seed may put envelope ids into a chat's last message
+          this.#envelopeIdsSeen = true;
+          // Then message status: plain DMs proven, owed receipts resent
+          void this.#seedConversationOrder(generation)
+            .then(() => this.#afterSeed(generation))
+            .catch((error) =>
+              console.warn("[e2ee] message status start:", errorName(error)),
+            );
         }
       }
     } catch (error) {
@@ -3523,7 +3723,13 @@ export class E2EEBridge implements E2EEAdapter {
             }
           }
           if (!result) continue; // flag stays set for the next connect
-          await this.#api("POST", "/e2ee/messages", result.payload);
+          const reply = await this.#api<{ receipts?: unknown } | undefined>(
+            "POST",
+            "/e2ee/messages",
+            result.payload,
+          );
+          // Every 2xx reply's receipts reach the core (Slice 3, C3)
+          await this.#noteReceipts(reply?.receipts);
           await this.#invoke("e2ee_mark_downgrade_delivered", {
             conversationId,
           });
@@ -4604,6 +4810,8 @@ export class E2EEBridge implements E2EEAdapter {
       // ack its own copy) — never ack what we cannot decrypt durably
       return;
     }
+    // Encrypted traffic from this sender: their DM is not plain (Slice 3)
+    this.#markNotPlain(envelope.sender_user_id);
 
     // Our own id goes as its own argument, the same one every send passes:
     // native records it as the store's owner on first use, so the store
@@ -4645,6 +4853,8 @@ export class E2EEBridge implements E2EEAdapter {
     }
 
     const conversation = outcome.conversation;
+    // A copy from my own device names the peer here, not as its sender
+    this.#markNotPlain(conversation);
     const isGroup =
       outcome.kind === "message" && outcome.conversation_kind === "group";
 
@@ -4698,6 +4908,16 @@ export class E2EEBridge implements E2EEAdapter {
       } catch (error) {
         console.warn("[e2ee] conversation bump failed:", errorName(error));
       }
+    }
+
+    // Slice 3: an incoming text message from the peer of a 1:1 DM gets a
+    // delivered receipt, when one may be sent (the gate runs again there)
+    if (
+      bump?.origin === "incoming" &&
+      !isGroup &&
+      target?.type === "DirectMessage"
+    ) {
+      this.#noteIncomingReceipt(conversation, bump.id);
     }
   }
 
@@ -4824,6 +5044,13 @@ export class E2EEBridge implements E2EEAdapter {
       return null;
     }
 
+    // Message status: the row is stored, so this chat is encrypted, and it
+    // shows no mark until the server took it (C2 rule 8); a retry carries
+    // the same mid
+    this.#markNotPlain(peerId);
+    const unposted = result.mid;
+    if (unposted) this.#unpostedMids.set(unposted, true);
+
     let receipts: unknown[];
     try {
       ({ receipts } = await this.#api<{ receipts: unknown[] }>(
@@ -4831,6 +5058,7 @@ export class E2EEBridge implements E2EEAdapter {
         "/e2ee/messages",
         result.payload,
       ));
+      if (unposted) this.#unpostedMids.delete(unposted);
     } catch (error) {
       throw new E2EESendError(
         "The encrypted message could not be delivered. It was NOT sent unencrypted.",
@@ -5287,7 +5515,13 @@ export class E2EEBridge implements E2EEAdapter {
       }
       // Pins are durable in the native store: stop prefetching (DM parity)
       if (selfPrefetched) this.#selfDevicesUnpinned = false;
-      await this.#api("POST", "/e2ee/messages", result.payload);
+      const reply = await this.#api<{ receipts?: unknown } | undefined>(
+        "POST",
+        "/e2ee/messages",
+        result.payload,
+      );
+      // Every 2xx reply's receipts reach the core (Slice 3, C3)
+      await this.#noteReceipts(reply?.receipts);
       await this.#refreshGroupMode(channel.id);
       await this.#syncRecentConversation(channel.id, channel.id);
       return "ok";
@@ -5904,7 +6138,13 @@ export class E2EEBridge implements E2EEAdapter {
     }
 
     try {
-      await this.#api("POST", "/e2ee/messages", result.payload);
+      const reply = await this.#api<{ receipts?: unknown } | undefined>(
+        "POST",
+        "/e2ee/messages",
+        result.payload,
+      );
+      // Every 2xx reply's receipts reach the core (Slice 3, C3)
+      await this.#noteReceipts(reply?.receipts);
       await this.#invoke("e2ee_mark_downgrade_delivered", { conversationId });
     } catch {
       // Receipts unconfirmed — the pending-downgrade flag stays set and is
@@ -7356,6 +7596,27 @@ export class E2EEBridge implements E2EEAdapter {
     // fetches — also resumes fetches interrupted by a restart
     this.#trackAttachments(row);
     this.#trackMeta(row);
+    // Message status: the core's own status of an own row, and a chat with
+    // an encrypted row is never plain
+    if (row.status === "delivered" || row.status === "opened") {
+      this.#rowStatus.set(row.id, row.status);
+    }
+    this.#envelopeIdsSeen = true;
+    this.#markNotPlain(row.conversation);
+    const shown = this.#newestShown.get(row.conversation);
+    const at = { id: row.id, createdAt: row.created_at };
+    if (!shown || rowAfter(at, shown)) {
+      this.#newestShown.set(row.conversation, at);
+    }
+    // A newer incoming row (a decrypt, a load) moves a known anchor; an
+    // unknown one stays unknown (an older page must not stand in for it)
+    if (
+      row.direction === "in" &&
+      row.kind === "text" &&
+      this.#incomingAnchor.has(row.conversation)
+    ) {
+      this.#noteIncomingAnchor(row.conversation, at);
+    }
 
     // Author: prefer the native sender attribution (group transcripts carry
     // it); fall back to the dm heuristic (out ⇒ us, in ⇒ the conversation
@@ -8362,6 +8623,7 @@ export class E2EEBridge implements E2EEAdapter {
   }
 
   #noteGone(conversation: string, id: string): void {
+    this.#forgetIncomingAnchor(id);
     if (this.#removedIds.size >= 5_000) {
       const oldest = this.#removedIds.values().next().value;
       if (oldest !== undefined) this.#removedIds.delete(oldest);
@@ -8385,6 +8647,8 @@ export class E2EEBridge implements E2EEAdapter {
   #dropRow(id: string, channelId: string): void {
     this.attachmentMeta.delete(id);
     this.messageMeta.delete(id);
+    this.#rowStatus.delete(id);
+    this.#forgetIncomingAnchor(id);
     this.#expiry.forget(id);
     this.#ownBlobs.rowRemoved(id, Date.now());
     if (this.#droppedEncrypted.size >= 5_000) {
@@ -8556,6 +8820,12 @@ export class E2EEBridge implements E2EEAdapter {
     outcome: { silent?: string; conversation?: string; row_id?: string },
     sender: unknown,
   ): void {
+    // A receipt: `conversation` only when a status changed. Never unread,
+    // never a reorder, also when it came from my own device (D5)
+    if (outcome.silent === "receipt") {
+      this.#onReceiptApplied(outcome.conversation);
+      return;
+    }
     const action = silentAction(outcome);
     if (action.kind === "reconcile_sender") {
       if (typeof sender === "string" && sender) this.#reconcileParked(sender);
@@ -8600,6 +8870,940 @@ export class E2EEBridge implements E2EEAdapter {
     };
     if (wait <= 0) run();
     else this.#parkedTimers.set(sender, setTimeout(run, wait));
+  }
+
+  // ---- Message status (Slice 3): encrypted receipts in 1:1 DMs ----
+  //
+  // The core builds every receipt and picks its devices. This side decides
+  // WHETHER one may be built, from four answers that must all be yes (A-M8,
+  // fail closed): the user's own setting, the server's combined answer for
+  // the DM, the feature, and a peer device that applies receipts (D1). It
+  // decides WHEN through `e2eeReceipts.ts`, posts each built payload once,
+  // at once, to the control route, and confirms it only when the server
+  // queued it for every device of the peer (C2 FIX ROUND).
+
+  /** Delivered after an incoming decrypt; opened from `noteOpened`. */
+  #receipts = createReceiptScheduler({
+    delayMs: RECEIPT_DELIVERED_DELAY_MS,
+    send: (conversation, kind, rowId) => {
+      const pointers =
+        kind === "delivered"
+          ? { deliveredTo: rowId, openedTo: null }
+          : { deliveredTo: null, openedTo: rowId };
+      void this.#queueReceipt(conversation, () =>
+        this.#postReceipt(conversation, pointers, false),
+      );
+    },
+  });
+  /** Off for the rest of this page: no route, no command, a bad argument. */
+  #receiptsOff = false;
+  /** Conversations the core said are not encrypted DMs here. */
+  #receiptsStopped = new Set<string>();
+  /** One build and post at a time per conversation. */
+  #receiptChains = new Map<string, Promise<void>>();
+  /** Conversations with a receipt asked for (cancelled when turned off). */
+  #receiptNoted = new Set<string>();
+  /** A receipt was not confirmed: resent on reconnect (and after a failure). */
+  #receiptsOwed = new Set<string>();
+  #receiptResentAt = new Map<string, number>();
+  #receiptResendTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** The opened row this device last confirmed, per conversation. */
+  #openedConfirmed = new Map<string, string>();
+  /** `noteOpened` lookups running (a call meanwhile is dropped). */
+  #openedResolving = new Set<string>();
+  /**
+   * The newest row this page has shown per chat (any kind), from
+   * `#inject`: the bound an opened receipt takes when it is asked for.
+   * Plain, not reactive: `noteOpened` may run inside a view's effect.
+   */
+  #newestShown = new Map<string, RowPosition>();
+  /** The newest incoming text row per chat, when known (LOW-7). */
+  #incomingAnchor = new Map<string, RowPosition>();
+  /** The status half of each DM's conversation state (reactive). */
+  readonly #receiptViews = new ReactiveMap<string, ReceiptView>();
+  #receiptViewLoads = new Map<string, Promise<void>>();
+  #receiptViewAgain = new Set<string>();
+  /** `HistoryMessage.status` of own rows, by row id (reactive). */
+  readonly #rowStatus = new ReactiveMap<string, "delivered" | "opened">();
+  /**
+   * Mids of own DM messages whose POST is running or failed on this page.
+   * Such a row shows no mark (C2 rule 8): a pointer covers rows by local
+   * order, so it could cover a row the peer never got.
+   */
+  readonly #unpostedMids = new ReactiveMap<string, true>();
+  /** The value this device last set for the setting; unset = not set here. */
+  #ownStatusSetting: boolean | undefined;
+  /** When each DM's combined answer was last asked for (this connect). */
+  #combinedAskedAt = new Map<string, number>();
+  /** DMs whose combined answer was read from the server on this connect. */
+  readonly #combinedFresh = new ReactiveMap<string, true>();
+  /** Combined-answer reads running, per DM, shared by every waiter. */
+  #combinedReads = new Map<string, Promise<void>>();
+  /** Bumped by every connect and disconnect (`#resetStatusConnect`). */
+  #statusConnect = 0;
+  /**
+   * The opened row this device last BUILT a payload for, per conversation,
+   * confirmed or not: not built again until a reconnect or a newer row
+   * (each build spends a message key and a POST).
+   */
+  #openedBuilt = new Map<string, string>();
+  /** `sloga-e2ee-status`; undefined = not opened yet, null = unavailable. */
+  #statusChannel: BroadcastChannel | null | undefined;
+
+  // isPlainConversation (stoat.js adapter): proven plain DMs, per connect
+  /** This connect's startup (seed included) settled the plain question. */
+  #plainLoaded = false;
+  /** Bumped by every connect and disconnect: an older proof is void. */
+  #plainGeneration = 0;
+  /** Peers whose DM is proven plain on this connect. */
+  #plainProven = new Set<string>();
+  #plainProving = new Set<string>();
+  /** Peers seen encrypted on this page (an envelope, a row, a send). */
+  #notPlain = new Set<string>();
+  /** The seed or an injected row ever put an encrypted id on this page. */
+  #envelopeIdsSeen = false;
+
+  /**
+   * The encrypted status mark of an own row in a 1:1 DM. Reactive. `undefined`
+   * means no encrypted mark: not an own encrypted row with a mid, a POST of
+   * it running or failed here, the user's setting off, the feature not
+   * advertised, the combined answer off or unknown, no device of the peer
+   * applies receipts, or no authenticated receipt from the peer yet in this
+   * conversation (A-m6).
+   */
+  messageStatus(rowId: string): Accessor<EncryptedMessageStatus | undefined> {
+    this.#statusBroadcast();
+    return () => this.#statusOfRow(rowId);
+  }
+
+  #statusOfRow(rowId: string): EncryptedMessageStatus | undefined {
+    const meta = this.messageMeta.get(rowId);
+    if (!meta || meta.direction !== "out" || !meta.mid || meta.marker) {
+      return undefined;
+    }
+    if (!this.isEncryptedMessage(rowId) || this.#unpostedMids.has(meta.mid)) {
+      return undefined;
+    }
+    const conversation = meta.conversation;
+    if (!this.#ownStatusOn() || !this.#statusSupported()) return undefined;
+    const channel = this.#statusDm(conversation);
+    if (!channel) return undefined;
+    const combined = this.#combinedAnswer(channel);
+    if (combined === undefined) this.#requestCombined(channel);
+    if (combined !== true) return undefined;
+    const view = this.#receiptViews.get(conversation);
+    if (!view) {
+      this.#requestReceiptView(conversation);
+      return undefined;
+    }
+    if (!view.capable || !view.seen) return undefined;
+    const row = { id: rowId, createdAt: meta.createdAt };
+    const stored = this.#rowStatus.get(rowId);
+    if (stored === "opened" || pointerCovers(view.opened, row)) {
+      return "opened";
+    }
+    if (stored === "delivered" || pointerCovers(view.delivered, row)) {
+      return "delivered";
+    }
+    return "sent";
+  }
+
+  /**
+   * Whether this device may send encrypted receipts in a 1:1 DM now (all of
+   * A-M8, and a peer device that applies them). `conversation` is the
+   * peer's user id. Reactive where its inputs are.
+   */
+  receiptsEnabledFor(conversation: string): boolean {
+    if (typeof conversation !== "string" || !conversation) return false;
+    if (!this.#receiptViews.has(conversation)) {
+      this.#requestReceiptView(conversation);
+    }
+    return this.#receiptDm(conversation) !== undefined;
+  }
+
+  /**
+   * The chat with `conversation` (the peer's user id) is opened at the D5
+   * moment: report its newest incoming message as opened, when receipts may
+   * be sent. Never throws.
+   *
+   * The row is bounded at THIS call (MINOR-4): never newer than the newest
+   * row this page had shown for the chat when it was called, nor than
+   * `shownUpTo` (optional: the id of the newest message the view shows) when
+   * given. A message that arrives while the row is being looked up is never
+   * named. A call made while a lookup runs is dropped, not queued: the next
+   * call after it carries its own bound.
+   */
+  noteOpened(conversation: string, shownUpTo?: string): void {
+    if (typeof conversation !== "string" || !conversation) return;
+    if (!this.#mayAskForReceipt(conversation)) return;
+    if (this.#openedResolving.has(conversation)) return;
+    const bound = this.#openedBound(conversation, shownUpTo);
+    if (!bound) return;
+    // Cheap skips first (LOW-7): the bound itself already reported or built
+    if (
+      this.#openedConfirmed.get(conversation) === bound.id ||
+      this.#openedBuilt.get(conversation) === bound.id
+    ) {
+      return;
+    }
+    this.#openedResolving.add(conversation);
+    void this.#newestIncomingRow(conversation, bound)
+      .then((rowId) => {
+        if (!rowId || this.#openedConfirmed.get(conversation) === rowId) return;
+        // Built already on this connect (MINOR-8): its POST or confirm is
+        // what failed, and a rebuild would only spend another key
+        if (this.#openedBuilt.get(conversation) === rowId) return;
+        if (!this.#mayAskForReceipt(conversation)) return;
+        this.#receiptNoted.add(conversation);
+        this.#receipts.noteOpened(conversation, rowId);
+      })
+      .catch((error) =>
+        console.warn("[e2ee] opened receipt failed:", errorName(error)),
+      )
+      .finally(() => this.#openedResolving.delete(conversation));
+  }
+
+  /**
+   * The newest row an opened receipt may name, fixed when `noteOpened` is
+   * called: the newest row this page had shown for the chat, or the
+   * caller's `shownUpTo` when that is older. Undefined (nothing named) when
+   * the page shows nothing of the chat, or `shownUpTo` is not a row of it.
+   */
+  #openedBound(
+    conversation: string,
+    shownUpTo: string | undefined,
+  ): RowPosition | undefined {
+    let bound = this.#newestShown.get(conversation);
+    if (shownUpTo !== undefined) {
+      const meta =
+        typeof shownUpTo === "string"
+          ? this.messageMeta.get(shownUpTo)
+          : undefined;
+      if (!meta || meta.conversation !== conversation) return undefined;
+      const shown = { id: shownUpTo, createdAt: meta.createdAt };
+      if (!bound || rowAfter(bound, shown)) bound = shown;
+    }
+    return bound;
+  }
+
+  /**
+   * The value of the message status setting this device just set. It wins
+   * over the server's echo where that still says on (A-M8): a stale echo
+   * can never turn receipts back on. Off also drops every receipt waiting.
+   */
+  noteOwnMessageStatusSetting(on: boolean): void {
+    this.#ownStatusSetting = on === true;
+    if (on === true) return;
+    for (const conversation of this.#receiptNoted) {
+      this.#receipts.cancel(conversation);
+    }
+    this.#receiptNoted.clear();
+  }
+
+  /**
+   * stoat.js adapter: whether a 1:1 DM is proven plain on this device, so
+   * the plain routes may report delivered and opened for it. `true` only
+   * for a DM with no encrypted history, no seeded or restored row and a
+   * plaintext verdict, and never before this connect's startup (the seed
+   * included) has settled. `undefined` = not known yet; `false` = not plain.
+   */
+  isPlainConversation(channelId: string): boolean | undefined {
+    const channel = this.#client.channels.get(channelId);
+    if (channel?.type !== "DirectMessage" || this.#disposed) return false;
+    if (!this.#plainLoaded) return undefined;
+    const status = this.status.get("state");
+    if (!status) return undefined;
+    // No store: nothing encrypted can be shown here, unless this page
+    // already put an encrypted id somewhere (a wipe since)
+    if (!status.enabled) return !this.#envelopeIdsSeen;
+    const peer = this.#peerOf(channel);
+    if (!peer || this.#notPlain.has(peer)) return false;
+    if (this.#plainProven.has(peer)) {
+      return this.sendModes.get(peer) === "plaintext";
+    }
+    this.#provePlainSoon(channel, peer);
+    return undefined;
+  }
+
+  /** The user's own setting: on, and not turned off from this device. */
+  #ownStatusOn(): boolean {
+    if (this.#ownStatusSetting === false) return false;
+    return this.#client.user?.messageStatusSetting === true;
+  }
+
+  /** `messageStatusSupported()`; false on a client without it. */
+  #statusSupported(): boolean {
+    const client = this.#client as Partial<
+      Pick<Client, "messageStatusSupported">
+    >;
+    try {
+      return (
+        typeof client.messageStatusSupported === "function" &&
+        client.messageStatusSupported() === true
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * The server's combined answer for a DM; undefined = unknown. An answer
+   * not read from the server on THIS connect is unknown: stoat.js keeps an
+   * `enabled: true` across a Ready, and a peer turning status off or a block
+   * while this socket was down sends nothing that is replayed (A-M8).
+   */
+  #combinedAnswer(channel: Channel): boolean | undefined {
+    if (!this.#combinedFresh.has(channel.id)) return undefined;
+    const statuses = (this.#client as Partial<Pick<Client, "channelStatus">>)
+      .channelStatus;
+    const enabled = statuses?.get(channel.id)?.enabled;
+    return typeof enabled === "boolean" ? enabled : undefined;
+  }
+
+  /** The 1:1 DM a conversation id names; never note-to-self or a group. */
+  #statusDm(conversation: string): Channel | undefined {
+    if (!conversation || conversation === this.#client.user?.id) {
+      return undefined;
+    }
+    const channel = this.#knownChannel(conversation);
+    return channel?.type === "DirectMessage" ? channel : undefined;
+  }
+
+  /**
+   * The checks that need nothing loaded: this page and device may send, the
+   * user's setting is on, the feature is advertised, the DM exists, and the
+   * combined answer is not known to be off.
+   */
+  #mayAskForReceipt(conversation: string): Channel | undefined {
+    if (this.#disposed || this.#receiptsOff) return undefined;
+    if (this.#receiptsStopped.has(conversation)) return undefined;
+    if (!this.#deviceReady()) return undefined;
+    if (
+      this.storeOwnedByAnotherAccount.has("state") ||
+      this.deviceOwnedElsewhere.has("state")
+    ) {
+      return undefined;
+    }
+    if (!this.#ownStatusOn() || !this.#statusSupported()) return undefined;
+    // As stoat.js's own gate: never to a bot, never across a block
+    const peer = this.#client.users.get(conversation);
+    if (peer?.bot) return undefined;
+    if (
+      peer?.relationship === "Blocked" ||
+      peer?.relationship === "BlockedOther"
+    ) {
+      return undefined;
+    }
+    const channel = this.#statusDm(conversation);
+    if (!channel || this.#combinedAnswer(channel) === false) return undefined;
+    return channel;
+  }
+
+  /** The DM a receipt may be built for now (A-M8, all of it), if any. */
+  #receiptDm(conversation: string): Channel | undefined {
+    const channel = this.#mayAskForReceipt(conversation);
+    if (!channel || this.#combinedAnswer(channel) !== true) return undefined;
+    return this.#receiptViews.get(conversation)?.capable === true
+      ? channel
+      : undefined;
+  }
+
+  /** Ask for what the send gate needs: the combined answer, the state. */
+  async #ensureStatusKnown(
+    channel: Channel,
+    conversation: string,
+  ): Promise<void> {
+    const waits: Promise<unknown>[] = [this.#confirmCombined(channel)];
+    const view = this.#receiptViews.get(conversation);
+    if (!view || Date.now() - view.at >= RECEIPT_VIEW_MAX_AGE_MS) {
+      waits.push(this.#loadReceiptView(conversation));
+    }
+    await Promise.all(waits);
+  }
+
+  /**
+   * Read a DM's combined answer from the server once on this connect (then
+   * at most every 30 s while it stays unknown). It counts as read only when
+   * the read settled without an error on the connect that started it;
+   * events that land later keep the stored answer current.
+   */
+  //
+  // A read already running is shared and awaited (LOW-5): a receipt that
+  // races it waits for its answer instead of reading "unknown".
+  //
+  // 🔴 COUPLING (LOW-6): "read" here means `fetchStatus()` settled without
+  // throwing and an answer is stored, NOT "the server answered". That holds
+  // only while stoat.js `Channel.fetchStatus` (stoat.js
+  // `src/classes/Channel.ts`, ~2212-2253: the early returns with no request,
+  // and the reply dropped when the status changed meanwhile) never resolves
+  // on a path that leaves an earlier connect's `enabled: true` in place for a
+  // DM this gate can send to, and while `Client.noteReadyChannels`
+  // (`src/Client.ts`, ~1144-1168) keeps such entries across a Ready. Today
+  // every no-request path is one this gate refuses anyway (feature off, not
+  // a 1:1 DM, my setting off stores `false`). A change to either function
+  // must re-check this, or a stale `true` reads as fresh.
+  #confirmCombined(channel: Channel): Promise<void> {
+    if (this.#combinedFresh.has(channel.id)) return Promise.resolve();
+    const running = this.#combinedReads.get(channel.id);
+    if (running) return running;
+    const asked = this.#combinedAskedAt.get(channel.id);
+    if (asked !== undefined && Date.now() - asked < RECEIPT_RESEND_FLOOR_MS) {
+      return Promise.resolve();
+    }
+    const fetchStatus = (channel as Partial<Pick<Channel, "fetchStatus">>)
+      .fetchStatus;
+    if (typeof fetchStatus !== "function") return Promise.resolve();
+    this.#combinedAskedAt.set(channel.id, Date.now());
+    const connect = this.#statusConnect;
+    const read = (async () => {
+      try {
+        await fetchStatus.call(channel);
+      } catch (error) {
+        console.warn("[e2ee] status read failed:", errorName(error));
+        return;
+      }
+      if (connect !== this.#statusConnect || this.#disposed) return;
+      // A read that stored nothing (its reply dropped for a newer change,
+      // or never sent) leaves it unknown, to be asked again after 30 s
+      const statuses = (this.#client as Partial<Pick<Client, "channelStatus">>)
+        .channelStatus;
+      if (typeof statuses?.get(channel.id)?.enabled === "boolean") {
+        this.#combinedFresh.set(channel.id, true);
+      }
+    })().finally(() => {
+      if (this.#combinedReads.get(channel.id) === read) {
+        this.#combinedReads.delete(channel.id);
+      }
+    });
+    this.#combinedReads.set(channel.id, read);
+    return read;
+  }
+
+  /** A combined-answer read for a mark: later, never inside the computation. */
+  #requestCombined(channel: Channel): void {
+    if (this.#combinedFresh.has(channel.id) || this.#disposed) return;
+    queueMicrotask(() => void this.#confirmCombined(channel));
+  }
+
+  /**
+   * A connect or a disconnect: every combined answer must be read again
+   * (MAJOR-3), and an opened built but not confirmed may be built again.
+   */
+  #resetStatusConnect(): void {
+    this.#statusConnect++;
+    this.#combinedFresh.clear();
+    this.#combinedAskedAt.clear();
+    this.#combinedReads.clear();
+    this.#openedBuilt.clear();
+    this.#incomingAnchor.clear();
+  }
+
+  /** A newer incoming row of a chat (a lookup or a decrypt): cache it. */
+  #noteIncomingAnchor(conversation: string, at: RowPosition): void {
+    const cached = this.#incomingAnchor.get(conversation);
+    if (!cached || rowAfter(at, cached)) {
+      this.#incomingAnchor.set(conversation, at);
+    }
+  }
+
+  /** A row went away: a cached anchor naming it is forgotten. */
+  #forgetIncomingAnchor(id: string): void {
+    for (const [conversation, cached] of this.#incomingAnchor) {
+      if (cached.id === id) this.#incomingAnchor.delete(conversation);
+    }
+  }
+
+  /** Read a conversation's status from the core (single-flight). */
+  #loadReceiptView(conversation: string): Promise<void> {
+    const running = this.#receiptViewLoads.get(conversation);
+    if (running) {
+      this.#receiptViewAgain.add(conversation);
+      return running;
+    }
+    const run = this.conversationState(conversation)
+      .then((state) => {
+        if (this.#disposed) return;
+        this.#receiptViews.set(conversation, receiptViewOf(state, Date.now()));
+      })
+      .catch((error: unknown) =>
+        console.warn(
+          "[e2ee] conversation status read failed:",
+          errorName(error),
+        ),
+      )
+      .finally(() => {
+        this.#receiptViewLoads.delete(conversation);
+        if (this.#receiptViewAgain.delete(conversation)) {
+          void this.#loadReceiptView(conversation);
+        }
+      });
+    this.#receiptViewLoads.set(conversation, run);
+    return run;
+  }
+
+  /** A read for a mark: later, never inside the computation asking. */
+  #requestReceiptView(conversation: string): void {
+    if (this.#receiptViewLoads.has(conversation) || this.#disposed) return;
+    if (this.status.get("state")?.enabled !== true) return;
+    if (!this.#statusDm(conversation)) return;
+    queueMicrotask(() => {
+      if (!this.#receiptViews.has(conversation)) {
+        void this.#loadReceiptView(conversation);
+      }
+    });
+  }
+
+  /** An incoming message decrypted in a 1:1 DM: delivered, after a pause. */
+  #noteIncomingReceipt(conversation: string, rowId: string): void {
+    const channel = this.#mayAskForReceipt(conversation);
+    if (!channel) return;
+    void this.#ensureStatusKnown(channel, conversation);
+    this.#receiptNoted.add(conversation);
+    this.#receipts.noteIncoming(conversation, rowId);
+  }
+
+  /**
+   * The newest incoming message of a conversation, from the native store,
+   * however many of my own rows came after it: paged back to the start of
+   * the history if need be (there is no native read for it). Text rows only
+   * (live timed ones included): the core resolves a pointer to the newest
+   * incoming text row with a mid at or before it, so no other kind could
+   * name a newer row, and one of my rows is refused.
+   */
+  //
+  // Bounded by `bound` (MINOR-4): a newer incoming row is passed over. The
+  // newest incoming row is cached per chat (LOW-7) when a lookup finds it
+  // or a decrypt brings it, and forgotten on a delete of it, a reconnect and
+  // a wipe; a cached row within the bound is used without reading anything.
+  async #newestIncomingRow(
+    conversation: string,
+    bound: RowPosition,
+  ): Promise<string | undefined> {
+    const cached = this.#incomingAnchor.get(conversation);
+    if (cached && !rowAfter(cached, bound)) return cached.id;
+    let before: string | null = null;
+    let newerSeen = false;
+    for (;;) {
+      const rows: HistoryRow[] = await this.#invoke<HistoryRow[]>(
+        "e2ee_history",
+        { peerUserId: conversation, before, limit: RECEIPT_HISTORY_PAGE },
+        { quiet: true },
+      );
+      for (const row of rows) {
+        if (row.direction !== "in" || row.kind !== "text") continue;
+        if (this.#isStaleRow(row)) continue;
+        const at = { id: row.id, createdAt: row.created_at };
+        if (rowAfter(at, bound)) {
+          newerSeen = true;
+          continue;
+        }
+        // The newest of all only when nothing newer was passed over
+        if (!newerSeen) this.#noteIncomingAnchor(conversation, at);
+        return row.id;
+      }
+      const oldest = rows.at(-1)?.id;
+      // The start of the history, or a page that did not move back
+      if (rows.length < RECEIPT_HISTORY_PAGE || !oldest || oldest === before) {
+        return undefined;
+      }
+      if (this.#disposed) return undefined;
+      before = oldest;
+    }
+  }
+
+  #queueReceipt(conversation: string, run: () => Promise<void>): Promise<void> {
+    const next = (this.#receiptChains.get(conversation) ?? Promise.resolve())
+      .then(run)
+      .catch((error: unknown) =>
+        console.warn("[e2ee] receipt failed:", errorName(error)),
+      );
+    this.#receiptChains.set(conversation, next);
+    void next.then(() => {
+      if (this.#receiptChains.get(conversation) === next) {
+        this.#receiptChains.delete(conversation);
+      }
+    });
+    return next;
+  }
+
+  /**
+   * Build one receipt and post it once, now. Every gate is checked again
+   * here, after any wait. A 2xx reply's receipts always reach the core (its
+   * caps clear only from them, C3); the build is confirmed only when every
+   * device of the peer got it. Nothing built is ever held or posted twice.
+   */
+  async #postReceipt(
+    conversation: string,
+    pointers: { deliveredTo: string | null; openedTo: string | null },
+    resend: boolean,
+  ): Promise<void> {
+    const channel = this.#mayAskForReceipt(conversation);
+    if (!channel) return;
+    await this.#ensureStatusKnown(channel, conversation);
+    if (!this.#receiptDm(conversation)) return;
+    const selfUserId = this.#client.user?.id;
+    if (!selfUserId) return;
+
+    let built: BuiltReceipts | null;
+    try {
+      built = await this.#invoke<BuiltReceipts | null>("e2ee_send_receipts", {
+        conversation,
+        selfUserId,
+        deliveredTo: pointers.deliveredTo,
+        openedTo: pointers.openedTo,
+        resend,
+      });
+    } catch (error) {
+      this.#onReceiptRefused("e2ee_send_receipts", conversation, error);
+      return;
+    }
+    const payload = built?.payload;
+    if (!built || !payload) {
+      // Nothing newer to say (or the core's own resend floor)
+      if (resend) this.#receiptsOwed.delete(conversation);
+      return;
+    }
+    if (pointers.openedTo) {
+      this.#openedBuilt.set(conversation, pointers.openedTo);
+    }
+    // Checked again after the build: a setting turned off (or a session
+    // ended) meanwhile wins. The build is dropped, never held; unposted, it
+    // only spends a message key, and the core caps how many
+    if (this.#disposed || !this.#receiptDm(conversation)) return;
+
+    let receipts: unknown;
+    try {
+      const reply = await this.#api<{ receipts?: unknown } | undefined>(
+        "POST",
+        RECEIPT_ROUTE,
+        payload,
+        undefined,
+        // A 429 is not waited out and posted again: once, now, or not at all
+        { maxRetries: 0 },
+      );
+      receipts = reply?.receipts;
+    } catch (error) {
+      const failure = receiptPostFailure(error);
+      if (failure === "no_route") this.#turnReceiptsOff("no control route");
+      else if (failure === "retry") this.#oweReceipt(conversation, !resend);
+      console.warn("[e2ee] receipt post failed:", errorName(error));
+      return;
+    }
+
+    // Before, and whatever happens to, the confirm (C3 re-review MINOR-2)
+    const revoked = await this.#noteReceipts(receipts);
+    if (revoked.length) void this.#refreshMode(conversation);
+
+    if (!queuedForEveryPeerDevice(payload, receipts, conversation)) {
+      this.#oweReceipt(conversation, false);
+      return;
+    }
+    try {
+      await this.#invoke("e2ee_confirm_receipts", {
+        conversation,
+        deliveredTo:
+          typeof built.delivered_to === "string" ? built.delivered_to : null,
+        openedTo: typeof built.opened_to === "string" ? built.opened_to : null,
+      });
+    } catch (error) {
+      this.#onReceiptRefused("e2ee_confirm_receipts", conversation, error);
+      return;
+    }
+    this.#receiptsOwed.delete(conversation);
+    if (pointers.openedTo) {
+      this.#openedConfirmed.set(conversation, pointers.openedTo);
+    }
+  }
+
+  /**
+   * Hand a POST reply's receipts to the core, as every 2xx POST of an
+   * envelope must (revocations, and the receipt caps, C3). Never throws;
+   * resolves with the devices the core revoked.
+   */
+  async #noteReceipts(receipts: unknown): Promise<string[]> {
+    if (!Array.isArray(receipts)) return [];
+    try {
+      const revoked = await this.#invoke<unknown>("e2ee_handle_receipts", {
+        receipts,
+      });
+      return stringList(revoked);
+    } catch (error) {
+      console.warn("[e2ee] receipt handling failed:", errorName(error));
+      return [];
+    }
+  }
+
+  #onReceiptRefused(
+    command: string,
+    conversation: string,
+    error: unknown,
+  ): void {
+    const refusal = receiptRefusal(command, error);
+    if (refusal === "off") this.#turnReceiptsOff(command);
+    else if (refusal === "stop") this.#receiptsStopped.add(conversation);
+    console.warn(`[e2ee] ${command} refused:`, errorName(error));
+  }
+
+  /** Receipts stop for the rest of this page. Never turned back on. */
+  #turnReceiptsOff(why: string): void {
+    if (this.#receiptsOff) return;
+    this.#receiptsOff = true;
+    for (const conversation of this.#receiptNoted) {
+      this.#receipts.cancel(conversation);
+    }
+    this.#receiptNoted.clear();
+    for (const timer of this.#receiptResendTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.#receiptResendTimers.clear();
+    this.#receiptsOwed.clear();
+    console.warn("[e2ee] encrypted receipts off for this session:", why);
+  }
+
+  /** A receipt was not confirmed; `schedule`: also resend in 30 s. */
+  #oweReceipt(conversation: string, schedule: boolean): void {
+    if (this.#receiptsOff || this.#disposed) return;
+    this.#receiptsOwed.add(conversation);
+    if (schedule) this.#scheduleResend(conversation);
+  }
+
+  #scheduleResend(conversation: string): void {
+    if (this.#receiptResendTimers.has(conversation)) return;
+    const last = this.#receiptResentAt.get(conversation) ?? -Infinity;
+    const wait = Math.max(
+      RECEIPT_RESEND_FLOOR_MS,
+      last + RECEIPT_RESEND_FLOOR_MS - Date.now(),
+    );
+    this.#receiptResendTimers.set(
+      conversation,
+      setTimeout(() => {
+        this.#receiptResendTimers.delete(conversation);
+        this.#resendReceipts(conversation);
+      }, wait),
+    );
+  }
+
+  /**
+   * Repeat what this device confirmed for a conversation that owes a
+   * receipt (`resend: true`, no pointers): at most once per 30 s.
+   */
+  #resendReceipts(conversation: string): void {
+    if (!this.#receiptsOwed.has(conversation) || this.#receiptsOff) return;
+    const last = this.#receiptResentAt.get(conversation);
+    if (last !== undefined && Date.now() - last < RECEIPT_RESEND_FLOOR_MS) {
+      this.#scheduleResend(conversation);
+      return;
+    }
+    this.#receiptResentAt.set(conversation, Date.now());
+    void this.#queueReceipt(conversation, () =>
+      this.#postReceipt(
+        conversation,
+        { deliveredTo: null, openedTo: null },
+        true,
+      ),
+    );
+  }
+
+  /** A receipt from the peer (or one of my devices) changed a status. */
+  #onReceiptApplied(conversation: unknown): void {
+    if (typeof conversation !== "string" || !conversation) return;
+    void this.#loadReceiptView(conversation).then(() => {
+      try {
+        this.#statusBroadcast()?.postMessage({ conversation });
+      } catch {
+        // Closed meanwhile: the other windows read it on their next look
+      }
+    });
+  }
+
+  /**
+   * `sloga-e2ee-status`, opened on first use: every window that shows a
+   * mark re-reads a conversation's status when another window says its
+   * status changed. Unavailable where there is no BroadcastChannel.
+   */
+  #statusBroadcast(): BroadcastChannel | null {
+    if (this.#statusChannel !== undefined) return this.#statusChannel;
+    this.#statusChannel = null;
+    if (this.#disposed || typeof BroadcastChannel !== "function") return null;
+    try {
+      const channel = new BroadcastChannel(STATUS_CHANNEL_NAME);
+      channel.onmessage = (event: MessageEvent) => {
+        const conversation = (event.data as { conversation?: unknown } | null)
+          ?.conversation;
+        if (typeof conversation === "string" && conversation) {
+          if (!this.#disposed) void this.#loadReceiptView(conversation);
+        }
+      };
+      // Node keeps a process alive on an open channel; a browser has no unref
+      (channel as { unref?: () => void }).unref?.();
+      this.#statusChannel = channel;
+    } catch {
+      this.#statusChannel = null;
+    }
+    return this.#statusChannel;
+  }
+
+  /** `client.reportUnreadDelivered()`, on a client that has it. */
+  #reportUnreadDelivered(): void {
+    const client = this.#client as Partial<
+      Pick<Client, "reportUnreadDelivered">
+    >;
+    if (typeof client.reportUnreadDelivered !== "function") return;
+    try {
+      client.reportUnreadDelivered();
+    } catch (error) {
+      console.warn("[e2ee] unread delivered pass failed:", errorName(error));
+    }
+  }
+
+  /** This conversation is (or turned) encrypted: never plain on this page. */
+  #markNotPlain(peer: unknown): void {
+    if (typeof peer !== "string" || !peer) return;
+    this.#notPlain.add(peer);
+    this.#plainProven.delete(peer);
+  }
+
+  /** A connect or disconnect: every plain proof waits for the next startup. */
+  #resetPlain(): void {
+    this.#plainGeneration++;
+    this.#plainLoaded = false;
+    this.#plainProven.clear();
+  }
+
+  /** The startup of an unprovisioned device settled: nothing to seed. */
+  #plainSettledUnprovisioned(): void {
+    this.#plainLoaded = true;
+    this.#reportUnreadDelivered();
+  }
+
+  /**
+   * After this connect's conversation-order seed: prove each plain DM, then
+   * let stoat.js report what was delivered while away, and resend what is
+   * owed. Stops when a newer connect started.
+   */
+  async #afterSeed(generation: number): Promise<void> {
+    const plainGeneration = this.#plainGeneration;
+    const current = () =>
+      generation === this.#seedGeneration &&
+      plainGeneration === this.#plainGeneration &&
+      !this.#disposed &&
+      this.status.get("state")?.enabled === true &&
+      !this.storeOwnedByAnotherAccount.has("state") &&
+      !this.deviceOwnedElsewhere.has("state");
+    if (!current()) return;
+    for (const channel of [...this.#client.channels.values()]) {
+      if (channel.type !== "DirectMessage") continue;
+      const peer = this.#peerOf(channel);
+      if (!peer) continue;
+      const mode = this.sendModes.get(peer);
+      if (mode !== undefined && mode !== "plaintext") {
+        this.#markNotPlain(peer);
+        continue;
+      }
+      try {
+        await this.#provePlain(channel, peer, plainGeneration);
+      } catch (error) {
+        console.warn("[e2ee] plain proof failed:", errorName(error));
+      }
+      if (!current()) return;
+    }
+    this.#plainLoaded = true;
+    this.#reportUnreadDelivered();
+    for (const conversation of [...this.#receiptsOwed]) {
+      this.#resendReceipts(conversation);
+    }
+  }
+
+  /** A DM nobody proved yet on this connect (a new one): prove it now. */
+  #provePlainSoon(channel: Channel, peer: string): void {
+    if (this.#plainProving.has(peer)) return;
+    this.#plainProving.add(peer);
+    void this.#provePlain(channel, peer, this.#plainGeneration)
+      .then((proven) => {
+        if (proven) this.#reportUnreadDelivered();
+      })
+      .catch((error) =>
+        console.warn("[e2ee] plain proof failed:", errorName(error)),
+      )
+      .finally(() => this.#plainProving.delete(peer));
+  }
+
+  /**
+   * Plain = the native verdict is `plaintext` AND the native store holds no
+   * row of the conversation at all (nothing received, sent, seeded or
+   * restored), read fresh, with nothing on this page saying otherwise.
+   */
+  async #provePlain(
+    channel: Channel,
+    peer: string,
+    generation: number,
+  ): Promise<boolean> {
+    const current = () =>
+      generation === this.#plainGeneration &&
+      !this.#disposed &&
+      !this.#notPlain.has(peer) &&
+      this.status.get("state")?.enabled === true;
+    if (!current()) return false;
+    const mode = await this.sendModeNowFor(channel);
+    if (!current()) return false;
+    if (mode !== "plaintext") {
+      this.#markNotPlain(peer);
+      return false;
+    }
+    const rows = await this.#invoke<HistoryRow[]>(
+      "e2ee_history",
+      { peerUserId: peer, before: null, limit: 1 },
+      { quiet: true },
+    );
+    if (!current()) return false;
+    // Any stored row (a downgraded chat keeps its encrypted history)
+    if (rows.length || this.sendModes.get(peer) !== "plaintext") {
+      this.#markNotPlain(peer);
+      return false;
+    }
+    this.#plainProven.add(peer);
+    return true;
+  }
+
+  /** Dispose: no receipt, resend or status read outlives the bridge. */
+  #stopReceipts(): void {
+    this.#receipts.dispose();
+    for (const timer of this.#receiptResendTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.#receiptResendTimers.clear();
+    this.#receiptsOwed.clear();
+    this.#plainLoaded = false;
+    const channel = this.#statusChannel;
+    this.#statusChannel = null;
+    try {
+      channel?.close();
+    } catch {
+      // Already closed
+    }
+  }
+
+  /** A wipe destroyed the store: no status of it is shown, or owed. */
+  #forgetReceipts(): void {
+    for (const conversation of this.#receiptNoted) {
+      this.#receipts.cancel(conversation);
+    }
+    this.#receiptNoted.clear();
+    for (const timer of this.#receiptResendTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.#receiptResendTimers.clear();
+    this.#receiptsOwed.clear();
+    this.#receiptsStopped.clear();
+    this.#openedConfirmed.clear();
+    this.#openedBuilt.clear();
+    this.#combinedFresh.clear();
+    this.#incomingAnchor.clear();
+    this.#newestShown.clear();
+    this.#receiptViews.clear();
+    this.#rowStatus.clear();
+    this.#unpostedMids.clear();
+    this.#resetPlain();
   }
 
   // ---- Deletes ----
@@ -9042,6 +10246,7 @@ export class E2EEBridge implements E2EEAdapter {
     this.#selfDevicesUnpinned = false;
     this.sendModes.clear();
     this.#forgetEphemeral(userId, deviceId);
+    this.#forgetReceipts();
     // The own-device half of every cached proof named the wiped device
     this.#provenPlain.clear();
     this.#heldPlain.clear();
@@ -9955,6 +11160,7 @@ export class E2EEBridge implements E2EEAdapter {
     // The held_elsewhere retry must not claim for a replaced client
     this.#clearClaimRetry();
     this.#stopEphemeral();
+    this.#stopReceipts();
     if (this.#disposed) return;
     this.#disposed = true;
     this.#claimAccepted = null;
@@ -10220,6 +11426,13 @@ export class E2EEBridge implements E2EEAdapter {
       /** Capability bits the device proved; absent = none */
       features?: number;
     }[];
+    /** Message status (Slice 3): how far the peer reported my rows */
+    status_delivered_to?: ReceiptPointer;
+    status_opened_to?: ReceiptPointer;
+    /** Bit 2 on some active device of the peer */
+    peer_status_capable?: boolean;
+    /** An authenticated receipt from the peer was applied here */
+    status_receipt_seen?: boolean;
   }> {
     return this.#invoke("e2ee_conversation_state", { peerUserId });
   }

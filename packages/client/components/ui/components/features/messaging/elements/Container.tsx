@@ -1,7 +1,7 @@
-import { JSX, Match, Show, Switch } from "solid-js";
+import { JSX, Match, Show, Switch, children } from "solid-js";
 
 import { useLingui } from "@lingui-solid/solid/macro";
-import { cva } from "styled-system/css";
+import { css, cva } from "styled-system/css";
 import { styled } from "styled-system/jsx";
 
 import { useMessage } from "@revolt/app";
@@ -91,6 +91,13 @@ type Props = CommonProps & {
    * Send status of this message
    */
   sendStatus?: "sending" | "failed";
+
+  /**
+   * Delivery mark (Sent / Delivered / Opened) for this message. A row with a
+   * header shows it last on the name and time line; a row without one shows
+   * it at the end of the body. Nothing is rendered when it is undefined.
+   */
+  status?: JSX.Element;
 
   /**
    * Whether this is an ephemeral interaction response (only visible to
@@ -259,7 +266,31 @@ const Body = styled("div", {
         overflow: "visible",
       },
     },
+    /**
+     * A row without a header carrying a delivery mark: the content keeps the
+     * first column, so its text starts where it always does, and the mark
+     * takes a second column at the end. Only the class changes, so the
+     * content is never re-created when the mark arrives or goes.
+     */
+    endStatus: {
+      true: {
+        display: "grid",
+        gridTemplateColumns: "minmax(0, 1fr) auto",
+        columnGap: "var(--gap-sm)",
+      },
+    },
   },
+});
+
+/**
+ * The delivery mark at the end of a row without a header: bottom of the row,
+ * in flow and unpositioned, so the hover toolbar (absolute, z-index 1 on
+ * hover) stays above it and keeps every click.
+ */
+const endStatus = css({
+  display: "flex",
+  alignSelf: "end",
+  lineHeight: 0,
 });
 
 const Content = styled("div", {
@@ -341,6 +372,25 @@ export function MessageContainer(props: Props) {
   const showName = () =>
     !(props.timestamp instanceof Date) ||
     state.settings.getValue("appearance:show_usernames");
+
+  /**
+   * Whether this row has the name and time line above its content
+   */
+  const header = () => !props.tail && !props.compact;
+
+  /**
+   * The delivery mark, resolved once: it is created a single time and only
+   * ever moved between its two places, never built twice.
+   */
+  const status = children(() => props.status);
+
+  /**
+   * Whether there is a delivery mark to render at all
+   */
+  const hasStatus = () =>
+    status
+      .toArray()
+      .some((s) => s !== undefined && s !== null && typeof s !== "boolean");
 
   return (
     <div
@@ -465,8 +515,8 @@ export function MessageContainer(props: Props) {
             </Match>
           </Switch>
         </Info>
-        <Body editing={props.editing}>
-          <Show when={!props.tail && !props.compact}>
+        <Body editing={props.editing} endStatus={!header() && hasStatus()}>
+          <Show when={header()}>
             <Row gap="sm" align>
               <Show when={showName()}>
                 <OverflowingText>{props.username}</OverflowingText>
@@ -527,11 +577,15 @@ export function MessageContainer(props: Props) {
                       (edited)
                     </span>
                   </Show>
+                  {status()}
                 </div>
               </NonBreakingText>
             </Row>
           </Show>
           <Content>{props.children}</Content>
+          <Show when={!header() && hasStatus()}>
+            <div class={endStatus}>{status()}</div>
+          </Show>
         </Body>
       </Row>
     </div>

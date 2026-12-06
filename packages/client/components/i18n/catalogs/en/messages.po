@@ -7209,6 +7209,14 @@ msgstr "Message history stays on Discord."
 msgid "Message not loaded, click to jump"
 msgstr "Message not loaded, click to jump"
 
+#: components/ui/components/features/messaging/elements/MessageStatus.tsx
+msgid "Delivered"
+msgstr "Delivered"
+
+#: components/ui/components/features/messaging/elements/MessageStatus.tsx
+msgid "Opened"
+msgstr "Opened"
+
 #: components/app/menus/shared/NotificationContextMenu.tsx
 msgid "Message previews"
 msgstr "Message previews"
@@ -10453,6 +10461,18 @@ msgstr "Share Computer Sound"
 #: components/app/interface/settings/user/Privacy.tsx
 msgid "Share Game Activity"
 msgstr "Share Game Activity"
+
+#: components/app/interface/settings/user/Privacy.tsx
+msgid "Could not update message status, try again."
+msgstr "Could not update message status, try again."
+
+#: components/app/interface/settings/user/Privacy.tsx
+msgid "Show when messages are delivered and opened in direct messages. If either of you turns this off, neither of you sees it."
+msgstr "Show when messages are delivered and opened in direct messages. If either of you turns this off, neither of you sees it."
+
+#: components/app/interface/settings/user/Privacy.tsx
+msgid "Message status"
+msgstr "Message status"
 
 #: components/app/interface/settings/user/Privacy.tsx
 msgid "Set a screen lock on your phone first."

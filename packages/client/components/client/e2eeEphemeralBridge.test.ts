@@ -7,7 +7,7 @@
 // (the known-bad controls).
 //
 // Run: node --test --conditions=browser components/client/e2eeEphemeralBridge.test.ts
-// Declared test count: 48 (Slice 2 lane s2_fe added the last 2).
+// Declared test count: 73 (Slice 3 lane F7 added the last 25).
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -47,6 +47,9 @@ const NEW_COMMANDS = new Set([
   "e2ee_delete_for_everyone",
   "e2ee_sweep",
   "e2ee_newest_message",
+  // Slice 3 (C2 FIX ROUND): encrypted message status
+  "e2ee_send_receipts",
+  "e2ee_confirm_receipts",
 ]);
 
 /** A small core: rows, removals and the answers the tests set. */
@@ -65,6 +68,13 @@ class Native {
     protocol_version: 1,
   };
   features = 1;
+  /** `e2ee_conversation_state`'s status fields (Slice 3). */
+  statusFields: Json = {};
+  /** The devices a receipt build addresses, as [user, device]. */
+  receiptDevices: [string, string][] = [
+    [PEER, "PD"],
+    [SELF, "SD2"],
+  ];
   pendingRemoved: [string, string][] = [];
   nextDeadline: number | null = null;
   next = 100;
@@ -135,7 +145,25 @@ class Native {
           devices: [
             { device_id: "PD", status: "active", features: this.features },
           ],
+          ...this.statusFields,
         };
+      case "e2ee_send_receipts": {
+        const envelopes = this.receiptDevices.map(([user, device], i) => ({
+          recipient_user_id: user,
+          recipient_device_id: device,
+          sequence: 1,
+          ciphertext: `receipt${i}`,
+        }));
+        return {
+          payload: envelopes.length
+            ? { device_id: DEV, protocol_version: 1, envelopes, control: true }
+            : null,
+          ...(args.deliveredTo ? { delivered_to: args.deliveredTo } : {}),
+          ...(args.openedTo ? { opened_to: args.openedTo } : {}),
+        };
+      }
+      case "e2ee_confirm_receipts":
+        return { moved: true };
       case "e2ee_history":
         return this.history(args);
       case "e2ee_newest_message":
@@ -282,6 +310,13 @@ type Bridge = {
   expiresAt(id: string): number | undefined;
   dismissRetractNotice(key: string): void;
   dispose(): Promise<void>;
+  // Slice 3: message status
+  noteOpened(conversation: string, shownUpTo?: string): void;
+  messageStatus(rowId: string): () => string | undefined;
+  receiptsEnabledFor(conversation: string): boolean;
+  isPlainConversation(channelId: string): boolean | undefined;
+  noteOwnMessageStatusSetting(on: boolean): void;
+  downgradeConversation(c: unknown): Promise<void>;
 };
 
 type Helpers = {
@@ -493,7 +528,20 @@ function fakeClient() {
   const channels = new Map<string, Json & { id: string }>();
   const unreads = new Map<string, Json>();
   const client = {
-    user: { id: SELF, e2eeEnabled: true, async edit() {} },
+    user: {
+      id: SELF,
+      e2eeEnabled: true,
+      messageStatusSetting: false,
+      async edit() {},
+    },
+    // Message status (Slice 3): off unless a test turns it on
+    statusSupported: false,
+    messageStatusSupported: () => client.statusSupported,
+    channelStatus: new Map<string, { enabled: boolean }>(),
+    unreadDeliveredPasses: 0,
+    reportUnreadDelivered() {
+      client.unreadDeliveredPasses++;
+    },
     users: new Map<string, Json>([[PEER, { id: PEER, username: "peer" }]]),
     sessionId: "01SESSION",
     authenticationHeader: ["X-Session-Token", "token"],
@@ -556,6 +604,10 @@ function fakeClient() {
     noteEncryptedMessage(id: string, origin: string) {
       (this.noted as unknown[]).push([id, origin]);
       this.lastMessageId = id;
+    },
+    statusReads: 0,
+    async fetchStatus() {
+      this.statusReads = (this.statusReads as number) + 1;
     },
   });
   channels.set(GROUP, {
@@ -1972,4 +2024,1033 @@ test("a group refuses the server's timer the same way; a plain DM leaves it to t
   assert.equal(await bridge.handleDirectMessageSend(dm, data), null);
   assert.deepEqual(data.ephemeral, { ttl_s: 60 }, "not stripped");
   assert.deepEqual(cmds("e2ee_encrypt", "e2ee_encrypt_with"), []);
+});
+
+// ---- Message status (Slice 3): encrypted receipts ----------------------------------
+
+const SEND_KEYS = [
+  "conversation",
+  "deliveredTo",
+  "openedTo",
+  "resend",
+  "selfUserId",
+];
+const CONFIRM_KEYS = ["conversation", "deliveredTo", "openedTo"];
+
+/** One reply entry per receipt device, all with `status`. */
+const replies = (status = "Queued", devices = native.receiptDevices) =>
+  devices.map(([user, device], i) => ({
+    recipient_user_id: user,
+    recipient_device_id: device,
+    status,
+    ...(status === "Queued" ? { id: `01Q${i}` } : {}),
+  }));
+
+const builds = () => cmds("e2ee_send_receipts");
+const confirms = () => cmds("e2ee_confirm_receipts");
+const controlPosts = () =>
+  requests.filter((r) => r.path === "/e2ee/messages/control");
+/** A plain status request (PUT /delivered, GET /status, an ack): never here. */
+const plainStatusRequests = () =>
+  requests.filter((r) => r.path.startsWith("/channels/"));
+
+/** Every A-M8 answer on: own setting, combined answer, feature, capable. */
+async function statusReady(opts: { shell?: Shell; old?: boolean } = {}) {
+  const client = fakeClient();
+  client.user.messageStatusSetting = true;
+  client.statusSupported = true;
+  client.channelStatus.set(DM, { enabled: true });
+  native.statusFields = {
+    peer_status_capable: true,
+    status_receipt_seen: true,
+  };
+  routes.set("POST /e2ee/messages/control", () =>
+    json({ receipts: replies() }),
+  );
+  return ready({ ...opts, client });
+}
+
+/** An incoming text message `n` from the peer, decrypted here. */
+function incoming(bridge: Bridge, n: number) {
+  native.rows.push(textRow(n));
+  native.handlers.set("e2ee_decrypt", () => ({
+    kind: "message",
+    id: rid(n),
+    conversation: PEER,
+    sender_user_id: PEER,
+    own_message: false,
+    content: `text ${n}`,
+    identity_changed: false,
+    conversation_kind: "dm",
+    control: null,
+    control_detail: null,
+  }));
+  bridge.onEvent(envelope({ id: `01ENV${n}` }));
+}
+
+/** Read a mark the way a view does: each read may start the next one. */
+async function looked(status: () => unknown) {
+  for (let i = 0; i < 3; i++) {
+    status();
+    await settle();
+  }
+}
+
+/** A delivered receipt (after its pause), then an opened one. */
+async function deliveredThenOpened(bridge: Bridge, n: number) {
+  incoming(bridge, n);
+  await settle();
+  await tick(1_600);
+  bridge.noteOpened(PEER);
+  await settle();
+}
+
+test("receipts: each A-M8 answer off means no build; all on builds with the pinned keys", async () => {
+  const cases: Record<string, (c: FakeClient, b: Bridge) => void> = {
+    "all on": () => {},
+    "own setting off": (c) => void (c.user.messageStatusSetting = false),
+    "own setting turned off on this device": (_, b) =>
+      b.noteOwnMessageStatusSetting(false),
+    "combined answer off": (c) =>
+      void c.channelStatus.set(DM, { enabled: false }),
+    "combined answer unknown": (c) => void c.channelStatus.delete(DM),
+    "feature not advertised": (c) => void (c.statusSupported = false),
+    "the peer is a bot": (c) =>
+      void c.users.set(PEER, { id: PEER, username: "p", bot: { owner: "x" } }),
+    "the peer is blocked": (c) =>
+      void c.users.set(PEER, {
+        id: PEER,
+        username: "p",
+        relationship: "Blocked",
+      }),
+    "the peer blocked me": (c) =>
+      void c.users.set(PEER, {
+        id: PEER,
+        username: "p",
+        relationship: "BlockedOther",
+      }),
+    "no peer device applies receipts": () =>
+      void (native.statusFields = {
+        peer_status_capable: false,
+        status_receipt_seen: true,
+      }),
+  };
+  for (const [name, off] of Object.entries(cases)) {
+    native = new Native();
+    requests = [];
+    const { bridge, client, dm } = await statusReady();
+    off(client, bridge);
+    await deliveredThenOpened(bridge, 7);
+    assert.deepEqual(plainStatusRequests(), [], name);
+    if (name !== "all on") {
+      assert.deepEqual(builds(), [], name);
+      assert.deepEqual(controlPosts(), [], name);
+      assert.equal(bridge.receiptsEnabledFor(PEER), false, name);
+      if (name === "combined answer unknown") {
+        assert.ok((dm.statusReads as number) >= 1, "the answer is asked for");
+      }
+      continue;
+    }
+    assert.equal(bridge.receiptsEnabledFor(PEER), true);
+    assert.deepEqual(
+      builds().map((b) => b.args),
+      [
+        {
+          conversation: PEER,
+          selfUserId: SELF,
+          deliveredTo: rid(7),
+          openedTo: null,
+          resend: false,
+        },
+        {
+          conversation: PEER,
+          selfUserId: SELF,
+          deliveredTo: null,
+          openedTo: rid(7),
+          resend: false,
+        },
+      ],
+    );
+    assert.deepEqual(
+      confirms().map((c) => c.args),
+      [
+        { conversation: PEER, deliveredTo: rid(7), openedTo: null },
+        { conversation: PEER, deliveredTo: null, openedTo: rid(7) },
+      ],
+    );
+    assert.equal(controlPosts().length, 2, "each build posted once");
+    assert.deepEqual(
+      requests.filter((r) => r.path === "/e2ee/messages"),
+      [],
+      "never the ordinary route",
+    );
+  }
+});
+
+test("receipts: the two commands take exactly these camelCase keys, on every shell", async () => {
+  for (const shell of ["tauri", "electron", "android"] as const) {
+    native = new Native();
+    requests = [];
+    const { bridge } = await statusReady({ shell });
+    await deliveredThenOpened(bridge, 7);
+    assert.equal(builds().length, 2, shell);
+    for (const build of builds()) {
+      assert.deepEqual(Object.keys(build.args).sort(), SEND_KEYS, shell);
+      assert.equal(typeof build.args.resend, "boolean", shell);
+    }
+    assert.equal(confirms().length, 2, shell);
+    for (const confirm of confirms()) {
+      assert.deepEqual(Object.keys(confirm.args).sort(), CONFIRM_KEYS, shell);
+    }
+  }
+});
+
+test("receipts: every 2xx reply reaches e2ee_handle_receipts, before and whatever the confirm", async () => {
+  for (const status of ["Queued", "QueueFull", "UnknownDevice"]) {
+    native = new Native();
+    requests = [];
+    const { bridge } = await statusReady();
+    const handed: unknown[] = [];
+    native.handlers.set("e2ee_handle_receipts", (args) => {
+      handed.push(args.receipts);
+      return [];
+    });
+    const reply = replies(status);
+    routes.set("POST /e2ee/messages/control", () => json({ receipts: reply }));
+    incoming(bridge, 7);
+    await settle();
+    await tick(1_600);
+    assert.deepEqual(handed, [reply], status);
+    const order = log.filter(
+      (l) =>
+        l === "POST /e2ee/messages/control" ||
+        l === "cmd:e2ee_handle_receipts" ||
+        l === "cmd:e2ee_confirm_receipts",
+    );
+    assert.deepEqual(
+      order,
+      status === "Queued"
+        ? [
+            "POST /e2ee/messages/control",
+            "cmd:e2ee_handle_receipts",
+            "cmd:e2ee_confirm_receipts",
+          ]
+        : ["POST /e2ee/messages/control", "cmd:e2ee_handle_receipts"],
+      status,
+    );
+  }
+});
+
+test("receipts: the ordinary route's 2xx replies reach e2ee_handle_receipts too", async () => {
+  // A resumed downgrade notice (startup) posted to /e2ee/messages
+  native = new Native();
+  const handed: unknown[] = [];
+  native.handlers.set("e2ee_handle_receipts", (args) => {
+    handed.push(args.receipts);
+    return [];
+  });
+  native.handlers.set("e2ee_pending_downgrades", () => [PEER]);
+  native.handlers.set("e2ee_resend_downgrade", () => ({
+    message_id: rid(1),
+    payload: { device_id: DEV, protocol_version: 1, envelopes: [{}] },
+    revoked_devices: [],
+  }));
+  await ready();
+  assert.deepEqual(handed, [[{ status: "Queued", id: "01RECEIPT" }]]);
+
+  // A downgrade the user confirmed
+  native.handlers.set("e2ee_pending_downgrades", () => []);
+  native.handlers.set("e2ee_downgrade", () => ({
+    message_id: rid(2),
+    payload: { device_id: DEV, protocol_version: 1, envelopes: [{}] },
+    revoked_devices: [],
+  }));
+  const { bridge, dm } = await ready();
+  handed.length = 0;
+  await bridge.downgradeConversation(dm);
+  assert.deepEqual(handed, [[{ status: "Queued", id: "01RECEIPT" }]]);
+});
+
+test("receipts: confirmed only when every device of the peer got it Queued", async () => {
+  const cases: [string, [string, string][], unknown[], boolean][] = [
+    [
+      "all queued",
+      [
+        [PEER, "PD"],
+        [SELF, "SD2"],
+      ],
+      ["PD:Queued", "SD2:Queued"],
+      true,
+    ],
+    [
+      "own device full",
+      [
+        [PEER, "PD"],
+        [SELF, "SD2"],
+      ],
+      ["PD:Queued", "SD2:QueueFull"],
+      true,
+    ],
+    [
+      "peer full",
+      [
+        [PEER, "PD"],
+        [SELF, "SD2"],
+      ],
+      ["PD:QueueFull", "SD2:Queued"],
+      false,
+    ],
+    ["peer unknown", [[PEER, "PD"]], ["PD:UnknownDevice"], false],
+    [
+      "no reply for the peer",
+      [
+        [PEER, "PD"],
+        [SELF, "SD2"],
+      ],
+      ["SD2:Queued"],
+      false,
+    ],
+    [
+      "one of two peer devices full",
+      [
+        [PEER, "PD"],
+        [PEER, "PD2"],
+      ],
+      ["PD:Queued", "PD2:QueueFull"],
+      false,
+    ],
+    ["own devices only", [[SELF, "SD2"]], ["SD2:Queued"], false],
+  ];
+  for (const [name, devices, statuses, confirmed] of cases) {
+    native = new Native();
+    requests = [];
+    const { bridge } = await statusReady();
+    native.receiptDevices = devices;
+    const reply = (statuses as string[]).map((entry) => {
+      const [device, status] = entry.split(":");
+      const user = devices.find(([, d]) => d === device)?.[0] ?? PEER;
+      return {
+        recipient_user_id: user,
+        recipient_device_id: device,
+        status,
+        ...(status === "Queued" ? { id: `01Q${device}` } : {}),
+      };
+    });
+    routes.set("POST /e2ee/messages/control", () => json({ receipts: reply }));
+    incoming(bridge, 7);
+    await settle();
+    await tick(1_600);
+    assert.equal(controlPosts().length, 1, name);
+    assert.equal(cmds("e2ee_handle_receipts").length, 1, name);
+    assert.deepEqual(
+      confirms().map((c) => c.args),
+      confirmed
+        ? [{ conversation: PEER, deliveredTo: rid(7), openedTo: null }]
+        : [],
+      name,
+    );
+  }
+});
+
+test("receipts: a 404 or 405 from the control route turns them off for the session", async () => {
+  for (const status of [404, 405]) {
+    native = new Native();
+    requests = [];
+    const { bridge } = await statusReady();
+    routes.set("POST /e2ee/messages/control", () => json({}, status));
+    incoming(bridge, 7);
+    await settle();
+    await tick(1_600);
+    assert.equal(builds().length, 1, String(status));
+    bridge.noteOpened(PEER);
+    incoming(bridge, 8);
+    await settle();
+    await tick(31_000);
+    assert.equal(builds().length, 1, `no build after a ${status}`);
+    assert.equal(controlPosts().length, 1, String(status));
+    assert.deepEqual(confirms(), [], String(status));
+    assert.equal(bridge.receiptsEnabledFor(PEER), false, String(status));
+    assert.deepEqual(plainStatusRequests(), [], "never the plain route");
+  }
+});
+
+test("receipts: an unknown command turns them off, every shell's way of saying it", async () => {
+  const shapes: [Shell, boolean, unknown][] = [
+    ["tauri", true, undefined],
+    ["electron", true, undefined],
+    ["android", true, undefined],
+    // An older iOS build, from before both were routed as generic commands
+    ["tauri", false, { type: "invalid_argument", field: "name" }],
+    ["tauri", false, { code: "UNIMPLEMENTED" }],
+  ];
+  for (const [shell, old, refusal] of shapes) {
+    native = new Native();
+    requests = [];
+    const at = JSON.stringify({ shell, old, refusal });
+    const { bridge } = await statusReady({ shell, old });
+    if (refusal) {
+      native.handlers.set("e2ee_send_receipts", () => {
+        throw refusal;
+      });
+    }
+    await deliveredThenOpened(bridge, 7);
+    incoming(bridge, 8);
+    await settle();
+    await tick(31_000);
+    assert.equal(builds().length, 1, at);
+    assert.deepEqual(controlPosts(), [], at);
+    assert.deepEqual(plainStatusRequests(), [], at);
+  }
+});
+
+test("receipts: a malformed argument is permanent and never retried, on every shell", async () => {
+  const shapes: [Shell, string, unknown][] = [
+    [
+      "tauri",
+      "e2ee_send_receipts",
+      "invalid args `resend` for command `e2ee_send_receipts`: missing required key resend",
+    ],
+    [
+      "electron",
+      "e2ee_send_receipts",
+      { type: "invalid_argument", field: "args" },
+    ],
+    [
+      "android",
+      "e2ee_send_receipts",
+      { type: "invalid_argument", field: "deliveredTo" },
+    ],
+    [
+      "tauri",
+      "e2ee_send_receipts",
+      { type: "invalid_argument", field: "opened_to" },
+    ],
+    [
+      "electron",
+      "e2ee_confirm_receipts",
+      { type: "invalid_argument", field: "args" },
+    ],
+    [
+      "android",
+      "e2ee_confirm_receipts",
+      { type: "invalid_argument", field: "openedTo" },
+    ],
+  ];
+  for (const [shell, command, refusal] of shapes) {
+    native = new Native();
+    requests = [];
+    const at = JSON.stringify({ shell, command, refusal });
+    const { bridge } = await statusReady({ shell });
+    native.handlers.set(command, () => {
+      throw refusal;
+    });
+    await deliveredThenOpened(bridge, 7);
+    incoming(bridge, 8);
+    await settle();
+    await tick(31_000);
+    assert.equal(builds().length, 1, at);
+    assert.ok(confirms().length <= 1, at);
+    assert.deepEqual(plainStatusRequests(), [], at);
+  }
+
+  // Not every refusal is permanent: a changed identity skips this one only,
+  // and "not an encrypted DM here" stops that conversation only
+  native = new Native();
+  requests = [];
+  let { bridge } = await statusReady();
+  native.handlers.set("e2ee_send_receipts", () => {
+    throw { type: "peer_identity_changed", user_id: PEER, device_ids: [] };
+  });
+  await deliveredThenOpened(bridge, 7);
+  assert.equal(builds().length, 2, "the next trigger builds again");
+
+  native = new Native();
+  requests = [];
+  ({ bridge } = await statusReady());
+  native.handlers.set("e2ee_send_receipts", () => {
+    throw { type: "invalid_argument", field: "conversation" };
+  });
+  await deliveredThenOpened(bridge, 7);
+  assert.equal(builds().length, 1, "stopped for that conversation");
+});
+
+test("receipts: a failed POST is never confirmed or posted again; one resend after 30 s", async () => {
+  for (const status of [500, 429]) {
+    native = new Native();
+    requests = [];
+    const { bridge } = await statusReady();
+    routes.set("POST /e2ee/messages/control", () => json({}, status));
+    incoming(bridge, 7);
+    await settle();
+    await tick(1_600);
+    assert.equal(builds().length, 1, String(status));
+    assert.equal(controlPosts().length, 1, `posted once (${status})`);
+    assert.deepEqual(confirms(), [], String(status));
+    assert.equal(cmds("e2ee_handle_receipts").length, 0, String(status));
+
+    await tick(20_000);
+    assert.equal(controlPosts().length, 1, `not posted again (${status})`);
+    assert.equal(builds().length, 1, String(status));
+
+    await tick(10_000);
+    assert.equal(builds().length, 2, `one resend (${status})`);
+    assert.deepEqual(builds()[1].args, {
+      conversation: PEER,
+      selfUserId: SELF,
+      deliveredTo: null,
+      openedTo: null,
+      resend: true,
+    });
+    assert.equal(
+      controlPosts().length,
+      2,
+      `a new build, posted once (${status})`,
+    );
+
+    // The resend failed too: nothing more until a reconnect
+    await tick(120_000);
+    assert.equal(builds().length, 2, String(status));
+    assert.deepEqual(plainStatusRequests(), [], String(status));
+  }
+});
+
+test("receipts: a receipt not confirmed is resent on reconnect, at most once per 30 s", async () => {
+  const { bridge, client } = await statusReady();
+  routes.set("POST /e2ee/messages/control", () =>
+    json({ receipts: replies("QueueFull") }),
+  );
+  incoming(bridge, 7);
+  await settle();
+  await tick(1_600);
+  assert.equal(builds().length, 1);
+  assert.deepEqual(confirms(), []);
+
+  routes.set("POST /e2ee/messages/control", () =>
+    json({ receipts: replies() }),
+  );
+  client.emit("ready");
+  await settle();
+  await tick(100);
+  assert.equal(builds().length, 2);
+  assert.equal(builds()[1].args.resend, true);
+  assert.equal(confirms().length, 1, "the resend was confirmed");
+
+  // Confirmed: a later reconnect owes nothing
+  client.emit("ready");
+  await settle();
+  await tick(31_000);
+  assert.equal(builds().length, 2);
+});
+
+test("receipts: a setting turned off while one is built drops it unposted", async () => {
+  const { bridge, client } = await statusReady();
+  native.handlers.set("e2ee_send_receipts", (args) => {
+    client.user.messageStatusSetting = false;
+    return native.answer("e2ee_send_receipts", args);
+  });
+  incoming(bridge, 7);
+  await settle();
+  await tick(1_600);
+  assert.equal(builds().length, 1);
+  assert.deepEqual(controlPosts(), []);
+  assert.deepEqual(confirms(), []);
+  await tick(31_000);
+  assert.equal(builds().length, 1, "and nothing resent for it");
+});
+
+test("receipts: a combined answer from an earlier connect is read again before any build", async () => {
+  const { bridge, client, dm } = await statusReady();
+  incoming(bridge, 7);
+  await settle();
+  await tick(1_600);
+  assert.equal(builds().length, 1, "read on the first connect");
+
+  // While the socket was down the peer turned status off; stoat.js keeps
+  // the stored `enabled: true` across the Ready, and no event is replayed
+  const reconnect = async () => {
+    client.emit("disconnected");
+    client.emit("ready");
+    await settle();
+    await tick(100);
+  };
+  await reconnect();
+  let reads = 0;
+  dm.fetchStatus = async () => {
+    reads++;
+    throw new Error("offline");
+  };
+  incoming(bridge, 8);
+  await settle();
+  await tick(1_600);
+  bridge.noteOpened(PEER);
+  await settle();
+  assert.equal(builds().length, 1, "a stale true builds nothing");
+  assert.ok(reads >= 1, "the answer is asked for on this connect");
+  assert.equal(bridge.receiptsEnabledFor(PEER), false);
+
+  // The read lands and says off
+  dm.fetchStatus = async () => {
+    reads++;
+    client.channelStatus.set(DM, { enabled: false });
+  };
+  await tick(31_000);
+  incoming(bridge, 9);
+  await settle();
+  await tick(1_600);
+  assert.equal(builds().length, 1, "off: nothing");
+
+  // On again, on a later connect: read first, then built
+  client.channelStatus.set(DM, { enabled: true });
+  await reconnect();
+  dm.fetchStatus = async () => {
+    log.push("status read");
+  };
+  log = [];
+  incoming(bridge, 10);
+  await settle();
+  await tick(1_600);
+  assert.equal(builds().length, 2);
+  const at = (line: string) => log.indexOf(line);
+  assert.ok(at("status read") >= 0, "read on this connect");
+  assert.ok(
+    at("status read") < at("cmd:e2ee_send_receipts"),
+    "before the build",
+  );
+});
+
+test("receipts: an opened built but not confirmed is not built again on every look", async () => {
+  const { bridge, client, dm } = await statusReady();
+  routes.set("POST /e2ee/messages/control", () =>
+    json({ receipts: replies("QueueFull") }),
+  );
+  const opened = () =>
+    builds()
+      .filter((b) => b.args.openedTo !== null)
+      .map((b) => b.args.openedTo);
+  // The view shows the peer's message and, after it, one of mine
+  native.rows.push(textRow(7), ownRow(9));
+  await bridge.fetchLocalHistory(dm);
+  for (let i = 0; i < 4; i++) {
+    bridge.noteOpened(PEER);
+    await settle();
+  }
+  assert.deepEqual(opened(), [rid(7)], "built once");
+  assert.equal(controlPosts().length, 1);
+  assert.deepEqual(confirms(), []);
+
+  native.rows.push(textRow(8));
+  await bridge.fetchLocalHistory(dm);
+  bridge.noteOpened(PEER);
+  await settle();
+  assert.deepEqual(opened(), [rid(7), rid(8)], "a newer row is built");
+
+  client.emit("disconnected");
+  client.emit("ready");
+  await settle();
+  await tick(100);
+  bridge.noteOpened(PEER);
+  await settle();
+  bridge.noteOpened(PEER);
+  await settle();
+  assert.deepEqual(opened(), [rid(7), rid(8), rid(8)], "once more per connect");
+});
+
+/** `noteOpened`'s history pages (a view's own load reads 50). */
+const lookupPages = () =>
+  cmds("e2ee_history").filter((c) => c.args.limit === 100).length;
+const openedBuilds = () =>
+  builds()
+    .filter((b) => b.args.openedTo !== null)
+    .map((b) => b.args.openedTo);
+
+test("receipts: opened finds the peer's newest message behind any number of my own", async () => {
+  const { bridge, dm } = await statusReady();
+  native.rows.push(textRow(1));
+  for (let n = 2; n <= 260; n++) native.rows.push(ownRow(n));
+  await bridge.fetchLocalHistory(dm);
+  bridge.noteOpened(PEER);
+  await settle();
+  assert.deepEqual(openedBuilds(), [rid(1)]);
+  assert.equal(lookupPages(), 3);
+
+  // Nothing incoming at all: nothing is built, and the read ends
+  native = new Native();
+  requests = [];
+  const second = await statusReady();
+  for (let n = 2; n <= 150; n++) native.rows.push(ownRow(n));
+  await second.bridge.fetchLocalHistory(second.dm);
+  second.bridge.noteOpened(PEER);
+  await settle();
+  assert.deepEqual(builds(), []);
+  assert.equal(lookupPages(), 2, "two pages, then the start");
+});
+
+test("receipts: an opened receipt never names a message newer than the moment it was asked for", async () => {
+  const { bridge, dm } = await statusReady();
+  native.rows.push(textRow(7));
+  await bridge.fetchLocalHistory(dm);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  native.handlers.set("e2ee_history", async (args) => {
+    if (args.limit === 100) await held;
+    return native.history(args);
+  });
+  bridge.noteOpened(PEER);
+  await settle();
+  // Asked again while the first lookup runs: dropped, not queued
+  bridge.noteOpened(PEER);
+  // The user left; the peer's next message lands and the page shows it
+  native.rows.push(textRow(9));
+  await bridge.fetchLocalHistory(dm);
+  release();
+  await settle();
+  await settle();
+  assert.deepEqual(openedBuilds(), [rid(7)], "bounded at the first call");
+
+  // Asked again after the lookup (the user is back): it may name it now
+  bridge.noteOpened(PEER);
+  await settle();
+  assert.deepEqual(openedBuilds(), [rid(7), rid(9)]);
+});
+
+test("receipts: noteOpened's optional bound is the newest row the view shows", async () => {
+  const { bridge, dm } = await statusReady();
+  native.rows.push(textRow(7), textRow(9));
+  await bridge.fetchLocalHistory(dm);
+  bridge.noteOpened(PEER, rid(7));
+  await settle();
+  assert.deepEqual(openedBuilds(), [rid(7)], "not past the caller's bound");
+  bridge.noteOpened(PEER, "01NOTAROWOFTHISCHAT");
+  await settle();
+  assert.deepEqual(openedBuilds(), [rid(7)], "a bound it cannot place: none");
+  bridge.noteOpened(PEER);
+  await settle();
+  assert.deepEqual(openedBuilds(), [rid(7), rid(9)], "without one: the page's");
+});
+
+test("receipts: a receipt racing a combined-answer read waits for it", async () => {
+  const { bridge, dm } = await statusReady();
+  let reads = 0;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  dm.fetchStatus = async () => {
+    reads++;
+    await held;
+  };
+  incoming(bridge, 7);
+  await settle();
+  await tick(1_600);
+  assert.deepEqual(builds(), [], "the read has not answered yet");
+  release();
+  await settle();
+  await settle();
+  assert.equal(builds().length, 1, "built once it answered");
+  assert.equal(reads, 1, "one read, shared");
+});
+
+test("receipts: the newest incoming row is cached; cheap skips come before any page", async () => {
+  const { bridge, dm } = await statusReady();
+  native.rows.push(textRow(1));
+  for (let n = 2; n <= 260; n++) native.rows.push(ownRow(n));
+  await bridge.fetchLocalHistory(dm);
+  bridge.noteOpened(PEER);
+  await settle();
+  assert.deepEqual(openedBuilds(), [rid(1)]);
+  assert.equal(lookupPages(), 3);
+  for (let i = 0; i < 3; i++) {
+    bridge.noteOpened(PEER);
+    await settle();
+  }
+  assert.equal(lookupPages(), 3, "repeated looks read nothing");
+
+  // A new incoming message moves the anchor: no page is read for it
+  incoming(bridge, 300);
+  await settle();
+  await tick(1_600);
+  bridge.noteOpened(PEER);
+  await settle();
+  assert.deepEqual(openedBuilds(), [rid(1), rid(300)]);
+  assert.equal(lookupPages(), 3);
+
+  // The anchor row is deleted: forgotten, so the next look reads again
+  native.rows = native.rows.filter((row) => row.id !== rid(300));
+  native.rows.push(ownRow(301));
+  native.emit!({ removed: [[PEER, rid(300)]] });
+  await settle();
+  await bridge.fetchLocalHistory(dm);
+  const before = lookupPages();
+  bridge.noteOpened(PEER);
+  await settle();
+  assert.ok(lookupPages() > before, "a deleted anchor is not trusted");
+
+  // A reconnect forgets the anchor; a bound that is the row already
+  // confirmed is skipped before any page is read
+  native = new Native();
+  requests = [];
+  const again = await statusReady();
+  native.rows.push(textRow(7));
+  await again.bridge.fetchLocalHistory(again.dm);
+  again.bridge.noteOpened(PEER);
+  await settle();
+  assert.equal(confirms().length, 1);
+  assert.equal(lookupPages(), 1);
+  again.client.emit("disconnected");
+  again.client.emit("ready");
+  await settle();
+  await tick(100);
+  again.bridge.noteOpened(PEER);
+  await settle();
+  assert.equal(lookupPages(), 1, "skipped before paging");
+});
+
+test("receipts: nothing waiting outlives the bridge", async () => {
+  const { bridge } = await statusReady();
+  incoming(bridge, 7);
+  await settle();
+  await bridge.dispose();
+  await tick(1_600);
+  assert.deepEqual(builds(), []);
+  bridge.noteOpened(PEER);
+  await settle();
+  assert.deepEqual(builds(), []);
+});
+
+test("messageStatus: the encrypted mark of an own row, and every reason for none", async () => {
+  const own = ownRow(5, { created_at: 5 });
+  const setUp = async (fields: Json, rows: Row[] = [own]) => {
+    native = new Native();
+    const opened = await statusReady();
+    native.statusFields = fields;
+    native.rows = rows;
+    await opened.bridge.fetchLocalHistory(opened.dm);
+    await settle();
+    return opened;
+  };
+  const markOf = async (bridge: Bridge, id = rid(5)) => {
+    const status = bridge.messageStatus(id);
+    // The combined answer is read, then the conversation state
+    await looked(status);
+    return status();
+  };
+  const at = (n: number, createdAt = n) => ({
+    id: rid(n),
+    created_at: createdAt,
+  });
+  const seen = { peer_status_capable: true, status_receipt_seen: true };
+
+  let r = await setUp({ ...seen, status_delivered_to: at(5) });
+  assert.equal(await markOf(r.bridge), "delivered");
+  r = await setUp({
+    ...seen,
+    status_delivered_to: at(5),
+    status_opened_to: at(5),
+  });
+  assert.equal(await markOf(r.bridge), "opened");
+  r = await setUp({ ...seen, status_delivered_to: at(4) });
+  assert.equal(await markOf(r.bridge), "sent", "pointer before the row");
+  r = await setUp({ ...seen, status_delivered_to: at(4, 5) });
+  assert.equal(await markOf(r.bridge), "sent", "same second, lower id (A-M6)");
+  r = await setUp({ ...seen, status_delivered_to: at(9, 4) });
+  assert.equal(await markOf(r.bridge), "sent", "local order, not id order");
+  r = await setUp(seen, [{ ...own, status: "opened" }]);
+  assert.equal(await markOf(r.bridge), "opened", "the row's own status");
+
+  // No encrypted mark
+  r = await setUp({
+    ...seen,
+    status_receipt_seen: false,
+    status_delivered_to: at(5),
+  });
+  assert.equal(await markOf(r.bridge), undefined, "no receipt seen yet (A-m6)");
+  r = await setUp({
+    ...seen,
+    peer_status_capable: false,
+    status_delivered_to: at(5),
+  });
+  assert.equal(await markOf(r.bridge), undefined, "peer not capable");
+  r = await setUp({ ...seen, status_delivered_to: at(5) }, [
+    { ...own, client_mid: null },
+  ]);
+  assert.equal(await markOf(r.bridge), undefined, "no mid");
+  r = await setUp({ ...seen, status_delivered_to: at(6) }, [textRow(5)]);
+  assert.equal(await markOf(r.bridge), undefined, "not own");
+  for (const [name, off] of [
+    [
+      "combined off",
+      (c: FakeClient) => void c.channelStatus.set(DM, { enabled: false }),
+    ],
+    ["combined unknown", (c: FakeClient) => void c.channelStatus.delete(DM)],
+    ["feature off", (c: FakeClient) => void (c.statusSupported = false)],
+    [
+      "setting off",
+      (c: FakeClient) => void (c.user.messageStatusSetting = false),
+    ],
+  ] as const) {
+    r = await setUp({ ...seen, status_delivered_to: at(5) });
+    off(r.client);
+    assert.equal(await markOf(r.bridge), undefined, name);
+  }
+
+  // An answer from an earlier connect is unknown until read on this one
+  r = await setUp({ ...seen, status_delivered_to: at(5) });
+  assert.equal(await markOf(r.bridge), "delivered");
+  r.dm.fetchStatus = async () => {
+    throw new Error("offline");
+  };
+  r.client.emit("disconnected");
+  assert.equal(r.bridge.messageStatus(rid(5))(), undefined, "stale: hidden");
+  assert.equal(await markOf(r.bridge), undefined, "a failed read keeps it so");
+});
+
+test("messageStatus: no mark on an own row whose POST is running or failed", async () => {
+  const { bridge, dm } = await statusReady();
+  native.statusFields = {
+    peer_status_capable: true,
+    status_receipt_seen: true,
+    status_delivered_to: { id: "01ROW9999", created_at: 9_999_999_999 },
+  };
+  routes.set("POST /e2ee/messages", () => json({}, 500));
+  await refusal(bridge.handleDirectMessageSend(dm, sendData({ mid: mid(1) })));
+  await bridge.fetchLocalHistory(dm);
+  await settle();
+  const sent = native.rows.find((row) => row.client_mid === mid(1))!;
+  const status = bridge.messageStatus(sent.id);
+  // Every read a mark needs has run: undefined for the unposted row only
+  await looked(status);
+  assert.equal(status(), undefined, "failed here: the peer may never have it");
+
+  // The outbox retry carries the same mid; the server takes it
+  routes.set("POST /e2ee/messages", () =>
+    json({ receipts: [{ status: "Queued", id: "01RECEIPT" }] }),
+  );
+  await bridge.handleDirectMessageSend(dm, sendData({ mid: mid(1) }));
+  await looked(status);
+  assert.equal(status(), "delivered");
+});
+
+test("status broadcast: a receipt re-reads the state and tells other windows; they re-read", async () => {
+  const listener = new BroadcastChannel("sloga-e2ee-status");
+  const heard: unknown[] = [];
+  listener.onmessage = (event) => void heard.push(event.data);
+  try {
+    const { bridge, client, dm } = await statusReady();
+    native.handlers.set("e2ee_decrypt", () => ({
+      kind: "duplicate",
+      id: "01ENV",
+      silent: "receipt",
+      conversation: PEER,
+    }));
+    client.emitted.length = 0;
+    bridge.onEvent(envelope());
+    await settle();
+    await settle();
+    assert.equal(cmds("e2ee_conversation_state").length, 1);
+    assert.deepEqual(heard, [{ conversation: PEER }]);
+    // Never unread, a reorder or a notification (D5)
+    assert.deepEqual(client.emitted, []);
+    assert.deepEqual(dm.noted, []);
+
+    // Another window's word: this one re-reads
+    native.args = [];
+    listener.postMessage({ conversation: PEER });
+    await settle();
+    await settle();
+    assert.equal(cmds("e2ee_conversation_state").length, 1);
+    listener.postMessage({ conversation: 42 });
+    await settle();
+    assert.equal(cmds("e2ee_conversation_state").length, 1, "malformed");
+  } finally {
+    listener.close();
+  }
+});
+
+test("isPlainConversation: true only for a proven plain DM, never before this connect's startup", async () => {
+  native.mode = "plaintext";
+  installShell("tauri");
+  const client = fakeClient();
+  const bridge = new lib.E2EEBridge(client);
+  bridges.push(bridge);
+  assert.equal(bridge.isPlainConversation(DM), undefined, "before startup");
+  client.emit("ready");
+  await settle();
+  await tick(100);
+  assert.equal(bridge.isPlainConversation(DM), true);
+  assert.ok(client.unreadDeliveredPasses >= 1, "stoat.js asked to report");
+  assert.equal(bridge.isPlainConversation(GROUP), false);
+
+  client.emit("disconnected");
+  assert.equal(bridge.isPlainConversation(DM), undefined, "after a disconnect");
+  await settle();
+  assert.equal(
+    bridge.isPlainConversation(DM),
+    undefined,
+    "no proof runs before the next startup",
+  );
+  client.emit("ready");
+  await settle();
+  await tick(100);
+  assert.equal(bridge.isPlainConversation(DM), true);
+
+  // Encrypted traffic from the peer: never plain on this page again
+  native.handlers.set("e2ee_decrypt", () => ({
+    kind: "undecryptable",
+    id: "01ENV",
+    conversation: PEER,
+    reason: "bad",
+  }));
+  bridge.onEvent(envelope());
+  await settle();
+  assert.equal(bridge.isPlainConversation(DM), false);
+  client.emit("ready");
+  await settle();
+  await tick(100);
+  assert.equal(bridge.isPlainConversation(DM), false);
+});
+
+test("isPlainConversation: an encrypted verdict or any stored row is never plain; no store is", async () => {
+  for (const [name, mode, rows, provisioned, want] of [
+    ["encrypted verdict", "encrypt", [], true, false],
+    ["blocked verdict", "blocked", [], true, false],
+    [
+      "a stored row (downgraded history)",
+      "plaintext",
+      [textRow(1)],
+      true,
+      false,
+    ],
+    ["plain, nothing stored", "plaintext", [], true, true],
+    ["no store", "encrypt", [], false, true],
+  ] as const) {
+    native = new Native();
+    native.mode = mode;
+    native.rows = [...rows];
+    if (!provisioned) native.handlers.set("e2ee_is_provisioned", () => false);
+    const { bridge, client } = await ready();
+    const answer = () => bridge.isPlainConversation(DM);
+    answer();
+    await settle();
+    assert.equal(answer(), want, name);
+    if (want) assert.ok(client.unreadDeliveredPasses >= 1, name);
+    client.emit("disconnected");
+    assert.equal(answer(), undefined, `${name}, disconnected`);
+  }
+});
+
+test("Controller.dispose() stops message status on the client it drops", () => {
+  const file =
+    process.env.E2EE_EPHB_CONTROLLER ||
+    fileURLToPath(new URL("./Controller.ts", import.meta.url));
+  const src = readFileSync(file, "utf8");
+  const start = src.indexOf("  private dispose() {");
+  assert.ok(start >= 0, "the lifecycle's dispose()");
+  const end = src.indexOf("this.client = new Client(", start);
+  assert.ok(end > start, "it builds the next client");
+  const teardown = src.slice(start, end);
+  assert.ok(teardown.includes("if (this.client) {"), "the old-client block");
+  const block = teardown.slice(teardown.indexOf("if (this.client) {"));
+  assert.equal(
+    block.split("this.client.stopMessageStatus();").length - 1,
+    1,
+    "the old client's message status is stopped, once",
+  );
 });

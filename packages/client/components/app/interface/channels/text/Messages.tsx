@@ -65,6 +65,7 @@ import {
   ListView2Update,
 } from "@revolt/ui/components/utils/ListView2";
 import { Symbol as MaterialSymbol } from "@revolt/ui/components/utils/Symbol";
+import type { ListBottomCheck } from "@revolt/ui/components/utils/listBottom";
 import { Message } from "./Message";
 import { useMessageCache } from "./MessageCache";
 import {
@@ -76,6 +77,7 @@ import {
 } from "./e2eeTranscriptTrust";
 import { offersEncryptGroup } from "./encryptedOnlyInvite";
 import { restorableForList } from "./messageCacheLive";
+import { type NewestOnScreenCheck, newestOnScreen } from "./newestOnScreen";
 
 /**
  * Initial fetch limit
@@ -672,6 +674,21 @@ interface Props {
   jumpToBottomRef?: (fn: (nearby?: string) => void) => void;
 
   atEnd?: Signal<boolean>;
+
+  /**
+   * Told which channel has its newest message on screen in this list (its
+   * initial load finished, the end loaded, scrolled to the bottom, nothing
+   * fullscreen over it), or undefined. `atEnd` alone only says the end is
+   * LOADED, not that the user is looking at it.
+   */
+  onNewestOnScreen?: (channelId: string | undefined) => void;
+
+  /**
+   * Receives a function that answers the same question from a FRESH
+   * measurement of the list (and reports it), for the moment the view acts
+   * on the answer.
+   */
+  newestOnScreenCheckRef?: (check: () => NewestOnScreenCheck) => void;
 }
 
 /**
@@ -914,6 +931,18 @@ export function Messages(props: Props) {
   const [atEnd, setEnd] = props.atEnd ?? createSignal(true);
 
   /**
+   * The channel whose initial load last finished in this list; cleared when
+   * a load starts, so a list reused for another channel answers no until
+   * that channel has loaded
+   */
+  const [loadedFor, setLoadedFor] = createSignal<string>();
+
+  /**
+   * Whether the list's bottom is on screen (see `ListView2` onBottomVisible)
+   */
+  const [bottomVisible, setBottomVisible] = createSignal(false);
+
+  /**
    * The current direction of fetching
    */
   const [fetching, setFetching] = createSignal<
@@ -1025,6 +1054,10 @@ export function Messages(props: Props) {
     // Pre-empt any fetches
     preempt();
     setFetching("initial");
+
+    // Not loaded for anything until this load finishes
+    const loadingFor = props.channel.id;
+    setLoadedFor(undefined);
 
     // Handle incoming pre-emptions
     const preempted = newPreempted();
@@ -1150,6 +1183,7 @@ export function Messages(props: Props) {
 
       // Mark as fetching has ended
       setFetching();
+      setLoadedFor(loadingFor);
 
       // A walk that could not finish is taken up once per load
       walkHistoryOnLoad();
@@ -1575,6 +1609,42 @@ export function Messages(props: Props) {
       },
     ),
   );
+
+  // Tell the view which channel has its newest message on screen
+  createEffect(() =>
+    props.onNewestOnScreen?.(
+      newestOnScreen({
+        channelId: props.channel.id,
+        loadedFor: loadedFor(),
+        endLoaded: atEnd(),
+        bottomVisible: bottomVisible(),
+      }),
+    ),
+  );
+  onCleanup(() => props.onNewestOnScreen?.(undefined));
+
+  // The same answer from a fresh measurement (`ListView2` bottomCheckRef),
+  // with the newest message the list shows, read in that same measurement
+  let checkBottom: (() => ListBottomCheck) | undefined;
+  function checkNewestOnScreen(): NewestOnScreenCheck {
+    const bottom = checkBottom?.();
+    const channelId = newestOnScreen({
+      channelId: props.channel.id,
+      loadedFor: loadedFor(),
+      endLoaded: atEnd(),
+      bottomVisible: bottom?.visible ?? false,
+    });
+    return {
+      channelId,
+      shownUpTo:
+        channelId && bottom
+          ? bottom.newestShown(messages().map((message) => message.id))
+          : undefined,
+    };
+  }
+  onMount(() => {
+    props.newestOnScreenCheckRef?.(checkNewestOnScreen);
+  });
 
   /**
    * Jump to highlighted message
@@ -2099,6 +2169,10 @@ export function Messages(props: Props) {
         atStart={atStart}
         atEnd={atEnd}
         permitFetching={() => typeof fetching() !== "string"}
+        onBottomVisible={
+          props.onNewestOnScreen ? (v) => setBottomVisible(v) : undefined
+        }
+        bottomCheckRef={(check) => (checkBottom = check)}
       >
         <Deferred>
           <div>
