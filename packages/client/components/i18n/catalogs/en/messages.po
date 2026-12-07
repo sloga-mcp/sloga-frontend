@@ -3202,6 +3202,10 @@ msgstr "You've been invited to join"
 msgid "Invited by {0}"
 msgstr "Invited by {0}"
 
+#: components/auth/src/flows/InviteLanding.tsx
+msgid "Join as guest in your browser"
+msgstr "Join as guest in your browser"
+
 #: components/common/OpenInSlogaApp.tsx
 msgid "Open in the Sloga app"
 msgstr "Open in the Sloga app"
