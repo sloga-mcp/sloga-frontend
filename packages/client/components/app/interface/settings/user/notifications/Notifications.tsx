@@ -14,15 +14,16 @@ import {
   openFullScreenCallAlertSettings,
   useNotifications,
 } from "@revolt/client";
+import { ephemeralDmAdvertised } from "@revolt/client/ephemeralDmFlag";
+import {
+  type DmPreviewMode,
+  DM_PREVIEW_DEFAULT,
+} from "@revolt/client/notificationPreviewPolicy";
 import {
   pushProvider,
   resyncPushPrefs,
   unifiedPushStatus,
 } from "@revolt/client/NotificationsController";
-import {
-  type DmPreviewMode,
-  DM_PREVIEW_DEFAULT,
-} from "@revolt/client/notificationPreviewPolicy";
 import { useSlimMode } from "@revolt/client/useSlimMode";
 import { ringFullScreen, ringStyleAfterToggle } from "@revolt/rtc/ringStyle";
 import { useState } from "@revolt/state";
@@ -286,21 +287,25 @@ export default function Notifications(props: { isDesktop: boolean }) {
                 settings.setValue("notifications:dm_preview", mode)
               }
             />
-            <CategoryButton
-              action={<Checkbox checked={showTimedText()} />}
-              onClick={toggleTimedText}
-              icon={<MdTimer {...iconSize(22)} />}
-              description={
-                <Trans>
-                  When off, notifications for disappearing messages show only
-                  who sent them. When on, the text can stay in your device's
-                  notification history after the message disappears. Push
-                  notifications never include it.
-                </Trans>
-              }
-            >
-              <Trans>Show text of disappearing messages</Trans>
-            </CategoryButton>
+            {/* Only once the server takes timed messages
+                (`features.ephemeral_dm`): until then there are none */}
+            <Show when={ephemeralDmAdvertised() === true}>
+              <CategoryButton
+                action={<Checkbox checked={showTimedText()} />}
+                onClick={toggleTimedText}
+                icon={<MdTimer {...iconSize(22)} />}
+                description={
+                  <Trans>
+                    When off, notifications for disappearing messages show only
+                    who sent them. When on, the text can stay in your device's
+                    notification history after the message disappears. Push
+                    notifications never include it.
+                  </Trans>
+                }
+              >
+                <Trans>Show text of disappearing messages</Trans>
+              </CategoryButton>
+            </Show>
           </CategoryButton.Group>
           <Text class="label">
             <Trans>

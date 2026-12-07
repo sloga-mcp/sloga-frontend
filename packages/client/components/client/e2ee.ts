@@ -188,6 +188,7 @@ import {
   decidePlainWrite,
   reasonFor,
 } from "./encryptedOnlyPolicy.ts";
+import { ephemeralDmAdvertised } from "./ephemeralDmFlag.ts";
 import {
   activeDeviceCount,
   claimIncludeFlight,
@@ -523,6 +524,8 @@ export {
   type DeleteForEveryoneResult,
   type RetractNotice,
 } from "./e2eeRetract.ts";
+// The server switch the delete items wait for (specs bundle this file)
+export { loadEphemeralDmFlag } from "./ephemeralDmFlag.ts";
 
 /** Native `SafetyNumber` (digits + verification flags — never key bytes) */
 export type SafetyNumber = {
@@ -9879,8 +9882,13 @@ export class E2EEBridge implements E2EEAdapter {
     return result;
   }
 
-  /** Whether the menu may offer "delete for everyone". Reactive; a hint. */
+  /**
+   * Whether the menu may offer "delete for everyone". Reactive; a hint.
+   * Both delete items wait for the server's `ephemeral_dm` switch, the one
+   * that turns timed messages on, so they ship together.
+   */
   canDeleteForEveryone(row: { id: string }): boolean {
+    if (ephemeralDmAdvertised() !== true) return false;
     const meta = this.messageMeta.get(row.id);
     if (meta?.direction !== "out" || !meta.mid || meta.marker) return false;
     return (
@@ -9894,6 +9902,7 @@ export class E2EEBridge implements E2EEAdapter {
   /** Whether the menu may offer "delete for me". Reactive; a hint. */
   canDeleteForMe(row: { id: string }): boolean {
     return (
+      ephemeralDmAdvertised() === true &&
       this.#ephemeralShell() === "present" &&
       this.messageMeta.has(row.id) &&
       this.isEncryptedMessage(row.id)

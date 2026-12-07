@@ -203,10 +203,11 @@ test("the server's answer: unknown keeps the pick hidden, off drops it, on offer
       JSON.stringify(over),
     );
   }
-  // Nor where the core enforces the timer
+  // Re-pinned (Slice 1 ships dark): the encrypted timer waits for the same
+  // answer, and an unknown answer keeps its pick hidden there too
   assert.deepEqual(
     disappearGate(encryptedDm({ ok: true }, { ephemeralDm: undefined })),
-    { kind: "offered", route: "encrypted" },
+    { kind: "hidden", keepChoice: true },
   );
 });
 
@@ -235,17 +236,36 @@ test("only a plain 1:1 DM offers the plain route; a group or server channel drop
   }
 });
 
-test("an older server: the plain DM timer is hidden and the pick dropped; the encrypted route is not the server's", () => {
+// Re-pinned (Slice 1 ships dark): the encrypted route followed the core
+// alone. It now also waits for the server's `ephemeral_dm` switch, so one
+// flag turns timed messages on in plain and encrypted DMs together.
+test("an older server or the switch off: both DM timers hidden and the pick dropped", () => {
   for (const mode of [undefined, "unencrypted"]) {
     const gate = disappearGate(input({ mode, ephemeralDm: false }));
     assert.deepEqual(gate, { kind: "hidden", keepChoice: false }, mode);
     assert.equal(dropsChoice(gate), true, mode);
   }
-  // The core enforces an encrypted DM's timer, whatever the server is
-  assert.deepEqual(
-    disappearGate(encryptedDm({ ok: true }, { ephemeralDm: false })),
-    { kind: "offered", route: "encrypted" },
-  );
+  const gate = disappearGate(encryptedDm({ ok: true }, { ephemeralDm: false }));
+  assert.deepEqual(gate, { kind: "hidden", keepChoice: false });
+  assert.equal(dropsChoice(gate), true);
+});
+
+test("encrypted DM with the switch off or unknown: hidden, not even disabled, and the core is never asked", () => {
+  for (const ephemeralDm of [false, undefined]) {
+    const gate = disappearGate(
+      input({
+        mode: "encrypt",
+        plaintextBlocked: true,
+        ephemeralDm,
+        timed: neverAsked,
+      }),
+    );
+    assert.deepEqual(
+      gate,
+      { kind: "hidden", keepChoice: ephemeralDm === undefined },
+      String(ephemeralDm),
+    );
+  }
 });
 
 test("encrypted DM where a timer can be carried: offered, the core's route", () => {

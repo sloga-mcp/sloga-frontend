@@ -322,7 +322,15 @@ type Bridge = {
 type Helpers = {
   E2EEBridge: new (client: unknown) => Bridge;
   attachE2EESendOptions: (d: Json, o: Json) => Json;
+  loadEphemeralDmFlag: (api: {
+    get(path: "/"): Promise<unknown>;
+  }) => Promise<void>;
 };
+
+/** The server's `ephemeral_dm` switch, as `GET /` would say it */
+function switchSays(on: boolean) {
+  return { get: async () => ({ features: { ephemeral_dm: on } }) };
+}
 type EsbuildHook = (
   options: { filter: RegExp; namespace?: string },
   callback: (args: { path: string }) => unknown,
@@ -469,6 +477,8 @@ before(async () => {
     return route ? await route() : new Response("{}", { status: 500 });
   };
   lib = (await import(pathToFileURL(file).href)) as Helpers;
+  // The delete items wait for the server's switch; on unless a test says
+  await lib.loadEphemeralDmFlag(switchSays(true));
 });
 
 after(() => {
@@ -1820,6 +1830,23 @@ test("only one's own sent messages in a 1:1 chat may be named", async () => {
   }
   assert.equal(cmds("e2ee_delete_for_everyone").length, 0);
   assert.deepEqual(requests, []);
+});
+
+test("both delete items wait for the server's ephemeral_dm switch", async () => {
+  const { bridge } = await shown([textRow(1), ownRow(2)]);
+  await bridge.primeSendMode(PEER);
+  await settle();
+  assert.equal(bridge.canDeleteForMe({ id: rid(1) }), true);
+  assert.equal(bridge.canDeleteForEveryone({ id: rid(2) }), true);
+  try {
+    await lib.loadEphemeralDmFlag(switchSays(false));
+    assert.equal(bridge.canDeleteForMe({ id: rid(1) }), false);
+    assert.equal(bridge.canDeleteForMe({ id: rid(2) }), false);
+    assert.equal(bridge.canDeleteForEveryone({ id: rid(2) }), false);
+  } finally {
+    await lib.loadEphemeralDmFlag(switchSays(true));
+  }
+  assert.equal(bridge.canDeleteForEveryone({ id: rid(2) }), true);
 });
 
 test("menu hint: own, with an id, encrypted, and every peer device able", async () => {

@@ -143,16 +143,25 @@ export function createEphemeralDmFlag(
   return { advertised, load };
 }
 
-const store = createEphemeralDmFlag();
+/**
+ * The app's single store, made on first use rather than at import: `e2ee.ts`
+ * imports this module, and specs that bundle it stub `solid-js` without
+ * `createSignal`, so nothing here may run while the module loads.
+ */
+let store: EphemeralDmFlag | undefined;
+function theStore(): EphemeralDmFlag {
+  return (store ??= createEphemeralDmFlag());
+}
 
 /**
  * Whether the server takes a disappearing timer on a plain 1:1 direct
  * message. Reactive; undefined until the server has answered, then its last
- * answer (a failed request changes nothing).
+ * answer (a failed request changes nothing). Also gates the encrypted timer
+ * and both encrypted delete items.
  * @returns The advert, or undefined while it is not known
  */
 export function ephemeralDmAdvertised(): boolean | undefined {
-  return store.advertised();
+  return theStore().advertised();
 }
 
 /**
@@ -162,5 +171,5 @@ export function ephemeralDmAdvertised(): boolean | undefined {
  * @returns Settles when the attempt is over
  */
 export function loadEphemeralDmFlag(api: RootConfigApi): Promise<void> {
-  return store.load(api);
+  return theStore().load(api);
 }

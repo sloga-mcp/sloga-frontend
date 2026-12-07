@@ -12,7 +12,8 @@
  *   plaintext is withheld and in every encrypted or ambiguous mode.
  * - encrypted: a 1:1 direct message the composer shows locked. The timer
  *   rides the draft into the send and the native core honors it or refuses
- *   the send; `timedSendAvailable` only decides whether it is offered.
+ *   the send; `timedSendAvailable` only decides whether it is offered, and
+ *   only while the server's `ephemeral_dm` switch is on.
  * Protected channels never get either.
  */
 
@@ -51,7 +52,9 @@ export type DisappearGateInput = {
    * `ephemeralDmAdvertised()` (`ephemeralDmFlag.ts`, a raw `GET /`): the
    * server takes a timer on a plain 1:1 direct message and deletes the
    * message when it runs out. `undefined` while the server has not answered
-   * yet: the plain timer is not offered, and a pick already made stays
+   * yet: the plain timer is not offered, and a pick already made stays.
+   * The encrypted timer is offered only while this is true as well (the
+   * core enforces it, but it ships behind the same switch)
    */
   ephemeralDm: boolean | undefined;
   /**
@@ -70,6 +73,11 @@ export function disappearGate(i: DisappearGateInput): DisappearGate {
   if (i.protectedHidden) return { kind: "hidden", keepChoice: false };
 
   if (i.dm && i.mode === "encrypt") {
+    // The encrypted timer waits for the same server switch as the plain one,
+    // so one flag turns timed messages on everywhere. Not asked while off.
+    if (i.ephemeralDm !== true) {
+      return { kind: "hidden", keepChoice: i.ephemeralDm === undefined };
+    }
     const timed = i.timed();
     if (timed.ok) return { kind: "offered", route: "encrypted" };
     switch (timed.reason) {

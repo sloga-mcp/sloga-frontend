@@ -395,6 +395,24 @@ test("T4 the settings page switch reads and writes the setting", () => {
   assert.match(PAGE, /onClick=\{toggleTimedText\}/);
 });
 
+test("T4 the switch shows only while the server takes timed messages", () => {
+  // The one switch, inside the one Show that reads the server's advert
+  const at = PAGE.indexOf("onClick={toggleTimedText}");
+  const open = PAGE.lastIndexOf(
+    "<Show when={ephemeralDmAdvertised() === true}>",
+    at,
+  );
+  assert.ok(open > 0, "no Show on the advert before the switch");
+  assert.ok(
+    !PAGE.slice(open, at).includes("</Show>"),
+    "the Show closes before the switch",
+  );
+  assert.match(
+    PAGE,
+    /import \{ ephemeralDmAdvertised \} from "@revolt\/client\/ephemeralDmFlag";/,
+  );
+});
+
 test("T4 both strings are in the English catalog", () => {
   for (const text of [
     "Show text of disappearing messages",
