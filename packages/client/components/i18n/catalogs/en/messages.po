@@ -13995,16 +13995,16 @@ msgid "Create a server"
 msgstr "Create a server"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Translate messages on your computer (beta)"
-msgstr "Translate messages on your computer (beta)"
+msgid "See when your messages are delivered and opened"
+msgstr "See when your messages are delivered and opened"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Search server members"
-msgstr "Search server members"
+msgid "Change screen share quality while sharing"
+msgstr "Change screen share quality while sharing"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "See when big files will be deleted"
-msgstr "See when big files will be deleted"
+msgid "Open invite links in the Sloga app"
+msgstr "Open invite links in the Sloga app"
 
 #: src/interface/home/WhatsNewCard.tsx
 msgid "New in v{HIGHLIGHTS_RELEASE}"

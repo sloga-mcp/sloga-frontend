@@ -9,6 +9,42 @@ import type { ChangelogResponse } from "./Changelog";
  */
 export const CHANGELOGS: ChangelogResponse[] = [
   // ==========================================================================
+  // v0.75.0 (written 2026-12-07 by the merge steward from the v0.75 notes,
+  // /home/mcp/sweep075/notes075.md, bullets checked against the landed code).
+  // Same copy constraints as below: no Cipher, purchase or pricing lines; no
+  // "Steam"; features that ship switched off are not announced (timed messages
+  // and encrypted delete stay hidden behind ephemeral_dm). The App Store build
+  // drops the Android bullet (changelogStore.ts).
+  {
+    id: "sloga-2026-12-07",
+    title: "Patch Notes",
+    published_at: "2026-12-07T12:00:00.000Z",
+    web_version: "0.75.0",
+    markdown_content: `## v0.75.0: Message Status, Invite Links That Open the App, and Stream Quality
+
+### 💬 Direct messages
+- **See when your messages are delivered and opened:** in 1:1 direct messages, your messages now show when they were sent, when they reached the other person's device, and when they opened them. It works in encrypted chats too. You can turn it off in Settings → Privacy → **Message status**. If either of you turns it off, neither of you sees it. You both need this version to see it.
+
+### 🔗 Invite links and the app
+- **Open in the Sloga app:** the invite page on app.sloga.gg now has an **Open in the Sloga app** button when you open it in a browser on your computer.
+- **Links stay in the app (desktop and phone apps):** links to Sloga channels, servers and invites posted in chat now open inside the app instead of a browser tab.
+- Pasting a second invite link in the join box no longer fails.
+
+### 🖥️ Screen share
+- **Change stream quality while you share (web and desktop apps):** a **Stream quality** button next to the share button lets you switch quality without stopping and starting again.
+
+### 📞 Calls
+- **Separate Call Volume (Android app):** a new setting in Settings → Voice, off by default. It gives calls their own volume, so turning down a video or a game does not turn down the call. It takes effect the next time you join a call with your microphone on. Bluetooth headphones may switch to lower-quality call sound.
+
+### 🛠️ Fixes
+- **Voice calls:** fixed a call that could stay unencrypted (and not show who is in it) after someone's reconnect failed, until everyone left.
+- **Screen share:** the share button no longer gets stuck on "Stop sharing" after a reconnect or after you close the window you were sharing.
+- **Screen share:** the 60 FPS quality options now really run at 60 FPS when the privacy shield is on.
+- Fixed a rare bug where switching chats while a direct message was still sending could send the other chat's draft.
+- **Windows app:** middle-clicking a channel, server or Friends link no longer opens a broken browser tab.
+`,
+  },
+  // ==========================================================================
   // v0.74.0 (written 2026-12-02 by the merge steward from the v0.74 notes,
   // ~/.claude/plans/v074-notes-final.md, every bullet checked against the landed
   // code). Same copy constraints as below: no Cipher, purchase or pricing lines;
