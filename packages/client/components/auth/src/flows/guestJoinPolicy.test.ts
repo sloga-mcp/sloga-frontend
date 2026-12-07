@@ -1,7 +1,7 @@
 // Unit spec for the "Join as guest" rules. Run it with Node's built-in runner
 // from packages/client:
 //   node --test --conditions=browser components/auth/src/flows/guestJoinPolicy.test.ts
-// Declared test count: 31 (the runner also exits 0 when it finds no tests at
+// Declared test count: 44 (the runner also exits 0 when it finds no tests at
 // all, so compare this against its pass count).
 // Focus: the button stays hidden on a native shell and whenever the server or
 // the invite does not say exactly `true`, names are counted in code points
@@ -16,6 +16,9 @@ import {
   GUEST_NAME_MAX,
   GUEST_NAME_MIN,
   classifyGuestFailure,
+  guestBrowserUrl,
+  guestEntryKind,
+  guestsAvailable,
   guestsOffered,
   normalizeGuestName,
   validateGuestName,
@@ -203,8 +206,257 @@ test("source: the invite page treats the Electron app as an app", () => {
   const end = source.indexOf("\nexport function ", start + 1);
   const entry = source.slice(start, end < 0 ? undefined : end);
   assert.equal(entry.includes("isNativeShell()"), false);
-  assert.match(entry, /isAppShell\(\)\s+\? undefined/);
-  assert.match(entry, /guestsOffered\(\s+isAppShell\(\),/);
+  assert.match(entry, /guestEntryKind\(\s+isAppShell\(\),\s+slim\(\),/);
+});
+
+/** The guest entry component, as source text. */
+function guestEntrySource(): string {
+  const source = readFileSync(
+    new URL("./InviteLanding.tsx", import.meta.url),
+    "utf8",
+  );
+  const start = source.indexOf("export function PendingInviteGuestEntry(");
+  assert.ok(start >= 0);
+  const end = source.indexOf("\nexport function ", start + 1);
+  return source.slice(start, end < 0 ? undefined : end);
+}
+
+test("source: the app link leaves through window.open, never a link or the router", () => {
+  const entry = guestEntrySource();
+  // The one call every shell hands to the system browser.
+  assert.match(
+    entry,
+    /window\.open\(url\(\), "_blank", "noopener,noreferrer"\);/,
+  );
+  assert.equal(entry.split("window.open(").length, 2);
+  // Nothing on this path may navigate the app itself.
+  assert.equal(/<a[\s>]/.test(entry), false);
+  assert.equal(entry.includes("href"), false);
+  assert.equal(entry.includes("navigate("), false);
+  assert.equal(entry.includes("location.assign"), false);
+  assert.equal(entry.includes("location.href"), false);
+  assert.equal(entry.includes("location.replace"), false);
+  assert.match(entry, /<button\s+type="button"/);
+  // The address is built by the policy from the public origin and the
+  // page's own origin.
+  assert.match(
+    entry,
+    /guestBrowserUrl\(appOrigin\(\), offer\.code, window\.location\.origin\)/,
+  );
+});
+
+test("source: the join form is rendered for the web only", () => {
+  const entry = guestEntrySource();
+  // The lookup now runs inside the apps too, so this condition is the only
+  // thing that keeps the guest form (and a guest session) out of them.
+  assert.equal(entry.split("<GuestJoin").length, 2);
+  const form = entry.indexOf('<Match when={kind() === "form" && entry()}>');
+  const formEnd = entry.indexOf("</Match>", form);
+  const join = entry.indexOf("<GuestJoin");
+  assert.ok(form >= 0 && form < join && join < formEnd);
+  // The link is the other branch, and only when there is an address.
+  assert.ok(entry.includes("<Match when={browserUrl()}>"));
+  assert.ok(entry.includes('offer && kind() === "browser"'));
+});
+
+test("source: the app link needs no request the web form does not make", () => {
+  const entry = guestEntrySource();
+  // Same gate as the form: the invite flag first, then the root document.
+  assert.match(entry, /if \(guestsAllowed !== true\) return undefined;/);
+  assert.match(entry, /guestsAvailable\(rootConfig, guestsAllowed\)/);
+  assert.ok(
+    entry.indexOf("guestsAllowed !== true") <
+      entry.indexOf("fetchRootConfig()"),
+  );
+});
+
+test("available: both signals must be exactly true", () => {
+  assert.equal(guestsAvailable(ROOT_ON, true), true);
+  for (const flag of [false, undefined, null, "true", 1, {}, [true]]) {
+    assert.equal(guestsAvailable(ROOT_ON, flag), false, String(flag));
+    const root = { features: { guests: { enabled: flag } } };
+    assert.equal(guestsAvailable(root, true), false, String(flag));
+  }
+  assert.equal(guestsAvailable(undefined, true), false);
+  assert.equal(guestsAvailable(null, true), false);
+});
+
+test("kind: the web shows the form, Slim or not", () => {
+  assert.equal(guestEntryKind(false, false, ROOT_ON, true), "form");
+  assert.equal(guestEntryKind(false, true, ROOT_ON, true), "form");
+});
+
+test("kind: an app shows the browser link, never the form", () => {
+  assert.equal(guestEntryKind(true, false, ROOT_ON, true), "browser");
+});
+
+test("kind: an app in Slim view shows nothing", () => {
+  assert.equal(guestEntryKind(true, true, ROOT_ON, true), "none");
+});
+
+test("kind: the link shows only where the form would", () => {
+  const roots: unknown[] = [
+    undefined,
+    null,
+    {},
+    { features: {} },
+    { features: { guests: {} } },
+    { features: { guests: { enabled: false } } },
+    { features: { guests: { enabled: "true" } } },
+    { features: { guests: { enabled: 1 } } },
+  ];
+  const flags: unknown[] = [true, false, undefined, null, "true", 1, {}];
+  for (const root of [...roots, ROOT_ON]) {
+    for (const flag of flags) {
+      for (const slim of [false, true]) {
+        const web = guestEntryKind(false, slim, root, flag);
+        const app = guestEntryKind(true, slim, root, flag);
+        const label = JSON.stringify([root, flag, slim]);
+        // Same answer as the button the web has always used.
+        assert.equal(web === "form", guestsOffered(false, root, flag), label);
+        // An app never shows the form, and shows the link only when the
+        // web would show the form.
+        assert.notEqual(app, "form", label);
+        if (app === "browser") assert.equal(web, "form", label);
+        if (web === "none") assert.equal(app, "none", label);
+      }
+    }
+  }
+});
+
+/** The public web origin and the page origins of the four apps. */
+const WEB = "https://app.sloga.gg";
+const TAURI_PAGE = "https://tauri.localhost";
+const ELECTRON_PAGE = "app://bundle";
+const CAPACITOR_PAGE = "https://localhost";
+
+test("url: every app page gets the web invite address", () => {
+  for (const page of [
+    TAURI_PAGE,
+    "http://tauri.localhost",
+    "tauri://localhost",
+    ELECTRON_PAGE,
+    CAPACITOR_PAGE,
+    "capacitor://localhost",
+  ]) {
+    assert.equal(
+      guestBrowserUrl(WEB, "Ab3dEf9h", page),
+      "https://app.sloga.gg/invite/Ab3dEf9h",
+      page,
+    );
+  }
+  assert.equal(
+    guestBrowserUrl("https://app.sloga.gg/", "Ab3dEf9h", TAURI_PAGE),
+    "https://app.sloga.gg/invite/Ab3dEf9h",
+  );
+  assert.equal(
+    guestBrowserUrl("http://localhost:5173", "a", TAURI_PAGE),
+    "http://localhost:5173/invite/a",
+  );
+});
+
+test("url: a page never opens its own origin", () => {
+  // The loop case: the opened page would be the page that opened it. An
+  // Electron-style app served over http (a dev build) lands here too.
+  assert.equal(guestBrowserUrl(WEB, "Ab3dEf9h", WEB), undefined);
+  assert.equal(guestBrowserUrl(WEB, "Ab3dEf9h", WEB + "/"), undefined);
+  assert.equal(guestBrowserUrl(WEB, "Ab3dEf9h", WEB + ":443"), undefined);
+  assert.equal(
+    guestBrowserUrl(WEB, "Ab3dEf9h", "HTTPS://APP.SLOGA.GG"),
+    undefined,
+  );
+  assert.equal(
+    guestBrowserUrl("HTTPS://APP.SLOGA.GG:443", "Ab3dEf9h", WEB),
+    undefined,
+  );
+  assert.equal(
+    guestBrowserUrl(CAPACITOR_PAGE, "Ab3dEf9h", CAPACITOR_PAGE),
+    undefined,
+  );
+  // A page origin that cannot be read is not the target's origin.
+  assert.equal(
+    guestBrowserUrl(WEB, "Ab3dEf9h", ""),
+    "https://app.sloga.gg/invite/Ab3dEf9h",
+  );
+  assert.equal(
+    guestBrowserUrl(WEB, "Ab3dEf9h", "null"),
+    "https://app.sloga.gg/invite/Ab3dEf9h",
+  );
+});
+
+test("url: only a plain http(s) origin is used", () => {
+  const origins: unknown[] = [
+    "",
+    "app.sloga.gg",
+    "//app.sloga.gg",
+    "sloga://invite",
+    "app://bundle",
+    "tauri://localhost",
+    "javascript:alert(1)",
+    "data:text/html,x",
+    "file:///C:/x",
+    "ftp://app.sloga.gg",
+    "https://app.sloga.gg/app",
+    "https://app.sloga.gg/invite",
+    "https://app.sloga.gg?x=1",
+    "https://app.sloga.gg?",
+    "https://app.sloga.gg#x",
+    "https://app.sloga.gg#",
+    "https://user@app.sloga.gg",
+    "https://user:pass@app.sloga.gg",
+    undefined,
+    null,
+    5,
+    {},
+  ];
+  for (const origin of origins) {
+    assert.equal(
+      guestBrowserUrl(origin as string, "Ab3dEf9h", TAURI_PAGE),
+      undefined,
+      String(origin),
+    );
+  }
+});
+
+test("url: a code that is not letters and digits hides the link", () => {
+  const codes: unknown[] = [
+    "",
+    " ",
+    "a b",
+    "a/b",
+    "../app",
+    "a?b=1",
+    "a#b",
+    "a%2Fb",
+    "a\nb",
+    "caf\u00e9",
+    "a".repeat(65),
+    undefined,
+    null,
+    5,
+    ["a"],
+  ];
+  for (const code of codes) {
+    assert.equal(
+      guestBrowserUrl(WEB, code as string, TAURI_PAGE),
+      undefined,
+      String(code),
+    );
+  }
+  assert.equal(
+    guestBrowserUrl(WEB, "a".repeat(64), TAURI_PAGE),
+    WEB + "/invite/" + "a".repeat(64),
+  );
+});
+
+test("url: the address is always an invite path on the given origin", () => {
+  const url = guestBrowserUrl(WEB, "Ab3dEf9h", ELECTRON_PAGE);
+  assert.ok(url);
+  const parsed = new URL(url);
+  assert.equal(parsed.origin, WEB);
+  assert.equal(parsed.pathname, "/invite/Ab3dEf9h");
+  assert.equal(parsed.search, "");
+  assert.equal(parsed.hash, "");
 });
 
 test("failure: a 429 is a rate limit whatever the body says", () => {

@@ -23,10 +23,29 @@ export type GuestJoinFailure =
   | "unknown";
 
 /**
+ * Whether this invite can be joined as a guest at all, wherever the page
+ * runs. The server must report guests turned on and the invite must say its
+ * server takes guests. Both must be exactly `true`: a server that reports
+ * nothing, or anything else, means no.
+ * @param rootConfig Root API response, if it loaded
+ * @param guestsAllowed `guests_allowed` from the fetched invite
+ * @returns Whether a guest could join through this invite
+ */
+export function guestsAvailable(
+  rootConfig: unknown,
+  guestsAllowed: unknown,
+): boolean {
+  if (guestsAllowed !== true) return false;
+  const features = (
+    rootConfig as { features?: { guests?: { enabled?: unknown } } } | null
+  )?.features;
+  return features?.guests?.enabled === true;
+}
+
+/**
  * Whether "Join as guest" can be offered here. Guests exist on the web only,
- * so no native shell shows it. The server must report guests turned on and
- * the invite must say its server takes guests. Both must be exactly `true`:
- * a server that reports nothing, or anything else, keeps the button hidden.
+ * so no native shell shows it, and the invite must take guests
+ * (guestsAvailable).
  * @param nativeShell Whether this is a native shell (`isNativeShell()`)
  * @param rootConfig Root API response, if it loaded
  * @param guestsAllowed `guests_allowed` from the fetched invite
@@ -38,11 +57,92 @@ export function guestsOffered(
   guestsAllowed: unknown,
 ): boolean {
   if (nativeShell) return false;
-  if (guestsAllowed !== true) return false;
-  const features = (
-    rootConfig as { features?: { guests?: { enabled?: unknown } } } | null
-  )?.features;
-  return features?.guests?.enabled === true;
+  return guestsAvailable(rootConfig, guestsAllowed);
+}
+
+/**
+ * What the invite page shows for a guest: the join form on the web, a link
+ * that opens the web page in the browser inside the desktop and phone apps
+ * (they do not host guest sessions), or nothing. The link follows the same
+ * two signals as the form, so an app never offers it where the web would not.
+ * In Slim view the apps hide invites, so the link is hidden there too.
+ * @param appShell Whether this is one of the apps, Electron included
+ * @param slim Whether Slim view is on
+ * @param rootConfig Root API response, if it loaded
+ * @param guestsAllowed `guests_allowed` from the fetched invite
+ * @returns Which guest entry to show
+ */
+export function guestEntryKind(
+  appShell: boolean,
+  slim: boolean,
+  rootConfig: unknown,
+  guestsAllowed: unknown,
+): "form" | "browser" | "none" {
+  if (!guestsAvailable(rootConfig, guestsAllowed)) return "none";
+  if (!appShell) return "form";
+  return slim ? "none" : "browser";
+}
+
+/**
+ * An invite code that may be put into the browser link: 1 to 64 ASCII letters
+ * or digits, the same rule the `sloga://invite/` links use.
+ */
+const BROWSER_LINK_CODE = /^[A-Za-z0-9]{1,64}$/;
+
+/**
+ * The web address an app opens in the browser for "Join as guest in your
+ * browser", or undefined when there is no safe one.
+ *
+ * Refused: an origin that is not plain http(s) or that carries a path, query,
+ * fragment or sign-in part; a code outside BROWSER_LINK_CODE; and an origin
+ * that is the page's own. A page that opens its own origin would be sending
+ * the visitor back to where they already are, and a web page shows the form
+ * instead of this link anyway.
+ * @param origin Public web origin of the app (`appOrigin()`)
+ * @param code Invite code
+ * @param pageOrigin Origin of the page that would open the link
+ * @returns `https://host/invite/CODE`, or undefined
+ */
+export function guestBrowserUrl(
+  origin: string,
+  code: string,
+  pageOrigin: string,
+): string | undefined {
+  if (typeof origin !== "string" || typeof code !== "string") return undefined;
+  if (!BROWSER_LINK_CODE.test(code)) return undefined;
+
+  let target: URL;
+  try {
+    target = new URL(origin);
+  } catch {
+    return undefined;
+  }
+  if (target.protocol !== "https:" && target.protocol !== "http:") {
+    return undefined;
+  }
+  if (
+    target.username ||
+    target.password ||
+    target.search ||
+    target.hash ||
+    target.pathname !== "/" ||
+    // `new URL` drops a bare trailing "?" or "#", so look at the text too
+    /[?#]/.test(origin)
+  ) {
+    return undefined;
+  }
+
+  // Compared as parsed origins, so letter case and a default port do not
+  // let the page's own origin through.
+  let page: string | undefined;
+  try {
+    page = new URL(pageOrigin).origin;
+  } catch {
+    page = undefined;
+  }
+  if (page === target.origin) return undefined;
+
+  return `${target.origin}/invite/${code}`;
 }
 
 /**

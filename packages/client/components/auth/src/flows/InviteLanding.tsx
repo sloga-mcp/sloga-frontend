@@ -1,4 +1,4 @@
-import { Show, createResource } from "solid-js";
+import { Match, Show, Switch, createResource } from "solid-js";
 
 import { Plural, Trans } from "@lingui-solid/solid/macro";
 import { type Client, PublicChannelInvite, ServerPublicInvite } from "stoat.js";
@@ -7,7 +7,7 @@ import { useClient } from "@revolt/client";
 import { useSlimMode } from "@revolt/client/useSlimMode";
 import { CONFIGURATION } from "@revolt/common";
 import { OpenInSlogaApp } from "@revolt/common/OpenInSlogaApp";
-import { isNativeShell } from "@revolt/common/lib/appOrigin";
+import { appOrigin, isNativeShell } from "@revolt/common/lib/appOrigin";
 import { useState } from "@revolt/state";
 import { Avatar, Button, Column, Text } from "@revolt/ui";
 
@@ -16,7 +16,11 @@ import { css } from "styled-system/css";
 // Extensions spelled out so the component and the policy module next to it
 // cannot be mixed up by a resolver.
 import { GuestJoin } from "./GuestJoin.tsx";
-import { guestsOffered } from "./guestJoinPolicy.ts";
+import {
+  guestBrowserUrl,
+  guestEntryKind,
+  guestsAvailable,
+} from "./guestJoinPolicy.ts";
 import { googleSignInOffered, pendingInviteCode } from "./pendingInvite";
 
 /**
@@ -81,17 +85,27 @@ function fetchInvite(
 }
 
 /**
- * The root API document, once it has loaded. A failed request is not
- * remembered, so the next call asks again.
+ * How long the root API document is reused. An app can sit signed out for
+ * days, so a later invite must not be judged by an old answer to "are guests
+ * turned on".
  */
-let rootConfigLookup: Promise<unknown> | undefined;
+const ROOT_REUSE_MS = 60_000;
 
 /**
- * Fetch the root API document (`GET {api}/`), once per page. Never rejects:
- * resolves to `undefined` when it cannot be read.
+ * The root API document, once it has loaded, and when it was asked for. A
+ * failed request is not remembered, so the next call asks again.
+ */
+let rootConfigLookup: Promise<unknown> | undefined;
+let rootConfigAt = 0;
+
+/**
+ * Fetch the root API document (`GET {api}/`), at most once a minute. Never
+ * rejects: resolves to `undefined` when it cannot be read.
  */
 function fetchRootConfig(): Promise<unknown> {
-  if (rootConfigLookup) return rootConfigLookup;
+  if (rootConfigLookup && Date.now() - rootConfigAt < ROOT_REUSE_MS) {
+    return rootConfigLookup;
+  }
 
   const lookup: Promise<unknown> = fetch(`${CONFIGURATION.DEFAULT_API_URL}/`)
     .then((response): Promise<unknown> | undefined =>
@@ -106,6 +120,7 @@ function fetchRootConfig(): Promise<unknown> {
     });
 
   rootConfigLookup = lookup;
+  rootConfigAt = Date.now();
   return lookup;
 }
 
@@ -194,27 +209,28 @@ function isAppShell(): boolean {
 }
 
 /**
- * "Join as guest" for a signed-out visitor who arrived from an invite link.
- * Renders nothing unless there is a pending invite, this is the web app, the
- * server has guests turned on and the invited server takes guests.
+ * The guest way in for a signed-out visitor who arrived from an invite link.
+ * On the web it is the "Join as guest" form. The desktop and phone apps do
+ * not host guest sessions, so there it is a link that opens the web invite
+ * page in the system browser. Renders nothing unless there is a pending
+ * invite, the server has guests turned on and the invited server takes
+ * guests.
  *
- * This is an optional way in, so a failed lookup is not reported: the button
+ * This is an optional way in, so a failed lookup is not reported: the entry
  * just stays hidden and the normal sign-up path is still there.
  */
 export function PendingInviteGuestEntry() {
   const state = useState();
   const client = useClient();
+  const slim = useSlimMode();
 
   // When the form clears the pending invite on submit, the source goes empty
   // and the resource keeps its last value, so the form stays mounted until
   // sign-in finishes or fails.
   const [entry] = createResource(
-    () =>
-      // Checked first so the desktop and phone apps never make the requests
-      isAppShell()
-        ? undefined
-        : pendingInviteCode(state.get("layout").nextPath),
+    () => pendingInviteCode(state.get("layout").nextPath),
     async (code) => {
+      // Shared with PendingInviteCard: one request per code
       const invite = await fetchInvite(client(), code);
       if (invite?.type !== "Server") return undefined;
 
@@ -224,21 +240,75 @@ export function PendingInviteGuestEntry() {
       // Skip the root request for a server that does not take guests
       if (guestsAllowed !== true) return undefined;
 
-      const offered = guestsOffered(
-        isAppShell(),
-        await fetchRootConfig(),
-        guestsAllowed,
-      );
-      return offered ? { code, serverName: invite.server_name } : undefined;
+      const rootConfig = await fetchRootConfig();
+      return guestsAvailable(rootConfig, guestsAllowed)
+        ? { code, serverName: invite.server_name, rootConfig, guestsAllowed }
+        : undefined;
     },
   );
 
+  /** Form on the web, browser link in an app, or nothing. */
+  const kind = () => {
+    const offer = entry();
+    return offer
+      ? guestEntryKind(
+          isAppShell(),
+          slim(),
+          offer.rootConfig,
+          offer.guestsAllowed,
+        )
+      : "none";
+  };
+
+  /** Where the browser link goes; undefined hides the link. */
+  const browserUrl = () => {
+    const offer = entry();
+    return offer && kind() === "browser"
+      ? guestBrowserUrl(appOrigin(), offer.code, window.location.origin)
+      : undefined;
+  };
+
   return (
-    <Show when={entry()}>
-      {(offer) => (
-        <GuestJoin code={offer().code} serverName={offer().serverName} />
-      )}
-    </Show>
+    <Switch>
+      <Match when={kind() === "form" && entry()}>
+        {(offer) => (
+          <GuestJoin code={offer().code} serverName={offer().serverName} />
+        )}
+      </Match>
+      <Match when={browserUrl()}>
+        {(url) => (
+          // A button, not a link: inside the apps an app.sloga.gg address
+          // counts as an in-app page, so an anchor could be taken back into
+          // the app. window.open with _blank is what every shell hands to
+          // the system browser (the shell refuses the popup itself).
+          <button
+            type="button"
+            class={css({
+              alignSelf: "center",
+              padding: "var(--gap-sm) var(--gap-md)",
+              border: "none",
+              borderRadius: "8px",
+              background: "none",
+              font: "inherit",
+              fontWeight: 600,
+              color: "var(--md-sys-color-primary)",
+              textDecoration: "underline",
+              textUnderlineOffset: "3px",
+              cursor: "pointer",
+              _focusVisible: {
+                outline: "2px solid var(--md-sys-color-primary)",
+                outlineOffset: "2px",
+              },
+            })}
+            onClick={() => {
+              window.open(url(), "_blank", "noopener,noreferrer");
+            }}
+          >
+            <Trans>Join as guest in your browser</Trans>
+          </button>
+        )}
+      </Match>
+    </Switch>
   );
 }
 
