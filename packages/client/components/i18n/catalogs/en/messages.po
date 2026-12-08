@@ -1943,6 +1943,42 @@ msgstr "Call"
 msgid "Call encryption"
 msgstr "Call encryption"
 
+#: components/ui/components/features/voice/VoiceModeFields.tsx
+msgid "Open (not encrypted)"
+msgstr "Open (not encrypted)"
+
+#: components/ui/components/features/voice/VoiceModeFields.tsx
+msgid "Encrypted only"
+msgstr "Encrypted only"
+
+#: components/ui/components/features/voice/VoiceModeFields.tsx
+msgid "Calls are end-to-end encrypted while everyone in the call uses an app that supports it. If someone can't, everyone is warned and the call can continue unencrypted."
+msgstr "Calls are end-to-end encrypted while everyone in the call uses an app that supports it. If someone can't, everyone is warned and the call can continue unencrypted."
+
+#: components/ui/components/features/voice/VoiceModeFields.tsx
+msgid "Calls in this channel are never end-to-end encrypted. Anyone who can connect can join, including from a browser."
+msgstr "Calls in this channel are never end-to-end encrypted. Anyone who can connect can join, including from a browser."
+
+#: components/ui/components/features/voice/VoiceModeFields.tsx
+msgid "Only apps that support call encryption can join. That shuts out browsers, bots, iPhones until call encryption is switched on for them, and calls with more than 100 people. If call encryption is ever turned off for the whole service, nobody can join."
+msgstr "Only apps that support call encryption can join. That shuts out browsers, bots, iPhones until call encryption is switched on for them, and calls with more than 100 people. If call encryption is ever turned off for the whole service, nobody can join."
+
+#: components/ui/components/features/voice/VoiceModeFields.tsx
+msgid "The AFK channel can't be Encrypted only, because idle members are moved into it from any app. Pick another mode."
+msgstr "The AFK channel can't be Encrypted only, because idle members are moved into it from any app. Pick another mode."
+
+#: components/ui/components/features/voice/VoiceModeFields.tsx
+msgid "Guests can join"
+msgstr "Guests can join"
+
+#: components/ui/components/features/voice/VoiceModeFields.tsx
+msgid "To enable, turn off encryption in this channel."
+msgstr "To enable, turn off encryption in this channel."
+
+#: components/ui/components/features/voice/VoiceModeFields.tsx
+msgid "Guests are off for this server."
+msgstr "Guests are off for this server."
+
 #: components/ui/components/features/voice/callCard/VoiceCallCardPreview.tsx
 msgid "Call full for encryption (100)"
 msgstr "Call full for encryption (100)"
@@ -2070,6 +2106,18 @@ msgstr "Can't verify"
 #: components/auth/src/flows/FlowLogin.tsx
 msgid "Cancel"
 msgstr "Cancel"
+
+#: components/app/interface/settings/channel/Overview.tsx
+msgid "Save anyway"
+msgstr "Save anyway"
+
+#: components/app/interface/settings/channel/Overview.tsx
+msgid "A call is in progress in this channel. Changing this setting ends the call for everyone in it."
+msgstr "A call is in progress in this channel. Changing this setting ends the call for everyone in it."
+
+#: components/app/interface/settings/channel/Overview.tsx
+msgid "End the call and change"
+msgstr "End the call and change"
 
 #: components/modal/modals/ProtContribute.tsx
 msgid "Contribute"
@@ -14254,6 +14302,26 @@ msgstr "This app was sharing encryption with another of your apps, which keeps w
 msgid "Turn off calls"
 msgstr "Turn off calls"
 
+#: components/app/interface/settings/channel/Overview.tsx
+msgid "Call Encryption"
+msgstr "Call Encryption"
+
+#: components/app/interface/settings/channel/Overview.tsx
+msgid "This channel uses a call encryption setting that this version of the app does not know. Update the app to change it."
+msgstr "This channel uses a call encryption setting that this version of the app does not know. Update the app to change it."
+
+#: components/app/interface/settings/channel/Overview.tsx
+msgid "Calls in this channel will no longer be end-to-end encrypted."
+msgstr "Calls in this channel will no longer be end-to-end encrypted."
+
+#: components/app/interface/settings/channel/Overview.tsx
+msgid "Calls in this channel will no longer require encryption. They can continue unencrypted when someone joins from an app that can't encrypt."
+msgstr "Calls in this channel will no longer require encryption. They can continue unencrypted when someone joins from an app that can't encrypt."
+
+#: components/app/interface/settings/channel/Overview.tsx
+msgid "People without an account will be able to join calls in this channel."
+msgstr "People without an account will be able to join calls in this channel."
+
 #: components/modal/modals/E2EEDisable.tsx
 msgid "Turn off encrypted direct messages"
 msgstr "Turn off encrypted direct messages"
@@ -14942,6 +15010,22 @@ msgstr "Voice region"
 msgid "Voice Settings"
 msgstr "Voice Settings"
 
+#: src/interface/navigation/channels/VoiceChannelIcon.tsx
+msgid "Encrypted only. Only apps that support call encryption can join."
+msgstr "Encrypted only. Only apps that support call encryption can join."
+
+#: src/interface/navigation/channels/VoiceChannelIcon.tsx
+msgid "Encrypted only. This call is end-to-end encrypted."
+msgstr "Encrypted only. This call is end-to-end encrypted."
+
+#: src/interface/navigation/channels/VoiceChannelIcon.tsx
+msgid "Encrypted only. Encryption is not confirmed for this call."
+msgstr "Encrypted only. Encryption is not confirmed for this call."
+
+#: src/interface/navigation/channels/VoiceChannelIcon.tsx
+msgid "Encrypted only. This call is not end-to-end encrypted."
+msgstr "Encrypted only. This call is not end-to-end encrypted."
+
 #: components/app/interface/settings/user/voice/VoiceProcessingOptions.tsx
 msgid "Voice Shaper"
 msgstr "Voice Shaper"
@@ -15379,6 +15463,10 @@ msgstr "You need the Manage Roles permission to duplicate a role."
 #: components/i18n/errors.ts
 msgid "You need to be in the call to do that."
 msgstr "You need to be in the call to do that."
+
+#: components/i18n/errors.ts
+msgid "A call is in progress in this channel. Try again when it has ended."
+msgstr "A call is in progress in this channel. Try again when it has ended."
 
 #: components/auth/src/flows/FlowDelete.tsx
 msgid "You still own one or more servers. Transfer or delete them in Sloga, then come back to this link."

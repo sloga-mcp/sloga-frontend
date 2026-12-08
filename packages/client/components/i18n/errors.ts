@@ -139,6 +139,11 @@ export function useError() {
         return t`Only the host (or a channel manager) can control playback.`;
       if (errType === "NotInVoiceChannel")
         return t`You need to be in the call to do that.`;
+      // Voice channel encryption mode: the server refuses to change it while
+      // a call is live there (same lag pattern). Channel settings catch this
+      // and offer to end the call; this is the copy for anywhere else.
+      if (errType === "VoiceCallActive")
+        return t`A call is in progress in this channel. Try again when it has ended.`;
       // Backend variant that stoat-api's generated union does not carry yet;
       // it belongs on the string chain, not the typed switch, which cannot
       // name a variant it has never been told about.

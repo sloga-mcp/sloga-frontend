@@ -31,6 +31,7 @@ import { useClient } from "@revolt/client";
 import { shieldLabel } from "@revolt/client/protectedCopy";
 import { shieldPresentation } from "@revolt/client/protectedShield";
 import { useProtectedShield } from "@revolt/client/useProtectedChannel";
+import { voiceModeFlagsNow } from "@revolt/client/voiceModeFlags";
 import { useDevice } from "@revolt/common";
 import { KeybindAction, createKeybind } from "@revolt/keybinds";
 import { TextWithEmoji } from "@revolt/markdown";
@@ -81,7 +82,13 @@ import { isChannelGatedForMember } from "../../channels/memberGate";
 import { ServerMemberSidebar } from "../../channels/text/MemberSidebar";
 
 import { parseChannelPassword } from "../../../lib/channelPassword";
+import {
+  isCallConnected,
+  lockState,
+  showsEncryptedOnlyLock,
+} from "../../../lib/voiceChannelMode";
 
+import { VoiceChannelIcon } from "./VoiceChannelIcon";
 import {
   CategoryPayload,
   StagedCategory,
@@ -2147,6 +2154,28 @@ function Entry(
       ? "var(--md-sys-color-on-primary-container)"
       : "var(--brand-presence-online)";
 
+  /**
+   * The lock on an Encrypted only voice channel, or `undefined` for none.
+   *
+   * 🔴 The server's setting decides only WHETHER there is a lock. What the
+   * lock says comes from `lockState`: green needs this app to be connected
+   * to this very call and its own encryption verdict to be `e2ee`. Nothing
+   * the server sends can make it green.
+   *
+   * The verdict is handed over as a function so it is read for the one row
+   * the user is in. Reading it subscribes to the whole call, and a server
+   * can have many locked channels.
+   */
+  const voiceLock = createMemo(() =>
+    showsEncryptedOnlyLock(props.channel.voiceE2eeMode, voiceModeFlagsNow)
+      ? lockState({
+          inThisCall: inCall(),
+          connected: isCallConnected(voice.state()),
+          chip: () => voice.callEncryptionChip(),
+        })
+      : undefined,
+  );
+
   const attentionState = createMemo(() =>
     props.active
       ? "selected"
@@ -2261,9 +2290,11 @@ function Entry(
                 )}
               </Match>
               <Match when={props.channel.isVoice}>
-                <Symbol color={inCall() ? inCallIconColour() : undefined}>
-                  {isAfkVoiceChannel() ? "mic_off" : "mic"}
-                </Symbol>
+                <VoiceChannelIcon
+                  glyph={isAfkVoiceChannel() ? "mic_off" : "mic"}
+                  color={inCall() ? inCallIconColour() : undefined}
+                  lock={voiceLock()}
+                />
               </Match>
               <Match when={props.channel.type === "Forum"}>
                 <Symbol>forum</Symbol>

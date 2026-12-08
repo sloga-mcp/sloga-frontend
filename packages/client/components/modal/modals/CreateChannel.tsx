@@ -1,9 +1,10 @@
-import { For, Show, createMemo } from "solid-js";
+import { For, Show, createMemo, createSignal } from "solid-js";
 
 import { createFormControl, createFormGroup } from "solid-forms";
 
 import { Trans, useLingui } from "@lingui-solid/solid/macro";
 
+import { voiceModeFlagsNow } from "@revolt/client/voiceModeFlags";
 import { useNavigate } from "@revolt/routing";
 import {
   Column,
@@ -14,12 +15,18 @@ import {
   Radio2,
   Text,
 } from "@revolt/ui";
+import { VoiceModeFields } from "@revolt/ui/components/features/voice/VoiceModeFields";
 
 import {
   afkCreateChannelFields,
   afkTimeoutChoice,
   parseAfkTimeoutChoice,
 } from "../../../src/lib/afkChannelSettings";
+import {
+  type VoiceModeSettings,
+  encryptedOnlyAllowed,
+  voiceModeCreateFields,
+} from "../../../src/lib/voiceChannelMode";
 
 import { useModals } from "..";
 import { Modals } from "../types";
@@ -53,6 +60,30 @@ export function CreateChannelModal(
   });
 
   /**
+   * Call encryption mode and "Guests can join" for a new voice channel.
+   * Signals, not part of `group`: the mode is one of three fixed strings and
+   * the two depend on each other. A new channel starts on the defaults,
+   * which add nothing to the request.
+   */
+  const [voiceMode, setVoiceMode] = createSignal<VoiceModeSettings>({
+    mode: "Automatic",
+    allowGuests: false,
+  });
+
+  /**
+   * An AFK channel can't be Encrypted only. The dialog says so beside the
+   * choice and refuses to create it, the same way channel settings refuse
+   * to save it.
+   */
+  const afkTicked = () =>
+    group.controls.type.value === "Voice" && group.controls.afk.value;
+  const voiceModeRefused = () =>
+    group.controls.type.value === "Voice" &&
+    voiceModeFlagsNow().mode &&
+    voiceMode().mode === "EncryptedOnly" &&
+    !encryptedOnlyAllowed({ isAfk: afkTicked() });
+
+  /**
    * Real categories on the server ("default" is the synthetic uncategorised
    * bucket, offered as the "No category" option instead)
    */
@@ -73,6 +104,9 @@ export function CreateChannelModal(
   );
 
   async function onSubmit() {
+    // The Create button is disabled for this; Enter in the name field is not.
+    if (voiceModeRefused()) return;
+
     try {
       // 🔴 Parsed, never `Number(...)`: "never" is NaN as a number and would
       // be sent as the five-minute fallback. The select cannot hold anything
@@ -105,6 +139,17 @@ export function CreateChannelModal(
           channelType: group.controls.type.value,
           afk: group.controls.afk.value,
           timeout: afkTimeout,
+        }),
+        // The encryption mode and the guest toggle, voice channels only and
+        // only when the server offers the setting. The mapper adds nothing
+        // for the defaults, so an ordinary create is the request it always
+        // was.
+        ...voiceModeCreateFields({
+          channelType: group.controls.type.value,
+          flags: voiceModeFlagsNow(),
+          mode: voiceMode().mode,
+          allowGuests: voiceMode().allowGuests,
+          afk: afkTicked(),
         }),
       } as never);
 
@@ -153,7 +198,7 @@ export function CreateChannelModal(
             onSubmit();
             return false;
           },
-          isDisabled: !Form2.canSubmit(group),
+          isDisabled: !Form2.canSubmit(group) || voiceModeRefused(),
         },
       ]}
       isDisabled={group.isPending}
@@ -241,6 +286,37 @@ export function CreateChannelModal(
                 </MenuItem>
               </Form2.Select>
             </Show>
+          </Show>
+
+          <Show
+            when={
+              group.controls.type.value === "Voice" && voiceModeFlagsNow().mode
+            }
+          >
+            <VoiceModeFields
+              mode={voiceMode().mode}
+              onMode={(mode) =>
+                setVoiceMode({
+                  mode,
+                  // Guests can only be on beside Open.
+                  allowGuests: mode === "Open" && voiceMode().allowGuests,
+                })
+              }
+              allowGuests={voiceMode().allowGuests}
+              onAllowGuests={(allowGuests) =>
+                setVoiceMode({ mode: voiceMode().mode, allowGuests })
+              }
+              showGuests={voiceModeFlagsNow().guests}
+              encryptedOnlyAllowed={encryptedOnlyAllowed({
+                isAfk: afkTicked(),
+              })}
+              // `allowGuests` arrives with guest access; until the SDK has
+              // it this reads undefined and the note stays hidden.
+              serverGuestsOff={
+                (props.server as { allowGuests?: unknown }).allowGuests ===
+                false
+              }
+            />
           </Show>
 
           <Show when={categories().length}>

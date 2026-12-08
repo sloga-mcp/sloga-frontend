@@ -25,6 +25,14 @@ import {
   hashPassword,
   parseChannelPassword,
 } from "../../../../../src/lib/channelPassword";
+import {
+  type VoiceModeSettings,
+  encryptedOnlyAllowed,
+  isVoiceCallActiveRefusal,
+  isWeakeningEdit,
+  voiceModeEdit,
+  voiceModeWeakening,
+} from "../../../../../src/lib/voiceChannelMode";
 
 import { useClient } from "@revolt/client";
 import { errorUiCopy, settingsCopy } from "@revolt/client/protectedCopy";
@@ -33,6 +41,7 @@ import {
   protectedActionsBlocked,
   protectedNoticeForError,
 } from "@revolt/client/protectedShield";
+import { voiceModeFlagsNow } from "@revolt/client/voiceModeFlags";
 import { CONFIGURATION } from "@revolt/common";
 import { channelNounOf } from "@revolt/common/lib/channelNoun";
 import { useModals } from "@revolt/modal";
@@ -46,6 +55,7 @@ import {
   Row,
   Text,
 } from "@revolt/ui";
+import { VoiceModeFields } from "@revolt/ui/components/features/voice/VoiceModeFields";
 
 import { ChannelSettingsProps } from "../ChannelSettings";
 
@@ -341,6 +351,142 @@ export default function ChannelOverview(props: ChannelSettingsProps) {
       } as never);
     } finally {
       setCallsSaving(false);
+    }
+  }
+
+  /**
+   * Whether to offer the call encryption mode: a server voice channel, a
+   * member who may manage it, and a server that offers the setting to this
+   * build (`voiceModeFlagsNow`). Never a group or a DM, where the server
+   * refuses the setting, and never a Protected channel (plan D11).
+   */
+  const canConfigureVoiceMode = () =>
+    !typeTogglesHidden() &&
+    props.channel.isVoice &&
+    props.channel.type === "TextChannel" &&
+    !!props.channel.serverId &&
+    canManageChannel() &&
+    voiceModeFlagsNow().mode;
+
+  /** The two settings as the server has them, read live. */
+  const storedVoiceMode = (): VoiceModeSettings => ({
+    mode: props.channel.voiceE2eeMode,
+    allowGuests: props.channel.voiceAllowGuests,
+  });
+
+  /**
+   * What the member has changed and not saved yet. `null` means nothing, and
+   * the controls then show the channel itself, so another moderator's edit
+   * or the server's own correction appears without a reload.
+   *
+   * These controls are deliberately not part of `editGroup`: the info form's
+   * Save does not send them, and it clears every control of its group when
+   * it succeeds, which would drop an unsaved choice here without a word.
+   */
+  const [voiceModeDraft, setVoiceModeDraft] =
+    createSignal<VoiceModeSettings | null>(null);
+  const shownVoiceMode = () => voiceModeDraft() ?? storedVoiceMode();
+
+  /**
+   * A question the member must answer before the save goes ahead. It is
+   * remembered together with the stored settings it was asked about, and
+   * stops applying the moment those change (another moderator's edit): an
+   * answer is never taken for a different change than the one shown.
+   */
+  const storedVoiceKey = () =>
+    `${storedVoiceMode().mode}/${storedVoiceMode().allowGuests}`;
+  const [voiceModeAsked, setVoiceModeAsked] = createSignal<{
+    kind: "weaken" | "call_active";
+    about: string;
+  } | null>(null);
+  const voiceModeAsk = () => {
+    const asked = voiceModeAsked();
+    return asked && asked.about === storedVoiceKey() ? asked.kind : null;
+  };
+  const setVoiceModeAsk = (kind: "weaken" | "call_active" | null) =>
+    setVoiceModeAsked(kind ? { kind, about: storedVoiceKey() } : null);
+  const [voiceModeSaving, setVoiceModeSaving] = createSignal(false);
+  const [voiceModeFailed, setVoiceModeFailed] = createSignal(false);
+
+  /** Take a change from a control. Any pending question no longer applies. */
+  function draftVoiceMode(next: VoiceModeSettings) {
+    setVoiceModeAsk(null);
+    setVoiceModeFailed(false);
+    // A choice equal to what the channel has is no draft at all, so the
+    // controls go back to following the channel.
+    const stored = storedVoiceMode();
+    setVoiceModeDraft(
+      next.mode === stored.mode && next.allowGuests === stored.allowGuests
+        ? null
+        : next,
+    );
+  }
+
+  /** The edit Save would send right now, or `undefined` for none. */
+  const voiceModeChange = (endCall?: boolean) =>
+    voiceModeEdit({
+      current: storedVoiceMode(),
+      next: shownVoiceMode(),
+      isAfk: isDesignatedAfk(),
+      endCall,
+    });
+
+  /** How the unsaved change makes the channel less protected, if it does. */
+  const voiceModeWeakens = () =>
+    voiceModeWeakening({
+      current: storedVoiceMode(),
+      next: shownVoiceMode(),
+    });
+
+  /**
+   * Save the encryption mode and the guest toggle.
+   *
+   * 🔴 `channel.edit(...)` with only the keys that change, built by the
+   * tested mapper. The server keeps every `voice` key a request leaves out.
+   *
+   * Two things can stop it and ask first. A change that makes the channel
+   * less protected (less encryption, or guests) needs a second press. And
+   * the server refuses a change of mode while a call is live here
+   * (`VoiceCallActive`); the member may then end the call and change, which
+   * re-sends the same edit and asks for the call to be ended.
+   *
+   * It catches, like the AFK toggle: a refusal must not look like nothing
+   * happened.
+   * @param go What the member has already agreed to
+   */
+  async function saveVoiceMode(go: { confirmed?: boolean; endCall?: boolean }) {
+    // A mode this build does not know is never written over.
+    if (props.channel.voiceE2eeModeUnknown) return;
+
+    const payload = voiceModeChange(go.endCall);
+    if (!payload) {
+      setVoiceModeAsk(null);
+      return;
+    }
+
+    if (
+      !go.confirmed &&
+      isWeakeningEdit({ current: storedVoiceMode(), next: shownVoiceMode() })
+    ) {
+      setVoiceModeAsk("weaken");
+      return;
+    }
+
+    setVoiceModeAsk(null);
+    setVoiceModeFailed(false);
+    setVoiceModeSaving(true);
+    try {
+      await props.channel.edit(payload);
+      setVoiceModeDraft(null);
+    } catch (error) {
+      if (isVoiceCallActiveRefusal(error) && !go.endCall) {
+        setVoiceModeAsk("call_active");
+      } else {
+        setVoiceModeFailed(true);
+        showError(error);
+      }
+    } finally {
+      setVoiceModeSaving(false);
     }
   }
 
@@ -849,6 +995,146 @@ export default function ChannelOverview(props: ChannelSettingsProps) {
               </Switch>
             </Button>
           </div>
+        </Column>
+      </Show>
+
+      <Show when={canConfigureVoiceMode()}>
+        <Column>
+          <Text class="label">
+            <Trans>Call Encryption</Trans>
+          </Text>
+          <Show
+            when={!props.channel.voiceE2eeModeUnknown}
+            fallback={
+              <Text>
+                <Trans>
+                  This channel uses a call encryption setting that this version
+                  of the app does not know. Update the app to change it.
+                </Trans>
+              </Text>
+            }
+          >
+            <VoiceModeFields
+              mode={shownVoiceMode().mode}
+              onMode={(mode) =>
+                draftVoiceMode({
+                  mode,
+                  // Guests can only be on beside Open. Coming back to the
+                  // mode the channel has brings its own toggle back, so a
+                  // round trip through another mode changes nothing.
+                  allowGuests:
+                    mode === "Open" &&
+                    (storedVoiceMode().mode === "Open"
+                      ? storedVoiceMode().allowGuests
+                      : shownVoiceMode().allowGuests),
+                })
+              }
+              allowGuests={shownVoiceMode().allowGuests}
+              onAllowGuests={(allowGuests) =>
+                draftVoiceMode({ mode: shownVoiceMode().mode, allowGuests })
+              }
+              showGuests={voiceModeFlagsNow().guests}
+              encryptedOnlyAllowed={encryptedOnlyAllowed({
+                isAfk: isDesignatedAfk(),
+              })}
+              // `allowGuests` arrives with guest access; until the SDK has
+              // it this reads undefined and the note stays hidden.
+              serverGuestsOff={
+                (props.channel.server as { allowGuests?: unknown } | undefined)
+                  ?.allowGuests === false
+              }
+              disabled={voiceModeSaving()}
+            />
+
+            <Switch>
+              <Match when={voiceModeAsk() === "weaken"}>
+                <Show when={voiceModeWeakens().encryption === "open"}>
+                  <Text>
+                    <Trans>
+                      Calls in this channel will no longer be end-to-end
+                      encrypted.
+                    </Trans>
+                  </Text>
+                </Show>
+                <Show when={voiceModeWeakens().encryption === "automatic"}>
+                  <Text>
+                    <Trans>
+                      Calls in this channel will no longer require encryption.
+                      They can continue unencrypted when someone joins from an
+                      app that can't encrypt.
+                    </Trans>
+                  </Text>
+                </Show>
+                <Show when={voiceModeWeakens().guestsOn}>
+                  <Text>
+                    <Trans>
+                      People without an account will be able to join calls in
+                      this channel.
+                    </Trans>
+                  </Text>
+                </Show>
+                <Row>
+                  <Button
+                    variant="text"
+                    onPress={() => setVoiceModeAsk(null)}
+                    isDisabled={voiceModeSaving()}
+                  >
+                    <Trans>Cancel</Trans>
+                  </Button>
+                  <Button
+                    onPress={() => saveVoiceMode({ confirmed: true })}
+                    isDisabled={voiceModeSaving()}
+                  >
+                    <Trans>Save anyway</Trans>
+                  </Button>
+                </Row>
+              </Match>
+              <Match when={voiceModeAsk() === "call_active"}>
+                <Text>
+                  <Trans>
+                    A call is in progress in this channel. Changing this setting
+                    ends the call for everyone in it.
+                  </Trans>
+                </Text>
+                <Row>
+                  <Button
+                    variant="text"
+                    onPress={() => setVoiceModeAsk(null)}
+                    isDisabled={voiceModeSaving()}
+                  >
+                    <Trans>Cancel</Trans>
+                  </Button>
+                  <Button
+                    onPress={() =>
+                      saveVoiceMode({ confirmed: true, endCall: true })
+                    }
+                    isDisabled={voiceModeSaving()}
+                  >
+                    <Trans>End the call and change</Trans>
+                  </Button>
+                </Row>
+              </Match>
+              <Match when={true}>
+                <Row>
+                  <Button
+                    onPress={() => saveVoiceMode({})}
+                    isDisabled={voiceModeSaving() || !voiceModeChange()}
+                  >
+                    <Trans>Save</Trans>
+                  </Button>
+                  <Show when={voiceModeSaving()}>
+                    <CircularProgress />
+                  </Show>
+                </Row>
+              </Match>
+            </Switch>
+
+            <Show when={voiceModeFailed()}>
+              <Text>
+                <Trans>That change was not saved.</Trans>
+              </Text>
+            </Show>
+          </Show>
         </Column>
       </Show>
 

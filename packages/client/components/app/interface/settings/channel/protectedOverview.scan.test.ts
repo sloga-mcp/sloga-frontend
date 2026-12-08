@@ -159,9 +159,17 @@ test("O4: one C0 informational line replaces the hidden controls", () => {
     1,
   );
   assert.equal(count(SRC, "settingsCopy."), 1, "no other settings copy");
-  // Every use of the gate: three sections, two handlers, the info line.
+  // Every use of the gate: three sections, two handlers, the info line, and
+  // the call encryption section (`canConfigureVoiceMode`).
   const uses = [...SRC.matchAll(/(?<!settingsCopy\.)typeTogglesHidden\(\)/g)];
-  assert.equal(uses.length, 6);
+  assert.equal(uses.length, 7);
+  assert.equal(
+    count(
+      SRC,
+      "  const canConfigureVoiceMode = () =>\n    !typeTogglesHidden() &&\n",
+    ),
+    1,
+  );
 });
 
 // ---- O5 ---------------------------------------------------------------------
@@ -419,6 +427,30 @@ test("O7: non-protected source is byte-identical to 7a1e03ca", () => {
       [
         "\n  /**\n   * The info form's save.",
         "      throw error;\n    }\n  }\n",
+      ],
+      // The call encryption mode came after the checkpoint. It is not a
+      // protected addition, so it is taken out whole, like one: its state
+      // and save, its section, and its three imports. What is left must
+      // still be the checkpoint, byte for byte.
+      [
+        "\n  /**\n   * Whether to offer the call encryption mode",
+        "      setVoiceModeSaving(false);\n    }\n  }\n",
+      ],
+      [
+        "      <Show when={canConfigureVoiceMode()}>\n",
+        "        </Column>\n      </Show>\n\n",
+      ],
+      [
+        "import {\n  type VoiceModeSettings,\n",
+        '} from "../../../../../src/lib/voiceChannelMode";\n',
+      ],
+      [
+        'import { voiceModeFlagsNow } from "@revolt/client/voiceModeFlags";',
+        "\n",
+      ],
+      [
+        'import { VoiceModeFields } from "@revolt/ui/components/features/voice/VoiceModeFields";',
+        "\n",
       ],
     ],
   );
