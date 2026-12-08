@@ -289,6 +289,295 @@ export function isVoiceCallActiveRefusal(error: unknown): boolean {
   );
 }
 
+/*
+ * A change that was stored but whose call end failed.
+ *
+ * A change of mode (or turning guests off) ends the call in progress. The
+ * server stores the change first and ends the call after; when that second
+ * step fails it answers with a raw error although the change IS stored, and
+ * the call goes on under the old setting. A plain resend does not retry the
+ * end (the mode no longer changes). The same edit again with `end_call`
+ * does, and its 200 is the only proof the call ended.
+ *
+ * So after such a failure channel settings ask the server what is stored
+ * (the cached channel can lag or miss the update), and keep a record of the
+ * end that is still owed, offered as "End the call for everyone" until a
+ * retry succeeds or the setting moves on.
+ */
+
+/** The end still owed for one channel. */
+export type VoiceModeEndOwed = {
+  /** The stored mode the retry re-sends. */
+  mode: VoiceE2eeMode;
+  /** What the failed request changed. */
+  reason: "mode" | "guests_off";
+  /** The mode stored before the failed request. */
+  from: VoiceE2eeMode;
+  /** A fresh read showed the change stored (not just a guess). */
+  confirmed: boolean;
+  /** The cached channel has shown the change in place at least once. */
+  seen: boolean;
+  /** A retry has failed since. */
+  retryFailed: boolean;
+  /** The channel's call roster has shown someone since the failure. */
+  rosterSeen: boolean;
+  /** That roster then emptied: the call owed an end seems to be over. */
+  callGone: boolean;
+};
+
+/** The settings as the cached channel has them. */
+export type VoiceModeStored = VoiceModeSettings & { unknown: boolean };
+
+/** `read` for a fresh read of the channel that did not come back. */
+export const VOICE_MODE_READ_FAILED = Symbol("voice mode read failed");
+
+/**
+ * The two settings from a raw `GET /channels/:id` answer, or `undefined`
+ * when it is not a voice channel or names a mode this build does not know.
+ */
+export function voiceSettingsOfChannelBody(
+  body: unknown,
+): VoiceModeSettings | undefined {
+  const voice = (body as { voice?: unknown } | null | undefined)?.voice;
+  if (typeof voice !== "object" || voice === null) return undefined;
+  const { e2ee_mode: raw, allow_guests: guests } = voice as {
+    e2ee_mode?: unknown;
+    allow_guests?: unknown;
+  };
+  const mode = raw === undefined ? "Automatic" : parseVoiceModeChoice(raw);
+  if (mode === undefined) return undefined;
+  return { mode, allowGuests: mode === "Open" && guests === true };
+}
+
+/** What a failed request was meant to leave stored, if it can owe an end. */
+function owedChange(
+  payload: unknown,
+  from: VoiceE2eeMode,
+): { mode: VoiceE2eeMode; reason: VoiceModeEndOwed["reason"] } | undefined {
+  const voice = (payload as { voice?: unknown } | null | undefined)?.voice as
+    | { e2ee_mode?: unknown; allow_guests?: unknown }
+    | null
+    | undefined;
+  if (typeof voice !== "object" || voice === null) return undefined;
+  const mode = parseVoiceModeChoice(voice.e2ee_mode);
+  if (mode !== undefined) return { mode, reason: "mode" };
+  if (voice.e2ee_mode === undefined && voice.allow_guests === false) {
+    return from === "Open" ? { mode: "Open", reason: "guests_off" } : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Whether a failed edit may have been stored with its call end failed, so
+ * the server must be asked what is stored. Never for `VoiceCallActive`
+ * (that refusal stores nothing and has its own question), and only for an
+ * edit that ends calls: a change of mode, or turning guests off.
+ */
+export function voiceModeEditNeedsCheck(input: {
+  payload: unknown;
+  from: VoiceE2eeMode;
+  error: unknown;
+}): boolean {
+  return (
+    !isVoiceCallActiveRefusal(input.error) &&
+    owedChange(input.payload, input.from) !== undefined
+  );
+}
+
+/** Whether these settings show the change of `record` in place. */
+export function voiceModeEndOwedInPlace(
+  record: Pick<VoiceModeEndOwed, "mode" | "reason">,
+  settings: VoiceModeSettings,
+): boolean {
+  return (
+    settings.mode === record.mode &&
+    (record.reason !== "guests_off" || settings.allowGuests !== true)
+  );
+}
+
+/**
+ * The record to keep after the server was asked what is stored.
+ *
+ * - The answer shows the change in place: stored, the end is owed.
+ * - The answer shows anything else (the old settings, another change, a mode
+ *   this build does not know): nothing owed here.
+ * - No answer: owed, unconfirmed. Channel settings then say the change may
+ *   not have been saved, until another read settles it.
+ * @param input.from The mode stored when the request was sent
+ */
+export function voiceModeEndOwedAfterRead(input: {
+  payload: unknown;
+  from: VoiceE2eeMode;
+  read: unknown;
+}): VoiceModeEndOwed | null {
+  const change = owedChange(input.payload, input.from);
+  if (change === undefined) return null;
+  const base = {
+    ...change,
+    from: input.from,
+    seen: false,
+    retryFailed: false,
+    rosterSeen: false,
+    callGone: false,
+  };
+  if (input.read === VOICE_MODE_READ_FAILED) {
+    return { ...base, confirmed: false };
+  }
+  const stored = voiceSettingsOfChannelBody(input.read);
+  return stored !== undefined && voiceModeEndOwedInPlace(change, stored)
+    ? { ...base, confirmed: true }
+    : null;
+}
+
+/**
+ * The record after the cached channel changed (and once when settings open).
+ *
+ * 🔴 A record never outlives its change: once the change has been seen in
+ * place, any later move (a revert, another change) drops it, and so does a
+ * move to a third mode before it was seen. Only "still the old settings,
+ * not seen yet" keeps an unseen record (the update can lag the answer).
+ */
+export function voiceModeEndOwedNext(
+  record: VoiceModeEndOwed | null | undefined,
+  stored: VoiceModeStored,
+): VoiceModeEndOwed | null {
+  if (!record) return null;
+  if (stored.unknown) return null;
+  if (voiceModeEndOwedInPlace(record, stored)) {
+    return record.seen ? record : { ...record, seen: true };
+  }
+  if (record.seen) return null;
+  return stored.mode === record.from ? record : null;
+}
+
+/**
+ * The record after the channel's call roster changed.
+ *
+ * 🔴 A fresh read proves the change is stored, never that the call it was
+ * about is still going: a record can outlive that call by hours, and its
+ * button would then end a newer, legitimate one. The roster is the only
+ * sign the client has that the call is over, and it can miss people, so it
+ * never counts alone: only a roster that showed someone after the failure
+ * and then emptied marks the call gone. A roster empty from the start
+ * proves nothing and keeps the warning.
+ * @param size How many people the roster shows now
+ */
+export function voiceModeEndOwedRoster(
+  record: VoiceModeEndOwed,
+  size: number,
+): VoiceModeEndOwed {
+  if (record.callGone) return record;
+  if (size > 0) {
+    return record.rosterSeen ? record : { ...record, rosterSeen: true };
+  }
+  return record.rosterSeen ? { ...record, callGone: true } : record;
+}
+
+/**
+ * What channel settings show for a record.
+ *
+ * 🔴 Only a fresh read from the server confirms a record. An unconfirmed one
+ * stays "may not have been saved" even when the cached channel shows the
+ * change: that also happens when a later save stored it and ended the call
+ * properly, and calling that call "not ended" would offer to end it again.
+ * It is settled by asking the server (`voiceModeEndOwedSettle`). Once the
+ * roster has shown the call over (`voiceModeEndOwedRoster`), the warning and
+ * its button go: any call now live started after it.
+ */
+export function voiceModeEndOwedView(
+  record: VoiceModeEndOwed | null | undefined,
+  stored: VoiceModeStored,
+): "none" | "end_owed" | "maybe_not_saved" | "call_gone" {
+  if (!record || stored.unknown) return "none";
+  if (!record.confirmed) return "maybe_not_saved";
+  return record.callGone ? "call_gone" : "end_owed";
+}
+
+/**
+ * A record after a fresh read: confirmed while the server shows its change
+ * in place, gone when it shows anything else, unchanged when the read failed.
+ */
+export function voiceModeEndOwedSettle(
+  record: VoiceModeEndOwed,
+  read: unknown,
+): VoiceModeEndOwed | null {
+  switch (voiceModeEndRetryDecision(record, read)) {
+    case "send":
+      return record.confirmed ? record : { ...record, confirmed: true };
+    case "drop":
+      return null;
+    default:
+      return record;
+  }
+}
+
+/**
+ * A record after another save of the same channel was answered.
+ *
+ * - A 200 for the change with `end_call` (the retry's own body) ended the
+ *   call: nothing is owed any more.
+ * - `VoiceCallActive` for a change TO the record's mode proves that mode was
+ *   not stored: the record was wrong, so it goes.
+ * - Anything else leaves it (a guests-only 200 ends nothing).
+ */
+export function voiceModeEndOwedAfterSave(input: {
+  record: VoiceModeEndOwed | null | undefined;
+  payload: unknown;
+  outcome: "ok" | "call_active";
+}): VoiceModeEndOwed | null {
+  const { record } = input;
+  if (!record) return null;
+  const sent = input.payload as
+    | { voice?: { e2ee_mode?: unknown }; end_call?: unknown }
+    | null
+    | undefined;
+  const namesMode = sent?.voice?.e2ee_mode === record.mode;
+  if (input.outcome === "ok" && namesMode && sent?.end_call === true) {
+    return null;
+  }
+  if (input.outcome === "call_active" && namesMode) return null;
+  return record;
+}
+
+/**
+ * Whether "End the call for everyone" may send, from a fresh read taken at
+ * the press. The retry writes a mode, so it goes only while the server
+ * still has exactly the change it finishes; otherwise it would undo another
+ * moderator's edit (or clear a mode this build does not know).
+ */
+export function voiceModeEndRetryDecision(
+  record: VoiceModeEndOwed,
+  read: unknown,
+): "send" | "drop" | "read_failed" {
+  if (read === VOICE_MODE_READ_FAILED) return "read_failed";
+  const stored = voiceSettingsOfChannelBody(read);
+  return stored !== undefined && voiceModeEndOwedInPlace(record, stored)
+    ? "send"
+    : "drop";
+}
+
+/**
+ * The retry: the stored mode again, with `end_call`. Never `end_call` alone,
+ * which the server accepts and ignores.
+ */
+export function voiceModeEndRetry(mode: VoiceE2eeMode): {
+  voice: { e2ee_mode: VoiceE2eeMode };
+  end_call: true;
+} {
+  return { voice: { e2ee_mode: mode }, end_call: true };
+}
+
+/**
+ * Whether the call left running may be unencrypted although the channel now
+ * requires encryption: a change TO Encrypted only from a mode that allows
+ * unencrypted calls.
+ */
+export function voiceModeEndOwedLeavesPlaintext(
+  record: Pick<VoiceModeEndOwed, "mode" | "from">,
+): boolean {
+  return record.mode === "EncryptedOnly" && record.from !== "EncryptedOnly";
+}
+
 /**
  * Whether the channel list shows the lock on a voice channel: the server
  * says Encrypted only, and this build shows the feature at all.

@@ -31,6 +31,7 @@ import {
   isVoiceCallActiveRefusal,
   isWeakeningEdit,
   voiceModeEdit,
+  voiceModeEndOwedInPlace,
   voiceModeWeakening,
 } from "../../../../../src/lib/voiceChannelMode";
 
@@ -58,6 +59,15 @@ import {
 import { VoiceModeFields } from "@revolt/ui/components/features/voice/VoiceModeFields";
 
 import { ChannelSettingsProps } from "../ChannelSettings";
+
+import {
+  VoiceModeEndOwedPanel,
+  noteVoiceModeSaveAnswered,
+  recordFailedVoiceModeEdit,
+  settleBeforeVoiceModeSave,
+  voiceModeEndOwedPending,
+  voiceModeEndWorking,
+} from "./VoiceModeEndOwed";
 
 /**
  * Channel overview
@@ -407,6 +417,9 @@ export default function ChannelOverview(props: ChannelSettingsProps) {
     setVoiceModeAsked(kind ? { kind, about: storedVoiceKey() } : null);
   const [voiceModeSaving, setVoiceModeSaving] = createSignal(false);
   const [voiceModeFailed, setVoiceModeFailed] = createSignal(false);
+  /** Saving here, or an end-the-call retry of this channel running. */
+  const voiceModeBusy = () =>
+    voiceModeSaving() || voiceModeEndWorking(props.channel.id);
 
   /** Take a change from a control. Any pending question no longer applies. */
   function draftVoiceMode(next: VoiceModeSettings) {
@@ -457,6 +470,9 @@ export default function ChannelOverview(props: ChannelSettingsProps) {
   async function saveVoiceMode(go: { confirmed?: boolean; endCall?: boolean }) {
     // A mode this build does not know is never written over.
     if (props.channel.voiceE2eeModeUnknown) return;
+    // Never beside an end-the-call retry of this channel: whichever answer
+    // came last would decide the mode.
+    if (voiceModeBusy()) return;
 
     const payload = voiceModeChange(go.endCall);
     if (!payload) {
@@ -475,15 +491,49 @@ export default function ChannelOverview(props: ChannelSettingsProps) {
     setVoiceModeAsk(null);
     setVoiceModeFailed(false);
     setVoiceModeSaving(true);
+    // The channel and its mode when this was sent; the answer may arrive
+    // after the channel has already moved on.
+    const channelId = props.channel.id;
+    const from = storedVoiceMode().mode;
+    const read = () => client().api.get(`/channels/${channelId as ""}`);
     try {
+      // A change that may not have been saved is settled first. If it was
+      // saved, the end of its call is what is owed, and sending it again
+      // would not end that call (see `VoiceModeEndOwed.tsx`).
+      const settled = await settleBeforeVoiceModeSave(channelId, read);
+      if (
+        settled?.confirmed &&
+        voiceModeEndOwedInPlace(settled, shownVoiceMode())
+      ) {
+        setVoiceModeDraft(null);
+        return;
+      }
       await props.channel.edit(payload);
+      noteVoiceModeSaveAnswered(channelId, payload, "ok");
       setVoiceModeDraft(null);
     } catch (error) {
+      if (isVoiceCallActiveRefusal(error)) {
+        noteVoiceModeSaveAnswered(channelId, payload, "call_active");
+      }
       if (isVoiceCallActiveRefusal(error) && !go.endCall) {
         setVoiceModeAsk("call_active");
       } else {
-        setVoiceModeFailed(true);
         showError(error);
+        // An error can also mean "stored, but the call could not be
+        // ended". The server is asked what is stored before anything says
+        // the change was lost.
+        const owed = await recordFailedVoiceModeEdit({
+          channel: props.channel,
+          payload,
+          from,
+          error,
+          read,
+        });
+        if (owed === null) {
+          setVoiceModeFailed(true);
+        } else if (owed.confirmed) {
+          setVoiceModeDraft(null);
+        }
       }
     } finally {
       setVoiceModeSaving(false);
@@ -1043,7 +1093,7 @@ export default function ChannelOverview(props: ChannelSettingsProps) {
                 (props.channel.server as { allowGuests?: unknown } | undefined)
                   ?.allowGuests === false
               }
-              disabled={voiceModeSaving()}
+              disabled={voiceModeBusy()}
             />
 
             <Switch>
@@ -1077,13 +1127,13 @@ export default function ChannelOverview(props: ChannelSettingsProps) {
                   <Button
                     variant="text"
                     onPress={() => setVoiceModeAsk(null)}
-                    isDisabled={voiceModeSaving()}
+                    isDisabled={voiceModeBusy()}
                   >
                     <Trans>Cancel</Trans>
                   </Button>
                   <Button
                     onPress={() => saveVoiceMode({ confirmed: true })}
-                    isDisabled={voiceModeSaving()}
+                    isDisabled={voiceModeBusy()}
                   >
                     <Trans>Save anyway</Trans>
                   </Button>
@@ -1100,7 +1150,7 @@ export default function ChannelOverview(props: ChannelSettingsProps) {
                   <Button
                     variant="text"
                     onPress={() => setVoiceModeAsk(null)}
-                    isDisabled={voiceModeSaving()}
+                    isDisabled={voiceModeBusy()}
                   >
                     <Trans>Cancel</Trans>
                   </Button>
@@ -1108,7 +1158,7 @@ export default function ChannelOverview(props: ChannelSettingsProps) {
                     onPress={() =>
                       saveVoiceMode({ confirmed: true, endCall: true })
                     }
-                    isDisabled={voiceModeSaving()}
+                    isDisabled={voiceModeBusy()}
                   >
                     <Trans>End the call and change</Trans>
                   </Button>
@@ -1118,7 +1168,7 @@ export default function ChannelOverview(props: ChannelSettingsProps) {
                 <Row>
                   <Button
                     onPress={() => saveVoiceMode({})}
-                    isDisabled={voiceModeSaving() || !voiceModeChange()}
+                    isDisabled={voiceModeBusy() || !voiceModeChange()}
                   >
                     <Trans>Save</Trans>
                   </Button>
@@ -1129,11 +1179,22 @@ export default function ChannelOverview(props: ChannelSettingsProps) {
               </Match>
             </Switch>
 
-            <Show when={voiceModeFailed()}>
+            <Show
+              when={
+                voiceModeFailed() && !voiceModeEndOwedPending(props.channel.id)
+              }
+            >
               <Text>
                 <Trans>That change was not saved.</Trans>
               </Text>
             </Show>
+
+            <VoiceModeEndOwedPanel
+              channel={props.channel}
+              questionOpen={voiceModeAsk() !== null}
+              busy={voiceModeSaving()}
+              onConfirmed={() => setVoiceModeDraft(null)}
+            />
           </Show>
         </Column>
       </Show>

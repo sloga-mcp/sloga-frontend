@@ -17,6 +17,7 @@ import { test } from "node:test";
 
 import {
   type VoiceE2eeMode,
+  type VoiceModeEndOwed,
   type VoiceModeSettings,
   encryptedOnlyAllowed,
   guestToggleAvailable,
@@ -30,10 +31,23 @@ import {
   VOICE_E2EE_MODES,
   VOICE_MODE_CLIENT_LEVEL,
   VOICE_MODE_FULL_LEVEL,
+  VOICE_MODE_READ_FAILED,
   voiceModeCreateFields,
   voiceModeEdit,
+  voiceModeEditNeedsCheck,
+  voiceModeEndOwedAfterRead,
+  voiceModeEndOwedAfterSave,
+  voiceModeEndOwedInPlace,
+  voiceModeEndOwedLeavesPlaintext,
+  voiceModeEndOwedNext,
+  voiceModeEndOwedRoster,
+  voiceModeEndOwedSettle,
+  voiceModeEndOwedView,
+  voiceModeEndRetry,
+  voiceModeEndRetryDecision,
   voiceModeFlags,
   voiceModeWeakening,
+  voiceSettingsOfChannelBody,
 } from "./voiceChannelMode.ts";
 
 const ON = { mode: true, guests: true };
@@ -521,6 +535,403 @@ test("only the VoiceCallActive error type is the live-call refusal", () => {
     new Error("VoiceCallActive"),
   ]) {
     assert.equal(isVoiceCallActiveRefusal(other), false, String(other));
+  }
+});
+
+// --- A change stored while its call end failed -------------------------------
+
+const RAW = '{"type":"InternalError","location":"voice/mod.rs:1"}';
+const ACTIVE = '{"type":"VoiceCallActive"}';
+const body = (voice: unknown) => ({
+  _id: "c",
+  channel_type: "TextChannel",
+  voice,
+});
+const stored = (mode: VoiceE2eeMode, allowGuests = false, unknown = false) => ({
+  mode,
+  allowGuests,
+  unknown,
+});
+const owedRecord = (
+  over: Partial<VoiceModeEndOwed> = {},
+): VoiceModeEndOwed => ({
+  mode: "EncryptedOnly",
+  reason: "mode",
+  from: "Open",
+  confirmed: true,
+  seen: false,
+  retryFailed: false,
+  rosterSeen: false,
+  callGone: false,
+  ...over,
+});
+
+test("a raw GET body reads as the two settings, an unknown mode as nothing", () => {
+  assert.deepEqual(voiceSettingsOfChannelBody(body({})), {
+    mode: "Automatic",
+    allowGuests: false,
+  });
+  assert.deepEqual(
+    voiceSettingsOfChannelBody(body({ e2ee_mode: "Open", allow_guests: true })),
+    { mode: "Open", allowGuests: true },
+  );
+  // Guests are only ever on beside Open.
+  assert.deepEqual(
+    voiceSettingsOfChannelBody(
+      body({ e2ee_mode: "EncryptedOnly", allow_guests: true }),
+    ),
+    { mode: "EncryptedOnly", allowGuests: false },
+  );
+  for (const junk of [
+    undefined,
+    null,
+    "{}",
+    {},
+    body(null),
+    body("Open"),
+    body({ e2ee_mode: "Quantum" }),
+    body({ e2ee_mode: "open" }),
+    body({ e2ee_mode: null }),
+  ]) {
+    assert.equal(
+      voiceSettingsOfChannelBody(junk),
+      undefined,
+      JSON.stringify(junk),
+    );
+  }
+});
+
+test("only a non-VoiceCallActive failure of an edit that ends calls is checked", () => {
+  const mode = { voice: { e2ee_mode: "EncryptedOnly" } };
+  const guestsOff = { voice: { allow_guests: false } };
+  for (const error of [
+    RAW,
+    { type: "InternalError" },
+    new Error("network"),
+    undefined,
+  ]) {
+    assert.equal(
+      voiceModeEditNeedsCheck({ payload: mode, from: "Open", error }),
+      true,
+      String(error),
+    );
+    assert.equal(
+      voiceModeEditNeedsCheck({ payload: guestsOff, from: "Open", error }),
+      true,
+    );
+  }
+  for (const error of [ACTIVE, { type: "VoiceCallActive" }]) {
+    assert.equal(
+      voiceModeEditNeedsCheck({ payload: mode, from: "Open", error }),
+      false,
+    );
+  }
+  // Guests on ends nothing; guests off is only a thing on Open.
+  for (const [payload, from] of [
+    [{ voice: { allow_guests: true } }, "Open"],
+    [guestsOff, "Automatic"],
+    [{ voice: {} }, "Open"],
+    [{ voice: { e2ee_mode: "Quantum" } }, "Open"],
+    [{}, "Open"],
+    [undefined, "Open"],
+  ] as const) {
+    assert.equal(
+      voiceModeEditNeedsCheck({ payload, from, error: RAW }),
+      false,
+      JSON.stringify(payload),
+    );
+  }
+});
+
+test("🔴 a record is made only when a fresh read shows the change stored", () => {
+  const payload = { voice: { e2ee_mode: "EncryptedOnly" }, end_call: true };
+  assert.deepEqual(
+    voiceModeEndOwedAfterRead({
+      payload,
+      from: "Open",
+      read: body({ e2ee_mode: "EncryptedOnly" }),
+    }),
+    owedRecord(),
+  );
+  // Still the old mode, a third mode, a mode this build does not know: no record.
+  for (const voice of [{ e2ee_mode: "Open" }, {}, { e2ee_mode: "Quantum" }]) {
+    assert.equal(
+      voiceModeEndOwedAfterRead({ payload, from: "Open", read: body(voice) }),
+      null,
+      JSON.stringify(voice),
+    );
+  }
+  // No answer: owed, but not confirmed.
+  assert.deepEqual(
+    voiceModeEndOwedAfterRead({
+      payload,
+      from: "Open",
+      read: VOICE_MODE_READ_FAILED,
+    }),
+    owedRecord({ confirmed: false }),
+  );
+  // Leaving Open for Automatic: stored means no mode at all.
+  assert.deepEqual(
+    voiceModeEndOwedAfterRead({
+      payload: { voice: { e2ee_mode: "Automatic" } },
+      from: "Open",
+      read: body({}),
+    }),
+    owedRecord({ mode: "Automatic" }),
+  );
+  // An edit that ends nothing never makes a record, whatever the read says.
+  assert.equal(
+    voiceModeEndOwedAfterRead({
+      payload: { voice: { allow_guests: true } },
+      from: "Open",
+      read: body({ e2ee_mode: "Open", allow_guests: true }),
+    }),
+    null,
+  );
+});
+
+test("🔴 a failed guests-off change is owed too, and its retry names Open", () => {
+  const payload = { voice: { allow_guests: false } };
+  const record = voiceModeEndOwedAfterRead({
+    payload,
+    from: "Open",
+    read: body({ e2ee_mode: "Open" }),
+  });
+  assert.deepEqual(
+    record,
+    owedRecord({ mode: "Open", reason: "guests_off", from: "Open" }),
+  );
+  // Guests still on: the change was not stored.
+  assert.equal(
+    voiceModeEndOwedAfterRead({
+      payload,
+      from: "Open",
+      read: body({ e2ee_mode: "Open", allow_guests: true }),
+    }),
+    null,
+  );
+  assert.deepEqual(voiceModeEndRetry(record!.mode), {
+    voice: { e2ee_mode: "Open" },
+    end_call: true,
+  });
+  assert.equal(
+    voiceModeEndOwedInPlace(record!, { mode: "Open", allowGuests: true }),
+    false,
+  );
+  assert.equal(
+    voiceModeEndOwedInPlace(record!, { mode: "Open", allowGuests: false }),
+    true,
+  );
+});
+
+test("🔴 a record never outlives its change", () => {
+  const unseen = owedRecord({ from: "Open" });
+  // Seen in place: kept, marked seen (once; the same object after that).
+  const seen = voiceModeEndOwedNext(unseen, stored("EncryptedOnly"));
+  assert.deepEqual(seen, { ...unseen, seen: true });
+  assert.equal(voiceModeEndOwedNext(seen, stored("EncryptedOnly")), seen);
+  // The update has not arrived yet: still the old mode, kept unseen.
+  assert.equal(voiceModeEndOwedNext(unseen, stored("Open")), unseen);
+  // Reverted after it landed, or changed again: dropped.
+  assert.equal(voiceModeEndOwedNext(seen, stored("Open")), null);
+  assert.equal(voiceModeEndOwedNext(seen, stored("Automatic")), null);
+  // A third mode before it was seen: dropped.
+  assert.equal(voiceModeEndOwedNext(unseen, stored("Automatic")), null);
+  // A mode this build does not know: dropped, never acted on.
+  assert.equal(
+    voiceModeEndOwedNext(seen, stored("Automatic", false, true)),
+    null,
+  );
+  assert.equal(voiceModeEndOwedNext(unseen, stored("Open", false, true)), null);
+  // Guests on again after a guests-off change landed: dropped.
+  const guests = owedRecord({
+    mode: "Open",
+    reason: "guests_off",
+    from: "Open",
+    seen: true,
+  });
+  assert.equal(voiceModeEndOwedNext(guests, stored("Open", false)), guests);
+  assert.equal(voiceModeEndOwedNext(guests, stored("Open", true)), null);
+  assert.equal(voiceModeEndOwedNext(null, stored("Open")), null);
+  assert.equal(voiceModeEndOwedNext(undefined, stored("Open")), null);
+});
+
+test("what settings show for a record", () => {
+  assert.equal(voiceModeEndOwedView(null, stored("Open")), "none");
+  // Confirmed: owed even before the update reaches the cache.
+  assert.equal(voiceModeEndOwedView(owedRecord(), stored("Open")), "end_owed");
+  assert.equal(
+    voiceModeEndOwedView(owedRecord(), stored("EncryptedOnly")),
+    "end_owed",
+  );
+  // 🔴 Unconfirmed: "may not have been saved", even once the cache shows the
+  // change (a later save may have stored it AND ended the call properly).
+  const unconfirmed = owedRecord({ confirmed: false });
+  for (const mode of ["EncryptedOnly", "Open", "Automatic"] as const) {
+    assert.equal(
+      voiceModeEndOwedView(unconfirmed, stored(mode)),
+      "maybe_not_saved",
+      mode,
+    );
+    assert.equal(
+      voiceModeEndOwedView({ ...unconfirmed, seen: true }, stored(mode)),
+      "maybe_not_saved",
+      mode,
+    );
+  }
+  // Never over a mode this build does not know.
+  assert.equal(
+    voiceModeEndOwedView(owedRecord(), stored("Automatic", false, true)),
+    "none",
+  );
+  // The call seen over: no warning, no button (any live call is newer).
+  assert.equal(
+    voiceModeEndOwedView(owedRecord({ callGone: true }), stored("Open")),
+    "call_gone",
+  );
+  assert.equal(
+    voiceModeEndOwedView(
+      owedRecord({ confirmed: false, callGone: true }),
+      stored("Open"),
+    ),
+    "maybe_not_saved",
+  );
+});
+
+test("🔴 only a roster that showed someone and then emptied marks the call gone", () => {
+  const fresh = owedRecord();
+  // Empty from the start (the roster can miss people): proves nothing.
+  assert.equal(voiceModeEndOwedRoster(fresh, 0), fresh);
+  // Someone shown: noted once, the same object after that.
+  const shown = voiceModeEndOwedRoster(fresh, 2);
+  assert.deepEqual(shown, { ...fresh, rosterSeen: true });
+  assert.equal(voiceModeEndOwedRoster(shown, 1), shown);
+  // Then empty: gone, and it stays gone when a newer call starts.
+  const gone = voiceModeEndOwedRoster(shown, 0);
+  assert.deepEqual(gone, { ...shown, callGone: true });
+  assert.equal(voiceModeEndOwedRoster(gone, 3), gone);
+  assert.equal(voiceModeEndOwedRoster(gone, 0), gone);
+});
+
+test("🔴 only a fresh read settles a record", () => {
+  const unconfirmed = owedRecord({ confirmed: false });
+  assert.deepEqual(
+    voiceModeEndOwedSettle(unconfirmed, body({ e2ee_mode: "EncryptedOnly" })),
+    { ...unconfirmed, confirmed: true },
+  );
+  const confirmed = owedRecord();
+  assert.equal(
+    voiceModeEndOwedSettle(confirmed, body({ e2ee_mode: "EncryptedOnly" })),
+    confirmed,
+  );
+  for (const record of [unconfirmed, confirmed]) {
+    for (const voice of [{ e2ee_mode: "Open" }, {}, { e2ee_mode: "Quantum" }]) {
+      assert.equal(voiceModeEndOwedSettle(record, body(voice)), null);
+    }
+    assert.equal(
+      voiceModeEndOwedSettle(record, VOICE_MODE_READ_FAILED),
+      record,
+    );
+  }
+});
+
+test("🔴 a later save's answer clears a record only when it proves the call ended or the change unstored", () => {
+  const record = owedRecord({ confirmed: false });
+  // The retry's own body answered 200: ended.
+  assert.equal(
+    voiceModeEndOwedAfterSave({
+      record,
+      payload: voiceModeEndRetry("EncryptedOnly"),
+      outcome: "ok",
+    }),
+    null,
+  );
+  // VoiceCallActive for a change TO that mode: it was never stored.
+  for (const payload of [
+    { voice: { e2ee_mode: "EncryptedOnly" } },
+    { voice: { e2ee_mode: "EncryptedOnly" }, end_call: true },
+  ]) {
+    assert.equal(
+      voiceModeEndOwedAfterSave({ record, payload, outcome: "call_active" }),
+      null,
+    );
+  }
+  // A plain 200 proves no end; another mode, guests only: kept.
+  for (const [payload, outcome] of [
+    [{ voice: { e2ee_mode: "EncryptedOnly" } }, "ok"],
+    [{ voice: { e2ee_mode: "Automatic" }, end_call: true }, "ok"],
+    [{ voice: { e2ee_mode: "Automatic" } }, "call_active"],
+    [{ voice: { allow_guests: false } }, "ok"],
+    [{ voice: { allow_guests: true } }, "ok"],
+    [undefined, "ok"],
+  ] as const) {
+    assert.equal(
+      voiceModeEndOwedAfterSave({ record, payload, outcome }),
+      record,
+      JSON.stringify(payload),
+    );
+  }
+  assert.equal(
+    voiceModeEndOwedAfterSave({
+      record: undefined,
+      payload: voiceModeEndRetry("Open"),
+      outcome: "ok",
+    }),
+    null,
+  );
+});
+
+test("🔴 the retry sends only while the server still has exactly that change", () => {
+  const record = owedRecord();
+  assert.equal(
+    voiceModeEndRetryDecision(record, body({ e2ee_mode: "EncryptedOnly" })),
+    "send",
+  );
+  // Another moderator moved it, or set a mode this build does not know:
+  // sending would undo their edit. Dropped instead.
+  for (const voice of [{ e2ee_mode: "Open" }, {}, { e2ee_mode: "Quantum" }]) {
+    assert.equal(voiceModeEndRetryDecision(record, body(voice)), "drop");
+  }
+  assert.equal(voiceModeEndRetryDecision(record, null), "drop");
+  assert.equal(
+    voiceModeEndRetryDecision(record, VOICE_MODE_READ_FAILED),
+    "read_failed",
+  );
+});
+
+test("🔴 the retry is the stored mode with end_call, never end_call alone", () => {
+  for (const mode of VOICE_E2EE_MODES) {
+    assert.deepEqual(voiceModeEndRetry(mode), {
+      voice: { e2ee_mode: mode },
+      end_call: true,
+    });
+  }
+});
+
+test("the loud line is for a change to Encrypted only from a mode that allows plaintext", () => {
+  assert.equal(
+    voiceModeEndOwedLeavesPlaintext({ mode: "EncryptedOnly", from: "Open" }),
+    true,
+  );
+  assert.equal(
+    voiceModeEndOwedLeavesPlaintext({
+      mode: "EncryptedOnly",
+      from: "Automatic",
+    }),
+    true,
+  );
+  for (const [mode, from] of [
+    ["Open", "EncryptedOnly"],
+    ["Automatic", "EncryptedOnly"],
+    ["Open", "Automatic"],
+    ["Open", "Open"],
+    ["EncryptedOnly", "EncryptedOnly"],
+  ] as const) {
+    assert.equal(
+      voiceModeEndOwedLeavesPlaintext({ mode, from }),
+      false,
+      `${from}->${mode}`,
+    );
   }
 });
 
@@ -1183,6 +1594,222 @@ test("channel settings build the edit through the mapper and ask before weakenin
   for (const key of WIRE_KEYS) {
     assert.equal(CHANNEL_OVERVIEW.includes(key), false, key);
   }
+});
+
+const END_OWED_PANEL = read(
+  "../../components/app/interface/settings/channel/VoiceModeEndOwed.tsx",
+);
+const END_OWED_PANEL_CODE = code(END_OWED_PANEL);
+
+test("🔴 every text of the end-owed panel is in the English catalog", () => {
+  // A <Trans> text missing from the catalog renders as its hash.
+  const po = read("../../components/i18n/catalogs/en/messages.po");
+  const texts = [...END_OWED_PANEL.matchAll(/<Trans>([^<]*)<\/Trans>/g)].map(
+    (match) => match[1].replace(/\s+/g, " ").trim(),
+  );
+  assert.equal(texts.length, 8);
+  for (const text of texts) {
+    assert.ok(po.includes(`\nmsgid "${text}"\n`), text);
+  }
+});
+
+const CHANNEL_OVERVIEW_CODE = code(CHANNEL_OVERVIEW);
+
+test("🔴 a failed save asks the server before saying the change was lost", () => {
+  const overview = CHANNEL_OVERVIEW_CODE;
+  const saveAt = overview.indexOf("  async function saveVoiceMode(");
+  assert.ok(saveAt > 0, "saveVoiceMode");
+  const save = overview.slice(
+    saveAt,
+    overview.indexOf("      setVoiceModeSaving(false);\n", saveAt),
+  );
+  const at = (needle: string) => {
+    const i = save.indexOf(needle);
+    assert.ok(i >= 0, needle);
+    return i;
+  };
+  // Never beside a retry; channel and stored mode taken before the request.
+  const busyAt = at("    if (voiceModeBusy()) return;\n");
+  const fromAt = at("    const from = storedVoiceMode().mode;\n");
+  at("    const channelId = props.channel.id;\n");
+  at(
+    '    const read = () => client().api.get(`/channels/${channelId as ""}`);\n',
+  );
+  // A maybe-not-saved change is settled before anything is sent; a stored
+  // one is not sent again (that would not end its call).
+  const settleAt = at(
+    "      const settled = await settleBeforeVoiceModeSave(channelId, read);\n",
+  );
+  const stopAt = at(
+    "        settled?.confirmed &&\n        voiceModeEndOwedInPlace(settled, shownVoiceMode())\n      ) {\n        setVoiceModeDraft(null);\n        return;\n      }\n",
+  );
+  const sendAt = at("      await props.channel.edit(payload);\n");
+  const okAt = at(
+    '      noteVoiceModeSaveAnswered(channelId, payload, "ok");\n',
+  );
+  assert.ok(
+    busyAt < fromAt &&
+      fromAt < settleAt &&
+      settleAt < stopAt &&
+      stopAt < sendAt &&
+      sendAt < okAt,
+  );
+  // VoiceCallActive clears a record naming that mode, then asks as before.
+  const activeAt = at(
+    '        noteVoiceModeSaveAnswered(channelId, payload, "call_active");\n',
+  );
+  const askAt = at('        setVoiceModeAsk("call_active");\n');
+  const failureAt = at("      } else {\n        showError(error);\n");
+  assert.ok(activeAt < askAt && askAt < failureAt);
+  const failure = save.slice(failureAt);
+  assert.equal(count(failure, "await recordFailedVoiceModeEdit({"), 1);
+  // "Not saved" only when the read found nothing owed.
+  assert.ok(
+    failure.includes(
+      "        if (owed === null) {\n          setVoiceModeFailed(true);\n        } else if (owed.confirmed) {\n          setVoiceModeDraft(null);\n        }\n",
+    ),
+  );
+  assert.equal(count(overview, "setVoiceModeFailed(true)"), 1);
+  assert.ok(
+    overview.includes(
+      "                voiceModeFailed() && !voiceModeEndOwedPending(props.channel.id)\n",
+    ),
+  );
+  assert.equal(overview.includes("channels.fetch"), false);
+  // One lock for saving and the retry; every control of the section obeys it.
+  assert.ok(
+    overview.includes(
+      "  const voiceModeBusy = () =>\n    voiceModeSaving() || voiceModeEndWorking(props.channel.id);\n",
+    ),
+  );
+  // Case-sensitive: "disabled=" (one native control) is not "isDisabled=".
+  assert.equal(count(overview, "disabled={voiceModeSaving()}"), 0);
+  assert.equal(count(overview, "isDisabled={voiceModeSaving()}"), 0);
+  assert.equal(count(overview, "isDisabled={voiceModeBusy()}"), 4);
+  assert.equal(count(overview, " disabled={voiceModeBusy()}"), 1);
+  assert.equal(
+    count(overview, "isDisabled={voiceModeBusy() || !voiceModeChange()}"),
+    1,
+  );
+  // The panel is in the section, its button out of the way of a question.
+  assert.equal(count(overview, "<VoiceModeEndOwedPanel\n"), 1);
+  assert.ok(
+    overview.includes(
+      "              questionOpen={voiceModeAsk() !== null}\n              busy={voiceModeSaving()}\n              onConfirmed={() => setVoiceModeDraft(null)}\n",
+    ),
+  );
+});
+
+test("🔴 the end-the-call retry reads the server first and sends only the mapper's body", () => {
+  for (const key of WIRE_KEYS) {
+    assert.equal(END_OWED_PANEL.includes(key), false, key);
+  }
+  const panel = END_OWED_PANEL_CODE;
+  // Records live at module scope, so closing settings does not lose them.
+  assert.ok(
+    panel.indexOf(
+      "const endsOwed = new ReactiveMap<string, VoiceModeEndOwed>();",
+    ) >= 0 &&
+      panel.indexOf("const endsOwed = new ReactiveMap") <
+        panel.indexOf("export function VoiceModeEndOwedPanel("),
+  );
+  // A record is stored at all (without this line the feature is dark), and
+  // followed from then on, settings open or not.
+  assert.ok(
+    panel.includes(
+      "    endsOwed.set(channelId, record);\n    followChannel(input.channel);\n",
+    ),
+  );
+  const followAt = panel.indexOf("function followChannel(channel: Channel) {");
+  assert.ok(
+    followAt > 0 &&
+      followAt < panel.indexOf("export function VoiceModeEndOwedPanel("),
+  );
+  // The panel itself holds no latch: it must not be the only one.
+  const panelBody = panel.slice(
+    panel.indexOf("export function VoiceModeEndOwedPanel("),
+  );
+  assert.equal(panelBody.includes("createEffect"), false);
+  assert.equal(count(panel, "createEffect("), 1);
+  // One in-flight lock per channel, shared with channel settings.
+  assert.ok(panel.includes("const working = new ReactiveMap<string, true>();"));
+  assert.ok(
+    panel.includes(
+      "export function voiceModeEndWorking(channelId: string): boolean {\n  return working.has(channelId);\n}\n",
+    ),
+  );
+  // The latch reacts to every stored field it reads, and to the roster.
+  assert.ok(
+    panel.includes(
+      "            endsOwed.get(id),\n            channel.voiceE2eeMode,\n            channel.voiceAllowGuests,\n            channel.voiceE2eeModeUnknown,\n            channel.voiceParticipants.size,\n",
+    ),
+  );
+  assert.ok(
+    panel.includes(
+      "          const next = voiceModeEndOwedNext(\n            voiceModeEndOwedRoster(current, size),\n",
+    ),
+  );
+  // Opening settings settles a record left unconfirmed.
+  assert.ok(
+    panel.includes(
+      "    if (record()?.confirmed === false) void checkAgain();\n",
+    ),
+  );
+  const retryAt = panel.indexOf("  async function endCall() {");
+  assert.ok(retryAt > 0, "the retry");
+  const retry = panel.slice(
+    retryAt,
+    panel.indexOf("      working.delete(id);", retryAt),
+  );
+  assert.ok(
+    retry.includes(
+      "    if (!current || current.callGone || props.channel.voiceE2eeModeUnknown) {\n      return;\n    }\n    if (working.has(id) || props.busy) return;\n    working.set(id, true);\n",
+    ),
+  );
+  assert.ok(
+    retry.includes(
+      "      if (latest) endsOwed.set(id, { ...latest, retryFailed: true });\n",
+    ),
+  );
+  const readAt = retry.indexOf("await readNow(readChannel(id));");
+  const decideAt = retry.indexOf("voiceModeEndRetryDecision(current, read);");
+  const sendAt = retry.indexOf(
+    "await props.channel.edit(voiceModeEndRetry(current.mode));",
+  );
+  assert.ok(
+    readAt > 0 && decideAt > readAt && sendAt > decideAt,
+    JSON.stringify({ readAt, decideAt, sendAt }),
+  );
+  assert.ok(retry.includes('      if (decision === "send") {\n'));
+  assert.equal(count(panel, "props.channel.edit("), 1);
+  assert.equal(count(panel, "voiceModeEndRetry("), 1);
+  assert.equal(panel.includes("channels.fetch"), false);
+  assert.ok(
+    panel.includes(
+      '  const readChannel = (id: string) => () =>\n    client().api.get(`/channels/${id as ""}`);\n',
+    ),
+  );
+  // A record is removed only by: a settling read or answer, the latch, a
+  // click-time read showing it moved, the retry's 200.
+  assert.equal(count(panel, "endsOwed.delete("), 4);
+  assert.ok(
+    panel.includes(
+      "  if (next === null) endsOwed.delete(channelId);\n  else if (next !== was) endsOwed.set(channelId, next);\n",
+    ),
+  );
+  assert.ok(
+    panel.includes(
+      "          if (next === null) endsOwed.delete(id);\n          else if (next !== current) endsOwed.set(id, next);\n",
+    ),
+  );
+  // What is shown comes from the view. The roster is read once, by the
+  // follower, and only through `voiceModeEndOwedRoster` (it can miss people).
+  assert.equal(count(panel, "voiceParticipants"), 1);
+  assert.equal(panelBody.includes("voiceParticipants"), false);
+  assert.equal(count(panel, 'view() === "end_owed"'), 1);
+  assert.equal(count(panel, 'view() === "maybe_not_saved"'), 1);
+  assert.equal(count(panel, 'view() === "call_gone"'), 1);
+  assert.ok(panel.includes("<Show when={!props.questionOpen}>"));
 });
 
 test("the create dialog builds its fields through the mapper", () => {

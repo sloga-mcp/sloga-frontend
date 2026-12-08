@@ -7707,6 +7707,22 @@ msgstr "Save idle timeout"
 msgid "A channel with an age, password or spoiler check can't be the AFK channel. Remove the check first."
 msgstr "A channel with an age, password or spoiler check can't be the AFK channel. Remove the check first."
 
+#: components/app/interface/settings/channel/VoiceModeEndOwed.tsx
+msgid "That change may not have been saved."
+msgstr "That change may not have been saved."
+
+#: components/app/interface/settings/channel/VoiceModeEndOwed.tsx
+msgid "Until that call ends, it may not be end-to-end encrypted."
+msgstr "Until that call ends, it may not be end-to-end encrypted."
+
+#: components/app/interface/settings/channel/VoiceModeEndOwed.tsx
+msgid "Ending the call did not work. It will end on its own once everyone has left it."
+msgstr "Ending the call did not work. It will end on its own once everyone has left it."
+
+#: components/app/interface/settings/channel/VoiceModeEndOwed.tsx
+msgid "End the call for everyone"
+msgstr "End the call for everyone"
+
 #: components/ui/components/features/messaging/elements/MessageDivider.tsx
 msgid "NEW"
 msgstr "NEW"
@@ -15852,6 +15868,18 @@ msgstr "If you finished checking out, it can take a few minutes to show up here.
 #: components/app/interface/settings/user/CipherSettings.tsx
 msgid "Check again"
 msgstr "Check again"
+
+#: components/app/interface/settings/channel/VoiceModeEndOwed.tsx
+msgid "The call that was in progress seems to have ended since."
+msgstr "The call that was in progress seems to have ended since."
+
+#: components/app/interface/settings/channel/VoiceModeEndOwed.tsx
+msgid "The new setting was saved, but the call already in progress may not have been ended. If it is still going, it uses the old setting, and people who join it now get the new one."
+msgstr "The new setting was saved, but the call already in progress may not have been ended. If it is still going, it uses the old setting, and people who join it now get the new one."
+
+#: components/app/interface/settings/channel/VoiceModeEndOwed.tsx
+msgid "Guests are now turned off, but guests already in the call in progress may not have been removed."
+msgstr "Guests are now turned off, but guests already in the call in progress may not have been removed."
 
 #: components/app/interface/settings/user/CipherSettings.tsx
 msgid "We haven't seen your payment yet"

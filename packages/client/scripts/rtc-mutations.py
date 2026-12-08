@@ -17294,5 +17294,266 @@ MUTATIONS += [
     ),
 ]
 
+# A mode change stored while its call end failed: channel settings ask the
+# server, keep the owed end, and retry it with end_call.
+VOICE_MODE_END_OWED = "../app/interface/settings/channel/VoiceModeEndOwed.tsx"
+
+MUTATIONS += [
+    Mutation(
+        id="voice-mode-endretry-end-call-alone",
+        what="the retry sends end_call without the mode, which the server accepts and ignores: the call is never ended",
+        file=VOICE_CHANNEL_MODE,
+        search="""  return { voice: { e2ee_mode: mode }, end_call: true };""",
+        replace="""  return { end_call: true } as never;""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-checks-call-active",
+        what="a VoiceCallActive refusal (nothing stored) is treated like a stored change whose end failed",
+        file=VOICE_CHANNEL_MODE,
+        search="""    !isVoiceCallActiveRefusal(input.error) &&
+""",
+        replace="""    true &&
+""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-guests-on-owes-end",
+        what="turning guests ON is taken for a change that ends calls",
+        file=VOICE_CHANNEL_MODE,
+        search="""  if (voice.e2ee_mode === undefined && voice.allow_guests === false) {""",
+        replace="""  if (voice.e2ee_mode === undefined && voice.allow_guests !== undefined) {""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-read-failed-confirmed",
+        what="a read that never came back counts as proof the change is stored",
+        file=VOICE_CHANNEL_MODE,
+        search="""    return { ...base, confirmed: false };""",
+        replace="""    return { ...base, confirmed: true };""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-third-mode-kept",
+        what="a record survives another moderator setting a third mode before it was seen",
+        file=VOICE_CHANNEL_MODE,
+        search="""  return stored.mode === record.from ? record : null;""",
+        replace="""  return record;""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-revert-kept",
+        what="a record survives a revert after it landed, so the panel offers to end a legitimate call",
+        file=VOICE_CHANNEL_MODE,
+        search="""  if (record.seen) return null;
+""",
+        replace="",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-unknown-mode-kept",
+        what="a record survives a mode this build does not know (the retry could then clear it to Automatic)",
+        file=VOICE_CHANNEL_MODE,
+        search="""  if (stored.unknown) return null;
+""",
+        replace="",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-sends-without-read",
+        what="the retry sends whatever the fresh read says, undoing another moderator's change",
+        file=VOICE_CHANNEL_MODE,
+        search="""  return stored !== undefined && voiceModeEndOwedInPlace(record, stored)
+    ? "send"
+    : "drop";""",
+        replace="""  return "send";""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-no-loud-line",
+        what="a change to Encrypted only whose call end failed no longer says the call may be unencrypted",
+        file=VOICE_CHANNEL_MODE,
+        search="""  return record.mode === "EncryptedOnly" && record.from !== "EncryptedOnly";""",
+        replace="""  return false;""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-panel-sends-on-read-failure",
+        what="the panel sends the retry when the fresh read failed",
+        file=VOICE_MODE_END_OWED,
+        search="""      if (decision === "send") {""",
+        replace="""      if (decision !== "drop") {""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-latch-not-applied",
+        what="a record is never dropped when its change was reverted",
+        file=VOICE_MODE_END_OWED,
+        search="""          if (next === null) endsOwed.delete(id);""",
+        replace="""          if (next === null) return;""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-button-beside-question",
+        what="the panel's end-the-call button shows while another change's question is open",
+        file=VOICE_MODE_END_OWED,
+        search="""<Show when={!props.questionOpen}>""",
+        replace="""<Show when={true}>""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-settle-keeps-unstored",
+        what="a fresh read showing the change NOT stored keeps the record, so the panel can later claim a call was not ended",
+        file=VOICE_CHANNEL_MODE,
+        search="""    case "drop":
+      return null;""",
+        replace="""    case "drop":
+      return record;""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-plain-200-clears",
+        what="a plain 200 (which never ends a call) clears an owed end",
+        file=VOICE_CHANNEL_MODE,
+        search="""  if (input.outcome === "ok" && namesMode && sent?.end_call === true) {""",
+        replace="""  if (input.outcome === "ok" && namesMode) {""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-cache-confirms",
+        what="the cached channel showing the change turns an unconfirmed record into 'not ended' (a call ended properly by a later save is offered for ending again)",
+        file=VOICE_CHANNEL_MODE,
+        search="""  if (!record.confirmed) return "maybe_not_saved";""",
+        replace="""  if (!record.confirmed && !voiceModeEndOwedInPlace(record, stored)) {
+    return "maybe_not_saved";
+  }""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-read-always-confirms",
+        what="any readable answer confirms the record, so an unstored change reads as saved",
+        file=VOICE_CHANNEL_MODE,
+        search="""  return stored !== undefined && voiceModeEndOwedInPlace(change, stored)
+    ? { ...base, confirmed: true }
+    : null;""",
+        replace="""  return { ...base, confirmed: true };""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-unknown-read-as-automatic",
+        what="a mode this build does not know reads as Automatic, so a retry for Automatic could clear it (a weakening)",
+        file=VOICE_CHANNEL_MODE,
+        search="""  const mode = raw === undefined ? "Automatic" : parseVoiceModeChoice(raw);""",
+        replace="""  const mode = parseVoiceModeChoice(raw) ?? "Automatic";""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-in-place-ignores-guests",
+        what="a guests-off change counts as in place while guests are still on",
+        file=VOICE_CHANNEL_MODE,
+        search="""    (record.reason !== "guests_off" || settings.allowGuests !== true)""",
+        replace="""    true""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-guests-off-any-mode",
+        what="guests off is taken for a call-ending change outside Open",
+        file=VOICE_CHANNEL_MODE,
+        search="""    return from === "Open" ? { mode: "Open", reason: "guests_off" } : undefined;""",
+        replace="""    return { mode: "Open", reason: "guests_off" };""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-record-never-kept",
+        what="the record is never stored: no panel and no 'not saved' either",
+        file=VOICE_MODE_END_OWED,
+        search="""    endsOwed.set(channelId, record);""",
+        replace="""    void record;""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-panel-unknown-guard",
+        what="the retry runs over a mode this build does not know",
+        file=VOICE_MODE_END_OWED,
+        search="""    if (!current || current.callGone || props.channel.voiceE2eeModeUnknown) {""",
+        replace="""    if (!current || current.callGone) {""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-open-does-not-settle",
+        what="opening settings no longer settles a maybe-not-saved record",
+        file=VOICE_MODE_END_OWED,
+        search="""    if (record()?.confirmed === false) void checkAgain();""",
+        replace="""    void checkAgain;""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-save-ignores-retry",
+        what="Save runs beside an end-the-call retry, so whichever lands last decides the mode",
+        file=CHANNEL_OVERVIEW,
+        search="""    voiceModeSaving() || voiceModeEndWorking(props.channel.id);""",
+        replace="""    voiceModeSaving();""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-save-unsettled",
+        what="Save resends a change that may already be stored, which answers 200 without ending its call",
+        file=CHANNEL_OVERVIEW,
+        search="""      const settled = await settleBeforeVoiceModeSave(channelId, read);""",
+        replace="""      const settled = undefined as never;""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-call-active-keeps-record",
+        what="a VoiceCallActive refusal (proof the mode was not stored) leaves the record",
+        file=CHANNEL_OVERVIEW,
+        search="""        noteVoiceModeSaveAnswered(channelId, payload, "call_active");
+""",
+        replace="",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-not-saved-without-check",
+        what="channel settings say the change was not saved even when the server shows it stored",
+        file=CHANNEL_OVERVIEW,
+        search="""        if (owed === null) {""",
+        replace="""        if (owed !== undefined) {""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-follow-only-while-open",
+        what="a record is followed only while settings are open, so a change made while they were closed never retires it",
+        file=VOICE_MODE_END_OWED,
+        search="""    followChannel(input.channel);
+""",
+        replace="",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-roster-empty-from-start",
+        what="a roster that never showed anyone (it can miss people) marks the call gone and hides the warning",
+        file=VOICE_CHANNEL_MODE,
+        search="""  return record.rosterSeen ? { ...record, callGone: true } : record;""",
+        replace="""  return { ...record, callGone: true };""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-gone-call-still-offered",
+        what="a call seen over is still offered for ending, so the button ends a newer, legitimate call",
+        file=VOICE_CHANNEL_MODE,
+        search="""  return record.callGone ? "call_gone" : "end_owed";""",
+        replace="""  return "end_owed";""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-endretry-follower-ignores-roster",
+        what="the follower never reads the roster, so a record outlives its call",
+        file=VOICE_MODE_END_OWED,
+        search="""            voiceModeEndOwedRoster(current, size),""",
+        replace="""            current,""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+]
+
 if __name__ == "__main__":
     sys.exit(main())

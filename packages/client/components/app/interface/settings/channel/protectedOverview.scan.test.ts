@@ -452,6 +452,12 @@ test("O7: non-protected source is byte-identical to 7a1e03ca", () => {
         'import { VoiceModeFields } from "@revolt/ui/components/features/voice/VoiceModeFields";',
         "\n",
       ],
+      // The notice for a mode change whose call end failed lives in its own
+      // file; its import is part of the same addition.
+      [
+        "\nimport {\n  VoiceModeEndOwedPanel,\n",
+        '} from "./VoiceModeEndOwed";\n',
+      ],
     ],
   );
   assert.equal(sha256(out), BASE_SHA256);

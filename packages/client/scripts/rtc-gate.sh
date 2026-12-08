@@ -297,7 +297,10 @@ EXPECTED=(
   # list lock that is never green and the Open call's label (which pins
   # VoiceCallCardStatus.tsx's chip). First measured at 53; 54 at level 2
   # (the label keys on the call's own mode, and the level rows flipped).
-  "src/lib/voiceChannelMode.test.ts 54 0"
+  # 69 with the failed call end: what is owed after a stored change whose
+  # end failed, its retry, the roster rule, the pins on channel settings and
+  # its panel, and the panel's texts in the English catalog.
+  "src/lib/voiceChannelMode.test.ts 69 0"
   # Translation routing, which fails closed: where a text may be translated
   # (on the device or by the server) and when it may not be at all, the
   # translation helpers, the sensitivity rules, and a scan holding every
@@ -906,6 +909,7 @@ FILES=(components/rtc/mlsCallSession.ts components/rtc/mlsCallModePolicy.ts
   src/lib/afkChannelSettings.test.ts
   src/lib/voiceChannelMode.ts src/lib/voiceChannelMode.test.ts
   src/interface/navigation/channels/VoiceChannelIcon.tsx
+  components/app/interface/settings/channel/VoiceModeEndOwed.tsx
   # The Android screen-share leg's modules and specs, added, edited or newly
   # enrolled (the tiers pair is unedited). Enrolled because each is clean:
   # `prettier --check` and `eslint --max-warnings 0` both exit 0 on it, one
