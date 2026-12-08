@@ -2,10 +2,12 @@
 // slice G0b, client half).
 //   node --test --conditions=browser src/lib/voiceChannelMode.test.ts
 //
-// Focus: a request never carries a key that did not change; nothing but this
-// app's own verdict about its own connected call makes the list lock green;
-// and a server that only says "enabled" does not light up a build that has
-// the settings but not the in-call half.
+// Focus: a request never carries a key that did not change; the list lock is
+// never green and knows nothing about a call; inside a call only this app's
+// own verdict makes the lock green, and the "Not end-to-end encrypted" label
+// of an Open channel never shows beside it; and a server that only says
+// "enabled" does not light up a build that has the settings but not the
+// in-call half.
 //
 // Every assertion calls the production function. The source scans at the
 // bottom pin the same properties for the JSX, which cannot be imported here.
@@ -13,7 +15,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import { bodyFrom } from "../../components/rtc/sourcePins.harness.ts";
 import {
   type VoiceE2eeMode,
   type VoiceModeSettings,
@@ -22,10 +23,9 @@ import {
   isCallConnected,
   isVoiceCallActiveRefusal,
   isWeakeningEdit,
-  lockIsVerified,
-  lockState,
   parseVoiceModeChoice,
   showsEncryptedOnlyLock,
+  showsOpenCallLabel,
   VOICE_CALL_ACTIVE_ERROR,
   VOICE_E2EE_MODES,
   VOICE_MODE_CLIENT_LEVEL,
@@ -568,104 +568,199 @@ test("only the exact CONNECTED state counts as connected", () => {
   }
 });
 
-test("the lock is verified only in a connected call whose chip is exactly e2ee", () => {
-  const input = { inThisCall: true, connected: true, chip: () => "e2ee" };
-  assert.equal(lockState(input), "verified");
-  assert.equal(lockIsVerified(input), true);
+// --- The Open call label ------------------------------------------------------
+
+/** An app that cannot encrypt (the web app, a guest) in an Open call. */
+function labelInput(over: Record<string, unknown> = {}) {
+  return {
+    mode: "Open" as unknown,
+    flags: () => ON,
+    callState: "CONNECTED" as unknown,
+    sessionState: () => undefined as unknown,
+    capable: () => false as unknown,
+    chip: () => "none" as unknown,
+    ...over,
+  };
+}
+
+test("an Open channel's connected plain call shows the label", () => {
+  assert.equal(showsOpenCallLabel(labelInput()), true);
+  // With the guest advert or without: the label needs the mode flag only.
+  assert.equal(
+    showsOpenCallLabel(labelInput({ flags: () => MODE_ONLY })),
+    true,
+  );
 });
 
-test("every other chip value in a connected call is unconfirmed, never verified", () => {
+test("a session the server answered 'not encrypted' shows the label, capable app or not", () => {
+  for (const capable of [true, false]) {
+    assert.equal(
+      showsOpenCallLabel(
+        labelInput({ sessionState: () => "plaintext", capable: () => capable }),
+      ),
+      true,
+      String(capable),
+    );
+  }
+});
+
+test("an app that can encrypt and has no session yet never shows the label", () => {
+  // Just after connecting, an app that can encrypt has no session for a
+  // moment. The chip is `none` then too, and the call may be about to be
+  // encrypted.
+  for (const capable of [true, undefined, null, 0, "false"]) {
+    assert.equal(
+      showsOpenCallLabel(labelInput({ capable: () => capable })),
+      false,
+      String(capable),
+    );
+  }
+});
+
+test("no other session state shows the label, though the chip is none", () => {
+  for (const session of [
+    "starting",
+    "active",
+    "resecuring",
+    "failed",
+    "closed",
+    "PLAINTEXT",
+    "",
+    null,
+    false,
+  ]) {
+    for (const capable of [true, false]) {
+      assert.equal(
+        showsOpenCallLabel(
+          labelInput({ sessionState: () => session, capable: () => capable }),
+        ),
+        false,
+        `${String(session)} ${capable}`,
+      );
+    }
+  }
+});
+
+test("the label never shows beside a chip: every chip value but none hides it", () => {
   for (const chip of [
-    "none",
+    "e2ee",
     "e2ee_unverified",
     "resecuring",
     "cannot_verify",
-    "NOT_ENCRYPTED",
-    "E2EE",
+    "not_encrypted",
+    "NONE",
+    "",
+    undefined,
+    null,
+    false,
+    0,
+  ]) {
+    for (const session of [undefined, "plaintext"]) {
+      assert.equal(
+        showsOpenCallLabel(
+          labelInput({ chip: () => chip, sessionState: () => session }),
+        ),
+        false,
+        String(chip),
+      );
+    }
+  }
+});
+
+test("only an Open channel is labeled", () => {
+  for (const mode of [
+    "Automatic",
+    "EncryptedOnly",
+    "open",
+    "OPEN",
     "",
     undefined,
     null,
     true,
-    1,
   ]) {
-    const input = { inThisCall: true, connected: true, chip: () => chip };
-    assert.equal(lockState(input), "unconfirmed", String(chip));
-    assert.equal(lockIsVerified(input), false, String(chip));
+    assert.equal(showsOpenCallLabel(labelInput({ mode })), false, String(mode));
   }
 });
 
-test("a call this app knows is not encrypted is its own state, never verified", () => {
-  const input = {
-    inThisCall: true,
-    connected: true,
-    chip: () => "not_encrypted",
-  };
-  assert.equal(lockState(input), "not_encrypted");
-  assert.equal(lockIsVerified(input), false);
-  // Outside the connected call the same chip says nothing about this row.
-  assert.equal(lockState({ ...input, connected: false }), "neutral");
-  assert.equal(lockState({ ...input, inThisCall: false }), "neutral");
+test("the label is off when the build does not show the feature", () => {
+  assert.equal(showsOpenCallLabel(labelInput({ flags: () => OFF })), false);
+  assert.equal(
+    showsOpenCallLabel(
+      labelInput({ flags: () => ({ mode: 1, guests: true }) as never }),
+    ),
+    false,
+  );
 });
 
-test("the chip is read exactly once per verdict", () => {
-  for (const value of ["e2ee", "not_encrypted", "resecuring"]) {
-    let reads = 0;
-    lockState({
-      inThisCall: true,
-      connected: true,
-      chip: () => {
-        reads += 1;
-        return value;
+test("the label needs a fully connected call", () => {
+  for (const callState of [
+    "CONNECTING",
+    "RECONNECTING",
+    "DISCONNECTED",
+    "READY",
+    undefined,
+  ]) {
+    assert.equal(
+      showsOpenCallLabel(labelInput({ callState })),
+      false,
+      String(callState),
+    );
+  }
+});
+
+test("the label's inputs are read in order and only as far as needed", () => {
+  const reads: string[] = [];
+  const probe = (over: Record<string, unknown> = {}) =>
+    labelInput({
+      flags: () => {
+        reads.push("flags");
+        return ON;
       },
+      sessionState: () => {
+        reads.push("session");
+        return undefined;
+      },
+      capable: () => {
+        reads.push("capable");
+        return false;
+      },
+      chip: () => {
+        reads.push("chip");
+        return "none";
+      },
+      ...over,
     });
-    assert.equal(reads, 1, value);
-  }
-});
-
-test("outside a connected call of this channel the lock is neutral, whatever the chip says", () => {
-  for (const [inThisCall, connected] of [
-    [false, false],
-    [false, true],
-    [true, false],
-  ]) {
-    const input = { inThisCall, connected, chip: () => "e2ee" };
-    assert.equal(lockState(input), "neutral");
-    assert.equal(lockIsVerified(input), false);
-  }
-  // Only literal `true` counts for the two switches.
-  for (const truthy of [1, "yes", {}]) {
-    assert.equal(
-      lockState({
-        inThisCall: truthy as never,
-        connected: true,
-        chip: () => "e2ee",
-      }),
-      "neutral",
-    );
-    assert.equal(
-      lockState({
-        inThisCall: true,
-        connected: truthy as never,
-        chip: () => "e2ee",
-      }),
-      "neutral",
-    );
-  }
-});
-
-test("the chip is not read unless the user is connected to this call", () => {
-  let reads = 0;
-  const chip = () => {
-    reads += 1;
-    return "e2ee";
+  const session = (value: unknown) => () => {
+    reads.push("session");
+    return value;
   };
-  lockState({ inThisCall: false, connected: false, chip });
-  lockState({ inThisCall: false, connected: true, chip });
-  lockState({ inThisCall: true, connected: false, chip });
-  lockIsVerified({ inThisCall: false, connected: true, chip });
-  assert.equal(reads, 0);
-  lockState({ inThisCall: true, connected: true, chip });
-  assert.equal(reads, 1);
+
+  // Not Open: nothing is read, so the flag probe never starts for it.
+  showsOpenCallLabel(probe({ mode: "Automatic" }));
+  showsOpenCallLabel(probe({ mode: "EncryptedOnly" }));
+  assert.deepEqual([...reads], []);
+
+  // Open but not connected: the flags only.
+  showsOpenCallLabel(probe({ callState: "CONNECTING" }));
+  assert.deepEqual([...reads], ["flags"]);
+
+  // Starting: neither the capability nor the chip is read.
+  reads.length = 0;
+  showsOpenCallLabel(probe({ sessionState: session("starting") }));
+  assert.deepEqual([...reads], ["flags", "session"]);
+
+  // Settled plain by the server: the capability is not asked.
+  reads.length = 0;
+  assert.equal(
+    showsOpenCallLabel(probe({ sessionState: session("plaintext") })),
+    true,
+  );
+  assert.deepEqual([...reads], ["flags", "session", "chip"]);
+
+  // No session: the capability decides, then the chip.
+  reads.length = 0;
+  assert.equal(showsOpenCallLabel(probe()), true);
+  assert.deepEqual([...reads], ["flags", "session", "capable", "chip"]);
 });
 
 // --- Source scans -----------------------------------------------------------
@@ -699,82 +794,87 @@ const VOICE_MODE_FIELDS = read(
 
 const VOICE_MODE_FLAGS = read("../../components/client/voiceModeFlags.ts");
 
+/**
+ * Source without comments, so a scan is answered by code and never by a
+ * sentence about the code.
+ */
+function code(source: string): string {
+  return source
+    .replace(/\{\/\*[\s\S]*?\*\/\}/g, "")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^[ \t]*\/\/.*\n/gm, "");
+}
+
+const SERVER_SIDEBAR_CODE = code(SERVER_SIDEBAR);
+const VOICE_CHANNEL_ICON_CODE = code(VOICE_CHANNEL_ICON);
+const CALL_CHIP_CODE = code(
+  read(
+    "../../components/ui/components/features/voice/callCard/VoiceCallCardStatus.tsx",
+  ),
+);
+
 /** The wire keys. Only the mapper module may spell them. */
 const WIRE_KEYS = ["e2ee_mode", "allow_guests", "end_call"];
 
-test("the sidebar derives the lock from the two rules and nothing else", () => {
-  const memo = bodyFrom(
-    "ServerSidebar.tsx",
-    SERVER_SIDEBAR,
-    "const voiceLock = createMemo(",
-  );
-  assert.ok(
-    memo.includes(
-      "showsEncryptedOnlyLock(props.channel.voiceE2eeMode,voiceModeFlagsNow)?lockState({",
+test("the sidebar's lock is the channel's setting and nothing about a call", () => {
+  assert.equal(
+    count(
+      SERVER_SIDEBAR_CODE,
+      "  const voiceLocked = createMemo(() =>\n" +
+        "    showsEncryptedOnlyLock(props.channel.voiceE2eeMode, voiceModeFlagsNow),\n" +
+        "  );\n",
     ),
-    memo,
+    1,
   );
-  assert.ok(memo.includes("inThisCall:inCall()"), memo);
-  // Through the tested helper: the row itself compares nothing.
-  assert.ok(memo.includes("connected:isCallConnected(voice.state())"), memo);
-  // Handed over uncalled, so only the row the user is in ever reads it.
-  assert.ok(memo.includes("chip:()=>voice.callEncryptionChip()"), memo);
-  assert.ok(memo.replace(/,$/, "").endsWith("}):undefined"), memo);
-  for (const banned of ["e2eeEnabled", "capableAndEnabled", "callMode"]) {
-    assert.equal(memo.includes(banned), false, banned);
+  assert.equal(count(SERVER_SIDEBAR_CODE, "showsEncryptedOnlyLock("), 1);
+  assert.equal(count(SERVER_SIDEBAR_CODE, "voiceLocked()"), 1);
+  assert.equal(count(SERVER_SIDEBAR_CODE, "locked={voiceLocked()}"), 1);
+  assert.equal(count(SERVER_SIDEBAR_CODE, "<VoiceChannelIcon"), 1);
+});
+
+test("the sidebar never reads the call's encryption verdict", () => {
+  // The list lock is never green. The simplest way to hold that is for the
+  // list not to know the verdict at all.
+  for (const banned of [
+    "callEncryptionChip",
+    "callSessionState",
+    "lockState",
+    "showsOpenCallLabel",
+    "e2eeEnabled",
+    "capableAndEnabled",
+  ]) {
+    assert.equal(SERVER_SIDEBAR_CODE.includes(banned), false, banned);
   }
 });
 
-test("the sidebar reads the chip in that one place and passes the result straight on", () => {
-  assert.equal(count(SERVER_SIDEBAR, "callEncryptionChip"), 1);
-  assert.equal(count(SERVER_SIDEBAR, "lockState("), 1);
-  assert.equal(count(SERVER_SIDEBAR, "voiceLock()"), 1);
-  assert.equal(count(SERVER_SIDEBAR, "lock={voiceLock()}"), 1);
-  assert.equal(count(SERVER_SIDEBAR, "<VoiceChannelIcon"), 1);
-  // "In this call" is this row's own channel against the voice store's.
+test("the list lock has one title, one glyph and one grey", () => {
+  const titles = [...VOICE_CHANNEL_ICON_CODE.matchAll(/t`([^`]*)`/g)].map(
+    (match) => match[1],
+  );
+  assert.deepEqual(titles, [
+    "Encrypted only. Only apps that support call encryption can join.",
+  ]);
+  assert.equal(
+    count(VOICE_CHANNEL_ICON_CODE, "<Symbol size={10}>lock</Symbol>"),
+    1,
+  );
+  assert.equal(count(VOICE_CHANNEL_ICON_CODE, "<Symbol"), 2);
   assert.equal(
     count(
-      SERVER_SIDEBAR,
-      "  const inCall = () => props.channel.id === voice.channel()?.id;\n",
+      VOICE_CHANNEL_ICON_CODE,
+      'data-voice-lock={props.locked ? "neutral" : undefined}',
     ),
     1,
   );
-});
-
-test("the icon's titles claim only what each state knows", () => {
-  const titles = Object.fromEntries(
-    [
-      ...VOICE_CHANNEL_ICON.matchAll(
-        /case "([a-z_]+)":\n\s+return t`([^`]*)`;/g,
-      ),
-    ].map((match) => [match[1], match[2]]),
-  );
-  assert.deepEqual(titles, {
-    neutral: "Encrypted only. Only apps that support call encryption can join.",
-    verified: "Encrypted only. This call is end-to-end encrypted.",
-    unconfirmed: "Encrypted only. Encryption is not confirmed for this call.",
-    not_encrypted: "Encrypted only. This call is not end-to-end encrypted.",
-  });
-});
-
-test("only the neutral and verified states draw a closed lock", () => {
+  assert.equal(count(VOICE_CHANNEL_ICON_CODE, "<LockBadge>"), 1);
   assert.equal(
-    count(
-      VOICE_CHANNEL_ICON,
-      'function closedLock(lock: VoiceLockState): boolean {\n  return lock === "neutral" || lock === "verified";\n}\n',
+    count(VOICE_CHANNEL_ICON_CODE, 'color: "var(--md-sys-color-'),
+    1,
+  );
+  assert.ok(
+    VOICE_CHANNEL_ICON_CODE.includes(
+      '    color: "var(--md-sys-color-on-surface-variant)",\n',
     ),
-    1,
-  );
-  assert.equal(
-    count(VOICE_CHANNEL_ICON, '{closedLock(lock()) ? "lock" : "lock_open"}'),
-    1,
-  );
-  assert.equal(
-    count(
-      VOICE_CHANNEL_ICON,
-      '<Symbol size={10} fill={lock() === "verified"}>',
-    ),
-    1,
   );
 });
 
@@ -920,22 +1020,144 @@ test("the icon knows nothing about the call, the channel or the server", () => {
   }
 });
 
-test("the icon is green in exactly one place, behind the verified state", () => {
-  assert.equal(count(VOICE_CHANNEL_ICON, "--brand-presence-online"), 1);
-  const variants = bodyFrom(
-    "VoiceChannelIcon.tsx",
-    VOICE_CHANNEL_ICON,
-    "  variants: {",
-  ).replace(/,(?=[}\]])/g, "");
+test("the list lock is never green, filled, open or state-dependent", () => {
+  for (const banned of [
+    "presence-online",
+    "color-primary",
+    "fill",
+    "lock_open",
+    "variants",
+    "verified",
+    "switch (",
+  ]) {
+    assert.equal(VOICE_CHANNEL_ICON_CODE.includes(banned), false, banned);
+  }
+});
+
+test("the call chip is green for the app's own e2ee verdict and for nothing else", () => {
+  // Every color of every chip state, byte for byte: green belongs to `e2ee`.
   assert.equal(
-    variants,
-    'verified:{true:{color:"var(--brand-presence-online)"}}',
-  );
-  assert.equal(
-    count(VOICE_CHANNEL_ICON, '<LockBadge verified={lock() === "verified"}>'),
+    count(
+      CALL_CHIP_CODE,
+      "    chip: {\n" +
+        "      none: {},\n" +
+        "      e2ee: {\n" +
+        '        color: "var(--brand-on-success)",\n' +
+        '        background: "var(--brand-success)",\n' +
+        "      },\n" +
+        '      e2ee_unverified: { color: "var(--md-sys-color-on-surface-variant)" },\n' +
+        '      resecuring: { color: "var(--md-sys-color-on-surface-variant)" },\n' +
+        "      cannot_verify: {\n" +
+        '        color: "var(--md-sys-color-on-error-container)",\n' +
+        '        background: "var(--md-sys-color-error-container)",\n' +
+        "      },\n" +
+        "      not_encrypted: {\n" +
+        '        color: "var(--md-sys-color-on-error-container)",\n' +
+        '        background: "var(--md-sys-color-error-container)",\n' +
+        "      },\n" +
+        "    } satisfies Record<ChipState, SystemStyleObject>,\n",
+    ),
     1,
   );
-  assert.equal(count(VOICE_CHANNEL_ICON, "<LockBadge"), 1);
+  assert.equal(count(CALL_CHIP_CODE, "--brand-success"), 1);
+  assert.equal(count(CALL_CHIP_CODE, "--brand-on-success"), 1);
+  assert.equal(count(CALL_CHIP_CODE, "presence-online"), 0);
+  // The chip is drawn from the verdict alone, as before.
+  assert.equal(
+    count(
+      CALL_CHIP_CODE,
+      '      <Show when={chip() !== "none"}>\n' +
+        "        <EncryptionChip\n" +
+        "          chip={chip()}\n" +
+        "          title={label()}\n" +
+        "          onClick={() => voice.toggleCallRosterPanel()}\n" +
+        "        >\n" +
+        "          <Symbol size={16}>{symbol()}</Symbol>\n" +
+        "          <span>{label()}</span>\n" +
+        "        </EncryptionChip>\n" +
+        "      </Show>\n",
+    ),
+    1,
+  );
+  assert.equal(
+    count(CALL_CHIP_CODE, "  const chip = () => voice.callEncryptionChip();\n"),
+    1,
+  );
+  assert.equal(count(CALL_CHIP_CODE, "callEncryptionChip"), 1);
+  for (const banned of ["e2eeEnabled", "capableAndEnabled", "callMode"]) {
+    assert.equal(CALL_CHIP_CODE.includes(banned), false, banned);
+  }
+});
+
+test("the channel's mode reaches the call chip in one place: the Open label's rule", () => {
+  assert.equal(
+    count(
+      CALL_CHIP_CODE,
+      "  const openCallLabel = () =>\n" +
+        "    showsOpenCallLabel({\n" +
+        "      mode: voice.channel()?.voiceE2eeMode,\n" +
+        "      flags: voiceModeFlagsNow,\n" +
+        "      callState: voice.state(),\n" +
+        "      sessionState: () => voice.callSessionState(),\n" +
+        "      capable: () => voice.callE2EECapable(),\n" +
+        "      chip,\n" +
+        "    });\n",
+    ),
+    1,
+  );
+  assert.equal(count(CALL_CHIP_CODE, "voiceE2eeMode"), 1);
+  assert.equal(count(CALL_CHIP_CODE, "showsOpenCallLabel("), 1);
+  assert.equal(count(CALL_CHIP_CODE, "voiceModeFlagsNow"), 2);
+  assert.equal(count(CALL_CHIP_CODE, "openCallLabel()"), 1);
+  assert.equal(
+    count(CALL_CHIP_CODE, "      <Show when={openCallLabel()}>\n"),
+    1,
+  );
+});
+
+test("the Open label is a quiet sibling of the chip, with no wrapper around the two", () => {
+  // The rows holding this component hide themselves when it renders nothing
+  // (`:empty`), so the two `<Show>`s sit in a bare fragment.
+  assert.equal(
+    count(
+      CALL_CHIP_CODE,
+      '  return (\n    <>\n      <Show when={chip() !== "none"}>\n',
+    ),
+    1,
+  );
+  assert.equal(
+    count(
+      CALL_CHIP_CODE,
+      "      <Show when={openCallLabel()}>\n" +
+        "        <OpenCallLabel data-open-call-label>\n" +
+        "          <Symbol size={16}>no_encryption</Symbol>\n" +
+        "          <span>{t`Not end-to-end encrypted`}</span>\n" +
+        "        </OpenCallLabel>\n" +
+        "      </Show>\n" +
+        "    </>\n" +
+        "  );\n",
+    ),
+    1,
+  );
+  const style = CALL_CHIP_CODE.slice(
+    CALL_CHIP_CODE.indexOf('const OpenCallLabel = styled("span", {'),
+    CALL_CHIP_CODE.indexOf('const EncryptionChip = styled("button", {'),
+  );
+  assert.ok(style.length > 0, "a string-tag span, declared before the chip");
+  assert.ok(
+    style.includes('    color: "var(--md-sys-color-on-surface-variant)",\n'),
+  );
+  assert.ok(style.includes('    whiteSpace: "nowrap",\n'));
+  assert.ok(style.includes("    flexShrink: 0,\n"));
+  for (const banned of [
+    "success",
+    "presence",
+    "primary",
+    "error",
+    "background",
+  ]) {
+    assert.equal(style.includes(banned), false, banned);
+  }
 });
 
 test("channel settings build the edit through the mapper and ask before weakening", () => {

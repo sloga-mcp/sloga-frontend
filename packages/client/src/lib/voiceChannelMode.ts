@@ -1,7 +1,7 @@
 /**
- * Voice channel encryption mode: the pure rules shared by the three places
- * that show or change it (channel settings, the create-channel dialog and
- * the channel list). Kept free of imports so `node --test` can load it: no
+ * Voice channel encryption mode: the pure rules shared by the places that
+ * show or change it (channel settings, the create-channel dialog, the
+ * channel list and the call's own chip). Kept free of imports so `node --test` can load it: no
  * Solid, no stoat.js, no lingui.
  *
  * The mode is a setting of a SERVER voice channel, stored by the server as
@@ -16,7 +16,8 @@
  * The server can require that everyone who joins has an encryption device.
  * It cannot see whether audio is encrypted. So nothing here turns a server
  * value into a claim that a call IS encrypted: the only source for that is
- * this app's own verdict about the call it is in (`lockState`).
+ * this app's own verdict about the call it is in, which only the chip
+ * inside the call shows. The channel list never shows it.
  */
 
 export type VoiceE2eeMode = "Automatic" | "Open" | "EncryptedOnly";
@@ -39,11 +40,11 @@ export function parseVoiceModeChoice(
 /**
  * How much of the feature this build implements.
  *
- * Level 1 is the settings and the list icon only. It does NOT change what
- * the app does inside a call: on an Encrypted only channel the "stay
- * unencrypted" choices still exist, and an Open call is not labeled. Level
- * 2 is a build that also does those. Raise this only in the change that
- * adds them.
+ * Level 1 is the settings, the list icon and a label on an Open channel's
+ * call. It does NOT change what the app does inside a call: on an Encrypted
+ * only channel the "stay unencrypted" choices still exist, and an Open call
+ * still tries to encrypt until the server says no. Level 2 is a build that
+ * also changes those. Raise this only in the change that does.
  */
 export const VOICE_MODE_CLIENT_LEVEL = 1;
 
@@ -286,6 +287,10 @@ export function isVoiceCallActiveRefusal(error: unknown): boolean {
  * Whether the channel list shows the lock on a voice channel: the server
  * says Encrypted only, and this build shows the feature at all.
  *
+ * 🔴 The list lock has one look and one meaning ("only apps that support
+ * call encryption can join"). It never changes with a call, and it is never
+ * green: whether a call IS encrypted is shown inside the call only.
+ *
  * `flags` is a function and is asked second, so the flag probe (one request
  * to the server) is not started by a list that has no such channel.
  */
@@ -297,42 +302,6 @@ export function showsEncryptedOnlyLock(
 }
 
 /**
- * What the list lock may say.
- *
- * - `neutral`: not in this call. The lock only means "encryption-capable
- *   apps only", which is the server's rule and nothing more.
- * - `verified`: in this call, connected, and this app's own check of the
- *   call says end-to-end encrypted. The only state that is ever green.
- * - `unconfirmed`: in this call, and this app has not (or not yet)
- *   confirmed encryption. Never green, and its wording must not reassure.
- * - `not_encrypted`: in this call, and this app knows the call is not
- *   end-to-end encrypted. Never a closed lock.
- */
-export type VoiceLockState =
-  | "neutral"
-  | "verified"
-  | "unconfirmed"
-  | "not_encrypted";
-
-/** What `lockState` is asked with. */
-export type VoiceLockInput = {
-  /** Whether the voice store names this channel as the user's call. */
-  inThisCall: boolean;
-  /**
-   * Whether that call is fully connected. The voice store keeps naming a
-   * channel while it is still connecting, reconnecting or already dropped.
-   */
-  connected: boolean;
-  /**
-   * Reads the call's encryption chip verdict (`voice.callEncryptionChip()`).
-   * A function, not a value, so it is read for the one row the user is in
-   * and for no other: the verdict is costly to derive and every read of it
-   * subscribes the reader to the whole call.
-   */
-  chip: () => unknown;
-};
-
-/**
  * Whether the voice store's connection state means "fully in the call".
  * Only the exact value counts; connecting, reconnecting and disconnected
  * do not.
@@ -341,22 +310,70 @@ export function isCallConnected(state: unknown): boolean {
   return state === "CONNECTED";
 }
 
+/** What `showsOpenCallLabel` is asked with. */
+export type OpenCallLabelInput = {
+  /** The channel's mode as this app last heard it (`channel.voiceE2eeMode`). */
+  mode: unknown;
+  /** The feature flags; asked only for an Open channel. */
+  flags: () => VoiceModeFlags;
+  /** The voice store's connection state (`voice.state()`). */
+  callState: unknown;
+  /**
+   * Reads the state of the call's encryption session
+   * (`voice.callSessionState()`); `undefined` while the app has none.
+   */
+  sessionState: () => unknown;
+  /**
+   * Reads whether this app joined the call able to encrypt it
+   * (`voice.callE2EECapable()`).
+   */
+  capable: () => unknown;
+  /** Reads the call's encryption chip verdict (`voice.callEncryptionChip()`). */
+  chip: () => unknown;
+};
+
 /**
- * The lock state for one channel row. Only the exact chip value `"e2ee"`
- * is verified, and only the exact value `"not_encrypted"` is the positive
- * "not encrypted"; everything else in a call is unconfirmed. `chip` is
- * called once, and not at all unless the user is connected to this
- * channel's call.
+ * Whether a call shows the quiet "Not end-to-end encrypted" label.
+ *
+ * All of: the channel is Open, this build shows the feature, the app is
+ * fully connected, the call is settled as plain (below), and the chip's
+ * verdict is exactly `"none"`.
+ *
+ * 🔴 The chip is `"none"` for a plain call AND for an encrypted call that is
+ * still coming up, so `"none"` alone does not mean "not encrypted". A call
+ * counts as settled plain in two cases only:
+ *
+ * - its encryption session ended as `"plaintext"` (the server answered that
+ *   this call is not encrypted), or
+ * - there is no session and the app joined unable to encrypt (the web app,
+ *   a guest), so none is coming.
+ *
+ * An app that can encrypt has no session for a moment after connecting,
+ * then one that is `"starting"`. Neither shows the label. That keeps it off
+ * a call that is about to be encrypted when this app's copy of the channel
+ * is out of date, and stops it flashing on every join.
+ *
+ * 🔴 The label and the chip never show together: any other chip value means
+ * the chip itself is on screen. So the label can never sit beside the green
+ * lock or argue with a loud chip.
+ *
+ * The mode read here is the cached channel, which is good enough to decide
+ * whether to show a statement the other conditions already make true. It is
+ * NOT good enough to decide anything about encryption itself.
+ *
+ * The inputs are read in the order above and only as far as needed.
  */
-export function lockState(input: VoiceLockInput): VoiceLockState {
-  if (input.inThisCall !== true || input.connected !== true) return "neutral";
-  const chip = input.chip();
-  if (chip === "e2ee") return "verified";
-  if (chip === "not_encrypted") return "not_encrypted";
-  return "unconfirmed";
+export function showsOpenCallLabel(input: OpenCallLabelInput): boolean {
+  if (input.mode !== "Open") return false;
+  if (input.flags().mode !== true) return false;
+  if (!isCallConnected(input.callState)) return false;
+  if (!callSettledPlain(input)) return false;
+  return input.chip() === "none";
 }
 
-/** Whether the lock may be green. See `lockState`. */
-export function lockIsVerified(input: VoiceLockInput): boolean {
-  return lockState(input) === "verified";
+/** See `showsOpenCallLabel`. Only the exact values count. */
+function callSettledPlain(input: OpenCallLabelInput): boolean {
+  const session = input.sessionState();
+  if (session === "plaintext") return true;
+  return session === undefined && input.capable() === false;
 }

@@ -2060,6 +2060,10 @@ msgstr "Camera unavailable — check permissions and that no other app is using 
 msgid "Can't verify"
 msgstr "Can't verify"
 
+#: components/ui/components/features/voice/callCard/VoiceCallCardStatus.tsx
+msgid "Not end-to-end encrypted"
+msgstr "Not end-to-end encrypted"
+
 #: src/interface/ServerEvents.tsx
 #: src/interface/navigation/channels/ServerSidebar.tsx
 #: components/ui/components/features/voice/callCard/VoiceGiveControlButton.tsx
@@ -15013,18 +15017,6 @@ msgstr "Voice Settings"
 #: src/interface/navigation/channels/VoiceChannelIcon.tsx
 msgid "Encrypted only. Only apps that support call encryption can join."
 msgstr "Encrypted only. Only apps that support call encryption can join."
-
-#: src/interface/navigation/channels/VoiceChannelIcon.tsx
-msgid "Encrypted only. This call is end-to-end encrypted."
-msgstr "Encrypted only. This call is end-to-end encrypted."
-
-#: src/interface/navigation/channels/VoiceChannelIcon.tsx
-msgid "Encrypted only. Encryption is not confirmed for this call."
-msgstr "Encrypted only. Encryption is not confirmed for this call."
-
-#: src/interface/navigation/channels/VoiceChannelIcon.tsx
-msgid "Encrypted only. This call is not end-to-end encrypted."
-msgstr "Encrypted only. This call is not end-to-end encrypted."
 
 #: components/app/interface/settings/user/voice/VoiceProcessingOptions.tsx
 msgid "Voice Shaper"

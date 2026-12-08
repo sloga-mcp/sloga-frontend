@@ -283,6 +283,10 @@ EXPECTED=(
   "components/rtc/afkPolicy.test.ts 20 0"
   "src/interface/channels/memberGate.test.ts 13 0"
   "src/lib/afkChannelSettings.test.ts 51 0"
+  # Voice channel encryption mode: the request mappers, the level gate, the
+  # list lock that is never green and the Open call's label (which pins
+  # VoiceCallCardStatus.tsx's chip). First measured at 53.
+  "src/lib/voiceChannelMode.test.ts 53 0"
   # Translation routing, which fails closed: where a text may be translated
   # (on the device or by the server) and when it may not be at all, the
   # translation helpers, the sensitivity rules, and a scan holding every
@@ -632,6 +636,7 @@ SPECS=(components/rtc/mls*.test.ts components/rtc/rosterReconcile.test.ts
   # is NOT here, by ruling.
   src/interface/channels/memberGate.test.ts
   src/lib/afkChannelSettings.test.ts
+  src/lib/voiceChannelMode.test.ts
   # Outside components/rtc, so no glob reaches them: the translation router,
   # its helpers, the sensitivity rules and the caller scan. Without these
   # literals each EXPECTED row trips "never ran".
@@ -883,6 +888,8 @@ FILES=(components/rtc/mlsCallSession.ts components/rtc/mlsCallModePolicy.ts
   src/interface/channels/memberGate.ts
   src/interface/channels/memberGate.test.ts
   src/lib/afkChannelSettings.test.ts
+  src/lib/voiceChannelMode.ts src/lib/voiceChannelMode.test.ts
+  src/interface/navigation/channels/VoiceChannelIcon.tsx
   # The Android screen-share leg's modules and specs, added, edited or newly
   # enrolled (the tiers pair is unedited). Enrolled because each is clean:
   # `prettier --check` and `eslint --max-warnings 0` both exit 0 on it, one

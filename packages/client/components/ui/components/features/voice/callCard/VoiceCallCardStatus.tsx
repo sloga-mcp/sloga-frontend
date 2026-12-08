@@ -4,9 +4,12 @@ import { Trans, useLingui } from "@lingui-solid/solid/macro";
 import { styled } from "styled-system/jsx";
 import type { SystemStyleObject } from "styled-system/types";
 
+import { voiceModeFlagsNow } from "@revolt/client/voiceModeFlags";
 import { useVoice } from "@revolt/rtc";
 import type { ChipState } from "@revolt/rtc/mlsCallModePolicy";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
+
+import { showsOpenCallLabel } from "../../../../../../src/lib/voiceChannelMode";
 
 /**
  * The §4.4 dual-gated media-E2EE encryption chip (slice 6.5). Renders the
@@ -15,6 +18,17 @@ import { Symbol } from "@revolt/ui/components/utils/Symbol";
  * AND verification all hold; loud NOT ENCRYPTED on any mix/failure. Clicking it
  * opens the roster panel (§1.3 safety-number entry point). Hidden entirely on
  * a plain (non-E2EE) call — `none` — so a normal voice call shows no chrome.
+ *
+ * The chip is green (the theme's success green) for `e2ee` and for nothing
+ * else. This is the only green lock in the app: the channel list never shows
+ * one, and no channel setting or server value reaches the chip's color.
+ *
+ * One addition for a server voice channel set to Open (never encrypted): a
+ * quiet "Not end-to-end encrypted" label. It is not a chip state and it is
+ * drawn only while the chip itself is hidden (`showsOpenCallLabel`), so it
+ * never sits beside the lock. The two `<Show>`s are siblings in a fragment
+ * with no wrapper: the rows that hold this component hide themselves when
+ * it renders nothing.
  */
 export function VoiceCallEncryptionChip() {
   const voice = useVoice();
@@ -47,6 +61,16 @@ export function VoiceCallEncryptionChip() {
     }
   };
 
+  const openCallLabel = () =>
+    showsOpenCallLabel({
+      mode: voice.channel()?.voiceE2eeMode,
+      flags: voiceModeFlagsNow,
+      callState: voice.state(),
+      sessionState: () => voice.callSessionState(),
+      capable: () => voice.callE2EECapable(),
+      chip,
+    });
+
   const symbol = () => {
     const state = chip();
     switch (state) {
@@ -72,18 +96,45 @@ export function VoiceCallEncryptionChip() {
   };
 
   return (
-    <Show when={chip() !== "none"}>
-      <EncryptionChip
-        chip={chip()}
-        title={label()}
-        onClick={() => voice.toggleCallRosterPanel()}
-      >
-        <Symbol size={16}>{symbol()}</Symbol>
-        <span>{label()}</span>
-      </EncryptionChip>
-    </Show>
+    <>
+      <Show when={chip() !== "none"}>
+        <EncryptionChip
+          chip={chip()}
+          title={label()}
+          onClick={() => voice.toggleCallRosterPanel()}
+        >
+          <Symbol size={16}>{symbol()}</Symbol>
+          <span>{label()}</span>
+        </EncryptionChip>
+      </Show>
+      <Show when={openCallLabel()}>
+        <OpenCallLabel data-open-call-label>
+          <Symbol size={16}>no_encryption</Symbol>
+          <span>{t`Not end-to-end encrypted`}</span>
+        </OpenCallLabel>
+      </Show>
+    </>
   );
 }
+
+/**
+ * The label on an Open channel's call. Same metrics as the chip so it fits
+ * every place the chip does; not a button, since it opens nothing.
+ */
+const OpenCallLabel = styled("span", {
+  base: {
+    display: "flex",
+    alignItems: "center",
+    gap: "var(--gap-sm)",
+    flexShrink: 0,
+    padding: "2px var(--gap-md)",
+    borderRadius: "var(--borderRadius-full)",
+    fontSize: "0.75rem",
+    fontWeight: 600,
+    whiteSpace: "nowrap",
+    color: "var(--md-sys-color-on-surface-variant)",
+  },
+});
 
 const EncryptionChip = styled("button", {
   base: {
@@ -105,7 +156,13 @@ const EncryptionChip = styled("button", {
     // a compile error — a bare literal silently applied no style for one.
     chip: {
       none: {},
-      e2ee: { color: "var(--md-sys-color-primary)" },
+      // The one green lock. A filled pill in the theme's success pair: the
+      // green alone is too faint as text on a light surface or over video.
+      // (`--md-sys-color-primary` is the brand blue, not a green.)
+      e2ee: {
+        color: "var(--brand-on-success)",
+        background: "var(--brand-success)",
+      },
       e2ee_unverified: { color: "var(--md-sys-color-on-surface-variant)" },
       resecuring: { color: "var(--md-sys-color-on-surface-variant)" },
       // Red like `not_encrypted` — the gate is held and the roster is

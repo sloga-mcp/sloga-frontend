@@ -82,11 +82,7 @@ import { isChannelGatedForMember } from "../../channels/memberGate";
 import { ServerMemberSidebar } from "../../channels/text/MemberSidebar";
 
 import { parseChannelPassword } from "../../../lib/channelPassword";
-import {
-  isCallConnected,
-  lockState,
-  showsEncryptedOnlyLock,
-} from "../../../lib/voiceChannelMode";
+import { showsEncryptedOnlyLock } from "../../../lib/voiceChannelMode";
 
 import { VoiceChannelIcon } from "./VoiceChannelIcon";
 import {
@@ -2155,25 +2151,15 @@ function Entry(
       : "var(--brand-presence-online)";
 
   /**
-   * The lock on an Encrypted only voice channel, or `undefined` for none.
+   * Whether this row draws the lock of an Encrypted only voice channel.
    *
-   * 🔴 The server's setting decides only WHETHER there is a lock. What the
-   * lock says comes from `lockState`: green needs this app to be connected
-   * to this very call and its own encryption verdict to be `e2ee`. Nothing
-   * the server sends can make it green.
-   *
-   * The verdict is handed over as a function so it is read for the one row
-   * the user is in. Reading it subscribes to the whole call, and a server
-   * can have many locked channels.
+   * 🔴 The channel's setting is all this reads. The list lock says who may
+   * join, never that a call is encrypted, so it looks the same whether or
+   * not the user is in the call and it is never green. The call's own
+   * verdict is shown inside the call and is not read here.
    */
-  const voiceLock = createMemo(() =>
-    showsEncryptedOnlyLock(props.channel.voiceE2eeMode, voiceModeFlagsNow)
-      ? lockState({
-          inThisCall: inCall(),
-          connected: isCallConnected(voice.state()),
-          chip: () => voice.callEncryptionChip(),
-        })
-      : undefined,
+  const voiceLocked = createMemo(() =>
+    showsEncryptedOnlyLock(props.channel.voiceE2eeMode, voiceModeFlagsNow),
   );
 
   const attentionState = createMemo(() =>
@@ -2293,7 +2279,7 @@ function Entry(
                 <VoiceChannelIcon
                   glyph={isAfkVoiceChannel() ? "mic_off" : "mic"}
                   color={inCall() ? inCallIconColour() : undefined}
-                  lock={voiceLock()}
+                  locked={voiceLocked()}
                 />
               </Match>
               <Match when={props.channel.type === "Forum"}>

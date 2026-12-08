@@ -17032,6 +17032,96 @@ MUTATIONS += [
     ),
 ]
 
+# ---- voice channel encryption mode: the list lock and the Open call label ----
+VOICE_CHANNEL_MODE = "../../src/lib/voiceChannelMode.ts"
+VOICE_CALL_CARD_STATUS = "../ui/components/features/voice/callCard/VoiceCallCardStatus.tsx"
+VOICE_CHANNEL_MODE_SPEC = "src/lib/voiceChannelMode.test.ts"
+
+MUTATIONS += [
+    Mutation(
+        id="voice-mode-open-label-beside-chip",
+        what='the Open label stops asking for chip `none`, so "Not end-to-end encrypted" can sit beside the green lock',
+        file=VOICE_CHANNEL_MODE,
+        search="""  return input.chip() === "none";""",
+        replace="""  return true;""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-open-label-any-session",
+        what="the Open label accepts any session state but `starting`, so a call that is encrypted or failing is labeled by the chip being momentarily `none`",
+        file=VOICE_CHANNEL_MODE,
+        search="""  if (session === "plaintext") return true;""",
+        replace="""  if (session !== undefined && session !== "starting") return true;""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-open-label-before-session",
+        what="the Open label shows on an app that can encrypt before its session exists, so a call about to be encrypted is labeled not encrypted",
+        file=VOICE_CHANNEL_MODE,
+        search="""  return session === undefined && input.capable() === false;""",
+        replace="""  return session === undefined;""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-open-label-before-connected",
+        what="the Open label shows before the call is connected",
+        file=VOICE_CHANNEL_MODE,
+        search="""  if (!isCallConnected(input.callState)) return false;
+""",
+        replace="""""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-open-label-chip-constant",
+        what="the call card hands the label rule a constant `none` instead of the live chip, so the label ignores the verdict",
+        file=VOICE_CALL_CARD_STATUS,
+        search="""      capable: () => voice.callE2EECapable(),
+      chip,
+    });""",
+        replace="""      capable: () => voice.callE2EECapable(),
+      chip: () => "none",
+    });""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-open-label-capable-constant",
+        what="the call card tells the label rule the app cannot encrypt, whatever it joined as",
+        file=VOICE_CALL_CARD_STATUS,
+        search="""      capable: () => voice.callE2EECapable(),""",
+        replace="""      capable: () => false,""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-chip-second-green",
+        what="the unverified chip is drawn in the verified green, so green no longer means this app verified the call",
+        file=VOICE_CALL_CARD_STATUS,
+        search="""      e2ee_unverified: { color: "var(--md-sys-color-on-surface-variant)" },""",
+        replace="""      e2ee_unverified: { color: "#3ABF7E" },""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-list-lock-reads-chip",
+        what="the channel list reads the call's encryption verdict again, the first step to a green lock on the list",
+        file=SERVER_SIDEBAR,
+        search="""    showsEncryptedOnlyLock(props.channel.voiceE2eeMode, voiceModeFlagsNow),
+  );""",
+        replace="""    showsEncryptedOnlyLock(props.channel.voiceE2eeMode, voiceModeFlagsNow) &&
+    voice.callEncryptionChip() !== "not_encrypted",
+  );""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-list-lock-green",
+        what="the list lock badge is drawn in a green",
+        file="../../src/interface/navigation/channels/VoiceChannelIcon.tsx",
+        search="""    color: "var(--md-sys-color-on-surface-variant)",
+    animation: "none",""",
+        replace="""    color: "#3ABF7E",
+    animation: "none",""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+]
+
 
 if __name__ == "__main__":
     sys.exit(main())
