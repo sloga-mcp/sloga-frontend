@@ -217,6 +217,7 @@ import {
   stripLeg,
 } from "@revolt/ui/components/features/voice/participantIdentity";
 import { ReactiveMap } from "@solid-primitives/map";
+import { VOICE_MODE_CLIENT_LEVEL } from "../../src/lib/voiceChannelMode";
 import {
   type PublishRefusal,
   afkJoinPlan,
@@ -362,6 +363,15 @@ import {
 } from "./vadLevel";
 import { VoiceAudioPipeline } from "./voiceAudioPipeline";
 import {
+  type CallVoiceMode,
+  type ResolvedCallVoiceMode,
+  callVoiceModeForConnection,
+  legAnswerStopsKeylessLeg,
+  mayNameEncryptedOnly,
+  mustAbandonUnencryptable,
+  plaintextForbidden,
+} from "./voiceCallModePolicy";
+import {
   moveAuthDecision,
   moveBypassesRefusalLatch,
   moveTokenUsable,
@@ -463,6 +473,7 @@ import {
   type DecodeWitness,
   type LoudLatchOrigin,
   callBanner,
+  negotiatingReleaseAllowed,
   plaintextReleaseAvailable,
   WitnessAmberEscalation,
 } from "./mlsCallModePolicy";
@@ -2259,6 +2270,23 @@ class Voice {
   callE2EECapable: Accessor<boolean>;
   #setCallE2EECapable: Setter<boolean>;
   /**
+   * The encryption mode of THIS connection and where it came from
+   * (`voiceCallModePolicy.ts`): the `join_call` answer, or the mode carried
+   * over a member move. `undefined` outside a call and until the answer is
+   * in. Never read from the cached channel. Written in two places only:
+   * `#connectAttempt`, once the answer is in, and `disconnect()`.
+   */
+  callVoiceModeResolved: Accessor<ResolvedCallVoiceMode | undefined>;
+  #setCallVoiceModeResolved: Setter<ResolvedCallVoiceMode | undefined>;
+  /**
+   * The mode of the call this connection was dropped from, kept for a member
+   * move that arrives after the drop. Read only while
+   * `#lastInvoluntaryChannelId` names the same channel.
+   */
+  #lastInvoluntaryVoiceMode:
+    | { channelId: string; mode: CallVoiceMode }
+    | undefined;
+  /**
    * WHY this call is or is not encrypting on this device — the reason behind
    * the boolean above (`e2eeDeviceReadiness`). A connect-time snapshot, like
    * `callE2EECapable`: the chrome describes the call it joined, and the bridge
@@ -3080,6 +3108,12 @@ class Voice {
     this.callE2EECapable = callE2EECapable;
     this.#setCallE2EECapable = setCallE2EECapable;
 
+    const [callVoiceModeResolved, setCallVoiceModeResolved] = createSignal<
+      ResolvedCallVoiceMode | undefined
+    >();
+    this.callVoiceModeResolved = callVoiceModeResolved;
+    this.#setCallVoiceModeResolved = setCallVoiceModeResolved;
+
     const [encryptionReadiness, setEncryptionReadiness] =
       createSignal<CallEncryptionReadiness>("unsupported");
     this.callEncryptionReadiness = encryptionReadiness;
@@ -3829,6 +3863,7 @@ class Voice {
       moveLatchBypass?: boolean;
       answer?: boolean;
       video?: boolean;
+      carriedVoiceMode?: CallVoiceMode;
     },
   ): Promise<boolean> {
     // A terminal refusal the server already gave for this channel and that
@@ -3941,6 +3976,7 @@ class Voice {
       moveLatchBypass?: boolean;
       answer?: boolean;
       video?: boolean;
+      carriedVoiceMode?: CallVoiceMode;
     },
     bypassedRefusal?: JoinRefusalReason,
   ): Promise<boolean> {
@@ -5078,6 +5114,14 @@ class Voice {
       // of the bug and leave the worse half in place.
       this.#lastInvoluntaryChannelId = channel.id;
       this.#lastInvoluntaryLeftAt = Date.now();
+      // The dropped call's mode, for a move that arrives after the teardown
+      // has cleared the signal. Only when this room is still the call's.
+      const droppedMode =
+        this.room() === room ? this.callVoiceMode() : undefined;
+      this.#lastInvoluntaryVoiceMode =
+        droppedMode === undefined
+          ? undefined
+          : { channelId: channel.id, mode: droppedMode };
       // THIS attempt's nonce, never `#connNonce`: a superseded room's late
       // `disconnected` would otherwise snapshot the newer connection's nonce.
       this.#lastInvoluntaryConnNonce = attemptConnNonce;
@@ -5927,6 +5971,10 @@ class Voice {
             {
               answer: opts?.answer === true && !opts?.rejoinAttempt && !hadAuth,
               video: opts?.video === true,
+              // What this build knows about voice channel encryption modes.
+              // Sent on every join; the server needs it to admit this app
+              // to an Encrypted only channel.
+              voiceModeLevel: VOICE_MODE_CLIENT_LEVEL,
             },
           );
         } catch (error) {
@@ -5965,6 +6013,38 @@ class Voice {
         room.disconnect();
         return false;
       }
+
+      // The encryption mode of THIS connection (`voiceCallModePolicy.ts`).
+      // An attempt that called `join_call` takes its answer, whether or not
+      // it started with a ready-made token (`preMintedAuth` is read after
+      // the token check that can drop one). Only a connection on a token it
+      // did not mint takes the mode carried from the call it was moved from.
+      // No await between the generation check above and the gate below.
+      const voiceMode = callVoiceModeForConnection({
+        joined: !preMintedAuth,
+        reply: auth,
+        carried: opts?.carriedVoiceMode,
+      });
+      // The call forbids unencrypted media and this app joined unable to
+      // encrypt: it never reaches the call. The server refuses such a join
+      // itself; this does not rely on that.
+      if (mustAbandonUnencryptable({ mode: voiceMode.mode, e2eeCapable })) {
+        room.removeAllListeners();
+        room.disconnect();
+        if (voiceMode.source === "fallback") {
+          // A ready-made token and no known mode: nothing was said about
+          // this channel. Fail the attempt so the move's plain join asks
+          // the server (the catch below tears the half-built call down).
+          throw new Error("voice move: call mode unknown");
+        }
+        this.disconnect();
+        this.#recordJoinRefusal(channel, "VoiceModeNeedsDevice");
+        this.onErr(
+          new Error(this.#joinRefusalText(channel, "VoiceModeNeedsDevice")),
+        );
+        return false;
+      }
+      this.#setCallVoiceModeResolved(voiceMode);
 
       // Assert the `negotiating` publish gate BEFORE connect (R2-5): a plain
       // mic publish is initiated in the `connected` handler, which races
@@ -6222,6 +6302,8 @@ class Voice {
           // a dialog that could not be shown. So no in-app plaintext fallback
           // there: a refused confirm keeps the gate paused.
           confirmFallbackAllowed: !IOS_WEBKIT,
+          // Encrypted only: the session may never settle on unencrypted.
+          plaintextForbidden: plaintextForbidden(voiceMode.mode),
           userId: selfUserId,
           deviceId: e2eeDeviceId,
           channelId: channel.id,
@@ -6537,6 +6619,10 @@ class Voice {
       // call's latched mode/roster/attribution (FE-9a).
       this.#setCallMode(undefined);
       this.#setCallE2EECapable(false);
+      // After the latch and the mode above. A cleared mode reads as Encrypted
+      // only (strict), so cleared first, an ordinary call's banner could
+      // switch to its Encrypted only wording before its kind goes to none.
+      this.#setCallVoiceModeResolved(undefined);
       this.#setCallEncryptionReadiness("unsupported");
       this.#setCallRoster({ members: [], ghosts: [] });
       this.#setCallChannelHasOpenGroup(false);
@@ -7548,6 +7634,10 @@ class Voice {
             // 🔴 The token is already ticking — see `MOVE_PRECONNECT_BUDGET_MS`.
             movePreConnectBudgetMs: MOVE_PRECONNECT_BUDGET_MS,
             moveLatchBypass: true,
+            // A token move stays inside one mode, so the destination's mode
+            // is the mode of the call being left. Read here, before
+            // `connect()` tears that call down.
+            carriedVoiceMode: this.#voiceModeLeaving(move.from),
           },
         );
       } else {
@@ -7899,7 +7989,22 @@ class Voice {
         }
       },
       pausePublishing: (reason) => this.#pauseGate(room, reason),
-      resumePublishing: (reason) => this.#resumeGate(room, reason),
+      resumePublishing: (reason) => {
+        // Every release the session asks for comes through here. Encrypted
+        // only: `negotiating` is let go only on a mode that does not send
+        // unencrypted (`negotiatingReleaseAllowed`), whatever asked.
+        if (
+          reason === "negotiating" &&
+          !negotiatingReleaseAllowed({
+            plaintextForbidden: this.callPlaintextForbidden(),
+            mode: this.#mlsSession?.callMode(),
+          })
+        ) {
+          console.error("[rtc] kept the publish gate: encrypted-only call");
+          return Promise.resolve();
+        }
+        return this.#resumeGate(room, reason);
+      },
     };
   }
 
@@ -13049,7 +13154,11 @@ class Voice {
       if (
         modeAtConnect?.kind !== mode?.kind ||
         (modeAtConnect?.kind !== "e2ee" &&
-          !this.#legPlaintextAuthorized(modeAtConnect))
+          (!this.#legPlaintextAuthorized(modeAtConnect) ||
+            // Keyless from here on (only `e2ee` reads a key below). The
+            // leg's own join answer may only make this stricter: one that
+            // forbids unencrypted media stops a keyless leg.
+            legAnswerStopsKeylessLeg({ legReply: auth, hasKey: false })))
       ) {
         await this.#stopAndroidLeg();
         this.onErr(new Error(SHARE_UNAVAILABLE_NOW));
@@ -13218,6 +13327,8 @@ class Voice {
    * plaintext leg.
    */
   #legPlaintextAuthorized(mode: CallMode | undefined): boolean {
+    // Encrypted only: no leg without a key, whatever the mode reads.
+    if (this.callPlaintextForbidden()) return false;
     if (mode === undefined) return true;
     switch (mode.kind) {
       case "off":
@@ -14101,6 +14212,10 @@ class Voice {
           : t`The call server wouldn't accept this device's encryption.`;
       case "MediaE2EEDisabled":
         return t`Encrypted calls are turned off on this server right now.`;
+      case "VoiceModeAppTooOld":
+        return t`This channel only allows encrypted calls, and this version of the app is too old for it. Update the app to join.`;
+      case "VoiceModeNeedsDevice":
+        return t`This channel only allows encrypted calls. To join, use an app with call encryption turned on.`;
       default:
         // IsBot / FailedValidation / UnknownNode: nothing the user can act
         // on from here; the latch still stops the press-storm.
@@ -14827,6 +14942,9 @@ class Voice {
    * answered, so it is the session of the call as it is then.
    */
   async confirmCallPlaintext(): Promise<void> {
+    // Encrypted only: there is nothing to confirm. Before the lock read, so
+    // a press here never reaches the session.
+    if (this.callPlaintextForbidden()) return;
     let locked = true;
     try {
       locked = (await deviceLocked()) !== false;
@@ -14879,6 +14997,7 @@ class Voice {
         e2eeCapable: this.callE2EECapable(),
         latchedError: this.callEncryptionError() !== undefined,
         gateHeld: this.#publishGate.has("negotiating"),
+        plaintextForbidden: this.callPlaintextForbidden(),
       })
     ) {
       return;
@@ -15092,7 +15211,53 @@ class Voice {
       hasSession: this.#mlsSession !== undefined,
       e2eeCapable: this.callE2EECapable(),
       latchedError: this.callEncryptionError() !== undefined,
+      plaintextForbidden: this.callPlaintextForbidden(),
     });
+  }
+
+  /**
+   * The encryption mode of this call as the server answered it for this
+   * connection, `undefined` outside a call. The "Not end-to-end encrypted"
+   * label reads this, never the cached channel.
+   */
+  callVoiceMode(): CallVoiceMode | undefined {
+    return this.callVoiceModeResolved()?.mode;
+  }
+
+  /**
+   * Whether this call may never send unencrypted media from this app: an
+   * Encrypted only channel, or a connection whose mode is not known. True
+   * outside a call too, where nothing reads it.
+   */
+  callPlaintextForbidden(): boolean {
+    return plaintextForbidden(this.callVoiceModeResolved()?.mode);
+  }
+
+  /**
+   * The mode of the call a member move takes this connection out of: the
+   * live call's when it is in `from`, else the one remembered at an
+   * involuntary drop from `from`. `undefined` when neither is known, which
+   * the connection then treats as Encrypted only.
+   */
+  #voiceModeLeaving(from: string): CallVoiceMode | undefined {
+    if (this.channel()?.id === from) {
+      const live = this.callVoiceMode();
+      if (live !== undefined) return live;
+    }
+    const kept = this.#lastInvoluntaryVoiceMode;
+    return kept !== undefined &&
+      kept.channelId === from &&
+      this.#lastInvoluntaryChannelId === from
+      ? kept.mode
+      : undefined;
+  }
+
+  /**
+   * Whether the banner may say the channel only allows encrypted calls: the
+   * server said so for this call (`mayNameEncryptedOnly`).
+   */
+  callNamesEncryptedOnly(): boolean {
+    return mayNameEncryptedOnly(this.callVoiceModeResolved());
   }
 
   /**

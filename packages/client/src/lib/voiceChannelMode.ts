@@ -41,12 +41,17 @@ export function parseVoiceModeChoice(
  * How much of the feature this build implements.
  *
  * Level 1 is the settings, the list icon and a label on an Open channel's
- * call. It does NOT change what the app does inside a call: on an Encrypted
- * only channel the "stay unencrypted" choices still exist, and an Open call
- * still tries to encrypt until the server says no. Level 2 is a build that
- * also changes those. Raise this only in the change that does.
+ * call. Level 2 also changes what the app does inside a call: it sends this
+ * level on every join, reads the call's mode from the join answer, and in an
+ * Encrypted only call has no way left to send unencrypted media (no "stay
+ * unencrypted", no plaintext fallback, no keyless screen leg, and an app
+ * that cannot encrypt never reaches the call). The server admits an app to
+ * an Encrypted only channel only at level 2.
+ *
+ * An Open call still tries to encrypt until the server says no: the level
+ * does not change that.
  */
-export const VOICE_MODE_CLIENT_LEVEL = 1;
+export const VOICE_MODE_CLIENT_LEVEL = 2;
 
 /**
  * The level a server asks for when its advert names none. A server that
@@ -70,8 +75,9 @@ const FLAGS_OFF: VoiceModeFlags = { mode: false, guests: false };
  * `features.voice_e2ee_mode` is `{ enabled, client_level? }` (a bare `true`
  * means enabled with no level). The controls show only when it is enabled
  * AND this build is at least the level it asks for. Everything else, a
- * server without the advert included, is off: nothing is shown and nothing
- * new is ever sent.
+ * server without the advert included, is off: nothing is shown and no
+ * setting is ever sent. (The join level is sent whatever the advert says;
+ * a server that does not know it ignores it.)
  *
  * The guest control also needs `features.guests.enabled`.
  * @param rootConfig Parsed body of `GET /`
@@ -312,10 +318,11 @@ export function isCallConnected(state: unknown): boolean {
 
 /** What `showsOpenCallLabel` is asked with. */
 export type OpenCallLabelInput = {
-  /** The channel's mode as this app last heard it (`channel.voiceE2eeMode`). */
+  /**
+   * This call's mode as the server answered it for this connection
+   * (`voice.callVoiceMode()`), never the cached channel.
+   */
   mode: unknown;
-  /** The feature flags; asked only for an Open channel. */
-  flags: () => VoiceModeFlags;
   /** The voice store's connection state (`voice.state()`). */
   callState: unknown;
   /**
@@ -335,9 +342,10 @@ export type OpenCallLabelInput = {
 /**
  * Whether a call shows the quiet "Not end-to-end encrypted" label.
  *
- * All of: the channel is Open, this build shows the feature, the app is
+ * All of: the server answered this connection's join as Open, the app is
  * fully connected, the call is settled as plain (below), and the chip's
- * verdict is exactly `"none"`.
+ * verdict is exactly `"none"`. Not gated on the feature advert: the label
+ * is the visible trace of an Open call, wherever the server says so.
  *
  * 🔴 The chip is `"none"` for a plain call AND for an encrypted call that is
  * still coming up, so `"none"` alone does not mean "not encrypted". A call
@@ -357,15 +365,14 @@ export type OpenCallLabelInput = {
  * the chip itself is on screen. So the label can never sit beside the green
  * lock or argue with a loud chip.
  *
- * The mode read here is the cached channel, which is good enough to decide
- * whether to show a statement the other conditions already make true. It is
- * NOT good enough to decide anything about encryption itself.
+ * The mode read here is the call's own join answer, never the cached
+ * channel, which can be out of date. Even so, the label decides nothing
+ * about encryption itself.
  *
  * The inputs are read in the order above and only as far as needed.
  */
 export function showsOpenCallLabel(input: OpenCallLabelInput): boolean {
   if (input.mode !== "Open") return false;
-  if (input.flags().mode !== true) return false;
   if (!isCallConnected(input.callState)) return false;
   if (!callSettledPlain(input)) return false;
   return input.chip() === "none";

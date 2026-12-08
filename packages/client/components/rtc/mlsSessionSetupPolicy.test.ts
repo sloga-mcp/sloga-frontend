@@ -250,6 +250,7 @@ const CONFIRMABLE: NoSessionConfirmInput = {
   e2eeCapable: true,
   latchedError: true,
   gateHeld: true,
+  plaintextForbidden: false,
 };
 
 test("Stay unencrypted may release the no-session hold: capable, error latched, gate held, no session", () => {
@@ -275,13 +276,48 @@ test("PROOF: the escape needs all four terms — any single missing term refuses
     for (const e2eeCapable of BOOLS)
       for (const latchedError of BOOLS)
         for (const gateHeld of BOOLS) {
-          const input = { hasSession, e2eeCapable, latchedError, gateHeld };
+          const input = {
+            hasSession,
+            e2eeCapable,
+            latchedError,
+            gateHeld,
+            plaintextForbidden: false,
+          };
           assert.equal(
             canConfirmNoSessionPlaintext(input),
             !hasSession && e2eeCapable && latchedError && gateHeld,
             JSON.stringify(input),
           );
         }
+});
+
+test("🔴 where unencrypted media is forbidden the no-session hold has no escape (exhaustive)", () => {
+  for (const hasSession of BOOLS)
+    for (const e2eeCapable of BOOLS)
+      for (const latchedError of BOOLS)
+        for (const gateHeld of BOOLS)
+          assert.equal(
+            canConfirmNoSessionPlaintext({
+              hasSession,
+              e2eeCapable,
+              latchedError,
+              gateHeld,
+              plaintextForbidden: true,
+            }),
+            false,
+          );
+});
+
+test("🔴 only an explicit false allows the no-session escape", () => {
+  for (const odd of [undefined, null, 0, "", "false"])
+    assert.equal(
+      canConfirmNoSessionPlaintext({
+        ...CONFIRMABLE,
+        plaintextForbidden: odd as never,
+      }),
+      false,
+      String(odd),
+    );
 });
 
 test("🔴 a device the server refuses HOLDS LOUD — it never falls through to plain", () => {

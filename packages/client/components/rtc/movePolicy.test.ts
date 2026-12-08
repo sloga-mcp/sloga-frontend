@@ -3410,9 +3410,13 @@ function moveConnectCalls(): { at: number; call: string }[] {
   }));
 }
 
-/** The token arm's exact arguments: the event's credentials, the budget, S1. */
+/**
+ * The token arm's exact arguments: the event's credentials, the budget, S1,
+ * and (G0b level 2) the mode of the call being left, which a token move
+ * keeps.
+ */
 const MOVE_TOKEN_ARM_CALL =
-  "(destination, { url: decision.url, token: decision.token }, { movePreConnectBudgetMs: MOVE_PRECONNECT_BUDGET_MS, moveLatchBypass: true })";
+  "(destination, { url: decision.url, token: decision.token }, { movePreConnectBudgetMs: MOVE_PRECONNECT_BUDGET_MS, moveLatchBypass: true, carriedVoiceMode: this.#voiceModeLeaving(move.from) })";
 
 test("🔴 the move never releases a join-refusal latch; only the token arm steps past one (D4)", () => {
   // An earlier cut RELEASED the destination's latch before connecting. That

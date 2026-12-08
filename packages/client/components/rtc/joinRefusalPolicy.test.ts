@@ -332,9 +332,55 @@ const REFUSAL_BODIES: Record<
     type: "FailedValidation",
     error: "joining device is not registered",
   },
+  VoiceModeAppTooOld: {
+    type: "FailedValidation",
+    error: "voice channel requires a newer app",
+  },
+  VoiceModeNeedsDevice: {
+    type: "FailedValidation",
+    error: "voice channel requires an encryption device",
+  },
 };
 
-test("response text is not read: only an object body classifies", () => {
+test("the two Encrypted only refusals are named by their exact text", () => {
+  assert.equal(
+    classifyJoinRefusal(REFUSAL_BODIES.VoiceModeAppTooOld),
+    "VoiceModeAppTooOld",
+  );
+  assert.equal(
+    classifyJoinRefusal(REFUSAL_BODIES.VoiceModeNeedsDevice),
+    "VoiceModeNeedsDevice",
+  );
+  // Anything near them stays the plain terminal `FailedValidation`.
+  for (const error of [
+    "Voice channel requires a newer app",
+    "voice channel requires a newer app ",
+    "voice channel requires an encryption device.",
+    "voice channel requires",
+    "",
+  ])
+    assert.equal(
+      classifyJoinRefusal({ type: "FailedValidation", error }),
+      "FailedValidation",
+      error,
+    );
+  // The text under another type is not one of them.
+  assert.equal(
+    classifyJoinRefusal({
+      type: "InvalidOperation",
+      error: "voice channel requires a newer app",
+    }),
+    undefined,
+  );
+});
+
+// The deliberate exception (G0b level 2, 2026-12-08): the two Encrypted only
+// refusals ARE read from the response text, because that is the only shape
+// a refused join reaches the app in, and without it a web user or guest
+// pressing Join on such a channel would be told nothing.
+const READ_FROM_TEXT = new Set(["VoiceModeAppTooOld", "VoiceModeNeedsDevice"]);
+
+test("response text is not read, except for the two Encrypted only refusals", () => {
   // This pins what the classifier does today. Reading the text would turn on
   // the refusal dialog and the hold for every refused join the server really
   // sends, so it has to arrive as a deliberate change to this test and never
@@ -346,15 +392,19 @@ test("response text is not read: only an object body classifies", () => {
       // The text is a body `apiErrorType` reads, so the undefined below is
       // this function not reading text and not a malformed sample.
       assert.equal(apiErrorType(text), body.type, text);
-      assert.equal(classifyJoinRefusal(text), undefined, text);
+      assert.equal(
+        classifyJoinRefusal(text),
+        READ_FROM_TEXT.has(reason) ? reason : undefined,
+        text,
+      );
       // The same body as an object is classified.
       assert.equal(classifyJoinRefusal(full), reason, text);
       assert.equal(classifyJoinRefusal(JSON.parse(text)), reason, text);
       checked++;
     }
   }
-  // Eight reasons, each with and without a location.
-  assert.equal(checked, 16);
+  // Ten reasons, each with and without a location.
+  assert.equal(checked, 20);
 });
 
 test("an Answer that finds the ring over is not a terminal refusal", () => {

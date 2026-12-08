@@ -85,10 +85,11 @@ test("Encrypted only is allowed everywhere but the AFK channel", () => {
 
 // --- The server advert --------------------------------------------------------
 
-test("this build is level 1 and a bare advert asks for level 2", () => {
-  // Level 1 = settings and icon only. Raising it belongs to the change that
-  // adds the in-call behavior, and to no other.
-  assert.equal(VOICE_MODE_CLIENT_LEVEL, 1);
+test("this build is level 2, the full level a bare advert asks for", () => {
+  // Level 2 = the in-call half is in: the join level is sent, the call's
+  // mode is read from the join answer, and an Encrypted only call has no
+  // way to send unencrypted media.
+  assert.equal(VOICE_MODE_CLIENT_LEVEL, 2);
   assert.equal(VOICE_MODE_FULL_LEVEL, 2);
 });
 
@@ -114,14 +115,13 @@ test("no advert, or a malformed one, shows nothing", () => {
   }
 });
 
-test("an advert that only says enabled does not light up this build", () => {
-  // The server flag going on must never be enough for a build without the
-  // in-call half.
+test("an advert that only says enabled lights up this build, as full level", () => {
+  // A malformed level is not a level: the advert asks for the full level,
+  // which this build is.
   for (const advert of [
     true,
     { enabled: true },
     { enabled: true, client_level: 2 },
-    { enabled: true, client_level: 3 },
     { enabled: true, client_level: 0 },
     { enabled: true, client_level: -1 },
     { enabled: true, client_level: 1.5 },
@@ -133,10 +133,24 @@ test("an advert that only says enabled does not light up this build", () => {
       voiceModeFlags({
         features: { voice_e2ee_mode: advert, guests: { enabled: true } },
       }),
-      OFF,
+      ON,
       JSON.stringify(advert),
     );
   }
+});
+
+test("an advert that asks for more than this build's level shows nothing", () => {
+  for (const level of [3, 4, 100])
+    assert.deepEqual(
+      voiceModeFlags({
+        features: {
+          voice_e2ee_mode: { enabled: true, client_level: level },
+          guests: { enabled: true },
+        },
+      }),
+      OFF,
+      String(level),
+    );
 });
 
 test("an advert that asks for level 1 shows the controls on this build", () => {
@@ -570,11 +584,13 @@ test("only the exact CONNECTED state counts as connected", () => {
 
 // --- The Open call label ------------------------------------------------------
 
-/** An app that cannot encrypt (the web app, a guest) in an Open call. */
+/**
+ * An app that cannot encrypt (the web app, a guest) in a call the server
+ * answered as Open.
+ */
 function labelInput(over: Record<string, unknown> = {}) {
   return {
     mode: "Open" as unknown,
-    flags: () => ON,
     callState: "CONNECTED" as unknown,
     sessionState: () => undefined as unknown,
     capable: () => false as unknown,
@@ -583,13 +599,8 @@ function labelInput(over: Record<string, unknown> = {}) {
   };
 }
 
-test("an Open channel's connected plain call shows the label", () => {
+test("an Open call, connected and plain, shows the label", () => {
   assert.equal(showsOpenCallLabel(labelInput()), true);
-  // With the guest advert or without: the label needs the mode flag only.
-  assert.equal(
-    showsOpenCallLabel(labelInput({ flags: () => MODE_ONLY })),
-    true,
-  );
 });
 
 test("a session the server answered 'not encrypted' shows the label, capable app or not", () => {
@@ -667,7 +678,7 @@ test("the label never shows beside a chip: every chip value but none hides it", 
   }
 });
 
-test("only an Open channel is labeled", () => {
+test("only a call answered as Open is labeled", () => {
   for (const mode of [
     "Automatic",
     "EncryptedOnly",
@@ -682,14 +693,19 @@ test("only an Open channel is labeled", () => {
   }
 });
 
-test("the label is off when the build does not show the feature", () => {
-  assert.equal(showsOpenCallLabel(labelInput({ flags: () => OFF })), false);
-  assert.equal(
-    showsOpenCallLabel(
-      labelInput({ flags: () => ({ mode: 1, guests: true }) as never }),
-    ),
-    false,
-  );
+test("the label does not ask the feature advert: an Open answer is reason enough", () => {
+  // The label is the visible trace of an Open call wherever the server
+  // answers one, so the rule takes no flags at all.
+  let asked = false;
+  const input = {
+    ...labelInput(),
+    flags: () => {
+      asked = true;
+      return OFF;
+    },
+  };
+  assert.equal(showsOpenCallLabel(input as never), true);
+  assert.equal(asked, false);
 });
 
 test("the label needs a fully connected call", () => {
@@ -712,10 +728,6 @@ test("the label's inputs are read in order and only as far as needed", () => {
   const reads: string[] = [];
   const probe = (over: Record<string, unknown> = {}) =>
     labelInput({
-      flags: () => {
-        reads.push("flags");
-        return ON;
-      },
       sessionState: () => {
         reads.push("session");
         return undefined;
@@ -735,19 +747,19 @@ test("the label's inputs are read in order and only as far as needed", () => {
     return value;
   };
 
-  // Not Open: nothing is read, so the flag probe never starts for it.
+  // Not Open: nothing is read.
   showsOpenCallLabel(probe({ mode: "Automatic" }));
   showsOpenCallLabel(probe({ mode: "EncryptedOnly" }));
   assert.deepEqual([...reads], []);
 
-  // Open but not connected: the flags only.
+  // Open but not connected: nothing is read either.
   showsOpenCallLabel(probe({ callState: "CONNECTING" }));
-  assert.deepEqual([...reads], ["flags"]);
+  assert.deepEqual([...reads], []);
 
   // Starting: neither the capability nor the chip is read.
   reads.length = 0;
   showsOpenCallLabel(probe({ sessionState: session("starting") }));
-  assert.deepEqual([...reads], ["flags", "session"]);
+  assert.deepEqual([...reads], ["session"]);
 
   // Settled plain by the server: the capability is not asked.
   reads.length = 0;
@@ -755,12 +767,12 @@ test("the label's inputs are read in order and only as far as needed", () => {
     showsOpenCallLabel(probe({ sessionState: session("plaintext") })),
     true,
   );
-  assert.deepEqual([...reads], ["flags", "session", "chip"]);
+  assert.deepEqual([...reads], ["session", "chip"]);
 
   // No session: the capability decides, then the chip.
   reads.length = 0;
   assert.equal(showsOpenCallLabel(probe()), true);
-  assert.deepEqual([...reads], ["flags", "session", "capable", "chip"]);
+  assert.deepEqual([...reads], ["session", "capable", "chip"]);
 });
 
 // --- Source scans -----------------------------------------------------------
@@ -1089,14 +1101,13 @@ test("the call chip is green for the app's own e2ee verdict and for nothing else
   }
 });
 
-test("the channel's mode reaches the call chip in one place: the Open label's rule", () => {
+test("the call's own mode reaches the call chip in one place, never the cached channel", () => {
   assert.equal(
     count(
       CALL_CHIP_CODE,
       "  const openCallLabel = () =>\n" +
         "    showsOpenCallLabel({\n" +
-        "      mode: voice.channel()?.voiceE2eeMode,\n" +
-        "      flags: voiceModeFlagsNow,\n" +
+        "      mode: voice.callVoiceMode(),\n" +
         "      callState: voice.state(),\n" +
         "      sessionState: () => voice.callSessionState(),\n" +
         "      capable: () => voice.callE2EECapable(),\n" +
@@ -1105,9 +1116,13 @@ test("the channel's mode reaches the call chip in one place: the Open label's ru
     ),
     1,
   );
-  assert.equal(count(CALL_CHIP_CODE, "voiceE2eeMode"), 1);
+  assert.equal(count(CALL_CHIP_CODE, "callVoiceMode()"), 1);
+  assert.equal(count(CALL_CHIP_CODE, "voiceE2eeMode"), 0);
+  // The Rejoin row reads `voice.channel()` to name the channel to rejoin;
+  // nothing reads a property off it.
+  assert.equal(count(CALL_CHIP_CODE, "voice.channel()?."), 0);
   assert.equal(count(CALL_CHIP_CODE, "showsOpenCallLabel("), 1);
-  assert.equal(count(CALL_CHIP_CODE, "voiceModeFlagsNow"), 2);
+  assert.equal(count(CALL_CHIP_CODE, "voiceModeFlagsNow"), 0);
   assert.equal(count(CALL_CHIP_CODE, "openCallLabel()"), 1);
   assert.equal(
     count(CALL_CHIP_CODE, "      <Show when={openCallLabel()}>\n"),

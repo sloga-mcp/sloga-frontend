@@ -1375,11 +1375,21 @@ export interface PlaintextReleaseInputs {
   /** The call's connect-time capability snapshot. */
   e2eeCapable: boolean;
   latchedError: boolean;
+  /**
+   * The call forbids unencrypted media (an Encrypted only voice channel, or
+   * a call whose mode is not known: `plaintextForbidden` in
+   * `voiceCallModePolicy.ts`). REQUIRED, and anything but an explicit
+   * `false` forbids, so the button is never offered there.
+   */
+  plaintextForbidden: boolean;
 }
 
 export function plaintextReleaseAvailable(
   inputs: PlaintextReleaseInputs,
 ): boolean {
+  // First, before anything about the call's state: where unencrypted media
+  // is forbidden there is no release to offer.
+  if (inputs.plaintextForbidden !== false) return false;
   const mode = inputs.mode?.kind;
   if (mode === "call_full") return false;
   if (inputs.hasSession) {
@@ -1396,6 +1406,29 @@ export function plaintextReleaseAvailable(
     );
   }
   return inputs.e2eeCapable && inputs.latchedError;
+}
+
+/**
+ * Whether the session may release the `negotiating` publish gate right now.
+ * The second check on the one path every session release takes (the first
+ * is the session's own `#setMode`).
+ *
+ * Where unencrypted media is allowed this never refuses: the session's
+ * verdict is the release, as before. Where it is forbidden, the release
+ * needs the session's mode to be one that does not send unencrypted:
+ * `e2ee`, `mixed`, or an interlude nobody here confirmed (those two keep
+ * their own pause). No mode, `negotiating`, `call_full`, `off` and a
+ * confirmed interlude all keep the gate.
+ */
+export function negotiatingReleaseAllowed(inputs: {
+  plaintextForbidden: boolean;
+  mode: CallMode | undefined;
+}): boolean {
+  if (inputs.plaintextForbidden === false) return true;
+  const mode = inputs.mode;
+  if (mode === undefined) return false;
+  if (mode.kind === "negotiating" || mode.kind === "call_full") return false;
+  return !modeSendsUnencrypted(mode);
 }
 
 // ---- ctl-announce payload parsing (default-closed forward-compat) ----------
@@ -1580,6 +1613,21 @@ export function modeUnderLoudLatch(
   loudLatched: boolean,
 ): CallMode {
   return loudLatched && next.kind === "e2ee" ? { kind: "negotiating" } : next;
+}
+
+/**
+ * Whether a mode means this device is sending unencrypted media: a plain
+ * call (`off`), or an interlude this device itself confirmed. An interlude
+ * someone else announced does not: this device stays paused in it.
+ *
+ * The session asks this before it sets any mode in a call that forbids
+ * unencrypted media (an Encrypted only voice channel), and refuses these.
+ */
+export function modeSendsUnencrypted(mode: CallMode): boolean {
+  return (
+    mode.kind === "off" ||
+    (mode.kind === "interlude" && mode.localConfirmed === true)
+  );
 }
 
 /**

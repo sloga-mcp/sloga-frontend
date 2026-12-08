@@ -1,0 +1,176 @@
+/**
+ * The encryption mode of ONE call, as the server answered it for this
+ * connection, and what that mode forbids. Pure and import-free so
+ * `node --test` can load it.
+ *
+ * A server voice channel is Automatic, Open or Encrypted only
+ * (`src/lib/voiceChannelMode.ts` is the settings side). Inside a call the
+ * only trustworthy source for that is the `join_call` answer of the
+ * connection the app is on: the channel object the app holds can be out of
+ * date, and a wrong value here either leaves a way to send unencrypted
+ * media into a call the server admitted as encrypted only, or takes the way
+ * out of a call that never needed one.
+ *
+ * 🔴 Every unclear case resolves to the strict side. Encrypted only costs
+ * the user the "stay unencrypted" choices and nothing else; they can always
+ * leave. Automatic or Open by mistake costs the channel its promise.
+ */
+
+export type CallVoiceMode = "Automatic" | "Open" | "EncryptedOnly";
+
+/**
+ * Where a connection's mode came from.
+ *
+ * - `reply`: this connection's own `join_call` answer.
+ * - `carried`: a member move handed the app a ready-made token. The server
+ *   only does that between channels of one mode, so the mode is the one of
+ *   the call the app was moved from.
+ * - `fallback`: a ready-made token and no known mode to carry. Strict, and
+ *   not a statement about the channel.
+ */
+export type CallVoiceModeSource = "reply" | "carried" | "fallback";
+
+export type ResolvedCallVoiceMode = {
+  mode: CallVoiceMode;
+  source: CallVoiceModeSource;
+};
+
+/**
+ * The mode a `join_call` answer names.
+ *
+ * `e2ee_mode` absent (or `undefined`) is Automatic: the server leaves the
+ * key out for it, and for every DM and group. `"Open"` and
+ * `"EncryptedOnly"` are themselves. Anything else that is present (a string
+ * this build does not know, `null`, a number) is treated as Encrypted only:
+ * an answer the app cannot read is never a reason to allow unencrypted
+ * media.
+ */
+export function callVoiceModeFromJoinReply(reply: unknown): CallVoiceMode {
+  if (typeof reply !== "object" || reply === null) return "EncryptedOnly";
+  if (!("e2ee_mode" in reply)) return "Automatic";
+  const value = (reply as { e2ee_mode?: unknown }).e2ee_mode;
+  if (value === undefined) return "Automatic";
+  if (value === "Open") return "Open";
+  return "EncryptedOnly";
+}
+
+/** A carried value counts only when it is exactly one of the three modes. */
+function knownMode(value: unknown): CallVoiceMode | undefined {
+  return value === "Automatic" || value === "Open" || value === "EncryptedOnly"
+    ? value
+    : undefined;
+}
+
+/**
+ * The mode of the connection being set up.
+ *
+ * 🔴 `joined` is whether THIS attempt called `join_call` and has its answer.
+ * It is not "the attempt started with a token": a token can be dropped on
+ * the way, and the attempt then joins like any other. Whenever there is an
+ * answer, the answer wins and nothing carried is looked at.
+ *
+ * Without an answer the connection is on a ready-made token and takes the
+ * carried mode; with none to carry it is Encrypted only (`fallback`).
+ */
+export function callVoiceModeForConnection(input: {
+  joined: boolean;
+  reply: unknown;
+  carried: unknown;
+}): ResolvedCallVoiceMode {
+  if (input.joined === true) {
+    return { mode: callVoiceModeFromJoinReply(input.reply), source: "reply" };
+  }
+  const carried = knownMode(input.carried);
+  return carried !== undefined
+    ? { mode: carried, source: "carried" }
+    : { mode: "EncryptedOnly", source: "fallback" };
+}
+
+/**
+ * Whether this call may never send unencrypted media from this app.
+ *
+ * True for Encrypted only, and for anything that is not exactly Automatic
+ * or Open, `undefined` included: a call whose mode is not known yet has no
+ * "stay unencrypted".
+ */
+export function plaintextForbidden(mode: unknown): boolean {
+  return mode !== "Automatic" && mode !== "Open";
+}
+
+/**
+ * Whether a connection must be abandoned before it reaches the call: the
+ * call forbids unencrypted media and this app joined unable to encrypt.
+ * The server refuses such a join itself; the app does not rely on that.
+ */
+export function mustAbandonUnencryptable(input: {
+  mode: unknown;
+  e2eeCapable: boolean;
+}): boolean {
+  return plaintextForbidden(input.mode) && input.e2eeCapable !== true;
+}
+
+/**
+ * Whether the loud banner may say "This channel only allows encrypted
+ * calls." Only when the server said so for this call (`reply`, `carried`);
+ * a `fallback` is the app being careful, not a fact about the channel.
+ */
+export function mayNameEncryptedOnly(
+  resolved: { mode: unknown; source: unknown } | undefined,
+): boolean {
+  return (
+    resolved?.mode === "EncryptedOnly" &&
+    (resolved.source === "reply" || resolved.source === "carried")
+  );
+}
+
+/**
+ * Whether a native screen-share leg must be stopped because of the mode ITS
+ * join answered: that answer forbids unencrypted media and the leg would
+ * connect without a key. Only ever tightens: a leg answer never loosens
+ * what the call's own mode forbids.
+ */
+export function legAnswerStopsKeylessLeg(input: {
+  legReply: unknown;
+  hasKey: boolean;
+}): boolean {
+  return (
+    plaintextForbidden(callVoiceModeFromJoinReply(input.legReply)) &&
+    input.hasKey !== true
+  );
+}
+
+/** `join_call` refusal: this build is too old for an Encrypted only channel. */
+export const VOICE_MODE_APP_TOO_OLD = "voice channel requires a newer app";
+/** `join_call` refusal: an Encrypted only channel and no encryption device. */
+export const VOICE_MODE_NEEDS_DEVICE =
+  "voice channel requires an encryption device";
+
+/**
+ * Which of the two Encrypted only refusals an error body is, if either.
+ * Both are `FailedValidation` with an exact `error` text.
+ *
+ * 🔴 Unlike the rest of the join refusal rules, this one also reads the
+ * response TEXT, which is how stoat.js actually hands a refused join over
+ * (it throws the body as a string). Without that, once a server turns the
+ * mode on, every web user and guest pressing Join on an Encrypted only
+ * channel would get no message at all. Deliberately narrow: only these two
+ * exact texts are read from a string; every other refusal is unchanged.
+ */
+export function voiceModeJoinRefusal(
+  error: unknown,
+): "VoiceModeAppTooOld" | "VoiceModeNeedsDevice" | undefined {
+  let parsed: unknown = error;
+  if (typeof error === "string") {
+    try {
+      parsed = JSON.parse(error);
+    } catch {
+      return undefined;
+    }
+  }
+  const body = parsed as { type?: unknown; error?: unknown } | null | undefined;
+  if (typeof body !== "object" || body === null) return undefined;
+  if (body.type !== "FailedValidation") return undefined;
+  if (body.error === VOICE_MODE_APP_TOO_OLD) return "VoiceModeAppTooOld";
+  if (body.error === VOICE_MODE_NEEDS_DEVICE) return "VoiceModeNeedsDevice";
+  return undefined;
+}

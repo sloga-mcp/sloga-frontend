@@ -4,7 +4,6 @@ import { Trans, useLingui } from "@lingui-solid/solid/macro";
 import { styled } from "styled-system/jsx";
 import type { SystemStyleObject } from "styled-system/types";
 
-import { voiceModeFlagsNow } from "@revolt/client/voiceModeFlags";
 import { useVoice } from "@revolt/rtc";
 import type { ChipState } from "@revolt/rtc/mlsCallModePolicy";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
@@ -63,8 +62,7 @@ export function VoiceCallEncryptionChip() {
 
   const openCallLabel = () =>
     showsOpenCallLabel({
-      mode: voice.channel()?.voiceE2eeMode,
-      flags: voiceModeFlagsNow,
+      mode: voice.callVoiceMode(),
       callState: voice.state(),
       sessionState: () => voice.callSessionState(),
       capable: () => voice.callE2EECapable(),

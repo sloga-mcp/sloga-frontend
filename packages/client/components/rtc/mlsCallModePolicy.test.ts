@@ -41,7 +41,9 @@ import {
   loudHealVerdict,
   loudModeFallback,
   mixDetectedAction,
+  modeSendsUnencrypted,
   modeUnderLoudLatch,
+  negotiatingReleaseAllowed,
   parseCtlPayload,
   pauseClauseFor,
   plaintextReleaseAvailable,
@@ -1684,6 +1686,7 @@ test("the release is offered with a session, and on the R2-4 hold", () => {
       hasSession: true,
       e2eeCapable: true,
       latchedError: false,
+      plaintextForbidden: false,
     }),
     true,
   );
@@ -1693,6 +1696,7 @@ test("the release is offered with a session, and on the R2-4 hold", () => {
       hasSession: false,
       e2eeCapable: true,
       latchedError: true,
+      plaintextForbidden: false,
     }),
     true,
   );
@@ -1716,6 +1720,7 @@ test("🔴 a session alone is not enough — the gate must actually be held", ()
         hasSession: true,
         e2eeCapable: true,
         latchedError: false,
+        plaintextForbidden: false,
       }),
       true,
     );
@@ -1726,6 +1731,7 @@ test("🔴 a session alone is not enough — the gate must actually be held", ()
         hasSession: true,
         e2eeCapable: true,
         latchedError: false,
+        plaintextForbidden: false,
       }),
       false,
     );
@@ -1736,6 +1742,7 @@ test("🔴 a session alone is not enough — the gate must actually be held", ()
       hasSession: true,
       e2eeCapable: true,
       latchedError: true,
+      plaintextForbidden: false,
     }),
     true,
   );
@@ -1753,6 +1760,7 @@ test("🔴 the release is NOT offered where nothing is paused, nor once terminal
       hasSession: false,
       e2eeCapable: false,
       latchedError: false,
+      plaintextForbidden: false,
     }),
     false,
   );
@@ -1762,6 +1770,7 @@ test("🔴 the release is NOT offered where nothing is paused, nor once terminal
       hasSession: false,
       e2eeCapable: true,
       latchedError: false,
+      plaintextForbidden: false,
     }),
     false,
   );
@@ -1771,9 +1780,61 @@ test("🔴 the release is NOT offered where nothing is paused, nor once terminal
       hasSession: true,
       e2eeCapable: true,
       latchedError: true,
+      plaintextForbidden: false,
     }),
     false,
   );
+});
+
+test("🔴 where unencrypted media is forbidden, no release is ever offered (exhaustive)", () => {
+  // An Encrypted only voice channel: the banner offers Leave and nothing
+  // else, whatever the session, the mode or the latch say.
+  const modes = [
+    undefined,
+    NEGOTIATING,
+    MIXED,
+    INTERLUDE_CONF,
+    E2EE,
+    { kind: "off" } as const,
+    { kind: "call_full" } as const,
+  ];
+  for (const mode of modes)
+    for (const hasSession of [true, false])
+      for (const e2eeCapable of [true, false])
+        for (const latchedError of [true, false])
+          assert.equal(
+            plaintextReleaseAvailable({
+              mode,
+              hasSession,
+              e2eeCapable,
+              latchedError,
+              plaintextForbidden: true,
+            }),
+            false,
+            JSON.stringify({ mode, hasSession, e2eeCapable, latchedError }),
+          );
+});
+
+test("🔴 only an explicit false allows the release: a missing or odd flag forbids", () => {
+  const offered = {
+    mode: NEGOTIATING,
+    hasSession: true,
+    e2eeCapable: true,
+    latchedError: false,
+  };
+  assert.equal(
+    plaintextReleaseAvailable({ ...offered, plaintextForbidden: false }),
+    true,
+  );
+  for (const odd of [undefined, null, 0, "", "false"])
+    assert.equal(
+      plaintextReleaseAvailable({
+        ...offered,
+        plaintextForbidden: odd as never,
+      }),
+      false,
+      String(odd),
+    );
 });
 
 test("🔴 INVARIANT: every LOUD chip (not_encrypted or cannot_verify) carries a banner (exhaustive)", () => {
@@ -3636,4 +3697,79 @@ test("🔴 rearm(): a healed media latch drops the escalation, and a LATER withh
     "resecuring",
     "rearm kept the time accrued before the heal",
   );
+});
+
+// ---- Encrypted only: which modes send unencrypted, and the release belt ----
+
+const OFF_MODE: CallMode = { kind: "off" };
+const CALL_FULL_MODE = { kind: "call_full" } as CallMode;
+
+test("only off and a locally confirmed interlude send unencrypted", () => {
+  assert.equal(modeSendsUnencrypted(OFF_MODE), true);
+  assert.equal(modeSendsUnencrypted(INTERLUDE_CONF), true);
+  assert.equal(modeSendsUnencrypted(INTERLUDE_NATIVE), true);
+  assert.equal(modeSendsUnencrypted(INTERLUDE_APP), true);
+  for (const mode of [
+    NEGOTIATING,
+    E2EE,
+    MIXED,
+    INTERLUDE_UNCONF,
+    CALL_FULL_MODE,
+  ])
+    assert.equal(modeSendsUnencrypted(mode), false, mode.kind);
+});
+
+test("where plaintext is allowed the negotiating release is never refused", () => {
+  for (const mode of [
+    undefined,
+    NEGOTIATING,
+    E2EE,
+    MIXED,
+    INTERLUDE_UNCONF,
+    INTERLUDE_CONF,
+    OFF_MODE,
+    CALL_FULL_MODE,
+  ])
+    assert.equal(
+      negotiatingReleaseAllowed({ plaintextForbidden: false, mode }),
+      true,
+      String(mode?.kind),
+    );
+});
+
+test("🔴 where plaintext is forbidden the negotiating gate is let go only on a mode that sends nothing unencrypted", () => {
+  const allowed = [E2EE, MIXED, INTERLUDE_UNCONF];
+  const refused = [
+    undefined,
+    NEGOTIATING,
+    CALL_FULL_MODE,
+    OFF_MODE,
+    INTERLUDE_CONF,
+    INTERLUDE_NATIVE,
+    INTERLUDE_APP,
+  ];
+  for (const mode of allowed)
+    assert.equal(
+      negotiatingReleaseAllowed({ plaintextForbidden: true, mode }),
+      true,
+      mode.kind,
+    );
+  for (const mode of refused)
+    assert.equal(
+      negotiatingReleaseAllowed({ plaintextForbidden: true, mode }),
+      false,
+      String(mode?.kind),
+    );
+});
+
+test("🔴 only an explicit false lets the belt stand aside", () => {
+  for (const odd of [undefined, null, 0, "", "false"])
+    assert.equal(
+      negotiatingReleaseAllowed({
+        plaintextForbidden: odd as never,
+        mode: OFF_MODE,
+      }),
+      false,
+      String(odd),
+    );
 });

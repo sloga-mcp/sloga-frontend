@@ -10038,13 +10038,13 @@ if (plugin && CONFIGURATION.ENABLE_ANDROID_SCREEN_SHARE) {
         id="state-leg-preconnect-kind-check-dropped",
         what="the pre-connect re-read follows a mode that changed since the tap instead of refusing",
         file=STATE,
+        # G0b level 2 widened the keyless arm (the leg's own join answer may
+        # stop it too); the mutation still drops only the changed-mode check.
         search="""        modeAtConnect?.kind !== mode?.kind ||
         (modeAtConnect?.kind !== "e2ee" &&
-          !this.#legPlaintextAuthorized(modeAtConnect))
-""",
-        replace="""        modeAtConnect?.kind !== "e2ee" &&
-        !this.#legPlaintextAuthorized(modeAtConnect)
-""",
+          (!this.#legPlaintextAuthorized(modeAtConnect) ||""",
+        replace="""        (modeAtConnect?.kind !== "e2ee" &&
+          (!this.#legPlaintextAuthorized(modeAtConnect) ||""",
         specs=[STATE_WIRING_SPEC],
         must_red=[STATE_WIRING_SPEC],
     ),
@@ -17122,6 +17122,177 @@ MUTATIONS += [
     ),
 ]
 
+
+
+# G0b level 2: the call's encryption mode, from the join answer, and an
+# Encrypted only call with no way to send unencrypted media.
+VOICE_CALL_MODE = "voiceCallModePolicy.ts"
+VOICE_CALL_MODE_SPEC = "components/rtc/voiceCallModePolicy.test.ts"
+SETUP_POLICY = "mlsSessionSetupPolicy.ts"
+SETUP_POLICY_SPEC = "components/rtc/mlsSessionSetupPolicy.test.ts"
+FORBIDDEN_SPEC = "components/rtc/mlsCallSession.forbidden.test.ts"
+VOICE_REJOIN_SPEC = "components/rtc/voiceRejoinPolicy.test.ts"
+
+MUTATIONS += [
+    Mutation(
+        id="voice-mode-l2-unknown-reply-reads-automatic",
+        what="a join answer naming a mode this build does not know reads as Automatic, so a newer server's strict mode gets the plaintext escapes back",
+        file=VOICE_CALL_MODE,
+        search="""  if (value === "Open") return "Open";
+  return "EncryptedOnly";""",
+        replace="""  if (value === "Open") return "Open";
+  return value === "EncryptedOnly" ? "EncryptedOnly" : "Automatic";""",
+        specs=[VOICE_CALL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-l2-unknown-mode-allows-plaintext",
+        what="only an exact EncryptedOnly forbids plaintext, so a call whose mode is not known yet (undefined) offers Stay unencrypted",
+        file=VOICE_CALL_MODE,
+        search="""  return mode !== "Automatic" && mode !== "Open";""",
+        replace="""  return mode === "EncryptedOnly";""",
+        specs=[VOICE_CALL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-l2-token-connection-defaults-automatic",
+        what="a move on a ready-made token with no known mode to carry is taken as Automatic instead of Encrypted only",
+        file=VOICE_CALL_MODE,
+        search="""    : { mode: "EncryptedOnly", source: "fallback" };""",
+        replace="""    : { mode: "Automatic", source: "fallback" };""",
+        specs=[VOICE_CALL_MODE_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-l2-release-rule-ignores-forbidden",
+        what="the banner's release rule no longer asks the call's mode, so an Encrypted only call offers Stay unencrypted",
+        file=POLICY,
+        search="""  if (inputs.plaintextForbidden !== false) return false;
+  const mode = inputs.mode?.kind;""",
+        replace="""  const mode = inputs.mode?.kind;""",
+        specs=[POLICY_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-l2-belt-lets-everything-go",
+        what="the release belt lets `negotiating` go on any mode, so a session's plaintext verdict in an Encrypted only call empties the gate",
+        file=POLICY,
+        search="""  if (mode.kind === "negotiating" || mode.kind === "call_full") return false;
+  return !modeSendsUnencrypted(mode);""",
+        replace="""  return true;""",
+        specs=[POLICY_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-l2-nosession-escape-ignores-forbidden",
+        what="the no-session escape no longer asks the call's mode, so a hold in an Encrypted only call can be released to plaintext",
+        file=SETUP_POLICY,
+        search="""  if (input.plaintextForbidden !== false) return false;""",
+        replace="",
+        specs=[SETUP_POLICY_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-l2-session-goes-plaintext-when-forbidden",
+        what="the session settles on plaintext on the Delivery Service's feature_disabled in an Encrypted only call, releasing the gate",
+        file=SESSION,
+        search="""    if (this.#forbidsPlaintext()) {
+      this.#onLoud(new Error(ENCRYPTED_ONLY_NOT_ENCRYPTED));
+      return;
+    }""",
+        replace="",
+        specs=[FORBIDDEN_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-l2-session-confirm-reachable-when-forbidden",
+        what="the session's confirm path is reachable in an Encrypted only call, so Stay unencrypted / Turn off encryption works there",
+        file=SESSION,
+        search="""    if (this.#forbidsPlaintext()) return false;
+    if (this.#terminal()) return false;""",
+        replace="""    if (this.#terminal()) return false;""",
+        specs=[FORBIDDEN_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-l2-session-call-full-releases",
+        what="call_full releases the negotiating gate in an Encrypted only call, so the mic publishes unencrypted until the auto-leave lands",
+        file=SESSION,
+        search="""      !(forbidden && mode.kind === "call_full")""",
+        replace="""      true""",
+        specs=[FORBIDDEN_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-l2-mode-keyed-on-hadauth",
+        what="the call's mode is keyed on whether the attempt STARTED with a token, so a move whose token was dropped (and which joined) ignores its own answer",
+        file=STATE,
+        search="""        joined: !preMintedAuth,""",
+        replace="""        joined: !hadAuth,""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-l2-level-not-sent",
+        what="the join no longer sends voice_mode_level, so the server refuses this build on every Encrypted only channel",
+        file=STATE,
+        search="""              voiceModeLevel: VOICE_MODE_CLIENT_LEVEL,
+""",
+        replace="",
+        specs=[STATE_WIRING_SPEC, VOICE_REJOIN_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-l2-abandon-removed",
+        what="an app that cannot encrypt goes on to dial an Encrypted only call the server answered (it would publish unencrypted)",
+        file=STATE,
+        search="""      if (mustAbandonUnencryptable({ mode: voiceMode.mode, e2eeCapable })) {""",
+        replace="""      if (mustAbandonUnencryptable({ mode: "Automatic", e2eeCapable })) {""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-l2-confirm-call-plaintext-return-removed",
+        what="confirmCallPlaintext no longer returns first in an Encrypted only call, so a press that arrives anyway reaches the session",
+        file=STATE,
+        search="""    if (this.callPlaintextForbidden()) return;
+    let locked = true;""",
+        replace="""    let locked = true;""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-l2-session-not-told",
+        what="the session is built with plaintext allowed whatever the call's mode, so feature_disabled settles an Encrypted only call on plaintext",
+        file=STATE,
+        search="""          plaintextForbidden: plaintextForbidden(voiceMode.mode),""",
+        replace="""          plaintextForbidden: false,""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-l2-belt-removed",
+        what="the store's release closure no longer checks the call's mode before letting negotiating go",
+        file=STATE,
+        search="""          reason === "negotiating" &&
+          !negotiatingReleaseAllowed({""",
+        replace="""          false &&
+          !negotiatingReleaseAllowed({""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-l2-move-carries-nothing",
+        what="a token move no longer carries the old call's mode, so every move into an Open call reads as Encrypted only (and the reverse once the fallback changes)",
+        file=STATE,
+        search="""            carriedVoiceMode: this.#voiceModeLeaving(move.from),
+""",
+        replace="",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-l2-leg-ignores-forbidden",
+        what="the Android screen leg may connect without a key in an Encrypted only call",
+        file=STATE,
+        search="""    if (this.callPlaintextForbidden()) return false;
+    if (mode === undefined) return true;""",
+        replace="""    if (mode === undefined) return true;""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="voice-mode-l2-label-keyed-on-cached-channel",
+        what="the Open label reads the cached channel's mode instead of the call's join answer",
+        file=VOICE_CALL_CARD_STATUS,
+        search="""      mode: voice.callVoiceMode(),""",
+        replace="""      mode: voice.channel()?.voiceE2eeMode,""",
+        specs=[VOICE_CHANNEL_MODE_SPEC],
+    ),
+]
 
 if __name__ == "__main__":
     sys.exit(main())

@@ -201,6 +201,13 @@ export interface NoSessionConfirmInput {
   latchedError: boolean;
   /** The `negotiating` reason is still in the publish gate. */
   gateHeld: boolean;
+  /**
+   * The call forbids unencrypted media (an Encrypted only voice channel, or
+   * a call whose mode is not known: `plaintextForbidden` in
+   * `voiceCallModePolicy.ts`). REQUIRED, and anything but an explicit
+   * `false` forbids: a caller that forgets it must not get the escape.
+   */
+  plaintextForbidden: boolean;
 }
 
 /**
@@ -221,6 +228,9 @@ export interface NoSessionConfirmInput {
 export function canConfirmNoSessionPlaintext(
   input: NoSessionConfirmInput,
 ): boolean {
+  // An Encrypted only call has no way to send unencrypted media. The gate
+  // stays held and the banner offers Leave.
+  if (input.plaintextForbidden !== false) return false;
   return (
     !input.hasSession &&
     input.e2eeCapable &&

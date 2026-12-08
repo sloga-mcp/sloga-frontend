@@ -122,6 +122,7 @@ function connectBody(): string {
         moveLatchBypass?: boolean;
         answer?: boolean;
         video?: boolean;
+        carriedVoiceMode?: CallVoiceMode;
       },
     ): Promise<boolean> {`,
   );
@@ -140,6 +141,7 @@ function connectAttempt(): string {
         moveLatchBypass?: boolean;
         answer?: boolean;
         video?: boolean;
+        carriedVoiceMode?: CallVoiceMode;
       },
       bypassedRefusal?: JoinRefusalReason,
     ): Promise<boolean> {`,
@@ -444,6 +446,7 @@ test("source pin (S1): connect() steps past a latch only for a move token and an
     {
       movePreConnectBudgetMs: MOVE_PRECONNECT_BUDGET_MS,
       moveLatchBypass: true,
+      carriedVoiceMode: this.#voiceModeLeaving(move.from),
     },
   );`;
   assertWired("the move's token arm", tokenArm);
@@ -1413,7 +1416,8 @@ const LEG_KEY_READ = `const modeAtConnect = this.callMode();
   if (
     modeAtConnect?.kind !== mode?.kind ||
     (modeAtConnect?.kind !== "e2ee" &&
-      !this.#legPlaintextAuthorized(modeAtConnect))
+      (!this.#legPlaintextAuthorized(modeAtConnect) ||
+        legAnswerStopsKeylessLeg({ legReply: auth, hasKey: false })))
   ) {
     await this.#stopAndroidLeg();
     this.onErr(new Error(SHARE_UNAVAILABLE_NOW));
@@ -1522,7 +1526,8 @@ test("source pin (C9): the leg start's try ends: the key read, connect with that
 test("source pin (C9): #legPlaintextAuthorized is whole, and asked only by the binding key read", () => {
   assert.equal(
     bodyOf(`#legPlaintextAuthorized(mode: CallMode | undefined): boolean {`),
-    codeOf(`if (mode === undefined) return true;
+    codeOf(`if (this.callPlaintextForbidden()) return false;
+    if (mode === undefined) return true;
     switch (mode.kind) {
       case "off":
         return true;
@@ -3155,6 +3160,7 @@ test("source pin (W3 MUST 2, C-M1): stop+start only after a raw mic mute, then i
 const RING_OPTIONS = `{
   answer: opts?.answer === true && !opts?.rejoinAttempt && !hadAuth,
   video: opts?.video === true,
+  voiceModeLevel: VOICE_MODE_CLIENT_LEVEL,
 }`;
 
 test("source pin (ring): the key-status wait sits immediately before the readiness read, bounded and generation-checked, and stands nothing in for a missing status", () => {
@@ -3774,8 +3780,19 @@ test("source pin (ring): CallEnded is read only where a refused joinCall is hand
     throw error;
   }`;
   assert.equal(countWired(attempt, owned), 1, "the owned branch");
-  // The latch is recorded in that one place, below the CallEnded rethrow.
-  assert.equal(countWired(STATE_CODE, `this.#recordJoinRefusal(`), 1);
+  // The latch is recorded there, below the CallEnded rethrow, and in one
+  // other place: an Encrypted only answer to an app that cannot encrypt
+  // (`mustAbandonUnencryptable`), which is not a CallEnded either.
+  assert.equal(countWired(STATE_CODE, `this.#recordJoinRefusal(`), 2);
+  assert.equal(
+    countWired(
+      attempt,
+      `this.disconnect();
+      this.#recordJoinRefusal(channel, "VoiceModeNeedsDevice");`,
+    ),
+    1,
+    "the abandon",
+  );
   // And the only other reader is answerCall's log guard (pinned above).
   assert.equal(countWired(STATE_CODE, `isCallEnded(`), 2);
   assert.equal(countWired(attempt, `isCallEnded(`), 1);
@@ -3783,7 +3800,8 @@ test("source pin (ring): CallEnded is read only where a refused joinCall is hand
 
 test("source pin (ring): confirmCallPlaintext asks the lock first, above the session split, and reads the session only after it", () => {
   const confirm = bodyOf(`async confirmCallPlaintext(): Promise<void> {`);
-  const head = codeOf(`let locked = true;
+  const head = codeOf(`if (this.callPlaintextForbidden()) return;
+    let locked = true;
     try {
       locked = (await deviceLocked()) !== false;
     } catch {}
@@ -3795,7 +3813,7 @@ test("source pin (ring): confirmCallPlaintext asks the lock first, above the ses
     }`);
   assert.ok(
     confirm.startsWith(head),
-    `confirmCallPlaintext must open with the lock check, then the session read, then the split:\n${head}\nfound:\n${confirm.slice(0, head.length + 40)}`,
+    `confirmCallPlaintext must open with the Encrypted only return, then the lock check, then the session read, then the split:\n${head}\nfound:\n${confirm.slice(0, head.length + 40)}`,
   );
   // One lock question and one session read in the method, in that order.
   assert.equal(countWired(confirm, `deviceLocked(`), 1);
@@ -5451,4 +5469,161 @@ test("source pin (captions): teardown detaches captions before it resets the cal
       `the same depth as ${codeOf(reset)}`,
     );
   }
+});
+
+// --- G0b level 2: the call's encryption mode and Encrypted only ----------------
+// The mode of a call comes from that connection's own `join_call` answer, or,
+// for a member move on a ready-made token, from the call being left
+// (`voiceCallModePolicy.ts` owns the rules and their spec). These pins hold
+// `state.tsx` to asking those rules in the right places, and to handing the
+// answer to every plaintext release.
+
+test("source pin (G0b L2): the call's mode is set once per attempt, keyed on whether THIS attempt joined, before the gate", () => {
+  const attempt = connectAttempt();
+  const resolve = `const voiceMode = callVoiceModeForConnection({
+    joined: !preMintedAuth,
+    reply: auth,
+    carried: opts?.carriedVoiceMode,
+  });`;
+  assertWired("the resolution", resolve);
+  assert.equal(countWired(attempt, resolve), 1, "in #connectAttempt");
+  // Never keyed on whether the attempt STARTED with a token: a token the
+  // identity check drops sends the attempt through join_call.
+  assert.equal(countWired(STATE_CODE, `joined: !hadAuth`), 0);
+  // After the generation check that follows the join, before the gate.
+  const superseded = `if (gen !== this.#connectGen) {
+    room.removeAllListeners();
+    room.disconnect();
+    return false;
+  }`;
+  const gate = `if (e2eeCapable) this.#publishGate.add("negotiating");`;
+  const at = (s: string) => firstAt("#connectAttempt", attempt, s);
+  assert.ok(at(superseded) < at(resolve), "after the generation check");
+  assert.ok(at(resolve) < at(gate), "before the gate");
+  // Two writers only: here, and the teardown's clear.
+  assert.equal(countWired(STATE_CODE, `this.#setCallVoiceModeResolved(`), 2);
+  assert.equal(
+    countWired(attempt, `this.#setCallVoiceModeResolved(voiceMode);`),
+    1,
+  );
+  assert.equal(
+    countWired(
+      disconnectBody(),
+      `this.#setCallMode(undefined);
+      this.#setCallE2EECapable(false);
+      this.#setCallVoiceModeResolved(undefined);`,
+    ),
+    1,
+    "cleared with the call's other encryption state, after the latch",
+  );
+});
+
+test("source pin (G0b L2): an app that cannot encrypt never reaches a call that forbids unencrypted media", () => {
+  const attempt = connectAttempt();
+  const abandon = `if (mustAbandonUnencryptable({ mode: voiceMode.mode, e2eeCapable })) {
+    room.removeAllListeners();
+    room.disconnect();
+    if (voiceMode.source === "fallback") {
+      throw new Error("voice move: call mode unknown");
+    }
+    this.disconnect();
+    this.#recordJoinRefusal(channel, "VoiceModeNeedsDevice");
+    this.onErr(
+      new Error(this.#joinRefusalText(channel, "VoiceModeNeedsDevice")),
+    );
+    return false;
+  }
+  this.#setCallVoiceModeResolved(voiceMode);`;
+  assertWired("the abandon", abandon);
+  assert.equal(countWired(attempt, abandon), 1, "in #connectAttempt");
+  // Before the gate, which itself precedes the dial (pinned above).
+  const at = (s: string) => firstAt("#connectAttempt", attempt, s);
+  assert.ok(
+    at(abandon) < at(`if (e2eeCapable) this.#publishGate.add("negotiating");`),
+    "before the gate and the dial",
+  );
+});
+
+test("source pin (G0b L2): every plaintext release asks the call's mode", () => {
+  // The session is told at construction, on its own line after the iOS
+  // fallback flag.
+  assertWired(
+    "the session flag",
+    `confirmFallbackAllowed: !IOS_WEBKIT,
+    plaintextForbidden: plaintextForbidden(voiceMode.mode),`,
+  );
+  // Both release rules, from the one accessor.
+  assertWired(
+    "the banner's release rule",
+    `latchedError: this.callEncryptionError() !== undefined,
+      plaintextForbidden: this.callPlaintextForbidden(),
+    });`,
+  );
+  assertWired(
+    "the no-session escape",
+    `gateHeld: this.#publishGate.has("negotiating"),
+      plaintextForbidden: this.callPlaintextForbidden(),`,
+  );
+  assert.equal(
+    bodyOf(`callPlaintextForbidden(): boolean {`),
+    codeOf(`return plaintextForbidden(this.callVoiceModeResolved()?.mode)`),
+  );
+  // The one path every session release takes keeps `negotiating` unless the
+  // mode sends nothing unencrypted.
+  assertWired(
+    "the release belt",
+    `resumePublishing: (reason) => {
+      if (
+        reason === "negotiating" &&
+        !negotiatingReleaseAllowed({
+          plaintextForbidden: this.callPlaintextForbidden(),
+          mode: this.#mlsSession?.callMode(),
+        })
+      ) {
+        console.error("[rtc] kept the publish gate: encrypted-only call");
+        return Promise.resolve();
+      }
+      return this.#resumeGate(room, reason);
+    },`,
+  );
+  // Five readers: the leg, confirmCallPlaintext, the no-session escape,
+  // the banner's release rule and the belt above.
+  assert.equal(countWired(STATE_CODE, `this.callPlaintextForbidden()`), 5);
+});
+
+test("source pin (G0b L2): a token move carries the mode of the call being left, read before connect() tears it down", () => {
+  const move = handleMove();
+  assert.equal(
+    countWired(move, `carriedVoiceMode: this.#voiceModeLeaving(move.from),`),
+    1,
+  );
+  assert.equal(countWired(STATE_CODE, `carriedVoiceMode:`), 1);
+  // Only the token arm carries one: the tokenless arm joins and is answered.
+  assert.equal(countWired(move, `attempt = this.connect(destination);`), 1);
+  assert.equal(
+    bodyOf(`#voiceModeLeaving(from: string): CallVoiceMode | undefined {`),
+    codeOf(`if (this.channel()?.id === from) {
+      const live = this.callVoiceMode();
+      if (live !== undefined) return live;
+    }
+    const kept = this.#lastInvoluntaryVoiceMode;
+    return kept !== undefined &&
+      kept.channelId === from &&
+      this.#lastInvoluntaryChannelId === from
+      ? kept.mode
+      : undefined`),
+  );
+});
+
+test("source pin (G0b L2): the two Encrypted only refusals each have their own sentence", () => {
+  assertWired(
+    "too old",
+    `case "VoiceModeAppTooOld":
+      return t\`This channel only allows encrypted calls, and this version of the app is too old for it. Update the app to join.\`;`,
+  );
+  assertWired(
+    "needs a device",
+    `case "VoiceModeNeedsDevice":
+      return t\`This channel only allows encrypted calls. To join, use an app with call encryption turned on.\`;`,
+  );
 });

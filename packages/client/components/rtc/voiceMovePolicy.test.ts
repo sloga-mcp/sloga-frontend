@@ -347,6 +347,10 @@ test("of every latched refusal reason, exactly two are bypassed", () => {
     UnknownNode: false,
     MediaE2EEDisabled: false,
     DeviceNotRegistered: false,
+    // An Encrypted only channel's refusals are about this app, not the
+    // member's rights: a move token never steps past them.
+    VoiceModeAppTooOld: false,
+    VoiceModeNeedsDevice: false,
   };
   for (const [reason, bypass] of Object.entries(expected))
     assert.equal(moveBypassesRefusalLatch(reason), bypass, reason);

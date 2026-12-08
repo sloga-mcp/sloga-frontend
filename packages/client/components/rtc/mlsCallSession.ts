@@ -119,6 +119,7 @@ import {
   loudHealVerdict,
   loudModeFallback,
   mixDetectedAction,
+  modeSendsUnencrypted,
   modeUnderLoudLatch,
   parseCtlPayload,
   rotationWindowMs,
@@ -184,6 +185,12 @@ const WELCOME_CURRENCY_DEADLINE_MS = SUBMIT_TIMEOUT_MS;
  * transport error: its message names the group id.
  */
 const ENCRYPTION_UNCONFIRMED = "This call's encryption could not be confirmed";
+/**
+ * The server answered that this call is not encrypted, in a voice channel
+ * that only allows encrypted calls. Shown to the user as the call's error.
+ */
+export const ENCRYPTED_ONLY_NOT_ENCRYPTED =
+  "This channel only allows encrypted calls, and this call could not be encrypted";
 /** Park/gap-refetch attempts before escalating to desync → rejoin (M4). */
 const MAX_PARK_ATTEMPTS = 8;
 /** Per-envelope transient-error retries before ack+drop-as-poison (item 4). */
@@ -1220,6 +1227,25 @@ export interface MlsCallSessionDeps {
    * it) refuses the fallback. Fails closed.
    */
   confirmFallbackAllowed: boolean;
+  /**
+   * This call may never send unencrypted media from this app: the server
+   * answered the join as an Encrypted only voice channel (or the mode is not
+   * known; `plaintextForbidden` in `voiceCallModePolicy.ts`). The server
+   * admitted this app to such a call because it claims to have no way to do
+   * that, so with this set:
+   *
+   * - the Delivery Service answering "encryption is off" is a loud failure
+   *   with the gate held, never the quiet plaintext call (`#toPlaintext`);
+   * - no plaintext confirmation is reachable (`confirmReachable`);
+   * - the mode can never become `off` or a confirmed interlude, `call_full`
+   *   never releases the `negotiating` gate (`#setMode`), and the send path
+   *   is never switched to unencrypted (`#applyMode`).
+   *
+   * Enforced at those four places and not at their callers, so a path added
+   * later is covered too. Required, and read as `!== false`: anything but an
+   * explicit `false` forbids. Fails closed.
+   */
+  plaintextForbidden: boolean;
 }
 
 /** What the resume prefetch hands the session: commits carry their bodies. */
@@ -8399,6 +8425,18 @@ export class MlsCallSession {
     // rejoin declaring and clearing a mix, then the T2 warm resume) can no
     // longer end in a red chip with no banner and the promised pause lifted.
     mode = modeUnderLoudLatch(mode, this.#loudLatched);
+    // Encrypted only: the two labels that mean "sending unencrypted" cannot
+    // be set. Whatever asked for one, the call stays in `negotiating`, whose
+    // gate is held. A backstop: `#toPlaintext` and `confirmReachable` stop
+    // the known ways here before they start.
+    const forbidden = this.#forbidsPlaintext();
+    if (forbidden && modeSendsUnencrypted(mode)) {
+      console.error(
+        "[mls] refused an unencrypted call mode in an encrypted-only call:",
+        mode.kind,
+      );
+      mode = { kind: "negotiating" };
+    }
     const wasNegotiating = this.#callMode.kind === "negotiating";
     this.#callMode = mode;
     // Slice 0: the label reaching `e2ee` is the join's end for the session's
@@ -8422,7 +8460,14 @@ export class MlsCallSession {
     }
     if (mode.kind === "negotiating" && !wasNegotiating) {
       void this.#media?.pausePublishing?.("negotiating");
-    } else if (mode.kind !== "negotiating" && wasNegotiating) {
+    } else if (
+      mode.kind !== "negotiating" &&
+      wasNegotiating &&
+      // Encrypted only: `call_full` ends the call (auto-leave), but until the
+      // leave lands nothing may publish, and the send path was never made
+      // encrypted. It keeps the gate.
+      !(forbidden && mode.kind === "call_full")
+    ) {
       void this.#media?.resumePublishing?.("negotiating");
     }
     this.#media?.onCallModeChanged?.(mode, {
@@ -8491,6 +8536,14 @@ export class MlsCallSession {
               await this.#media?.resumePublishing?.(effect.reason);
               break;
             case "set_e2ee":
+              // Encrypted only: the send path is never switched to
+              // unencrypted.
+              if (!effect.enabled && this.#forbidsPlaintext()) {
+                console.error(
+                  "[mls] refused to switch encryption off in an encrypted-only call",
+                );
+                break;
+              }
               if (!effect.enabled) this.#e2eeEnabled = false;
               await this.#media?.setEncryptionEnabled?.(effect.enabled);
               break;
@@ -8592,6 +8645,9 @@ export class MlsCallSession {
    * `#announcedBy` cleared or a mode applied.
    */
   confirmReachable(): boolean {
+    // Encrypted only: nothing to confirm, on any path (the native dialog, the
+    // in-app confirm, and the re-check after a dialog all ask here).
+    if (this.#forbidsPlaintext()) return false;
     if (this.#terminal()) return false;
     const mode = this.#callMode;
     if (mode.kind === "mixed") return true;
@@ -8932,6 +8988,11 @@ export class MlsCallSession {
     return this.#state === "closed" || this.#state === "plaintext";
   }
 
+  /** See `plaintextForbidden` on the deps. Only an explicit `false` allows. */
+  #forbidsPlaintext(): boolean {
+    return this.#deps.plaintextForbidden !== false;
+  }
+
   #toActive(): void {
     this.#reestablishes = 0;
     this.#setState("active");
@@ -8948,6 +9009,12 @@ export class MlsCallSession {
   }
 
   #toPlaintext(): void {
+    // Encrypted only: there is no plain version of this call. The gate stays
+    // held and the call goes loud; the user can leave.
+    if (this.#forbidsPlaintext()) {
+      this.#onLoud(new Error(ENCRYPTED_ONLY_NOT_ENCRYPTED));
+      return;
+    }
     // Quiet (L4) — feature off / not an E2EE call; NOT a loud failure.
     this.#setState("plaintext");
     this.#setMode({ kind: "off" }); // T0a — no chrome on a plain voice call

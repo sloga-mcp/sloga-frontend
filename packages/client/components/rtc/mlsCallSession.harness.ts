@@ -179,6 +179,12 @@ export interface ConnectOptions {
    * otherwise: every shell but iOS, today's routing, passed explicitly).
    */
   confirmFallbackAllowed?: boolean;
+  /**
+   * The session's `plaintextForbidden` dep for this connect. Absent ⇒ the
+   * world's `plaintextForbidden` (`false` unless a spec says otherwise: an
+   * Automatic or Open call, every call before the setting existed).
+   */
+  plaintextForbidden?: boolean;
 }
 
 /**
@@ -2202,6 +2208,14 @@ export class World {
    * connect.
    */
   confirmFallbackAllowed = true;
+  /**
+   * What `state.tsx` passes the session as `plaintextForbidden`: `false` for
+   * an Automatic or Open call. A spec modelling an Encrypted only voice
+   * channel sets it `true` (through `newWorld`'s options or here, before the
+   * seat boots); one modelling a caller that omits it sets it `undefined`,
+   * which the session must read as forbidden.
+   */
+  plaintextForbidden = false;
 
   /**
    * Gate (d) — the senders whose frames the worker is currently DROPPING at an
@@ -2501,6 +2515,7 @@ export class World {
     abortResumePrefetch,
     prefetchFromBridge = false,
     confirmFallbackAllowed = this.confirmFallbackAllowed,
+    plaintextForbidden = this.plaintextForbidden,
   }: ConnectOptions): void {
     const page = this.#page;
     const bridge = this.bridge;
@@ -2527,6 +2542,7 @@ export class World {
       channelId: this.channelId,
       startupWipeTokens: page.tokens,
       confirmFallbackAllowed,
+      plaintextForbidden,
       ...(prefetch ? { resumePrefetch: prefetch } : {}),
       ...(abort ? { abortResumePrefetch: abort } : {}),
     });
@@ -4333,12 +4349,17 @@ export function newWorld(
     abortResumePrefetch?: AbortResumePrefetchDep;
     /** Sets `World.confirmFallbackAllowed` for every connect of this seat. */
     confirmFallbackAllowed?: boolean;
+    /** Sets `World.plaintextForbidden` for every connect of this seat. */
+    plaintextForbidden?: boolean;
   } = {},
 ): World {
   installClock(t);
   const world = new World(role, channelId);
   if (opts.confirmFallbackAllowed !== undefined) {
     world.confirmFallbackAllowed = opts.confirmFallbackAllowed;
+  }
+  if (opts.plaintextForbidden !== undefined) {
+    world.plaintextForbidden = opts.plaintextForbidden;
   }
   seat?.(world); // seat extra members BEFORE the ladder reads the roster
   world.boot({

@@ -105,14 +105,18 @@ EXPECTED=(
   # Re-measured (117 -> 132) by wave J: the witness-only amber escalation,
   # the join-window ledger and readiness "paused" (WJ1); 132 -> 139 by Stage
   # 5 fix round F2 (the chip's pausedByServer, M1's unresolved identities,
-  # m1's re-arm).
-  "components/rtc/mlsCallModePolicy.test.ts 139 0"
+  # m1's re-arm); 139 -> 145 by G0b level 2 (which modes send unencrypted,
+  # the Encrypted only release belt, the required plaintextForbidden input).
+  "components/rtc/mlsCallModePolicy.test.ts 145 0"
   "components/rtc/mlsCallSession.drainfail.test.ts 33 0"
   # Out of alphabetical order on purpose: its sorted slot abuts the
   # `mlsRejoinPolicy` row the rejoin-resume branch bumps, and adjacent edits
   # conflict on merge. Kept beside the late-drain guard's other spec instead.
   "components/rtc/mlsRefetchPolicy.test.ts 39 0"
   "components/rtc/mlsCallSession.escape.test.ts 17 0"
+  # G0b level 2: an Encrypted only call's session never settles on
+  # unencrypted (each forbidden row with a control twin). First measured at 19.
+  "components/rtc/mlsCallSession.forbidden.test.ts 19 0"
   "components/rtc/mlsCallSession.falsered.test.ts 11 0"
   "components/rtc/mlsCallSession.fleet.test.ts 31 0"
   "components/rtc/mlsCallSession.groupscope.test.ts 19 0"
@@ -158,7 +162,7 @@ EXPECTED=(
   "components/rtc/mlsLeafRejectionPolicy.test.ts 26 0"
   "components/rtc/mlsNegotiatingFailsafe.test.ts 13 0"
   "components/rtc/mlsRejoinPolicy.test.ts 54 0"
-  "components/rtc/mlsSessionSetupPolicy.test.ts 19 0"
+  "components/rtc/mlsSessionSetupPolicy.test.ts 21 0"
   "components/rtc/rosterReconcile.test.ts 34 0"
   "components/rtc/localPublicationEncryption.test.ts 10 0"
   "components/rtc/plaintextCryptorPolicy.test.ts 12 0"
@@ -238,7 +242,9 @@ EXPECTED=(
   # that removes nothing.
   # 111 with the caption pins: the caption ingest gate, the clear when a plain
   # call upgrades to encrypted, and the detach before the capability reset.
-  "components/rtc/stateWiring.test.ts 111 0"
+  # 116 with G0b level 2: the call's mode and where it is set, the abandon,
+  # every plaintext release asking it, the move carry and the refusal texts.
+  "components/rtc/stateWiring.test.ts 116 0"
   # The AFK channel and its merge with member moves (FE-2). Before it this
   # gate ran NO AFK spec, and none of the ladder that decides whether a
   # client follows a move. memberGate's opt-in skip is not in its row: see
@@ -251,7 +257,11 @@ EXPECTED=(
   # contact list the phone keeps for the ring. None ran in any gate before.
   "components/rtc/answerPolicy.test.ts 26 0"
   "components/rtc/outgoingRingPolicy.test.ts 37 0"
-  "components/rtc/joinRefusalPolicy.test.ts 18 0"
+  "components/rtc/joinRefusalPolicy.test.ts 19 0"
+  # G0b level 2: the per-call mode from the join answer, what it forbids, and
+  # the two Encrypted only refusals. First measured at 14; 15 with the refusal
+  # read from the response text.
+  "components/rtc/voiceCallModePolicy.test.ts 15 0"
   "components/rtc/ringDuration.test.ts 11 0"
   # Full screen or banner for a ring while the app is on screen.
   "components/rtc/ringStyle.test.ts 9 0"
@@ -285,8 +295,9 @@ EXPECTED=(
   "src/lib/afkChannelSettings.test.ts 51 0"
   # Voice channel encryption mode: the request mappers, the level gate, the
   # list lock that is never green and the Open call's label (which pins
-  # VoiceCallCardStatus.tsx's chip). First measured at 53.
-  "src/lib/voiceChannelMode.test.ts 53 0"
+  # VoiceCallCardStatus.tsx's chip). First measured at 53; 54 at level 2
+  # (the label keys on the call's own mode, and the level rows flipped).
+  "src/lib/voiceChannelMode.test.ts 54 0"
   # Translation routing, which fails closed: where a text may be translated
   # (on the device or by the server) and when it may not be at all, the
   # translation helpers, the sensitivity rules, and a scan holding every
@@ -611,6 +622,8 @@ SPECS=(components/rtc/mls*.test.ts components/rtc/rosterReconcile.test.ts
   components/rtc/answerPolicy.test.ts
   components/rtc/outgoingRingPolicy.test.ts
   components/rtc/joinRefusalPolicy.test.ts
+  # G0b level 2: no `mls*` glob reaches it.
+  components/rtc/voiceCallModePolicy.test.ts
   components/rtc/ringDuration.test.ts
   components/rtc/ringStyle.test.ts
   components/rtc/cameraFlip.test.ts
@@ -851,6 +864,9 @@ FILES=(components/rtc/mlsCallSession.ts components/rtc/mlsCallModePolicy.ts
   components/rtc/outgoingRingPolicy.test.ts
   components/rtc/joinRefusalPolicy.ts
   components/rtc/joinRefusalPolicy.test.ts
+  components/rtc/voiceCallModePolicy.ts
+  components/rtc/voiceCallModePolicy.test.ts
+  components/rtc/mlsCallSession.forbidden.test.ts
   components/rtc/incomingCall.ts components/rtc/ringDuration.test.ts
   components/rtc/ringStyle.ts components/rtc/ringStyle.test.ts
   # The Slim call screen and the modules it and the Answer path added (FW2).

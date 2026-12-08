@@ -457,7 +457,7 @@ test("🔴 #connectAttempt passes opts?.rejoinAttempt to joinCall as its 5th arg
   assert.equal(args[4], "opts?.rejoinAttempt");
   assert.equal(
     args[5],
-    "{ answer: opts?.answer === true && !opts?.rejoinAttempt && !hadAuth, video: opts?.video === true, }",
+    "{ answer: opts?.answer === true && !opts?.rejoinAttempt && !hadAuth, video: opts?.video === true, voiceModeLevel: VOICE_MODE_CLIENT_LEVEL, }",
     "the ring options: a rejoin attempt, or an attempt that started with a ready-made token, never sends `answer`",
   );
 });
@@ -711,7 +711,10 @@ test("🔴 stoat.js joinCall takes rejoin 5th and sends it as the body key `rejo
     `stoat.js joinCall takes ${params.length} parameters ${JSON.stringify(params)}; the 5th is rejoin, the 6th the ring options`,
   );
   assert.equal(params[4], "rejoin?: boolean");
-  assert.equal(params[5], "opts?: { answer?: boolean; video?: boolean }");
+  assert.equal(
+    params[5],
+    "opts?: { answer?: boolean; video?: boolean; voiceModeLevel?: number }",
+  );
   const post = /\.api\.post\(/.exec(body);
   assert.ok(post, "stoat.js joinCall no longer posts through client.api.post");
   const postArgs = topLevelItems(

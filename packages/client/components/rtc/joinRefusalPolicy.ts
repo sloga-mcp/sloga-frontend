@@ -35,6 +35,7 @@
  */
 
 import { isDeviceNotRegisteredRefusal } from "./e2eeDeviceReadiness.ts";
+import { voiceModeJoinRefusal } from "./voiceCallModePolicy.ts";
 
 /**
  * `join_call` error types (delta `routes/channels/voice_join.rs`) whose answer
@@ -78,7 +79,16 @@ export type JoinRefusalReason =
    * with a catch-all `map_err` over `fetch_e2ee_identity`, so a database blip
    * says the same thing, and no client behaviour may turn on it.
    */
-  | "DeviceNotRegistered";
+  | "DeviceNotRegistered"
+  /**
+   * SYNTHETIC, two more `FailedValidation` texts: an Encrypted only voice
+   * channel refused the join because this build is too old for it, or
+   * because the app has no encryption device (`voiceCallModePolicy.ts`).
+   * Split out so the user is told which. Nothing may depend on which of the
+   * two arrives when both apply.
+   */
+  | "VoiceModeAppTooOld"
+  | "VoiceModeNeedsDevice";
 
 const TERMINAL_JOIN_REFUSALS: ReadonlySet<string> = new Set<JoinRefusalReason>([
   "NotAVoiceChannel",
@@ -105,6 +115,8 @@ export function classifyJoinRefusal(
 ): JoinRefusalReason | undefined {
   // Same terminal verdict, a name the user can be told something about.
   if (isDeviceNotRegisteredRefusal(error)) return "DeviceNotRegistered";
+  const voiceMode = voiceModeJoinRefusal(error);
+  if (voiceMode !== undefined) return voiceMode;
   const body = error as
     | { type?: unknown; feature?: unknown }
     | null

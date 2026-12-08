@@ -5118,6 +5118,14 @@ msgstr "Encrypted · unverified"
 msgid "Encrypted calls are turned off on this server right now."
 msgstr "Encrypted calls are turned off on this server right now."
 
+#: components/rtc/state.tsx
+msgid "This channel only allows encrypted calls, and this version of the app is too old for it. Update the app to join."
+msgstr "This channel only allows encrypted calls, and this version of the app is too old for it. Update the app to join."
+
+#: components/rtc/state.tsx
+msgid "This channel only allows encrypted calls. To join, use an app with call encryption turned on."
+msgstr "This channel only allows encrypted calls. To join, use an app with call encryption turned on."
+
 #: components/app/interface/settings/user/Encryption.tsx
 msgid "Encrypted calls aren't available on this device yet."
 msgstr "Encrypted calls aren't available on this device yet."
@@ -5249,6 +5257,10 @@ msgstr "Encryption is off for this device. New direct messages are no longer end
 #: components/ui/components/features/voice/callCard/VoiceCallDowngradeBanner.tsx
 msgid "Encryption on this device is set up for a different account, so calls here cannot be encrypted. Resetting clears this device's encryption — including encrypted messages stored on it — and sets it up again for the account you are signed in as."
 msgstr "Encryption on this device is set up for a different account, so calls here cannot be encrypted. Resetting clears this device's encryption — including encrypted messages stored on it — and sets it up again for the account you are signed in as."
+
+#: components/ui/components/features/voice/callCard/VoiceCallDowngradeBanner.tsx
+msgid "This device's encryption isn't registered to your account, so this call can't be encrypted. Set encryption up again on this device, or leave."
+msgstr "This device's encryption isn't registered to your account, so this call can't be encrypted. Set encryption up again on this device, or leave."
 
 #: components/rtc/state.tsx
 msgid "Encryption on this device isn't registered to your account, so calls can't be joined here. Open Settings → Encryption to fix it."
@@ -9835,6 +9847,10 @@ msgstr "Restrict items to classes that can use them"
 #: components/ui/components/features/voice/callCard/VoiceCallDowngradeBanner.tsx
 msgid "Resume to be heard — yours should stay paused until you do."
 msgstr "Resume to be heard — yours should stay paused until you do."
+
+#: components/ui/components/features/voice/callCard/VoiceCallDowngradeBanner.tsx
+msgid "This channel only allows encrypted calls."
+msgstr "This channel only allows encrypted calls."
 
 #: components/ui/components/features/voice/callCard/VoiceCallDowngradeBanner.tsx
 msgid "Resume unencrypted"

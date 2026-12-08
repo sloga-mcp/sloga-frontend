@@ -103,6 +103,9 @@ export function VoiceCallDowngradeBanner() {
   const banner = (): CallBanner => voice.callBanner();
   const kind = () => banner().kind;
   const readiness = () => voice.callEncryptionReadiness();
+  // This call may not send unencrypted media (Encrypted only, or a mode not
+  // known): sentences that offer a way to do so have a variant without it.
+  const forbidden = () => voice.callPlaintextForbidden();
   const isDowngrade = () => kind() !== "none";
 
   // Debounce first paint: only show once the downgrade state has persisted.
@@ -330,6 +333,18 @@ export function VoiceCallDowngradeBanner() {
                 sets it up again for the account you are signed in as.
               </Trans>
             </Match>
+            <Match
+              when={
+                kind() === "device_not_set_up" && deviceRefused() && forbidden()
+              }
+            >
+              {/* Encrypted only: there is no continuing without it. */}
+              <Trans>
+                This device's encryption isn't registered to your account, so
+                this call can't be encrypted. Set encryption up again on this
+                device, or leave.
+              </Trans>
+            </Match>
             <Match when={kind() === "device_not_set_up" && deviceRefused()}>
               <Trans>
                 This device's encryption isn't registered to your account, so
@@ -417,6 +432,16 @@ export function VoiceCallDowngradeBanner() {
                   encrypted.
                 </Trans>
               </Match>
+              {/* Encrypted only: "turn off encryption" and "resume" are not
+                  on offer, so the two sentences below that name them fall to
+                  the hedge. */}
+              <Match
+                when={
+                  forbidden() && (kind() === "mixed" || kind() === "interlude")
+                }
+              >
+                <Trans>Your audio and video should stay paused.</Trans>
+              </Match>
               <Match when={kind() === "mixed"}>
                 <Trans>
                   Your audio and video should be paused until you turn off
@@ -429,6 +454,13 @@ export function VoiceCallDowngradeBanner() {
                 </Trans>
               </Match>
             </Switch>
+          </Show>
+          {/* Line C — only where the server said so for this call (its join
+              answer, or the call a move came from), never on the app's own
+              caution. A sibling, like Line B. */}
+          <Show when={kind() !== "securing" && voice.callNamesEncryptedOnly()}>
+            {" "}
+            <Trans>This channel only allows encrypted calls.</Trans>
           </Show>
         </Text>
         {/* `securing` is a notice with nothing to decide yet: NO controls —
