@@ -9,6 +9,23 @@ import type { ChangelogResponse } from "./Changelog";
  */
 export const CHANGELOGS: ChangelogResponse[] = [
   // ==========================================================================
+  // v0.76.0 (written 2026-12-09 by the merge steward, /home/mcp/sweep076/
+  // notes076.md, checked against main af11e0e3). Same copy constraints as
+  // below. Guest access (features.guests) and the per-channel call encryption
+  // setting (features.voice_e2ee_mode) ship switched off and are not
+  // announced; the green call badge is the only change users see.
+  {
+    id: "sloga-2026-12-09",
+    title: "Patch Notes",
+    published_at: "2026-12-09T12:00:00.000Z",
+    web_version: "0.76.0",
+    markdown_content: `## v0.76.0: Clearer Encrypted Calls
+
+### 📞 Calls
+- **Easier to see when a call is encrypted:** the "End-to-end encrypted" label in a call is now a green badge. Your app shows it only after checking the call's encryption itself.
+`,
+  },
+  // ==========================================================================
   // v0.75.0 (written 2026-12-07 by the merge steward from the v0.75 notes,
   // /home/mcp/sweep075/notes075.md, bullets checked against the landed code).
   // Same copy constraints as below: no Cipher, purchase or pricing lines; no
