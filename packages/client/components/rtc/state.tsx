@@ -14213,6 +14213,12 @@ class Voice {
         return this.#deviceRefusedAt() !== undefined
           ? t`Encryption on this device isn't registered to your account, so calls can't be joined here. Open Settings → Encryption to fix it.`
           : t`The call server wouldn't accept this device's encryption.`;
+      case "GuestCallEncrypted":
+        // Every channel until an owner sets one to Open with guests allowed.
+        // Same words as the app-wide error text for this refusal.
+        return t`This call is end-to-end encrypted, so guests can't join it.`;
+      case "GuestNotAllowed":
+        return t`Guests can't do that. Create your account to unlock everything.`;
       case "MediaE2EEDisabled":
         return t`Encrypted calls are turned off on this server right now.`;
       case "VoiceModeAppTooOld":

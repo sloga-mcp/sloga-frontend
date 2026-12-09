@@ -351,6 +351,10 @@ test("of every latched refusal reason, exactly two are bypassed", () => {
     // member's rights: a move token never steps past them.
     VoiceModeAppTooOld: false,
     VoiceModeNeedsDevice: false,
+    // A guest's refusals are about the guest, not the channel's roster: a
+    // moderator's move never takes a guest into a call guests can't join.
+    GuestCallEncrypted: false,
+    GuestNotAllowed: false,
   };
   for (const [reason, bypass] of Object.entries(expected))
     assert.equal(moveBypassesRefusalLatch(reason), bypass, reason);

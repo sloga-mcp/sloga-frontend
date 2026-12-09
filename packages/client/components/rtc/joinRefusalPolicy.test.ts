@@ -340,6 +340,8 @@ const REFUSAL_BODIES: Record<
     type: "FailedValidation",
     error: "voice channel requires an encryption device",
   },
+  GuestCallEncrypted: { type: "GuestCallEncrypted" },
+  GuestNotAllowed: { type: "GuestNotAllowed" },
 };
 
 test("the two Encrypted only refusals are named by their exact text", () => {
@@ -378,7 +380,14 @@ test("the two Encrypted only refusals are named by their exact text", () => {
 // refusals ARE read from the response text, because that is the only shape
 // a refused join reaches the app in, and without it a web user or guest
 // pressing Join on such a channel would be told nothing.
-const READ_FROM_TEXT = new Set(["VoiceModeAppTooOld", "VoiceModeNeedsDevice"]);
+// The two guest refusals joined them on 2026-12-09, for the same reason: a
+// guest pressing Join heard the leave sound and was told nothing.
+const READ_FROM_TEXT = new Set([
+  "VoiceModeAppTooOld",
+  "VoiceModeNeedsDevice",
+  "GuestCallEncrypted",
+  "GuestNotAllowed",
+]);
 
 test("response text is not read, except for the two Encrypted only refusals", () => {
   // This pins what the classifier does today. Reading the text would turn on
@@ -403,8 +412,33 @@ test("response text is not read, except for the two Encrypted only refusals", ()
       checked++;
     }
   }
-  // Ten reasons, each with and without a location.
-  assert.equal(checked, 20);
+  // Twelve reasons, each with and without a location.
+  assert.equal(checked, 24);
+});
+
+test("a guest's refused join is named, from the text or the object", () => {
+  // The exact text delta sends a guest on a channel that does not take
+  // guests (the 2026-12-09 report, captured live).
+  assert.equal(
+    classifyJoinRefusal('{"type":"GuestCallEncrypted"}'),
+    "GuestCallEncrypted",
+  );
+  assert.equal(
+    classifyJoinRefusal({ type: "GuestNotAllowed" }),
+    "GuestNotAllowed",
+  );
+  // Only those two guest types: the other guest errors are not join_call
+  // answers, and a near miss is no refusal.
+  for (const text of [
+    '{"type":"GuestsDisabled"}',
+    '{"type":"guestcallencrypted"}',
+    '{"type":"GuestCallEncrypted "}',
+    "GuestCallEncrypted",
+    "",
+  ])
+    assert.equal(classifyJoinRefusal(text), undefined, text);
+  // Control: the other terminal types are still not read from text.
+  assert.equal(classifyJoinRefusal('{"type":"MissingPermission"}'), undefined);
 });
 
 test("an Answer that finds the ring over is not a terminal refusal", () => {

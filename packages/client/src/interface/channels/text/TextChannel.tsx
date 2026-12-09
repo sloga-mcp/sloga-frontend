@@ -285,8 +285,16 @@ export function TextChannel(props: ChannelPageProps) {
   // Which channel has its newest message on screen in the list (Messages).
   // Only a 1:1 DM measures, and only while the server offers message
   // status; any other list is never measured.
+  //
+  // The channel is checked against the current client first. A sign-out
+  // swaps the client while this page is still mounted, and a channel the
+  // client no longer holds throws on `.type`; that error stopped the page
+  // from updating, so a guest who left stayed on the server's screen
+  // (2026-12-09, seen live).
   const statusList = () =>
-    props.channel.type === "DirectMessage" && client().messageStatusSupported();
+    client().channels.has(props.channel.id) &&
+    props.channel.type === "DirectMessage" &&
+    client().messageStatusSupported();
   const [newestOnScreen, setNewestOnScreen] = createSignal<string>();
   createEffect(() => {
     if (!statusList()) setNewestOnScreen(undefined);

@@ -34,6 +34,8 @@
  *    for a channel.
  */
 
+import { apiErrorType } from "../client/apiErrorType.ts";
+
 import { isDeviceNotRegisteredRefusal } from "./e2eeDeviceReadiness.ts";
 import { voiceModeJoinRefusal } from "./voiceCallModePolicy.ts";
 
@@ -88,7 +90,23 @@ export type JoinRefusalReason =
    * two arrives when both apply.
    */
   | "VoiceModeAppTooOld"
-  | "VoiceModeNeedsDevice";
+  | "VoiceModeNeedsDevice"
+  /**
+   * A guest refused a call: `GuestCallEncrypted` (the channel is not Open
+   * with guests allowed, which is every channel until an owner sets one) and
+   * `GuestNotAllowed` (the guest is being removed or upgraded). Read from the
+   * response text as well, like the two above: that is the shape a refused
+   * join reaches the app in, and without it a guest pressing Join heard the
+   * leave sound and was told nothing (owner report, 2026-12-09).
+   */
+  | "GuestCallEncrypted"
+  | "GuestNotAllowed";
+
+/** The guest refusals, read from an object body or the response text. */
+const GUEST_JOIN_REFUSALS: ReadonlySet<string> = new Set<JoinRefusalReason>([
+  "GuestCallEncrypted",
+  "GuestNotAllowed",
+]);
 
 const TERMINAL_JOIN_REFUSALS: ReadonlySet<string> = new Set<JoinRefusalReason>([
   "NotAVoiceChannel",
@@ -105,8 +123,9 @@ const TERMINAL_JOIN_REFUSALS: ReadonlySet<string> = new Set<JoinRefusalReason>([
  * LiveKit error or nothing at all, is not a refusal.
  *
  * A refused join arrives from stoat.js as the response text, a string such
- * as `{"type":"NotAVoiceChannel"}`. This function does not read that shape:
- * a string answers `undefined`, whatever it holds. A reader that must
+ * as `{"type":"NotAVoiceChannel"}`. This function does not read that shape,
+ * except for the two Encrypted only texts and the two guest refusals: any
+ * other string answers `undefined`, whatever it holds. A reader that must
  * understand the text uses `apiErrorType` from
  * `components/client/apiErrorType.ts`.
  */
@@ -117,6 +136,10 @@ export function classifyJoinRefusal(
   if (isDeviceNotRegisteredRefusal(error)) return "DeviceNotRegistered";
   const voiceMode = voiceModeJoinRefusal(error);
   if (voiceMode !== undefined) return voiceMode;
+  const guest = apiErrorType(error);
+  if (guest !== undefined && GUEST_JOIN_REFUSALS.has(guest)) {
+    return guest as JoinRefusalReason;
+  }
   const body = error as
     | { type?: unknown; feature?: unknown }
     | null

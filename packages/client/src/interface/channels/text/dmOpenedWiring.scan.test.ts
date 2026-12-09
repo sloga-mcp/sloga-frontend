@@ -206,9 +206,12 @@ test("W2 TextChannel feeds the hook the list's own answer, the drawer and the si
     src,
     /const \[newestOnScreen, setNewestOnScreen\] = createSignal<string>\(\);/,
   );
+  // The channel is checked against the client first: a sign-out swaps the
+  // client while the page is mounted, and `.type` on a channel it no longer
+  // holds threw and froze the page (a guest who left, 2026-12-09).
   assert.match(
     src,
-    /const statusList = \(\) =>\s*props\.channel\.type === "DirectMessage" &&\s*client\(\)\.messageStatusSupported\(\);/,
+    /const statusList = \(\) =>\s*client\(\)\.channels\.has\(props\.channel\.id\) &&\s*props\.channel\.type === "DirectMessage" &&\s*client\(\)\.messageStatusSupported\(\);/,
   );
   assert.match(
     src,

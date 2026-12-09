@@ -109,15 +109,29 @@ test("social actions are hidden when either side is a guest", () => {
   assert.equal(socialActionsHidden(false, false), false);
 });
 
+/** How far behind the server the device clock may be (guestPolicy.ts) */
+const SKEW = 5 * 60_000;
+
 test("days left round up to whole days", () => {
   assert.equal(guestDaysLeft(at(1), NOW), 1);
   assert.equal(guestDaysLeft(at(DAY - 1), NOW), 1);
   assert.equal(guestDaysLeft(at(DAY), NOW), 1);
-  assert.equal(guestDaysLeft(at(DAY + 1), NOW), 2);
+  assert.equal(guestDaysLeft(at(DAY + SKEW + 1), NOW), 2);
   assert.equal(guestDaysLeft(at(DAY * 1.5), NOW), 2);
   assert.equal(guestDaysLeft(at(DAY * 7), NOW), 7);
   assert.equal(guestDaysLeft(at(DAY * 7 - 1), NOW), 7);
-  assert.equal(guestDaysLeft(at(DAY * 7 + 1), NOW), 8);
+  assert.equal(guestDaysLeft(at(DAY * 7 + SKEW + 1), NOW), 8);
+});
+
+// 2026-12-09: a brand-new 7-day pass showed "8 days left" because the
+// browser clock ran a little behind the server's.
+test("a new 7-day pass reads 7 days with the clock a little behind", () => {
+  for (const behind of [1, 1_000, 60_000, SKEW]) {
+    assert.equal(guestDaysLeft(at(DAY * 7 + behind), NOW), 7, `${behind}`);
+  }
+  // Any time left is at least one day, even inside the tolerance.
+  assert.equal(guestDaysLeft(at(SKEW), NOW), 1);
+  assert.equal(guestDaysLeft(at(SKEW - 1), NOW), 1);
 });
 
 test("a pass that has ended, or ends right now, has 0 days left", () => {

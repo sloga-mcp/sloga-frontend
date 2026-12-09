@@ -56,9 +56,18 @@ export function socialActionsHidden(
 }
 
 /**
+ * How far this device's clock may run behind the server's before the days
+ * left go up by one. A pass lasts exactly 7 days from the server's clock, so
+ * a browser clock a second behind read 7 days and a second, and rounding up
+ * showed "8 days left" on a brand-new pass (2026-12-09, seen live).
+ */
+const CLOCK_SKEW_MS = 5 * 60_000;
+
+/**
  * Whole days left, rounded up, never below 0; undefined when the expiry is
- * unknown. One millisecond left still counts as one day, and a pass that
- * ends right now has 0.
+ * unknown. Up to `CLOCK_SKEW_MS` past a whole day still counts as that day.
+ * Any time left at all counts as at least one day, and a pass that ends
+ * right now has 0.
  *
  * @param expiresAt When the guest pass ends
  * @param now Current time in milliseconds since the epoch
@@ -74,7 +83,7 @@ export function guestDaysLeft(
   if (!Number.isFinite(left)) return undefined;
   if (left <= 0) return 0;
 
-  return Math.ceil(left / DAY_MS);
+  return Math.max(1, Math.ceil((left - CLOCK_SKEW_MS) / DAY_MS));
 }
 
 /**
