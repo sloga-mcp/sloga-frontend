@@ -84,13 +84,16 @@ test("each clear body is its own object", () => {
   assert.notEqual(first.remove, second.remove);
 });
 
+/** A voice channel set to Open with guests allowed. */
+const OPEN = { voiceE2eeMode: "Open", voiceAllowGuests: true };
+
 const CHANNELS = [
-  { id: "text", isVoice: false, serverId: "S1" },
-  { id: "voice-b", isVoice: true, serverId: "S1" },
-  { id: "dm", isVoice: true },
-  { id: "other-server", isVoice: true, serverId: "S2" },
-  { id: "voice-a", isVoice: true, serverId: "S1" },
-  { id: "unknown-kind", serverId: "S1" },
+  { id: "text", isVoice: false, serverId: "S1", ...OPEN },
+  { id: "voice-b", isVoice: true, serverId: "S1", ...OPEN },
+  { id: "dm", isVoice: true, ...OPEN },
+  { id: "other-server", isVoice: true, serverId: "S2", ...OPEN },
+  { id: "voice-a", isVoice: true, serverId: "S1", ...OPEN },
+  { id: "unknown-kind", serverId: "S1", ...OPEN },
 ];
 
 test("the picker offers only this server's voice channels, in order", () => {
@@ -120,4 +123,75 @@ test("the picker list is a new array of the same channel objects", () => {
   assert.notEqual(options, CHANNELS);
   assert.equal(options[0], CHANNELS[1]);
   assert.equal(CHANNELS.length, 6);
+});
+
+// The 2026-12-09 report: every voice channel was offered, and picking one
+// that is not Open with guests allowed answered `InvalidProperty`.
+test("only a voice channel guests can join is offered", () => {
+  const voice = (id: string, extra: Record<string, unknown>) => ({
+    id,
+    isVoice: true,
+    serverId: "S1",
+    ...OPEN,
+    ...extra,
+  });
+  const channels = [
+    voice("ok", {}),
+    voice("automatic", { voiceE2eeMode: "Automatic" }),
+    voice("encrypted-only", { voiceE2eeMode: "EncryptedOnly" }),
+    voice("no-mode", { voiceE2eeMode: undefined }),
+    voice("guests-off", { voiceAllowGuests: false }),
+    voice("guests-unset", { voiceAllowGuests: undefined }),
+    voice("mature", { mature: true }),
+    voice("protected", { isProtected: true }),
+    voice("afk", {}),
+  ];
+  assert.deepEqual(
+    guestVoiceChannelOptions(channels, "S1", { afkChannelId: "afk" }).map(
+      (channel) => channel.id,
+    ),
+    ["ok"],
+  );
+  // Control: without the AFK id the AFK channel is an ordinary Open one.
+  assert.deepEqual(
+    guestVoiceChannelOptions(channels, "S1").map((channel) => channel.id),
+    ["ok", "afk"],
+  );
+});
+
+test("a plain voice channel with no voice settings is not offered", () => {
+  const plain = { id: "plain", isVoice: true, serverId: "S1" };
+  assert.deepEqual(guestVoiceChannelOptions([plain], "S1"), []);
+});
+
+test("the stored guest voice channel stays listed so the picker can show it", () => {
+  const stored = {
+    id: "stored",
+    isVoice: true,
+    serverId: "S1",
+    voiceE2eeMode: "Automatic",
+  };
+  assert.deepEqual(
+    guestVoiceChannelOptions([stored], "S1", { current: "stored" }).map(
+      (channel) => channel.id,
+    ),
+    ["stored"],
+  );
+  // Control: any other current id does not keep it.
+  assert.deepEqual(
+    guestVoiceChannelOptions([stored], "S1", { current: "other" }),
+    [],
+  );
+  // Still never a channel of another server or a non-voice one.
+  assert.deepEqual(
+    guestVoiceChannelOptions(
+      [
+        { ...stored, serverId: "S2" },
+        { ...stored, isVoice: false },
+      ],
+      "S1",
+      { current: "stored" },
+    ),
+    [],
+  );
 });

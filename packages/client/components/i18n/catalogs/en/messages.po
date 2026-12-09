@@ -3693,6 +3693,10 @@ msgstr "Create Webhook"
 msgid "The guest voice channel could not be saved."
 msgstr "The guest voice channel could not be saved."
 
+#: components/app/interface/settings/server/Overview.tsx
+msgid "Guests can't join calls in that channel. Pick a voice channel set to Open that allows guests."
+msgstr "Guests can't join calls in that channel. Pick a voice channel set to Open that allows guests."
+
 #. placeholder {0}: view()!.summary!.channels_created
 #. placeholder {1}: view()!.summary!.categories_created
 #. placeholder {2}: view()!.summary!.roles_created ?? 0
@@ -9905,12 +9909,20 @@ msgid "Request public listing"
 msgstr "Request public listing"
 
 #: components/app/interface/settings/server/Overview.tsx
+msgid "Anyone with an invite link can join from a browser without an account. Guests are temporary: they see the channels a new member sees, except mature and protected ones, and can chat there. They can only join voice channels set to allow guests. They are removed after 7 days or when they leave, and can't DM, add friends or upload files."
+msgstr "Anyone with an invite link can join from a browser without an account. Guests are temporary: they see the channels a new member sees, except mature and protected ones, and can chat there. They can only join voice channels set to allow guests. They are removed after 7 days or when they leave, and can't DM, add friends or upload files."
+
+#: components/app/interface/settings/server/Overview.tsx
 msgid "Anyone with an invite link can join from a browser without an account. Guests are temporary: they can read and chat in open channels and join voice, and they are removed after 7 days or when they leave. They can't DM, add friends, upload files or see mature or protected channels."
 msgstr "Anyone with an invite link can join from a browser without an account. Guests are temporary: they can read and chat in open channels and join voice, and they are removed after 7 days or when they leave. They can't DM, add friends, upload files or see mature or protected channels."
 
 #: components/app/interface/settings/server/Overview.tsx
 msgid "Allow guests"
 msgstr "Allow guests"
+
+#: components/app/interface/settings/server/Overview.tsx
+msgid "No voice channel allows guests yet, so guests can only chat."
+msgstr "No voice channel allows guests yet, so guests can only chat."
 
 #: components/app/interface/settings/server/Overview.tsx
 msgid "Guest voice channel"

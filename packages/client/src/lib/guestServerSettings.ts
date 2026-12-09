@@ -41,17 +41,61 @@ export function guestVoiceChannelPayload(
 
 /**
  * The channels the picker may offer: voice channels of this server, in the
- * order given.
+ * order given, that guests can join.
  *
  * `isVoice` is also true for DMs and groups, so the server id has to match as
  * well. An unknown server id offers nothing; without that check an undefined
  * id would match every DM (undefined === undefined).
+ *
+ * Mirrors the backend's `Server::validate_guest_voice_channel`, which
+ * refuses any other pick with `InvalidProperty`: the channel must be set to
+ * Open with guests allowed, must not be mature or protected, and must not be
+ * the AFK channel. A disabled voice channel already reads `isVoice` false.
+ *
+ * `current`, the server's stored guest voice channel, stays in the list even
+ * when it no longer qualifies, so the picker can still show it.
  */
 export function guestVoiceChannelOptions<
-  T extends { id: string; isVoice?: boolean; serverId?: string },
->(channels: readonly T[], serverId: string): T[] {
+  T extends {
+    id: string;
+    isVoice?: boolean;
+    serverId?: string;
+    voiceE2eeMode?: string;
+    voiceAllowGuests?: boolean;
+    mature?: boolean;
+    isProtected?: boolean;
+  },
+>(
+  channels: readonly T[],
+  serverId: string,
+  { afkChannelId, current }: { afkChannelId?: string; current?: string } = {},
+): T[] {
   if (typeof serverId !== "string" || serverId === "") return [];
   return channels.filter(
-    (channel) => channel.isVoice === true && channel.serverId === serverId,
+    (channel) =>
+      channel.isVoice === true &&
+      channel.serverId === serverId &&
+      ((typeof current === "string" && channel.id === current) ||
+        takesGuestCalls(channel, afkChannelId)),
+  );
+}
+
+/** Whether the backend would take this channel as the guest voice channel. */
+function takesGuestCalls(
+  channel: {
+    id: string;
+    voiceE2eeMode?: string;
+    voiceAllowGuests?: boolean;
+    mature?: boolean;
+    isProtected?: boolean;
+  },
+  afkChannelId: string | undefined,
+): boolean {
+  return (
+    channel.voiceE2eeMode === "Open" &&
+    channel.voiceAllowGuests === true &&
+    channel.mature !== true &&
+    channel.isProtected !== true &&
+    channel.id !== afkChannelId
   );
 }

@@ -90,8 +90,14 @@ export default function ServerOverview(props: ServerSettingsProps) {
         | undefined
     )?.guests?.enabled === true;
 
+  // Only channels the backend takes: Open with guests allowed, not mature,
+  // protected or the AFK channel. The stored one stays listed so the picker
+  // can still show it.
   const guestVoiceChannels = () =>
-    guestVoiceChannelOptions(props.server.channels, props.server.id);
+    guestVoiceChannelOptions(props.server.channels, props.server.id, {
+      afkChannelId: props.server.afkChannelId,
+      current: guestVoiceChoice(),
+    });
 
   // One guest save at a time. The switch row is not marked disabled while
   // it runs: a disabled row stops cancelling the click, and the checkbox
@@ -149,7 +155,16 @@ export default function ServerOverview(props: ServerSettingsProps) {
           throw new Error(t`The guest voice channel could not be saved.`);
         }
       })
-      .catch(showError)
+      .catch((error) =>
+        showError(
+          // The channel stopped taking guests after the list was drawn
+          (error as { type?: unknown } | null)?.type === "InvalidProperty"
+            ? new Error(
+                t`Guests can't join calls in that channel. Pick a voice channel set to Open that allows guests.`,
+              )
+            : error,
+        ),
+      )
       .finally(() => setGuestSaving(false));
   }
 
@@ -574,13 +589,22 @@ export default function ServerOverview(props: ServerSettingsProps) {
           <CategoryButton.Group>
             <CategoryButton
               action={<Checkbox checked={props.server.allowGuests} />}
-              description={t`Anyone with an invite link can join from a browser without an account. Guests are temporary: they can read and chat in open channels and join voice, and they are removed after 7 days or when they leave. They can't DM, add friends, upload files or see mature or protected channels.`}
+              description={t`Anyone with an invite link can join from a browser without an account. Guests are temporary: they see the channels a new member sees, except mature and protected ones, and can chat there. They can only join voice channels set to allow guests. They are removed after 7 days or when they leave, and can't DM, add friends or upload files.`}
               onClick={() => setAllowGuests(!props.server.allowGuests)}
             >
               <Trans>Allow guests</Trans>
             </CategoryButton>
           </CategoryButton.Group>
-          <Show when={props.server.allowGuests}>
+          <Show when={props.server.allowGuests && !guestVoiceChannels().length}>
+            <Text class="label">
+              <Trans>
+                No voice channel allows guests yet, so guests can only chat.
+              </Trans>
+            </Text>
+          </Show>
+          <Show
+            when={props.server.allowGuests && guestVoiceChannels().length > 0}
+          >
             <FloatingSelect
               label={t`Guest voice channel`}
               value={guestVoiceChoice()}
