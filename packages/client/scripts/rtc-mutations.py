@@ -6604,11 +6604,11 @@ MUTATIONS += [
         also=[
             (
                 """      this.#setCallE2EECapable(false);
-      this.#setCallEncryptionReadiness("unsupported");
+      // After the latch and the mode above. A cleared mode reads as Encrypted
 """,
                 """      this.#setCallE2EECapable(false);
       this.captions.detach();
-      this.#setCallEncryptionReadiness("unsupported");
+      // After the latch and the mode above. A cleared mode reads as Encrypted
 """,
             ),
         ],
@@ -16104,10 +16104,8 @@ MUTATIONS += [
         id='e2ee-lockstart-ready-bypasses-run-record',
         what="the socket's ready runs #onReady directly, so a retry cannot see it in flight and runs a second startup beside it",
         file=E2EE_BRIDGE,
-        search="""      this.#invalidateProof();
-      void this.#runStartup();""",
-        replace="""      this.#invalidateProof();
-      void this.#onReady();""",
+        search="""      void this.#runStartup();""",
+        replace="""      void this.#onReady();""",
         specs=[STATE_WIRING_SPEC],
     ),
     Mutation(
@@ -17215,7 +17213,7 @@ MUTATIONS += [
         specs=[FORBIDDEN_SPEC],
     ),
     Mutation(
-        id="voice-mode-l2-mode-keyed-on-hadauth",
+        id="state-voice-mode-l2-mode-keyed-on-hadauth",
         what="the call's mode is keyed on whether the attempt STARTED with a token, so a move whose token was dropped (and which joined) ignores its own answer",
         file=STATE,
         search="""        joined: !preMintedAuth,""",
@@ -17223,7 +17221,7 @@ MUTATIONS += [
         specs=[STATE_WIRING_SPEC],
     ),
     Mutation(
-        id="voice-mode-l2-level-not-sent",
+        id="state-voice-mode-l2-level-not-sent",
         what="the join no longer sends voice_mode_level, so the server refuses this build on every Encrypted only channel",
         file=STATE,
         search="""              voiceModeLevel: VOICE_MODE_CLIENT_LEVEL,
@@ -17232,7 +17230,7 @@ MUTATIONS += [
         specs=[STATE_WIRING_SPEC, VOICE_REJOIN_SPEC],
     ),
     Mutation(
-        id="voice-mode-l2-abandon-removed",
+        id="state-voice-mode-l2-abandon-removed",
         what="an app that cannot encrypt goes on to dial an Encrypted only call the server answered (it would publish unencrypted)",
         file=STATE,
         search="""      if (mustAbandonUnencryptable({ mode: voiceMode.mode, e2eeCapable })) {""",
@@ -17240,7 +17238,7 @@ MUTATIONS += [
         specs=[STATE_WIRING_SPEC],
     ),
     Mutation(
-        id="voice-mode-l2-confirm-call-plaintext-return-removed",
+        id="state-voice-mode-l2-confirm-call-plaintext-return-removed",
         what="confirmCallPlaintext no longer returns first in an Encrypted only call, so a press that arrives anyway reaches the session",
         file=STATE,
         search="""    if (this.callPlaintextForbidden()) return;
@@ -17249,7 +17247,7 @@ MUTATIONS += [
         specs=[STATE_WIRING_SPEC],
     ),
     Mutation(
-        id="voice-mode-l2-session-not-told",
+        id="state-voice-mode-l2-session-not-told",
         what="the session is built with plaintext allowed whatever the call's mode, so feature_disabled settles an Encrypted only call on plaintext",
         file=STATE,
         search="""          plaintextForbidden: plaintextForbidden(voiceMode.mode),""",
@@ -17257,7 +17255,7 @@ MUTATIONS += [
         specs=[STATE_WIRING_SPEC],
     ),
     Mutation(
-        id="voice-mode-l2-belt-removed",
+        id="state-voice-mode-l2-belt-removed",
         what="the store's release closure no longer checks the call's mode before letting negotiating go",
         file=STATE,
         search="""          reason === "negotiating" &&
@@ -17267,7 +17265,7 @@ MUTATIONS += [
         specs=[STATE_WIRING_SPEC],
     ),
     Mutation(
-        id="voice-mode-l2-move-carries-nothing",
+        id="state-voice-mode-l2-move-carries-nothing",
         what="a token move no longer carries the old call's mode, so every move into an Open call reads as Encrypted only (and the reverse once the fallback changes)",
         file=STATE,
         search="""            carriedVoiceMode: this.#voiceModeLeaving(move.from),
@@ -17276,7 +17274,7 @@ MUTATIONS += [
         specs=[STATE_WIRING_SPEC],
     ),
     Mutation(
-        id="voice-mode-l2-leg-ignores-forbidden",
+        id="state-voice-mode-l2-leg-ignores-forbidden",
         what="the Android screen leg may connect without a key in an Encrypted only call",
         file=STATE,
         search="""    if (this.callPlaintextForbidden()) return false;
@@ -17397,8 +17395,8 @@ MUTATIONS += [
         id="voice-mode-endretry-button-beside-question",
         what="the panel's end-the-call button shows while another change's question is open",
         file=VOICE_MODE_END_OWED,
-        search="""<Show when={!props.questionOpen}>""",
-        replace="""<Show when={true}>""",
+        search="""              <Show when={!props.questionOpen}>""",
+        replace="""              <Show when={true}>""",
         specs=[VOICE_CHANNEL_MODE_SPEC],
     ),
     Mutation(
