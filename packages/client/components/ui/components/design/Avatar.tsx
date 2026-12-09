@@ -48,6 +48,13 @@ export type Props = {
     | false;
 
   /**
+   * Also punch the bottom-right corner, on top of `holepunch`. The two
+   * masks nest, so a top-right unread cut-out and a bottom-right badge
+   * cut-out can show at once.
+   */
+  holepunchBottomRight?: boolean;
+
+  /**
    * Specify overlay component
    */
   overlay?: JSXElement;
@@ -131,39 +138,47 @@ export function Avatar(props: Props) {
     >
       <g
         mask={
-          props.holepunch && props.holepunch !== "none"
-            ? `url(#holepunch-${props.holepunch})`
+          props.holepunchBottomRight
+            ? "url(#holepunch-bottom-right)"
             : undefined
         }
       >
-        <foreignObject
-          x="0"
-          y="0"
-          width="32"
-          height="32"
-          class={css({ transition: "var(--transitions-fast) filter" })}
+        <g
+          mask={
+            props.holepunch && props.holepunch !== "none"
+              ? `url(#holepunch-${props.holepunch})`
+              : undefined
+          }
         >
-          <Shape shape={props.shape}>
-            <Show when={props.interactive}>
-              <Ripple />
-            </Show>
-            <Show
-              when={props.src}
-              keyed
-              fallback={
-                <FallbackBase contrast={props.primaryContrast}>
-                  {typeof props.fallback === "string" ? (
-                    <Initials input={props.fallback} maxLength={2} />
-                  ) : (
-                    props.fallback
-                  )}
-                </FallbackBase>
-              }
-            >
-              <Image src={props.src} draggable={false} />
-            </Show>
-          </Shape>
-        </foreignObject>
+          <foreignObject
+            x="0"
+            y="0"
+            width="32"
+            height="32"
+            class={css({ transition: "var(--transitions-fast) filter" })}
+          >
+            <Shape shape={props.shape}>
+              <Show when={props.interactive}>
+                <Ripple />
+              </Show>
+              <Show
+                when={props.src}
+                keyed
+                fallback={
+                  <FallbackBase contrast={props.primaryContrast}>
+                    {typeof props.fallback === "string" ? (
+                      <Initials input={props.fallback} maxLength={2} />
+                    ) : (
+                      props.fallback
+                    )}
+                  </FallbackBase>
+                }
+              >
+                <Image src={props.src} draggable={false} />
+              </Show>
+            </Shape>
+          </foreignObject>
+        </g>
       </g>
       {props.overlay}
     </ParentBase>
