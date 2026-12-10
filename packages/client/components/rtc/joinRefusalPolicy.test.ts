@@ -342,6 +342,7 @@ const REFUSAL_BODIES: Record<
   },
   GuestCallEncrypted: { type: "GuestCallEncrypted" },
   GuestNotAllowed: { type: "GuestNotAllowed" },
+  GuestsDisabled: { type: "GuestsDisabled" },
 };
 
 test("the two Encrypted only refusals are named by their exact text", () => {
@@ -382,11 +383,14 @@ test("the two Encrypted only refusals are named by their exact text", () => {
 // pressing Join on such a channel would be told nothing.
 // The two guest refusals joined them on 2026-12-09, for the same reason: a
 // guest pressing Join heard the leave sound and was told nothing.
+// GuestsDisabled joined on 2026-12-10: the guest guard answers it to the call
+// join while guest access is off, and the guest was told nothing either.
 const READ_FROM_TEXT = new Set([
   "VoiceModeAppTooOld",
   "VoiceModeNeedsDevice",
   "GuestCallEncrypted",
   "GuestNotAllowed",
+  "GuestsDisabled",
 ]);
 
 test("response text is not read, except for the two Encrypted only refusals", () => {
@@ -412,8 +416,8 @@ test("response text is not read, except for the two Encrypted only refusals", ()
       checked++;
     }
   }
-  // Twelve reasons, each with and without a location.
-  assert.equal(checked, 24);
+  // Thirteen reasons, each with and without a location.
+  assert.equal(checked, 26);
 });
 
 test("a guest's refused join is named, from the text or the object", () => {
@@ -427,10 +431,16 @@ test("a guest's refused join is named, from the text or the object", () => {
     classifyJoinRefusal({ type: "GuestNotAllowed" }),
     "GuestNotAllowed",
   );
-  // Only those two guest types: the other guest errors are not join_call
+  // The guard's answer while guest access is off (guest_guard.rs, 403).
+  assert.equal(
+    classifyJoinRefusal('{"type":"GuestsDisabled"}'),
+    "GuestsDisabled",
+  );
+  // Only those three guest types: the other guest errors are not join_call
   // answers, and a near miss is no refusal.
   for (const text of [
-    '{"type":"GuestsDisabled"}',
+    '{"type":"GuestLimitReached"}',
+    '{"type":"guestsdisabled"}',
     '{"type":"guestcallencrypted"}',
     '{"type":"GuestCallEncrypted "}',
     "GuestCallEncrypted",

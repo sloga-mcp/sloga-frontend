@@ -355,6 +355,7 @@ test("of every latched refusal reason, exactly two are bypassed", () => {
     // moderator's move never takes a guest into a call guests can't join.
     GuestCallEncrypted: false,
     GuestNotAllowed: false,
+    GuestsDisabled: false,
   };
   for (const [reason, bypass] of Object.entries(expected))
     assert.equal(moveBypassesRefusalLatch(reason), bypass, reason);

@@ -98,14 +98,19 @@ export type JoinRefusalReason =
    * response text as well, like the two above: that is the shape a refused
    * join reaches the app in, and without it a guest pressing Join heard the
    * leave sound and was told nothing (owner report, 2026-12-09).
+   * `GuestsDisabled` (guest access is switched off on the server) joined them
+   * on 2026-12-10: the session guard answers it to every guest request while
+   * the switch is off, the call join included, and a guest was told nothing.
    */
   | "GuestCallEncrypted"
-  | "GuestNotAllowed";
+  | "GuestNotAllowed"
+  | "GuestsDisabled";
 
 /** The guest refusals, read from an object body or the response text. */
 const GUEST_JOIN_REFUSALS: ReadonlySet<string> = new Set<JoinRefusalReason>([
   "GuestCallEncrypted",
   "GuestNotAllowed",
+  "GuestsDisabled",
 ]);
 
 const TERMINAL_JOIN_REFUSALS: ReadonlySet<string> = new Set<JoinRefusalReason>([
@@ -124,7 +129,7 @@ const TERMINAL_JOIN_REFUSALS: ReadonlySet<string> = new Set<JoinRefusalReason>([
  *
  * A refused join arrives from stoat.js as the response text, a string such
  * as `{"type":"NotAVoiceChannel"}`. This function does not read that shape,
- * except for the two Encrypted only texts and the two guest refusals: any
+ * except for the two Encrypted only texts and the three guest refusals: any
  * other string answers `undefined`, whatever it holds. A reader that must
  * understand the text uses `apiErrorType` from
  * `components/client/apiErrorType.ts`.

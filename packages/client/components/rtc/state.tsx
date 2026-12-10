@@ -14219,6 +14219,9 @@ class Voice {
         return t`This call is end-to-end encrypted, so guests can't join it.`;
       case "GuestNotAllowed":
         return t`Guests can't do that. Create your account to unlock everything.`;
+      case "GuestsDisabled":
+        // Same words as the app-wide error text for this refusal (errors.ts).
+        return t`Guest access is turned off right now.`;
       case "MediaE2EEDisabled":
         return t`Encrypted calls are turned off on this server right now.`;
       case "VoiceModeAppTooOld":
