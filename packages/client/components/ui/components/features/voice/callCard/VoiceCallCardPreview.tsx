@@ -4,12 +4,14 @@ import { Trans, useLingui } from "@lingui-solid/solid/macro";
 import { Channel } from "stoat.js";
 import { styled } from "styled-system/jsx";
 
+import { voiceModeFlagsNow } from "@revolt/client/voiceModeFlags";
 import { useUsers } from "@revolt/markdown/users";
 import { useVoice } from "@revolt/rtc";
 import { Avatar, Ripple, Text } from "@revolt/ui/components/design";
 import { Row } from "@revolt/ui/components/layout";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
+import { prejoinForChannelMode } from "../../../../../../src/lib/voiceChannelMode";
 import { useCallPrejoinMode } from "../useCallPrejoinMode";
 
 /**
@@ -47,6 +49,16 @@ export function VoiceCallCardPreview(props: { channel: Channel }) {
     channelId: props.channel.id,
     version: props.channel.voiceParticipants.size,
   }));
+  // The probe knows neither the channel's mode nor who is in the call: alone
+  // it promised encryption an Open call never has, and called a call with an
+  // unencrypted member encrypted (prejoinForChannelMode).
+  const badge = () =>
+    prejoinForChannelMode(
+      prejoin(),
+      props.channel.voiceE2eeMode,
+      voiceModeFlagsNow,
+      props.channel.voiceParticipants.size,
+    );
 
   function subtext() {
     const names = users()
@@ -125,13 +137,13 @@ export function VoiceCallCardPreview(props: { channel: Channel }) {
           </Switch>
         </RecordingWarning>
       </Show>
-      <Show when={prejoin()}>
+      <Show when={badge()}>
         {(mode) => (
           <PrejoinBadge kind={mode().mode}>
             <Symbol size={14}>
               {mode().mode === "e2ee-open" || mode().mode === "will-e2ee"
                 ? "lock"
-                : mode().mode === "self-plain"
+                : mode().mode === "self-plain" || mode().mode === "open"
                   ? "no_encryption"
                   : ""}
             </Symbol>
@@ -154,6 +166,9 @@ export function VoiceCallCardPreview(props: { channel: Channel }) {
                 <Trans>
                   You'll join unencrypted — the call will show a warning
                 </Trans>
+              </Match>
+              <Match when={mode().mode === "open"}>
+                <Trans>Not end-to-end encrypted</Trans>
               </Match>
             </Switch>
           </PrejoinBadge>
@@ -189,6 +204,7 @@ const PrejoinBadge = styled("div", {
       "e2ee-open": { color: "var(--md-sys-color-primary)" },
       "will-e2ee": { color: "var(--md-sys-color-on-surface-variant)" },
       "self-plain": { color: "var(--md-sys-color-error)" },
+      open: { color: "var(--md-sys-color-on-surface-variant)" },
       plain: { display: "none" },
     },
   },

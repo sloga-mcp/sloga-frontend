@@ -597,6 +597,61 @@ export function showsEncryptedOnlyLock(
 }
 
 /**
+ * The call card's pre-join line, corrected by the channel's stored mode and
+ * by who is in the call.
+ *
+ * `probe` is `useCallPrejoinMode`'s answer. That probe knows this app's
+ * ability to encrypt and whether an encrypted group is open for the call.
+ * It does not know the channel's mode, or whether everyone in the call is
+ * in that group. So on its own it promised "Will be end-to-end encrypted"
+ * on an Open channel, whose calls are never encrypted. It also said
+ * "End-to-end encrypted call" while someone without encryption was in the
+ * call.
+ *
+ * - Open: `{ mode: "open" }`, the quiet "Not end-to-end encrypted" line.
+ *   It says the call is NOT encrypted, which the stored mode can back.
+ * - Encrypted only, when this app would join unencrypted (`self-plain`):
+ *   `{ mode: "plain" }`, no line. "You'll join unencrypted" would be false:
+ *   the server refuses this app instead, and the card says why once it has.
+ * - An open group (`e2ee-open`) with fewer devices (`memberCount`) than
+ *   people in the call (`participants`): `{ mode: "plain" }`, no line.
+ *   Someone in the call is not in the group, so the call is not encrypted
+ *   for everyone. A member still joining shows no line for a moment, which
+ *   claims nothing.
+ * - Anything else, or a build that does not show the mode feature (for the
+ *   first two): `probe` unchanged.
+ *
+ * 🔴 Never adds a lock. No stored mode and no roster turns into a claim
+ * that a call is encrypted. The flags are read only for the first two cases.
+ */
+export function prejoinForChannelMode<P extends { mode: string }>(
+  probe: P | undefined,
+  mode: unknown,
+  flags: () => VoiceModeFlags,
+  participants: number,
+): P | { mode: "open" } | { mode: "plain" } | undefined {
+  if (mode === "Open" && flags().mode === true) {
+    return { mode: "open" };
+  }
+  if (
+    mode === "EncryptedOnly" &&
+    probe?.mode === "self-plain" &&
+    flags().mode === true
+  ) {
+    return { mode: "plain" };
+  }
+  if (probe?.mode === "e2ee-open") {
+    const members = (probe as { memberCount?: unknown }).memberCount;
+    // Written as "not (a count that covers everyone)" so NaN, a string or a
+    // missing count also shows no line.
+    if (!(typeof members === "number" && members >= participants)) {
+      return { mode: "plain" };
+    }
+  }
+  return probe;
+}
+
+/**
  * Whether the voice store's connection state means "fully in the call".
  * Only the exact value counts; connecting, reconnecting and disconnected
  * do not.
