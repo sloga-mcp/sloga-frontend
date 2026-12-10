@@ -286,15 +286,21 @@ export function TextChannel(props: ChannelPageProps) {
   // Only a 1:1 DM measures, and only while the server offers message
   // status; any other list is never measured.
   //
-  // The channel is checked against the current client first. A sign-out
-  // swaps the client while this page is still mounted, and a channel the
-  // client no longer holds throws on `.type`; that error stopped the page
-  // from updating, so a guest who left stayed on the server's screen
-  // (2026-12-09, seen live).
-  const statusList = () =>
-    client().channels.has(props.channel.id) &&
-    props.channel.type === "DirectMessage" &&
-    client().messageStatusSupported();
+  // This must never throw, even with the channel gone. When a guest leaves,
+  // their server and its channels drop out of the client while this page is
+  // still mounted, and `props.channel` reads undefined. The message list
+  // then reads `onNewestOnScreen`, and so this, from its cleanup; a throw
+  // there stopped the page from updating, and the guest stayed on the
+  // server's screen (2026-12-09, seen live twice).
+  const statusList = () => {
+    const channel = props.channel as Channel | undefined;
+    return (
+      channel !== undefined &&
+      client().channels.has(channel.id) &&
+      channel.type === "DirectMessage" &&
+      client().messageStatusSupported()
+    );
+  };
   const [newestOnScreen, setNewestOnScreen] = createSignal<string>();
   createEffect(() => {
     if (!statusList()) setNewestOnScreen(undefined);
