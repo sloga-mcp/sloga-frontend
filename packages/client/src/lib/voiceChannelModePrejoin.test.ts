@@ -44,6 +44,11 @@ const PROBES: (Probe | undefined)[] = [
 /** A roster no bigger than any open group above. */
 const FITS = 2;
 
+/** A roster the probe's answer still holds for: no one yet before a call that
+ *  "will be" encrypted, otherwise one no bigger than the open group. */
+const fits = (probe: Probe | undefined) =>
+  probe?.mode === "will-e2ee" ? 0 : FITS;
+
 test("an Open channel's card says not encrypted, whatever the probe said", () => {
   for (const probe of PROBES) {
     for (const participants of [0, FITS, 7]) {
@@ -66,7 +71,7 @@ test("Encrypted only hides the false 'you'll join unencrypted' line", () => {
 test("Encrypted only keeps every other probe answer while the roster fits", () => {
   for (const probe of PROBES.filter((p) => p?.mode !== "self-plain")) {
     assert.equal(
-      prejoinForChannelMode(probe, "EncryptedOnly", () => ON, FITS),
+      prejoinForChannelMode(probe, "EncryptedOnly", () => ON, fits(probe)),
       probe,
       JSON.stringify(probe),
     );
@@ -84,7 +89,7 @@ test("Automatic, no mode or an unknown value keeps the probe answer while the ro
   ]) {
     for (const probe of PROBES) {
       assert.equal(
-        prejoinForChannelMode(probe, mode, () => ON, FITS),
+        prejoinForChannelMode(probe, mode, () => ON, fits(probe)),
         probe,
         `${String(mode)} ${JSON.stringify(probe)}`,
       );
@@ -96,7 +101,7 @@ test("a build that does not show the mode feature keeps the probe answer", () =>
   for (const mode of ["Open", "EncryptedOnly"]) {
     for (const probe of PROBES) {
       assert.equal(
-        prejoinForChannelMode(probe, mode, () => OFF, FITS),
+        prejoinForChannelMode(probe, mode, () => OFF, fits(probe)),
         probe,
         `${mode} ${JSON.stringify(probe)}`,
       );
@@ -135,8 +140,35 @@ test("an open group with someone in the call outside it shows no line", () => {
   }
 });
 
-test("the roster never changes an answer that is not an open group", () => {
-  for (const probe of PROBES.filter((p) => p?.mode !== "e2ee-open")) {
+test("'will be encrypted' with people already in the call shows no line", () => {
+  for (const mode of ["Automatic", "EncryptedOnly", undefined]) {
+    for (const flags of [ON, OFF]) {
+      for (const participants of [1, 2, 200, Number.NaN, -1]) {
+        assert.deepEqual(
+          prejoinForChannelMode(
+            { mode: "will-e2ee" },
+            mode,
+            () => flags,
+            participants,
+          ),
+          { mode: "plain" },
+          `${String(mode)} ${participants}`,
+        );
+      }
+    }
+  }
+  // An empty call: the line passes through.
+  const willE2ee: Probe = { mode: "will-e2ee" };
+  assert.equal(
+    prejoinForChannelMode(willE2ee, "Automatic", () => ON, 0),
+    willE2ee,
+  );
+});
+
+test("the roster changes nothing but an open group or 'will be encrypted'", () => {
+  for (const probe of PROBES.filter(
+    (p) => p?.mode !== "e2ee-open" && p?.mode !== "will-e2ee",
+  )) {
     assert.equal(
       prejoinForChannelMode(probe, "Automatic", () => ON, 50),
       probe,

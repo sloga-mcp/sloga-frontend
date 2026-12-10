@@ -606,7 +606,8 @@ export function showsEncryptedOnlyLock(
  * in that group. So on its own it promised "Will be end-to-end encrypted"
  * on an Open channel, whose calls are never encrypted. It also said
  * "End-to-end encrypted call" while someone without encryption was in the
- * call.
+ * call, and "Will be end-to-end encrypted" while people were already in a
+ * call that has no encrypted group.
  *
  * - Open: `{ mode: "open" }`, the quiet "Not end-to-end encrypted" line.
  *   It says the call is NOT encrypted, which the stored mode can back.
@@ -618,6 +619,10 @@ export function showsEncryptedOnlyLock(
  *   Someone in the call is not in the group, so the call is not encrypted
  *   for everyone. A member still joining shows no line for a moment, which
  *   claims nothing.
+ * - No open group (`will-e2ee`) while anyone is in the call: `{ mode: "plain" }`,
+ *   no line. The people already there are not in any encrypted group, so
+ *   joining would not make the call encrypted. Only an empty call keeps the
+ *   "Will be end-to-end encrypted" line.
  * - Anything else, or a build that does not show the mode feature (for the
  *   first two): `probe` unchanged.
  *
@@ -647,6 +652,10 @@ export function prejoinForChannelMode<P extends { mode: string }>(
     if (!(typeof members === "number" && members >= participants)) {
       return { mode: "plain" };
     }
+  }
+  // Written as "not an empty call" so NaN or a negative count also shows no line.
+  if (probe?.mode === "will-e2ee" && !(participants === 0)) {
+    return { mode: "plain" };
   }
   return probe;
 }
