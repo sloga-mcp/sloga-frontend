@@ -14,6 +14,11 @@ interface Props {
   height: number;
 
   /**
+   * Largest width or height in pixels (defaults to 420)
+   */
+  maxSize?: number;
+
+  /**
    * The content itself
    */
   children: JSX.Element;
@@ -40,6 +45,8 @@ export function SizedContent(props: Props) {
     let width = props.width,
       height = props.height;
 
+    const max = props.maxSize ?? MAX_S;
+
     // console.info("1", width, height);
 
     // ensure min. size
@@ -56,15 +63,15 @@ export function SizedContent(props: Props) {
     // console.info("3", width, height);
 
     // scale down to required size
-    if (width > MAX_S) {
-      height /= width / MAX_S;
-      width = MAX_S;
+    if (width > max) {
+      height /= width / max;
+      width = max;
     }
     // console.info("4", width, height);
 
-    if (height > MAX_S) {
-      width /= height / MAX_S;
-      height = MAX_S;
+    if (height > max) {
+      width /= height / max;
+      height = max;
     }
     // console.info("5", width, height);
 

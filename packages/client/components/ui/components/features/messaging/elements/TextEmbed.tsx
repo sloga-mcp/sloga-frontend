@@ -15,6 +15,11 @@ import { OverflowingText, SizedContent } from "@revolt/ui/components/utils";
 import { Attachment } from "./Attachment";
 import { SpecialEmbed } from "./SpecialEmbed";
 
+/**
+ * Largest side of a link card's big picture: half the size of an attachment
+ */
+const LARGE_IMAGE_MAX = 210;
+
 const Base = styled("div", {
   base: {
     width: "fit-content",
@@ -171,6 +176,7 @@ export function TextEmbed(props: { embed: TextEmbedClass | WebsiteEmbed }) {
               <SizedContent
                 width={(props.embed as WebsiteEmbed).image!.width}
                 height={(props.embed as WebsiteEmbed).image!.height}
+                maxSize={LARGE_IMAGE_MAX}
               >
                 <img
                   src={(props.embed as WebsiteEmbed).image!.proxiedURL}
