@@ -178,6 +178,7 @@ import {
   useClientLifecycle,
   useSound,
 } from "@revolt/client";
+import { voiceModeFlagsNow } from "@revolt/client/voiceModeFlags";
 import { CONFIGURATION, tauriInvoke } from "@revolt/common";
 import { classifyCall } from "@revolt/common/lib/translationSensitivity";
 // The dependency-free leaf, by deep specifier on purpose: the `@revolt/keybinds`
@@ -217,7 +218,10 @@ import {
   stripLeg,
 } from "@revolt/ui/components/features/voice/participantIdentity";
 import { ReactiveMap } from "@solid-primitives/map";
-import { VOICE_MODE_CLIENT_LEVEL } from "../../src/lib/voiceChannelMode";
+import {
+  showsEncryptedOnlyLock,
+  VOICE_MODE_CLIENT_LEVEL,
+} from "../../src/lib/voiceChannelMode";
 import {
   type PublishRefusal,
   afkJoinPlan,
@@ -14214,9 +14218,16 @@ class Voice {
           ? t`Encryption on this device isn't registered to your account, so calls can't be joined here. Open Settings → Encryption to fix it.`
           : t`The call server wouldn't accept this device's encryption.`;
       case "GuestCallEncrypted":
-        // Every channel until an owner sets one to Open with guests allowed.
-        // Same words as the app-wide error text for this refusal.
-        return t`This call is end-to-end encrypted, so guests can't join it.`;
+        // The server answers this for every channel that is not Open with
+        // guests allowed, Automatic ones included, whose calls may not be
+        // encrypted at all. So the refusal names encryption only where the
+        // channel's stored mode backs it: Encrypted only, on a server that
+        // shows modes (the same test as the channel list's lock). Anywhere
+        // else it says what the app-wide error text says (errors.ts), which
+        // claims nothing about the call.
+        return showsEncryptedOnlyLock(channel.voiceE2eeMode, voiceModeFlagsNow)
+          ? t`This call is end-to-end encrypted, so guests can't join it.`
+          : t`Guests can't do that. Create your account to unlock everything.`;
       case "GuestNotAllowed":
         return t`Guests can't do that. Create your account to unlock everything.`;
       case "GuestsDisabled":
