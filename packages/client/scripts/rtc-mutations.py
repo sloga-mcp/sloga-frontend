@@ -17292,6 +17292,77 @@ MUTATIONS += [
     ),
 ]
 
+# An Open call never waits for encryption: an app that can encrypt but can
+# build no session (a device the server refused) releases its publish gate as
+# a plain call once the open-group probe answers 404, and the chip does not
+# blame the device in an Open call (real-app voice-mode matrix, 2026-12-10).
+OPEN_HOLD_SPEC = "components/rtc/openCallSetupHold.test.ts"
+
+MUTATIONS += [
+    Mutation(
+        id="open-call-device-setup-turns-chip-red",
+        what="a device that is not set up turns the chip red in an Open call, where nobody encrypts",
+        file=VOICE_CALL_MODE,
+        search="""  return mode !== "Open";""",
+        replace="""  return true;""",
+        specs=[OPEN_HOLD_SPEC],
+    ),
+    Mutation(
+        id="open-call-release-ignores-latch",
+        what="the Open release no longer asks for an empty latch, so it resumes media under a red chip that says the pause holds",
+        file=VOICE_CALL_MODE,
+        search="""    input.setup.action === "hold_loud" &&
+    input.latched === false""",
+        replace='    input.setup.action === "hold_loud"',
+        specs=[OPEN_HOLD_SPEC],
+    ),
+    Mutation(
+        id="open-call-release-in-dm",
+        what="the Open release also runs for a DM or group, which is never Open, on nothing but the server's answer",
+        file=VOICE_CALL_MODE,
+        search="""    input.serverChannel === true &&
+""",
+        replace="",
+        specs=[OPEN_HOLD_SPEC],
+    ),
+    Mutation(
+        id="open-call-release-without-probe",
+        what="the Open release no longer waits for the probe's 'no group', so it sends unencrypted media beside a leftover encrypted group",
+        file=VOICE_CALL_MODE,
+        search="""  return input.groupAbsent === true && input.latched === false;""",
+        replace="""  return input.latched === false;""",
+        specs=[OPEN_HOLD_SPEC],
+    ),
+    Mutation(
+        id="state-open-call-probe-any-failure-is-no-group",
+        what="any non-OK probe answer (a 5xx, feature off) counts as 'no group', not just the Delivery Service's 404",
+        file=STATE,
+        search="""            (verdict) => verdict === "none" && probeStatus === 404,""",
+        replace="""            (verdict) => verdict === "none",""",
+        specs=[OPEN_HOLD_SPEC],
+    ),
+    Mutation(
+        id="state-open-call-release-on-ios",
+        what="the Open release runs on iOS, where the webkit sender hold stays and the call goes silent under a quiet label",
+        file=STATE,
+        search="""        !IOS_WEBKIT &&
+        e2eeCapable &&
+        openCallMayReleaseSetupHold({""",
+        replace="""        e2eeCapable &&
+        openCallMayReleaseSetupHold({""",
+        specs=[OPEN_HOLD_SPEC],
+    ),
+    Mutation(
+        id="state-open-call-release-keeps-capable",
+        what="the released Open call still reads as capable, so the quiet label never shows",
+        file=STATE,
+        search="""            this.#setCallE2EECapable(false);
+            void this.#resumeGate(room, "negotiating");""",
+        replace="""            void this.#resumeGate(room, "negotiating");""",
+        specs=[OPEN_HOLD_SPEC],
+    ),
+]
+
 # A mode change stored while its call end failed: channel settings ask the
 # server, keep the owed end, and retry it with end_call.
 VOICE_MODE_END_OWED = "../app/interface/settings/channel/VoiceModeEndOwed.tsx"

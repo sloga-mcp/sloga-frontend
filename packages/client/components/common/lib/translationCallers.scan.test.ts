@@ -853,9 +853,15 @@ test("K8: state.tsx drops relayed captions unless the call is plain", () => {
 test("K8: state.tsx detaches captions before it clears the E2EE capability", () => {
   const flat = norm(source(RTC_STATE).code);
   const detach = flat.indexOf("this.captions.detach()");
-  const clear = flat.indexOf("this.#setCallE2EECapable(false)");
+  // The teardown's clear, which follows the cleared call mode. An Open call
+  // released from a setup hold also clears the capability, mid-call: that
+  // call IS plain from then on, so its captions are rightly ingested.
+  const teardown =
+    "this.#setCallMode(undefined);this.#setCallE2EECapable(false)";
+  const clear = flat.indexOf(teardown);
   assert.ok(detach >= 0, "captions are never detached");
-  assert.ok(clear >= 0, "the capability is never cleared");
+  assert.ok(clear >= 0, "the capability is never cleared at teardown");
+  assert.equal(count(flat, teardown), 1, "one teardown clear");
   assert.ok(detach < clear, "teardown order: detach captions first");
 });
 

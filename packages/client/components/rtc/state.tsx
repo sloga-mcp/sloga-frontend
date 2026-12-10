@@ -366,9 +366,12 @@ import {
   type CallVoiceMode,
   type ResolvedCallVoiceMode,
   callVoiceModeForConnection,
+  deviceSetupMattersInCall,
   legAnswerStopsKeylessLeg,
   mayNameEncryptedOnly,
   mustAbandonUnencryptable,
+  openCallMayReleaseSetupHold,
+  openCallProbeReleases,
   plaintextForbidden,
 } from "./voiceCallModePolicy";
 import {
@@ -6186,9 +6189,13 @@ class Voice {
       // error now settles "none" purely as the chip's completed verdict. Raw
       // authenticated fetch so it works without the desktop bridge.
       this.#openGroupProbe = "pending";
+      // Whether the probe found NO open group: a 404 from the Delivery
+      // Service and nothing else. Read only by the Open-call release below.
+      let openGroupAbsent: Promise<boolean> = Promise.resolve(false);
       {
         const apiClient = this.getClient();
         if (apiClient) {
+          let probeStatus: number | undefined;
           const [authHeader, authValue] = apiClient.authenticationHeader;
           const path = `/mls/channels/${channel.id}/open_group`;
           const url = `${apiClient.options.baseURL}${path}`;
@@ -6225,13 +6232,19 @@ class Voice {
                   },
                 },
               );
+              probeStatus = response.status;
               return response.ok ? "open" : "none";
             } catch (error) {
               if (isRateLimited(error)) return "ratelimited";
               throw error;
             }
           };
-          void probe()
+          const probed = probe();
+          openGroupAbsent = probed.then(
+            (verdict) => verdict === "none" && probeStatus === 404,
+            () => false,
+          );
+          void probed
             .then((verdict) => {
               // Ownership guard: a stale probe resolving after a hang-up /
               // rejoin must not clobber the NEXT call's tri-state (the T0d
@@ -6335,6 +6348,61 @@ class Voice {
         const early = this.#preSessionMediaErrors;
         this.#preSessionMediaErrors = [];
         for (const error of early) session.noteFatalMediaError(error);
+      } else if (
+        !IOS_WEBKIT &&
+        e2eeCapable &&
+        openCallMayReleaseSetupHold({
+          mode: voiceMode.mode,
+          serverChannel: !!channel.serverId,
+          setup,
+          latched: this.callEncryptionLatch() !== undefined,
+        })
+      ) {
+        // Open call, no session possible (a device the server no longer
+        // accepts, a missing bridge or key provider): the server answered
+        // this connection as Open, and Open calls are never encrypted.
+        // Holding `negotiating` here paused the mic and kept camera and
+        // screen unpublished behind a red "this device's encryption isn't
+        // registered" banner, in a call that was never going to be
+        // encrypted. So once the open-group probe confirms there is no
+        // encrypted group (`openCallProbeReleases`), release it as the plain
+        // call it is: no latch, and the call reads as not capable, so the
+        // chip stays `none` and the quiet "Not end-to-end encrypted" label
+        // shows, as for an app that cannot encrypt. The Room's send path was
+        // never enabled (that is the session's step), so every publication is
+        // plaintext-declared already, as in `#confirmNoSessionPlaintext`.
+        // Until the probe answers, the gate simply stays held, with no chip
+        // and no banner. Any other answer takes the loud hold below.
+        //
+        // Not on iOS: the webkit sender hold there is released only by a
+        // session's enabled send, so releasing `negotiating` alone would
+        // leave a silent call under a quiet label. The loud hold keeps Leave.
+        const reason =
+          setup.action === "hold_loud"
+            ? setup.reason
+            : "This call could not be encrypted: the call session could not be set up";
+        void openGroupAbsent.then((groupAbsent) => {
+          if (gen !== this.#connectGen || this.room() !== room) return;
+          if (
+            openCallProbeReleases({
+              groupAbsent,
+              latched: this.callEncryptionLatch() !== undefined,
+            })
+          ) {
+            console.info(
+              "[rtc] Open call, no encrypted group: releasing the publish gate:",
+              reason,
+            );
+            this.#setCallE2EECapable(false);
+            void this.#resumeGate(room, "negotiating");
+            return;
+          }
+          console.error("[rtc] holding the publish gate:", reason);
+          this.#setCallEncryptionLatch(
+            (prev) => prev ?? { error: new Error(reason) },
+          );
+          void this.#applyPublishGate(room);
+        });
       } else if (e2eeCapable) {
         // Capable shell, no session — R2-4, withdrawn 2026-09-06 under the
         // T0d rule: the gate is never released without a DS verdict, and
@@ -14871,7 +14939,12 @@ class Voice {
       // so the chip never moved; the banner now has to tell them apart.
       // A LOCAL fact, so unlike the open-group probe it cannot go stale: this
       // device could encrypt calls and is not set up to.
+      //
+      // Never in an Open call (`deviceSetupMattersInCall`): nobody there
+      // encrypts, so a device that is not set up is not what keeps the call
+      // unencrypted, and it must not turn the chip red.
       deviceNeedsSetup: () =>
+        deviceSetupMattersInCall(this.callVoiceMode()) &&
         encryptionSetupAvailable(this.callEncryptionReadiness()),
       // ...and a LIVE one, so it says nothing on a call where there is no
       // encryption to be left out of. A device-qualified identity is minted

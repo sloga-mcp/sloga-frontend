@@ -98,6 +98,73 @@ export function plaintextForbidden(mode: unknown): boolean {
 }
 
 /**
+ * Whether this device's encryption setup has anything to say about this call.
+ *
+ * Not in an Open call. The server refuses to open an encrypted group for an
+ * Open channel, so nobody in its calls encrypts, and a device that was never
+ * set up, or whose encryption the server will not accept, is not the reason
+ * the call is unencrypted. Every other value, `undefined` included, keeps the
+ * device's say (the strict side).
+ */
+export function deviceSetupMattersInCall(mode: unknown): boolean {
+  return mode !== "Open";
+}
+
+/**
+ * Whether an app that can encrypt, but whose call encryption cannot be set up
+ * (`sessionSetupDecision` answered `hold_loud`), may release its publish gate
+ * as a plain call instead of holding it loud, once the Delivery Service
+ * confirms there is no encrypted group (`openCallProbeReleases`).
+ *
+ * Only in an Open call: the server answered this connection as Open (or the
+ * move carried Open from a call it answered so; a `fallback` is never Open),
+ * and an Open call is never encrypted, so there is no encryption to wait for
+ * and the hold could only pause the user's audio and video behind a red
+ * banner. Seen on Windows 2026-12-10 with an app whose encryption the server
+ * no longer accepts (`owned_elsewhere`).
+ *
+ * 🔴 Every other term only narrows it:
+ * - a server channel only. DMs and groups are never Open, so an "Open" answer
+ *   for one is a server mistake, not a reason to send unencrypted media;
+ * - only while nothing is latched. A latch written before the decision (the
+ *   call server minting an identity that does not name this device) keeps
+ *   today's loud hold, so this never resumes media under a red chip that says
+ *   the pause holds.
+ * Anything but an explicit `true` / `false` counts as the strict side.
+ */
+export function openCallMayReleaseSetupHold(input: {
+  mode: unknown;
+  serverChannel: boolean;
+  setup: { action: unknown };
+  latched: boolean;
+}): boolean {
+  return (
+    input.mode === "Open" &&
+    input.serverChannel === true &&
+    input.setup.action === "hold_loud" &&
+    input.latched === false
+  );
+}
+
+/**
+ * The second half of the release: the channel's open-group probe answered
+ * that no encrypted group exists (a 404 from the Delivery Service, never an
+ * error, a rate limit or a timeout), and still nothing is latched.
+ *
+ * An Open channel cannot get a new group (the server refuses to create one),
+ * so a 404 there stays true. A group left over from before the channel became
+ * Open would otherwise put this device's unencrypted media beside peers who
+ * encrypt, under a banner that says its media is paused: that keeps the loud
+ * hold. Anything but an explicit `true` / `false` counts as the strict side.
+ */
+export function openCallProbeReleases(input: {
+  groupAbsent: boolean;
+  latched: boolean;
+}): boolean {
+  return input.groupAbsent === true && input.latched === false;
+}
+
+/**
  * Whether a connection must be abandoned before it reaches the call: the
  * call forbids unencrypted media and this app joined unable to encrypt.
  * The server refuses such a join itself; the app does not rely on that.

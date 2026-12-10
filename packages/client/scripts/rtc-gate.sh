@@ -262,6 +262,9 @@ EXPECTED=(
   # the two Encrypted only refusals. First measured at 14; 15 with the refusal
   # read from the response text.
   "components/rtc/voiceCallModePolicy.test.ts 15 0"
+  # An Open call never waits for encryption: the release of a refused
+  # device's hold, its probe condition, and the chip's device term.
+  "components/rtc/openCallSetupHold.test.ts 8 0"
   "components/rtc/ringDuration.test.ts 11 0"
   # Full screen or banner for a ring while the app is on screen.
   "components/rtc/ringStyle.test.ts 9 0"
@@ -627,6 +630,8 @@ SPECS=(components/rtc/mls*.test.ts components/rtc/rosterReconcile.test.ts
   components/rtc/joinRefusalPolicy.test.ts
   # G0b level 2: no `mls*` glob reaches it.
   components/rtc/voiceCallModePolicy.test.ts
+  # An Open call never waits for encryption (no `mls*` glob reaches it).
+  components/rtc/openCallSetupHold.test.ts
   components/rtc/ringDuration.test.ts
   components/rtc/ringStyle.test.ts
   components/rtc/cameraFlip.test.ts
