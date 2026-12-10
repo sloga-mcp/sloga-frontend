@@ -346,10 +346,12 @@ export function useError() {
       // Guest access (same lag pattern).
       if (errType === "GuestsDisabled")
         return t`Guest access is turned off right now.`;
-      if (errType === "GuestNotAllowed")
+      // GuestCallEncrypted: the server sends it for every channel that is
+      // not Open with guests allowed, Automatic ones included, and this text
+      // has no channel to check. So it claims nothing about encryption; the
+      // call card names it for Encrypted only channels (rtc/state.tsx).
+      if (errType === "GuestNotAllowed" || errType === "GuestCallEncrypted")
         return t`Guests can't do that. Create your account to unlock everything.`;
-      if (errType === "GuestCallEncrypted")
-        return t`This call is end-to-end encrypted, so guests can't join it.`;
 
       switch (err.type) {
         case "AlreadyFriends":

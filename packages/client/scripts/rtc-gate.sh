@@ -205,6 +205,9 @@ EXPECTED=(
   # its own leg's audio.
   "components/rtc/screenShareWatchPolicy.test.ts 68 0"
   "components/rtc/voiceMovePolicy.test.ts 53 0"
+  # What a guest refused a call is told: encryption only where the channel
+  # is Encrypted only.
+  "components/rtc/guestCallRefusalText.test.ts 5 0"
   "components/rtc/moveEventRedaction.test.ts 7 0"
   "components/rtc/callModerationPolicy.test.ts 22 0"
   "components/rtc/callRecorder.test.ts 25 0"
@@ -619,6 +622,8 @@ SPECS=(components/rtc/mls*.test.ts components/rtc/rosterReconcile.test.ts
   components/ui/components/features/voice/callCard/callCardDock.test.ts
   # The state.tsx move and chip wiring, pinned as comment-stripped source.
   components/rtc/stateWiring.test.ts
+  # What a guest refused a call is told (no glob reaches it).
+  components/rtc/guestCallRefusalText.test.ts
   # The AFK channel and its merge with member moves (FE-2). The move ladder
   # (whether this client follows a move at all, and how) and the pins over
   # the handler feeding it; the rejoin path the move shares `connect()` with;

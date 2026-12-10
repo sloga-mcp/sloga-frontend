@@ -17624,5 +17624,33 @@ MUTATIONS += [
     ),
 ]
 
+
+# A guest refused a call (GuestCallEncrypted, sent for every channel that is
+# not Open with guests allowed) is told the call is end-to-end encrypted only
+# where the channel is Encrypted only (real-app voice-mode matrix, 2026-12-10).
+GUEST_REFUSAL_SPEC = "components/rtc/guestCallRefusalText.test.ts"
+ERRORS = "../i18n/errors.ts"
+
+MUTATIONS += [
+    Mutation(
+        id="state-guest-refusal-claims-encryption-everywhere",
+        what="the call card tells a guest the call is end-to-end encrypted on every channel, Automatic ones included",
+        file=STATE,
+        search="""        return showsEncryptedOnlyLock(channel.voiceE2eeMode, voiceModeFlagsNow)""",
+        replace="""        return true || showsEncryptedOnlyLock(channel.voiceE2eeMode, voiceModeFlagsNow)""",
+        specs=[GUEST_REFUSAL_SPEC],
+    ),
+    Mutation(
+        id="guest-error-text-claims-encryption",
+        what="the app-wide error text, which has no channel to check, says a guest's call is end-to-end encrypted",
+        file=ERRORS,
+        search="""      if (errType === "GuestNotAllowed" || errType === "GuestCallEncrypted")""",
+        replace="""      if (errType === "GuestCallEncrypted")
+        return t`This call is end-to-end encrypted, so guests can't join it.`;
+      if (errType === "GuestNotAllowed" || errType === "GuestCallEncrypted")""",
+        specs=[GUEST_REFUSAL_SPEC],
+    ),
+]
+
 if __name__ == "__main__":
     sys.exit(main())
