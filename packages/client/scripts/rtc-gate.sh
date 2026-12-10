@@ -260,7 +260,7 @@ EXPECTED=(
   # contact list the phone keeps for the ring. None ran in any gate before.
   "components/rtc/answerPolicy.test.ts 26 0"
   "components/rtc/outgoingRingPolicy.test.ts 37 0"
-  "components/rtc/joinRefusalPolicy.test.ts 19 0"
+  "components/rtc/joinRefusalPolicy.test.ts 20 0"
   # G0b level 2: the per-call mode from the join answer, what it forbids, and
   # the two Encrypted only refusals. First measured at 14; 15 with the refusal
   # read from the response text.
