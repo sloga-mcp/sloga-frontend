@@ -14294,24 +14294,24 @@ msgid "Create a server"
 msgstr "Create a server"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "See when your messages are delivered and opened"
-msgstr "See when your messages are delivered and opened"
+msgid "Disappearing messages in direct messages"
+msgstr "Disappearing messages in direct messages"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Change screen share quality while sharing"
-msgstr "Change screen share quality while sharing"
+msgid "Let guests join your server from an invite"
+msgstr "Let guests join your server from an invite"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Open invite links in the Sloga app"
-msgstr "Open invite links in the Sloga app"
+msgid "Choose call encryption for each voice channel"
+msgstr "Choose call encryption for each voice channel"
 
 #: src/interface/home/WhatsNewCard.tsx
 msgid "New in v{HIGHLIGHTS_RELEASE}"
 msgstr "New in v{HIGHLIGHTS_RELEASE}"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Friend categories, a new title bar and call fixes"
-msgstr "Friend categories, a new title bar and call fixes"
+msgid "Disappearing messages, guests and call encryption"
+msgstr "Disappearing messages, guests and call encryption"
 
 #: src/interface/home/WhatsNewCard.tsx
 msgid "Read the patch notes"

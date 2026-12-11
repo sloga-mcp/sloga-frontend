@@ -9,6 +9,39 @@ import type { ChangelogResponse } from "./Changelog";
  */
 export const CHANGELOGS: ChangelogResponse[] = [
   // ==========================================================================
+  // v0.77.0 (written 2026-12-11 by the merge steward, /home/mcp/sweep077/
+  // notes077.md, checked against main 2b193804). Same copy constraints as
+  // below. Guest access, the per-channel call encryption setting and
+  // disappearing messages are announced because the server switches for
+  // them are on (guests 12-09, voice_e2ee_mode 12-10, ephemeral_dm 12-11).
+  // The marked-DM work (features.e2ee.dm_mark) ships switched off and is
+  // not announced.
+  {
+    id: "sloga-2026-12-11",
+    title: "Patch Notes",
+    published_at: "2026-12-11T12:00:00.000Z",
+    web_version: "0.77.0",
+    markdown_content: `## v0.77.0: Disappearing Messages, Guests and Call Encryption Settings
+
+### 💬 Direct messages
+- **Disappearing messages:** in a 1:1 direct message, pick a timer next to the message box, from 5 seconds up to 1 hour. The message is deleted when the time runs out, and both of you see how long is left. In encrypted chats you both need the latest Sloga; if the other person's app is too old, the timer shows why it can't be used. The other person can still copy a message or take a screenshot before it disappears.
+
+### 👥 Guests
+- **Let people join your server as a guest:** server owners can turn on **Allow guests** in Server Settings → Overview. Anyone with an invite link can then join from a browser without an account. Guests see the channels a new member sees, except mature and protected ones, and can chat there. They can only join voice channels set to allow guests, and they can't DM, add friends or upload files. Guests are removed after 7 days or when they leave, and they can create an account to keep their place.
+
+### 📞 Calls
+- **Call encryption for each voice channel:** in a voice channel's settings, **Call Encryption** can be set to **Automatic**, **Encrypted only** or **Open (not encrypted)**. Encrypted only lets in only apps that support call encryption. Open calls are never end-to-end encrypted, and only Open channels can let guests join.
+
+### 🛠️ Fixes
+- **Calls:** the card you see before joining a call no longer says the call will be end-to-end encrypted when the channel is Open, or when someone already in the call isn't encrypting.
+- **Calls:** in an Open voice channel, a device whose encryption isn't registered to your account no longer has its microphone and camera held back behind a red warning.
+- **Guests:** a guest who can't join a call is now told why, and is only told the call is encrypted when the channel is Encrypted only.
+- **Guests:** leaving a server as a guest no longer leaves the page stuck.
+- **Server settings:** the guest voice channel picker now lists only channels guests can join.
+- **Link previews:** the large picture in a link card is now half the size.
+`,
+  },
+  // ==========================================================================
   // v0.76.0 (written 2026-12-09 by the merge steward, /home/mcp/sweep076/
   // notes076.md, checked against main af11e0e3). Same copy constraints as
   // below. Guest access (features.guests) and the per-channel call encryption

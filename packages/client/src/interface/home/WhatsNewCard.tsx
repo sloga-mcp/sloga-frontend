@@ -9,9 +9,9 @@ import { iconSize } from "@revolt/ui";
 
 import MdArrowForward from "@material-design-icons/svg/filled/arrow_forward.svg?component-solid";
 import MdClose from "@material-design-icons/svg/filled/close.svg?component-solid";
-import MdDoneAll from "@material-design-icons/svg/filled/done_all.svg?component-solid";
-import MdOpenInNew from "@material-design-icons/svg/filled/open_in_new.svg?component-solid";
-import MdScreenShare from "@material-design-icons/svg/filled/screen_share.svg?component-solid";
+import MdGroupAdd from "@material-design-icons/svg/filled/group_add.svg?component-solid";
+import MdLock from "@material-design-icons/svg/filled/lock.svg?component-solid";
+import MdTimer from "@material-design-icons/svg/filled/timer.svg?component-solid";
 
 import pkg from "../../../../../package.json";
 
@@ -21,23 +21,23 @@ import { showWhatsNew, WHATS_NEW_KEY } from "./homeHub";
  * The release these highlights were written for. Update it together with
  * HIGHLIGHTS each release; until both are updated the card stays hidden.
  */
-const HIGHLIGHTS_RELEASE = "0.75";
+const HIGHLIGHTS_RELEASE = "0.77";
 
 const ACCENT = "#3BB8ED";
 
 /** Two or three headline changes, short enough for one line each */
 const HIGHLIGHTS: { icon: () => JSX.Element; text: () => JSX.Element }[] = [
   {
-    icon: () => <MdDoneAll {...iconSize(18)} />,
-    text: () => <Trans>See when your messages are delivered and opened</Trans>,
+    icon: () => <MdTimer {...iconSize(18)} />,
+    text: () => <Trans>Disappearing messages in direct messages</Trans>,
   },
   {
-    icon: () => <MdScreenShare {...iconSize(18)} />,
-    text: () => <Trans>Change screen share quality while sharing</Trans>,
+    icon: () => <MdGroupAdd {...iconSize(18)} />,
+    text: () => <Trans>Let guests join your server from an invite</Trans>,
   },
   {
-    icon: () => <MdOpenInNew {...iconSize(18)} />,
-    text: () => <Trans>Open invite links in the Sloga app</Trans>,
+    icon: () => <MdLock {...iconSize(18)} />,
+    text: () => <Trans>Choose call encryption for each voice channel</Trans>,
   },
 ];
 
@@ -231,7 +231,7 @@ export function WhatsNewCard(props: {
           <Trans>New in v{HIGHLIGHTS_RELEASE}</Trans>
         </Tag>
         <Title id="home-whats-new-title">
-          <Trans>Friend categories, a new title bar and call fixes</Trans>
+          <Trans>Disappearing messages, guests and call encryption</Trans>
         </Title>
         <List>
           {/* eslint-disable-next-line solid/prefer-for -- HIGHLIGHTS is a
