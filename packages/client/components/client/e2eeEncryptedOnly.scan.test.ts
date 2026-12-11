@@ -1,8 +1,11 @@
 // Spec for the Encrypted-only rules in `e2ee.ts`. Run with Node's built-in
 // runner from packages/client:
 //   node --conditions=browser --test components/client/e2eeEncryptedOnly.scan.test.ts
-// Declared test count: 23 (the runner also exits 0 when it finds no tests at
-// all, so compare this against its pass count).
+// Declared test count: 30 (the runner also exits 0 when it finds no tests at
+// all, so compare this against its pass count). The last 7 cover the
+// encrypted direct message marks (dm_mark) and run against the app's real
+// marks store (`dmMarks.ts`); every test before them runs with that store
+// never loaded.
 //
 // `e2ee.ts` cannot load under Node (Solid, the native bridge, stoat.js), so
 // it is checked two ways:
@@ -30,6 +33,7 @@ import {
   ENCRYPTED_ONLY_BLOCKED_ERROR_NAME,
   encryptionRequiredSide,
 } from "./apiErrorType.ts";
+import { bindDmMarksSource, dmMarks } from "./dmMarks.ts";
 import {
   buildPlainWriteInput,
   noteEvent,
@@ -180,7 +184,10 @@ type Thrown = Error & { kind?: string; reason?: string };
 interface Shim {
   status: Map<string, unknown>;
   sendModes: Map<string, string>;
+  plainChosen: Map<string, true>;
   facts(channel: Chan): PlainWriteInput;
+  markDecides(channel: Chan): boolean;
+  choosePlain(conversationId: string, chosen: boolean): void;
   refusePlain(channel: Chan): void;
   refuseExit(channel: Chan | undefined): void;
   note(channel: Chan, peerId?: string): void;
@@ -232,7 +239,11 @@ function load(): Cut {
     `#noteNoUsableDevice(peerId: string): void {`,
     `#forgetNoUsableDevice(peerId: string): void {`,
     `#setDmMode(peerId: string, mode: ComposerE2EEMode): void {`,
+    // dm_mark: `#setDmMode` takes back a choice of plain text on "encrypt"
+    `#notePlainChosen(conversationId: string, chosen: boolean): void {`,
+    `#storedPlainChoices(update?: (ids: string[]) => string[]): string[] {`,
     `#plainFacts(channel: Channel): PlainWriteInput {`,
+    `#markDecides(channel: Channel): boolean {`,
     `#refusePlainFallback(channel: Channel): void {`,
     `#refusePlaintextExit(channel: Channel | undefined): void {`,
     `#firstSendEncryptable(
@@ -258,10 +269,14 @@ function load(): Cut {
   class Shim {
     status = new Map();
     sendModes = new Map();
+    plainChosen = new Map();
+    #plainChosenEpoch = 0;
     #client;
     #noUsableDevice = new Set();
     constructor(client) { this.#client = client; }
     facts(channel) { return this.#plainFacts(channel); }
+    markDecides(channel) { return this.#markDecides(channel); }
+    choosePlain(id, chosen) { return this.#notePlainChosen(id, chosen); }
     refusePlain(channel) { return this.#refusePlainFallback(channel); }
     refuseExit(channel) { return this.#refusePlaintextExit(channel); }
     note(channel, peerId) { return this.#noteEncryptedOnly(channel, peerId); }
@@ -578,8 +593,12 @@ test("every decision is the policy module's, from the guard's one builder, for e
           w.shim.sendModes.set(group.id, "encrypt");
           for (const channel of [w.dm, group, w.saved, w.server]) {
             const facts = w.shim.facts(channel);
+            // dm_mark: the bridge's send decision counts a likely encrypted
+            // chat as marked while the marks are unknown
             assert.deepEqual(facts, {
-              ...buildPlainWriteInput(w.client as never, channel as never),
+              ...buildPlainWriteInput(w.client as never, channel as never, {
+                likelyEncryptedMarks: true,
+              }),
               encrypted: false,
             });
             assert.equal(facts.latched, latched);
@@ -829,17 +848,19 @@ test("source: prepareDraftAttachments refuses before every return that hands fil
     ),
     1,
   );
-  // No peer: refused when there are files
+  // No peer: refused when there are files. dm_mark: the encrypted marks
+  // and the choice of plain text are settled before the policy decides
   assert.equal(
     count(
       body,
-      `if (!conversationId) { if (items.length) this.#refusePlainFallback(channel); return null; }`,
+      `if (!conversationId) { if (items.length) { await this.#settleDmFacts(channel); this.#refusePlainFallback(channel); } return null; }`,
     ),
     1,
   );
   // An unencrypted verdict with files: the first-file rule (skipped when
-  // the caller says its text went plain), then the policy, then the null
-  const gate = `if (mode === "plaintext" && items.length) { if ( !isGroup && options?.textWentPlain !== true && this.#firstSendEncryptable(conversationId, mode) ) { throw new E2EESendError( "Add a message to send with your first file.", "first_file", ); } this.#refusePlainFallback(channel); } if (mode === "plaintext" || !items.length) return null;`;
+  // the caller says its text went plain), then the policy, then the null.
+  // dm_mark: the marks are settled right before the policy decides
+  const gate = `if (mode === "plaintext" && items.length) { if ( !isGroup && options?.textWentPlain !== true && this.#firstSendEncryptable(conversationId, mode) ) { throw new E2EESendError( "Add a message to send with your first file.", "first_file", ); } await this.#settleDmFacts(channel); this.#refusePlainFallback(channel); } if (mode === "plaintext" || !items.length) return null;`;
   assert.equal(count(body, gate), 1, "the gate sits directly on the return");
   assert.ok(
     at(body, gate) < at(body, `"e2ee_attachment_recipients"`),
@@ -860,12 +881,18 @@ test("source: the DM send refuses before each of its three unencrypted returns, 
   const body = bodyOf(DM_SEND);
   assert.equal(count(body, `return null`), 3, "three returns of null");
   for (const exit of [
-    // No peer
-    `this.#refusePlainFallback(channel); return null; } this.#noteEncryptedOnly(channel, peerId);`,
-    // No attempt to encrypt
-    `if (!(await this.#shouldInitiate(peerId, data))) { this.#refusePlainFallback(channel); return null; } opportunistic = true;`,
-    // The attempt found no usable device
-    `if (!result) { this.#noteNoUsableDevice(peerId); this.#refusePlainFallback(channel); return null; }`,
+    // No peer (dm_mark: the marks are settled before the policy decides)
+    `await this.#settleDmFacts(channel); this.#refusePlainFallback(channel); return null; } this.#noteEncryptedOnly(channel, peerId);`,
+    // No attempt to encrypt. dm_mark: in a chat the mark decides, the
+    // attempt is made without its plaintext fallback (`#initiateMarked`);
+    // otherwise the same exit as before, and only then may a failed
+    // attempt fall back
+    `await this.#settleDmFacts(channel); if (this.#markDecides(channel)) { await this.#initiateMarked(channel, data); } else { if (!(await this.#shouldInitiate(peerId, data))) { this.#refusePlainFallback(channel); return null; } mayFallBack = true; } opportunistic = true;`,
+    `const result = await this.#encryptWithBundles( peerId, content, mayFallBack,`,
+    // The attempt found no usable device. dm_mark: the marks are settled
+    // again before the policy decides (the attempt took time, and an off
+    // may have gone stale meanwhile)
+    `if (!result) { this.#noteNoUsableDevice(peerId); await this.#settleDmFacts(channel); this.#refusePlainFallback(channel); return null; }`,
     // Its verdict is cached through the one writer that ends the note
     `this.#setDmMode(peerId, this.#composerMode(verdict));`,
   ]) {
@@ -962,7 +989,14 @@ test("source: the group send refuses before its unencrypted return; the latch, m
   assert.equal(count(code, `isLatched(`), 0);
   assert.equal(count(code, `latchedForClient(this.#client.user?.id)`), 1);
   assert.equal(count(code, `latchAccountId(this.#client.user?.id)`), 1);
-  assert.equal(count(code, `buildPlainWriteInput(this.#client, channel)`), 1);
+  assert.equal(
+    count(
+      code,
+      `buildPlainWriteInput(this.#client, channel, { likelyEncryptedMarks: true, })`,
+    ),
+    1,
+  );
+  assert.equal(count(code, `buildPlainWriteInput(`), 1);
   assert.equal(count(code, `#plainWriteFacts`), 0);
   assert.equal(count(code, `#peerTurnedOff`), 0);
   for (const call of [`isSeen(`, `rememberSeen(`, `forgetSeen(`]) {
@@ -979,7 +1013,9 @@ test("source: the group send refuses before its unencrypted return; the latch, m
 
 test("the English of each refusal is the translated copy in errors.ts", () => {
   const { ENCRYPTED_ONLY_COPY } = load();
+  // dm_mark: the policy's new reason "dm" (a marked direct message)
   assert.deepEqual(Object.keys(ENCRYPTED_ONLY_COPY).sort(), [
+    "dm",
     "group",
     "open-app",
     "peer-changed",
@@ -1011,4 +1047,244 @@ test("the English of each refusal is the translated copy in errors.ts", () => {
     1,
   );
   assert.equal(count(SOURCE, "turned off Encrypted-only"), 0);
+});
+
+// ---- Encrypted direct message marks (dm_mark) ----------------------------------
+
+/** Load the app's marks store with this answer, as a connect would. */
+async function marksSay(answer: string[] | "off"): Promise<void> {
+  const store = dmMarks();
+  store.reset();
+  bindDmMarksSource(() =>
+    answer === "off"
+      ? Promise.reject({ type: "FeatureDisabled", feature: "e2ee_dm_mark" })
+      : Promise.resolve(answer),
+  );
+  await store.load();
+  assert.equal(store.state(), answer === "off" ? "off" : "on");
+}
+
+/** Back to a store that never loaded, as every test above runs with. */
+function marksUnknown(): void {
+  bindDmMarksSource(undefined);
+  dmMarks().reset();
+}
+
+test("a marked direct message: the facts carry the mark, the mark decides, and every plain send is refused with reason dm, or setup on a device that cannot encrypt", async () => {
+  try {
+    const w = world();
+    await marksSay([w.dm.id]);
+    const facts = w.shim.facts(w.dm);
+    assert.equal(facts.dmMarked, true);
+    assert.equal(facts.dmPlainConsented, false);
+    assert.equal(w.shim.markDecides(w.dm), true);
+    assertRefused(
+      thrownBy(() => w.shim.refusePlain(w.dm)),
+      "dm",
+    );
+
+    w.shim.status.set("state", { ...READY, published: false });
+    assert.equal(w.shim.markDecides(w.dm), true, "asked as a ready device");
+    assertRefused(
+      thrownBy(() => w.shim.refusePlain(w.dm)),
+      "setup",
+    );
+
+    // Another direct message, a group, Saved Notes and servers: untouched
+    const other = w.chan("DirectMessage", "01DMCCCCCCCCCCCCCCCCCCCCCC");
+    w.shim.status.set("state", READY);
+    for (const channel of [other, w.group, w.saved, w.server]) {
+      assert.equal(w.shim.facts(channel).dmMarked, false, channel.id);
+      assert.equal(w.shim.markDecides(channel), false, channel.id);
+      assert.equal(w.shim.refusePlain(channel), undefined, channel.id);
+    }
+  } finally {
+    marksUnknown();
+  }
+});
+
+test("a choice of plain text lifts the mark for that chat only, and the chat turning encrypted again takes the choice back", async () => {
+  try {
+    const w = world();
+    await marksSay([w.dm.id]);
+    w.shim.choosePlain(PEER, true);
+    assert.equal(w.shim.facts(w.dm).dmPlainConsented, true);
+    assert.equal(w.shim.markDecides(w.dm), false);
+    assert.equal(w.shim.refusePlain(w.dm), undefined);
+
+    // A choice recorded for someone else consents to nothing here
+    w.shim.choosePlain(PEER, false);
+    w.shim.choosePlain("01OTHERAAAAAAAAAAAAAAAAAAA", true);
+    assertRefused(
+      thrownBy(() => w.shim.refusePlain(w.dm)),
+      "dm",
+    );
+
+    // A plain verdict keeps the choice; an encrypted one ends it
+    w.shim.choosePlain(PEER, true);
+    w.shim.setDmMode(PEER, "plaintext");
+    assert.equal(w.shim.plainChosen.has(PEER), true);
+    w.shim.setDmMode(PEER, "encrypt");
+    assert.equal(w.shim.plainChosen.has(PEER), false);
+    assertRefused(
+      thrownBy(() => w.shim.refusePlain(w.dm)),
+      "dm",
+    );
+  } finally {
+    marksUnknown();
+  }
+});
+
+test("the rows before the mark still come first: the latch refuses as sender, the peer's flag as recipient, and the mark decides neither", async () => {
+  try {
+    let w = world();
+    await marksSay([w.dm.id]);
+    setLatch(w.me);
+    assert.equal(w.shim.markDecides(w.dm), false);
+    assertRefused(
+      thrownBy(() => w.shim.refusePlain(w.dm)),
+      "sender",
+    );
+
+    w = world({ e2eeOnly: true });
+    await marksSay([w.dm.id]);
+    assert.equal(w.shim.markDecides(w.dm), false);
+    assertRefused(
+      thrownBy(() => w.shim.refusePlain(w.dm)),
+      "recipient",
+    );
+  } finally {
+    marksUnknown();
+  }
+});
+
+test("regression guard: with the marks switched off, or a list without this chat, every fact and decision is the one from before marks", async () => {
+  try {
+    for (const answer of ["off", []] as const) {
+      const w = world({ e2eeEnabled: true });
+      await marksSay(answer === "off" ? "off" : [...answer]);
+      w.shim.sendModes.set(PEER, "encrypt");
+      const facts = w.shim.facts(w.dm);
+      assert.equal(facts.dmMarked, false, String(answer));
+      assert.equal(w.shim.markDecides(w.dm), false);
+      assert.equal(w.shim.refusePlain(w.dm), undefined, String(answer));
+    }
+  } finally {
+    marksUnknown();
+  }
+});
+
+test("a store that never loaded counts a chat as marked when it is likely encrypted: the peer advertises encryption, or this device holds a send mode other than plaintext", () => {
+  marksUnknown();
+  assert.equal(dmMarks().state(), "unknown");
+
+  const plain = world();
+  plain.shim.sendModes.set(PEER, "plaintext");
+  assert.equal(plain.shim.facts(plain.dm).dmMarked, false, "nothing says so");
+  assert.equal(plain.shim.refusePlain(plain.dm), undefined);
+
+  const advertised = world({ e2eeEnabled: true });
+  assert.equal(advertised.shim.facts(advertised.dm).dmMarked, true);
+  assertRefused(
+    thrownBy(() => advertised.shim.refusePlain(advertised.dm)),
+    "dm",
+  );
+
+  for (const mode of ["encrypt", "blocked", "peer_downgraded"]) {
+    const recorded = world();
+    recorded.shim.sendModes.set(PEER, mode);
+    assert.equal(recorded.shim.facts(recorded.dm).dmMarked, true, mode);
+    assert.equal(recorded.shim.markDecides(recorded.dm), true, mode);
+  }
+});
+
+test("source: only direct message text carries mark_dm, only with an envelope to the peer, and a success is noted only after the POST", () => {
+  const code = codeOf(SOURCE);
+  // The one helper and the one caller
+  assert.equal(count(code, `withDmMark(`), 2);
+  assert.equal(count(code, `mark_dm`), 3, "type, helper, the DM send");
+  const helper = bodyOf(`export function withDmMark(
+  payload: EncryptResult["payload"],
+  peerId: string,
+  channelId: string,
+): DmSendBody {`);
+  assert.ok(
+    helper.includes(`?.recipient_user_id === peerId`),
+    "an envelope to the peer",
+  );
+  assert.ok(
+    helper.includes(
+      `return toPeer ? { ...payload, mark_dm: channelId } : payload;`,
+    ),
+  );
+
+  const send = bodyOf(DM_SEND);
+  const marked = `const body = withDmMark(result.payload, peerId, channel.id);`;
+  assert.equal(count(send, marked), 1);
+  assert.equal(
+    count(send, `"POST", "/e2ee/messages", body, ));`),
+    1,
+    "the body is what is posted",
+  );
+  const note = `if (body.mark_dm !== undefined) this.#noteSendMarked(channel.id);`;
+  assert.equal(count(send, note), 1);
+  assert.ok(at(send, `"delivery_failed", ); }`) < at(send, note), "after");
+  assert.equal(count(code, `this.#noteSendMarked(`), 1);
+  assert.equal(count(code, `dmMarks().noteSendMarked(`), 1);
+
+  // Never on the other writers of the route
+  for (const head of [
+    GROUP_SEND,
+    `async downgradeConversation(channel: Channel): Promise<void> {`,
+    `async #notifyDowngrade(
+    conversationId: string,
+    bundleUsers: string[],
+  ): Promise<void> {`,
+    `async #resumePendingDowngrades(): Promise<void> {`,
+    `#retractor = new Retractor({`,
+  ]) {
+    const body = bodyOf(head);
+    assert.equal(count(body, `mark_dm`), 0, head);
+    assert.equal(count(body, `withDmMark`), 0, head);
+  }
+});
+
+test("source: the choice of plain text is recorded before a downgrade notice goes out and when a peer downgrade is accepted, and read on every connect", () => {
+  const downgrade = bodyOf(
+    `async downgradeConversation(channel: Channel): Promise<void> {`,
+  );
+  const noted = `this.#notePlainChosen(conversationId, true);`;
+  assert.equal(count(downgrade, noted), 1);
+  assert.ok(at(downgrade, `"e2ee_downgrade"`) < at(downgrade, noted));
+  assert.ok(at(downgrade, noted) < at(downgrade, `"/e2ee/messages"`));
+
+  const confirm = bodyOf(
+    `async confirmPeerDowngrade(channel: Channel, accept: boolean): Promise<void> {`,
+  );
+  assert.equal(count(confirm, `if (accept) ${noted}`), 1);
+  assert.ok(at(confirm, `"e2ee_confirm_peer_downgrade"`) < at(confirm, noted));
+
+  const load = bodyOf(`async #loadPlainChosen(): Promise<void> {`);
+  for (const command of [
+    `"e2ee_downgraded_conversations"`,
+    `"e2ee_pending_downgrades"`,
+  ]) {
+    assert.equal(count(load, command), 1, command);
+  }
+  const code = codeOf(SOURCE);
+  assert.equal(count(code, `void this.#loadPlainChosen();`), 1, "connect");
+  assert.equal(
+    count(
+      code,
+      `void this.#resumePendingDowngrades(); void this.#loadPlainChosen();`,
+    ),
+    1,
+    "next to the pending downgrades",
+  );
+  assert.ok(
+    bodyOf(`async #wipeLocalStore(): Promise<void> {`).includes(
+      `this.plainChosen.clear();`,
+    ),
+    "cleared on a wipe",
+  );
 });

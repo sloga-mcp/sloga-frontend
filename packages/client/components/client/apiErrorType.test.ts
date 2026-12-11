@@ -1,12 +1,13 @@
 // Unit spec for apiErrorType. Run with Node's built-in runner from
 // packages/client:
 //   node --test --conditions=browser components/client/apiErrorType.test.ts
-// Declared test count: 9 (the runner also exits 0 when it finds no tests at
+// Declared test count: 10 (the runner also exits 0 when it finds no tests at
 // all, so compare this against its pass count).
 //
-// The last five cover a write refused for not being encrypted. Known-bad
-// control: against this module and `../i18n/errors.ts` as of d9dd3de2 all
-// five fail.
+// The last six cover a write refused for not being encrypted. Known-bad
+// control: against this module and `../i18n/errors.ts` as of d9dd3de2 the
+// first five of them fail; against 8390395e, the side `dm` test and the
+// errors mapper test fail (`dm` read as the fallback `sender`, no copy).
 //
 // Focus: `dmFailed` in popoutBridge picks the paused-DMs copy only when this
 // returns "DirectMessagesPaused". stoat-api throws the response body as a
@@ -16,6 +17,11 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+
+import {
+  describeSendError,
+  encryptionRequiredSendError,
+} from "../state/stores/draftSendError.ts";
 
 import * as underTest from "./apiErrorType.ts";
 
@@ -107,6 +113,33 @@ test("the guard's error gives its reason", () => {
   }
 });
 
+// The encrypted mark of a direct message: its own side, never the fallback
+test("the side dm reads as dm, from the server, the guard and the outbox", () => {
+  const body = { type: "EncryptionRequired", side: "dm" };
+  assert.equal(encryptionRequiredSide(JSON.stringify(body)), "dm");
+  assert.equal(encryptionRequiredSide(body), "dm");
+  assert.equal(
+    encryptionRequiredSide(new EncryptedOnlyBlockedError("dm")),
+    "dm",
+  );
+  assert.equal(
+    encryptionRequiredSide({ name: "EncryptedOnlyBlockedError", reason: "dm" }),
+    "dm",
+  );
+  assert.ok(underTest.ENCRYPTION_REQUIRED_SIDES.includes("dm"));
+  assert.equal(underTest.isEncryptionRequiredSide("dm"), true);
+
+  // A failed message stores the side and reads it back unchanged
+  for (const thrown of [JSON.stringify(body), body]) {
+    const stored = describeSendError(thrown);
+    assert.equal(stored, "EncryptionRequired:dm");
+    assert.deepEqual(encryptionRequiredSendError(stored), {
+      kind: "encryption-required",
+      side: "dm",
+    });
+  }
+});
+
 test("an unknown or missing side is still a refusal", () => {
   for (const thrown of [
     '{"type":"EncryptionRequired"}',
@@ -172,6 +205,10 @@ test("the errors mapper words every side, ahead of its other branches", () => {
     [
       ["peer-changed"],
       "This person may no longer use Encrypted-only chats. If you send anyway, your message may not be encrypted.",
+    ],
+    [
+      ["dm"],
+      "This chat is encrypted. Send from a device where encryption is set up.",
     ],
   ];
 

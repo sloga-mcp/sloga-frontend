@@ -100,6 +100,8 @@ function input(over: Partial<PlainWriteInput> = {}): PlainWriteInput {
     device: "web",
     encrypted: false,
     advert: "enforced",
+    dmMarked: false,
+    dmPlainConsented: false,
     ...over,
   };
 }

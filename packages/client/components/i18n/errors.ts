@@ -7,6 +7,9 @@ import {
   sendRefusalSide,
 } from "@revolt/state/stores/draftSendError";
 
+// Import-free, by relative path: the specs load this file under plain node
+import { encryptionReadyHere } from "../client/encryptionReady.ts";
+
 import { databaseErrorDetail, untranslatedErrorText } from "./errorDetail";
 
 const RE_BREAK = /\s*\n\s*/g;
@@ -57,6 +60,12 @@ export function useError() {
     // The bridge's English for each side is the same text.
     const encryptionSide = sendRefusalSide(error);
     if (encryptionSide) {
+      // A direct message's encrypted mark refused a write on a device that
+      // can encrypt: going to such a device does not help, the message
+      // could not be encrypted for the peer this time
+      if (encryptionSide === "dm" && encryptionReadyHere()) {
+        return t`This chat is encrypted, and messages to your friend can't be encrypted right now. Try again later.`;
+      }
       switch (encryptionSide) {
         case "recipient":
           return t`This person only accepts encrypted messages.`;
@@ -72,6 +81,8 @@ export function useError() {
           return t`Finish setting up encryption on this device to use your chats.`;
         case "peer-changed":
           return t`This person may no longer use Encrypted-only chats. If you send anyway, your message may not be encrypted.`;
+        case "dm":
+          return t`This chat is encrypted. Send from a device where encryption is set up.`;
         default: {
           const exhaustive: never = encryptionSide;
           return exhaustive;

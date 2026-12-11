@@ -25,6 +25,17 @@
  * receive path already performs on a first inbound message (safety-number
  * verification hardens TOFU in slice 5). If no verified keys come back,
  * nothing is pinned and the conversation stays plaintext.
+ *
+ * Encrypted direct message marks (`dmMarks.ts`): direct message text names
+ * its chat (`mark_dm`), so the server records the chat as encrypted. In a
+ * chat counted as marked where the person has not chosen plain text
+ * (`plainChosen`), nothing falls back to plain: the upgrade above is tried
+ * without its plaintext fallback, and every other plain exit of a send or a
+ * file upload is refused through the policy. Without a mark every decision
+ * is the one made before marks existed. While the marks have no answer yet,
+ * these send decisions (and only these) count a chat that is likely
+ * encrypted as marked. The person's choices of plain text are also kept in
+ * webview storage for this account, since not every shell can list them.
  */
 import { Capacitor, registerPlugin } from "@capacitor/core";
 import { ReactiveMap } from "@solid-primitives/map";
@@ -51,6 +62,7 @@ import type { ResumeCommitRef, ResumePrefetch } from "../rtc/mlsRejoinPolicy";
 import { workerProbeResult } from "../rtc/workerProbe";
 import { ENCRYPTED_ONLY_BLOCKED_ERROR_NAME } from "./apiErrorType.ts";
 import { classifyDeviceDelete } from "./deviceDeleteClassifier.ts";
+import { dmMarks } from "./dmMarks.ts";
 import { nativeRejectError } from "./e2eeCallPlaneIos";
 import {
   CLAIM_RETRY_DELAY_MS,
@@ -174,7 +186,11 @@ import {
   isTrustedId,
   trustEncryptedId,
 } from "./e2eeTrustedRow";
-import { buildPlainWriteInput, peerTurnedOff } from "./encryptedOnlyGuard.ts";
+import {
+  buildPlainWriteInput,
+  channelKindOf,
+  peerTurnedOff,
+} from "./encryptedOnlyGuard.ts";
 import {
   forgetSeen,
   isSeen,
@@ -854,6 +870,42 @@ type EncryptResult = {
   expires_at?: number;
 };
 
+/**
+ * The body of a direct message text send on `POST /e2ee/messages`. stoat.js
+ * has no type for this route. `mark_dm` names the direct message the text
+ * is in, so the server records that chat as encrypted.
+ */
+type DmSendBody = EncryptResult["payload"] & { mark_dm?: string };
+
+/** The most direct message peers kept as choices of plain text in storage */
+export const STORED_PLAIN_CHOICES_MAX = 500;
+
+/**
+ * The send body for direct message text: the payload with `mark_dm` set to
+ * the chat, only when at least one envelope goes to the peer (the server
+ * refuses the whole send when `mark_dm` names a chat whose other account
+ * gets nothing from it). Every other send on the route (deletes, downgrade
+ * notices, group messages) never carries it.
+ * @param payload The core's payload
+ * @param peerId The other account of the direct message
+ * @param channelId The direct message
+ * @returns The body to post
+ */
+export function withDmMark(
+  payload: EncryptResult["payload"],
+  peerId: string,
+  channelId: string,
+): DmSendBody {
+  const toPeer =
+    Array.isArray(payload.envelopes) &&
+    payload.envelopes.some(
+      (envelope) =>
+        (envelope as { recipient_user_id?: unknown } | null)
+          ?.recipient_user_id === peerId,
+    );
+  return toPeer ? { ...payload, mark_dm: channelId } : payload;
+}
+
 // ---- Message status (Slice 3): encrypted receipts -------------------------
 
 /** The encrypted status mark of an own row in a 1:1 DM. */
@@ -1112,6 +1164,10 @@ const ENCRYPTED_ONLY_COPY: Record<BlockReason, string> = {
   "open-app": "Open the Sloga app to read and send encrypted chats.",
   "peer-changed":
     "This person may no longer use Encrypted-only chats. If you send anyway, your message may not be encrypted.",
+  // Only a device that can encrypt is refused for the mark here: the
+  // website's words ("send from a device where encryption is set up") are
+  // in errors.ts, for the server's refusal
+  dm: "This chat is encrypted, and messages to your friend can't be encrypted right now. Try again later.",
 };
 
 /**
@@ -2605,6 +2661,18 @@ export class E2EEBridge implements E2EEAdapter {
   readonly sendModes = new ReactiveMap<string, ComposerE2EEMode>();
 
   /**
+   * Conversations (a direct message by its peer's id, a group by its id)
+   * where the person chose plain text: the native layer's downgraded and
+   * pending-downgrade lists, plus this page's own downgrades and accepted
+   * peer downgrades. Reactive. The policy's `dmPlainConsented` reads it
+   * (`buildPlainWriteInput`).
+   */
+  readonly plainChosen = new ReactiveMap<string, true>();
+
+  /** Bumped by every change to `plainChosen`: an older load is dropped. */
+  #plainChosenEpoch = 0;
+
+  /**
    * Group plaintext proof state (`#groupPlaintextProof`): per-user answers
    * to "does this account list an E2EE device", from server listings.
    * Only successful listings are written; a failure leaves no entry.
@@ -3494,6 +3562,10 @@ export class E2EEBridge implements E2EEAdapter {
         // notified, or leave the "may not have reached everyone" state
         // [G2: 5].
         void this.#resumePendingDowngrades();
+
+        // Which conversations the person chose plain text for, so a plain
+        // write the encrypted mark would refuse is let through there
+        void this.#loadPlainChosen();
 
         // Order encrypted conversations in the list from the local store:
         // the server never sees their messages. Fire-and-forget, and a
@@ -4946,6 +5018,7 @@ export class E2EEBridge implements E2EEAdapter {
           "native",
         );
       }
+      await this.#settleDmFacts(channel);
       this.#refusePlainFallback(channel);
       return null;
     }
@@ -4987,6 +5060,10 @@ export class E2EEBridge implements E2EEAdapter {
     // lock shown). One-time keys are only consumed here, at a real send —
     // never eagerly on DM-open.
     let opportunistic = false;
+    // Whether an attempt that finds no usable peer keys may hand the send
+    // back to the plaintext path. Never in a direct message the encrypted
+    // mark decides: there the attempt's errors stand.
+    let mayFallBack = false;
     if (verdict.mode === "plaintext") {
       if (data.e2eeAttachments?.length) {
         // Prepared-encrypted ids with a plaintext verdict means local
@@ -4997,9 +5074,15 @@ export class E2EEBridge implements E2EEAdapter {
           "native",
         );
       }
-      if (!(await this.#shouldInitiate(peerId, data))) {
-        this.#refusePlainFallback(channel);
-        return null;
+      await this.#settleDmFacts(channel);
+      if (this.#markDecides(channel)) {
+        await this.#initiateMarked(channel, data);
+      } else {
+        if (!(await this.#shouldInitiate(peerId, data))) {
+          this.#refusePlainFallback(channel);
+          return null;
+        }
+        mayFallBack = true;
       }
       opportunistic = true;
     }
@@ -5032,7 +5115,7 @@ export class E2EEBridge implements E2EEAdapter {
     const result = await this.#encryptWithBundles(
       peerId,
       content,
-      opportunistic,
+      mayFallBack,
       data.e2eeAttachments ?? [],
       options,
     );
@@ -5041,8 +5124,10 @@ export class E2EEBridge implements E2EEAdapter {
       // spoofed advertisement) — nothing was pinned, the conversation is
       // genuinely still plaintext. Fall through to the ordinary path,
       // unless an unencrypted send is refused here. Kept for the page, so
-      // later first sends with files are not split for this peer.
+      // later first sends with files are not split for this peer. The
+      // marks are settled again: the attempt took time.
       this.#noteNoUsableDevice(peerId);
+      await this.#settleDmFacts(channel);
       this.#refusePlainFallback(channel);
       return null;
     }
@@ -5054,12 +5139,15 @@ export class E2EEBridge implements E2EEAdapter {
     const unposted = result.mid;
     if (unposted) this.#unpostedMids.set(unposted, true);
 
+    // Direct message text names its chat, so the server records the chat
+    // as encrypted once the peer's copy is queued
+    const body = withDmMark(result.payload, peerId, channel.id);
     let receipts: unknown[];
     try {
       ({ receipts } = await this.#api<{ receipts: unknown[] }>(
         "POST",
         "/e2ee/messages",
-        result.payload,
+        body,
       ));
       if (unposted) this.#unpostedMids.delete(unposted);
     } catch (error) {
@@ -5068,6 +5156,7 @@ export class E2EEBridge implements E2EEAdapter {
         "delivery_failed",
       );
     }
+    if (body.mark_dm !== undefined) this.#noteSendMarked(channel.id);
 
     // The server accepted the ciphertext: the peer has the message. From
     // here on everything is bookkeeping, so a failure is logged and the
@@ -6139,6 +6228,13 @@ export class E2EEBridge implements E2EEAdapter {
         "native",
       );
     }
+    // The person chose plain text here (the native confirmation): recorded
+    // before anything else goes out, so the next plain send is not refused
+    // for the chat's encrypted mark
+    this.#notePlainChosen(conversationId, true);
+    if (channel.type !== "Group") {
+      this.#storedPlainChoices((ids) => [...ids, conversationId]);
+    }
 
     try {
       const reply = await this.#api<{ receipts?: unknown } | undefined>(
@@ -6282,6 +6378,11 @@ export class E2EEBridge implements E2EEAdapter {
       conversationId,
       accept,
     });
+    // Accepting is the person choosing plain text for this chat
+    if (accept) this.#notePlainChosen(conversationId, true);
+    if (accept && channel.type !== "Group") {
+      this.#storedPlainChoices((ids) => [...ids, conversationId]);
+    }
     if (channel.type === "Group") await this.#refreshGroupMode(conversationId);
     else await this.#refreshMode(conversationId);
   }
@@ -6851,6 +6952,14 @@ export class E2EEBridge implements E2EEAdapter {
       return false;
     }
 
+    return this.#canEncryptHere();
+  }
+
+  /**
+   * Whether this device can encrypt a first send right now, from the native
+   * layer. Any failure answers false.
+   */
+  async #canEncryptHere(): Promise<boolean> {
     // Never opportunistically PROVISION an unprovisioned device here: the
     // status query below would open the engine and write the store, pre-empting
     // a pending restore (design §6.1, KEY CAVEAT). A never-provisioned device
@@ -6863,12 +6972,36 @@ export class E2EEBridge implements E2EEAdapter {
     }
 
     // ... and this device must actually be able to encrypt. Native status,
-    // not the webview cache: a failure here just skips the upgrade.
+    // not the webview cache: a failure here answers false.
     try {
       const status = await this.refreshStatus();
       return status.enabled && status.published && !!status.device_id;
     } catch {
       return false;
+    }
+  }
+
+  /**
+   * A first send in a direct message the encrypted mark decides (see
+   * `#markDecides`): it goes out encrypted or not at all. Returns when an
+   * encryption attempt should be made, otherwise throws and nothing is
+   * sent:
+   * - files already in plain storage are refused (the policy's reason);
+   * - a device that cannot encrypt is refused with reason `setup`.
+   * A peer who does not advertise encryption is tried anyway; the
+   * attempt's errors stand.
+   */
+  async #initiateMarked(
+    channel: Channel,
+    data: { attachments?: string[] | null },
+  ): Promise<void> {
+    if (data.attachments?.length) {
+      this.#refusePlainFallback(channel);
+      // The policy refuses here; should it ever not, nothing goes out
+      throw new E2EEEncryptedOnlyError("dm");
+    }
+    if (!(await this.#canEncryptHere())) {
+      throw new E2EEEncryptedOnlyError("setup");
     }
   }
 
@@ -7289,18 +7422,193 @@ export class E2EEBridge implements E2EEAdapter {
     if (key) this.#noUsableDevice.delete(key);
   }
 
-  /** Cache a direct message's send mode. "encrypt" ends a no-device note. */
+  /**
+   * Cache a direct message's send mode. "encrypt" ends a no-device note,
+   * and a choice of plain text (the chat is encrypted again).
+   */
   #setDmMode(peerId: string, mode: ComposerE2EEMode): void {
     this.sendModes.set(peerId, mode);
-    if (mode === "encrypt") this.#forgetNoUsableDevice(peerId);
+    if (mode === "encrypt") {
+      this.#forgetNoUsableDevice(peerId);
+      this.#notePlainChosen(peerId, false);
+      // Also when this page had not read it yet
+      this.#storedPlainChoices((ids) => ids.filter((id) => id !== peerId));
+    }
   }
 
   /**
    * The policy facts for a write that is about to go out unencrypted, so it
    * never counts as encrypted. Built by the guard module, the one builder.
+   * These are the send decisions, made after `#settleDmFacts`: a chat that
+   * is likely encrypted counts as marked while the marks are unknown.
    */
   #plainFacts(channel: Channel): PlainWriteInput {
-    return { ...buildPlainWriteInput(this.#client, channel), encrypted: false };
+    return {
+      ...buildPlainWriteInput(this.#client, channel, {
+        likelyEncryptedMarks: true,
+      }),
+      encrypted: false,
+    };
+  }
+
+  /** Record, or take back, the person's choice of plain text for a chat. */
+  #notePlainChosen(conversationId: string, chosen: boolean): void {
+    if (this.plainChosen.has(conversationId) === chosen) return;
+    this.#plainChosenEpoch++;
+    if (chosen) this.plainChosen.set(conversationId, true);
+    else this.plainChosen.delete(conversationId);
+  }
+
+  /**
+   * The direct message peers this account chose plain text for, as kept in
+   * webview storage (key per own account id, value the peer ids), after an
+   * optional change. Kept because not every shell can list the delivered
+   * downgrades (Android routes no `e2ee_downgraded_conversations`), so
+   * without it a choice would be lost on reload there. Written with the
+   * choice itself (an own downgrade, an accepted peer downgrade), removed
+   * when the chat turns encrypted again or the local store is wiped, cut
+   * down to the native lists where the shell has them, and used in their
+   * place by `#loadPlainChosen` where it does not. At most
+   * `STORED_PLAIN_CHOICES_MAX` ids, the newest. Self-contained: it reads
+   * nothing but the client's own user id and `localStorage`. Never throws;
+   * without a user or storage it keeps nothing.
+   * @param update The new list from the stored one, or none to only read
+   * @returns The stored peer ids, after the update
+   */
+  #storedPlainChoices(update?: (ids: string[]) => string[]): string[] {
+    try {
+      const account = this.#client.user?.id;
+      if (!account) return [];
+      const key = `e2ee-plain-chosen:${account}`;
+      const storage = globalThis.localStorage;
+      if (!storage) return [];
+      let ids: string[] = [];
+      try {
+        const parsed: unknown = JSON.parse(storage.getItem(key) ?? "[]");
+        if (Array.isArray(parsed)) {
+          ids = parsed.filter(
+            (id): id is string => typeof id === "string" && id !== "",
+          );
+        }
+      } catch {
+        // A value that does not parse counts as none
+      }
+      if (!update) return ids;
+      // Newest last: an id added again moves to the end, and the oldest
+      // fall off past the cap
+      const next = [...new Set([...update(ids)].reverse())]
+        .reverse()
+        .slice(-STORED_PLAIN_CHOICES_MAX);
+      if (next.length === ids.length && next.every((id, i) => id === ids[i])) {
+        return ids;
+      }
+      if (next.length) storage.setItem(key, JSON.stringify(next));
+      else storage.removeItem(key);
+      return next;
+    } catch {
+      console.warn("[e2ee] stored plain text choices not used");
+      return [];
+    }
+  }
+
+  /**
+   * Read the chats the person chose plain text for from the native layer:
+   * downgrades delivered (with accepted peer downgrades) and downgrades
+   * still pending. Where the delivered list cannot be read (a shell without
+   * it), this account's choices kept in webview storage
+   * (`#storedPlainChoices`) are added instead; where both lists answer, the
+   * stored choices are cut down to what they list. Never throws. A list
+   * that cannot be read takes nothing away (a shell without the delivered
+   * list keeps this page's own record and the stored choices), and an
+   * answer is dropped when this page changed the set while it was pending.
+   */
+  async #loadPlainChosen(): Promise<void> {
+    const epoch = this.#plainChosenEpoch;
+    const lists = await Promise.allSettled([
+      this.#invoke<string[]>("e2ee_downgraded_conversations"),
+      this.#invoke<string[]>("e2ee_pending_downgrades"),
+    ]);
+    const chosen = new Set<string>();
+    let unread = 0;
+    for (const list of lists) {
+      if (list.status === "fulfilled") {
+        for (const id of stringList(list.value)) chosen.add(id);
+      } else {
+        unread++;
+        console.warn(
+          "[e2ee] plain text choices not read:",
+          errorName(list.reason),
+        );
+      }
+    }
+    if (epoch !== this.#plainChosenEpoch) return;
+    if (unread === 0) {
+      // Both native lists answered: they are the record, and the stored
+      // choices keep only what they still list. Read after the native
+      // answer, so a choice taken back meanwhile is not added again.
+      this.#storedPlainChoices((ids) => ids.filter((id) => chosen.has(id)));
+    } else if (lists[0].status === "rejected") {
+      // No delivered list here (Android): the stored choices stand in
+      for (const id of this.#storedPlainChoices()) chosen.add(id);
+    }
+    if (unread === 0) {
+      for (const id of [...this.plainChosen.keys()]) {
+        if (!chosen.has(id)) this.plainChosen.delete(id);
+      }
+    }
+    for (const id of chosen) this.plainChosen.set(id, true);
+  }
+
+  /**
+   * Before a direct message may go out unencrypted: the encrypted marks
+   * are fresh enough (`refreshIfStale`: bounded, and no wait while the
+   * marks are switched off), and in a marked chat the person's choice of
+   * plain text is read again from the native layer. A chat that looks
+   * encrypted while the marks read `off` without this session's recent
+   * answer (kept in storage, older than the TTL, or contradicted by a
+   * server refusal) counts as marked until an answer lands: the marks are
+   * asked for and waited for, bounded the same way (`confirmOff`). A chat
+   * that does not look encrypted never waits for that. Never throws.
+   */
+  async #settleDmFacts(channel: Channel): Promise<void> {
+    if (channelKindOf(channel) !== "dm") return;
+    await dmMarks().refreshIfStale();
+    let facts = this.#plainFacts(channel);
+    if (
+      facts.dmMarked &&
+      !facts.dmPlainConsented &&
+      dmMarks().state() === "off"
+    ) {
+      await dmMarks().confirmOff();
+      facts = this.#plainFacts(channel);
+    }
+    if (facts.dmMarked) await this.#loadPlainChosen();
+  }
+
+  /**
+   * Whether the encrypted mark decides this direct message: marked, plain
+   * text not chosen, and no row before it in the policy (the latch, the
+   * peer's flag) applies. Asked of the policy itself, for a device that is
+   * set up, so the rows stay the policy module's.
+   */
+  #markDecides(channel: Channel): boolean {
+    const facts: PlainWriteInput = {
+      ...this.#plainFacts(channel),
+      device: "ready",
+    };
+    return decidePlainWrite(facts) === "block-dm";
+  }
+
+  /**
+   * An encrypted send that named its chat (`mark_dm`) was accepted. Never
+   * throws: the message is delivered whatever happens here.
+   */
+  #noteSendMarked(channelId: string): void {
+    try {
+      dmMarks().noteSendMarked(channelId);
+    } catch (error) {
+      console.warn("[e2ee] encrypted mark not noted:", errorName(error));
+    }
   }
 
   /**
@@ -7742,7 +8050,10 @@ export class E2EEBridge implements E2EEAdapter {
     const conversationId = isGroup ? channel.id : this.#peerOf(channel);
     if (!conversationId) {
       // No peer to encrypt to: the files would go to plain storage
-      if (items.length) this.#refusePlainFallback(channel);
+      if (items.length) {
+        await this.#settleDmFacts(channel);
+        this.#refusePlainFallback(channel);
+      }
       return null;
     }
     this.#noteEncryptedOnly(channel, isGroup ? undefined : conversationId);
@@ -7850,6 +8161,7 @@ export class E2EEBridge implements E2EEAdapter {
         );
       }
       // Refused where an unencrypted write is not allowed
+      await this.#settleDmFacts(channel);
       this.#refusePlainFallback(channel);
     }
     if (mode === "plaintext" || !items.length) return null;
@@ -10254,6 +10566,10 @@ export class E2EEBridge implements E2EEAdapter {
     this.#reconciledAt.clear();
     this.#selfDevicesUnpinned = false;
     this.sendModes.clear();
+    // The wiped store held the downgrades these were read from
+    this.#plainChosenEpoch++;
+    this.plainChosen.clear();
+    this.#storedPlainChoices(() => []);
     this.#forgetEphemeral(userId, deviceId);
     this.#forgetReceipts();
     // The own-device half of every cached proof named the wiped device

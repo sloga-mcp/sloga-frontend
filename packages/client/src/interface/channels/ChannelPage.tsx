@@ -3,24 +3,34 @@ import {
   Match,
   Show,
   Switch,
+  createEffect,
   createMemo,
   createResource,
+  createSignal,
+  on,
+  onCleanup,
 } from "solid-js";
 
-import { Trans } from "@lingui-solid/solid/macro";
+import { Trans, useLingui } from "@lingui-solid/solid/macro";
 import { Channel } from "stoat.js";
 import { styled } from "styled-system/jsx";
 
 import { useClient, useE2EE } from "@revolt/client";
+import { ENCRYPTED_ONLY_BLOCKED_ERROR_NAME } from "@revolt/client/apiErrorType";
+import { dmMarks } from "@revolt/client/dmMarks";
 import { type ChatPanel, chatPanelFor } from "@revolt/client/encryptedOnlyChat";
-import { buildPlainWriteInput } from "@revolt/client/encryptedOnlyGuard";
+import {
+  buildPlainWriteInput,
+  dmPeerId,
+} from "@revolt/client/encryptedOnlyGuard";
 import { isGuestUser } from "@revolt/client/guestPolicy";
 import { guestAllowsChannel } from "@revolt/client/guestRoutePolicy";
 import { SLIM_ROOT, slimAllowsChannel } from "@revolt/client/slimRoutePolicy";
 import { useSlimMode } from "@revolt/client/useSlimMode";
+import { useError } from "@revolt/i18n";
 import { useModals } from "@revolt/modal";
 import { Navigate, useParams } from "@revolt/routing";
-import { Button, Header } from "@revolt/ui";
+import { Button, Dialog, Header } from "@revolt/ui";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
 import { parseChannelPassword } from "../../lib/channelPassword";
@@ -29,6 +39,15 @@ import { ChannelHeader } from "./ChannelHeader";
 import { PasswordGate } from "./PasswordGate";
 import { SpoilerGate } from "./SpoilerGate";
 import { gateSource } from "./channelGates";
+import {
+  type ClearOutcome,
+  type OwnDevices,
+  clearDmMark,
+  hasNoDevice,
+  markLocksChat,
+  outcomeHidesOffer,
+  readOwnDevices,
+} from "./dmMarkClear";
 import { ForumChannel } from "./forum/ForumChannel";
 import { TextChannel } from "./text/TextChannel";
 
@@ -83,6 +102,24 @@ export const ChannelPage: Component = () => {
   );
 
   const channel = () => cached() ?? fetched() ?? undefined;
+
+  // Opening a direct message asks the server again which ones it has marked
+  // encrypted. Once per direct message opened, not awaited (`dmMarks.ts`).
+  // While this session's own recent answer is "off" (the marks switched off
+  // on this node) it asks only once that answer is stale.
+  createEffect(
+    on(
+      () => {
+        const current = channel();
+        return current?.type === "DirectMessage" ? current.id : undefined;
+      },
+      (dmId) => {
+        if (!dmId) return;
+        const marks = dmMarks();
+        void (marks.offFresh() ? marks.refreshIfStale() : marks.load());
+      },
+    ),
+  );
 
   // Slim view shows no server channel. The bare /channel/:id link, the one
   // push notifications open, can point at one, so the path cannot decide
@@ -212,13 +249,19 @@ export const ChannelPage: Component = () => {
 
 /**
  * The whole chat, for an Encrypted-only account that cannot read or write
- * it on this device. The header stays, so the chat can still be left or
- * called. An app where encryption is not set up offers the existing setup;
- * the website has nothing to offer.
+ * it on this device, or a direct message the server marked encrypted, on
+ * the website. The header stays, so the chat can still be left or called.
+ * An app where encryption is not set up offers the existing setup. On the
+ * website, a direct message locked by its mark alone offers to take the
+ * mark off, only while the server lists no device of this account
+ * (`dmMarkClear.ts`); otherwise the website has nothing to offer.
  */
 function EncryptedOnlyPanel(props: { channel: Channel; panel: ChatPanel }) {
+  const { t } = useLingui();
+  const client = useClient();
   const e2ee = useE2EE();
-  const { openModal } = useModals();
+  const { openModal, mfaFlow, showError } = useModals();
+  const describeError = useError();
 
   // Keys that were never registered finish setup rather than starting over,
   // as in Settings > Encryption
@@ -228,6 +271,119 @@ function EncryptedOnlyPanel(props: { channel: Channel; panel: ChatPanel }) {
         ? "e2ee_finish_setup"
         : "e2ee_enable",
     });
+  }
+
+  // A direct message locked on the website by its mark alone. Reactive:
+  // a later answer of the marks store adds or removes it.
+  const markLocked = createMemo(
+    () =>
+      props.panel === "open-app" &&
+      props.channel.type === "DirectMessage" &&
+      markLocksChat(buildPlainWriteInput(client()!, props.channel)),
+  );
+
+  /** `GET /e2ee/devices/{self}`; raw: stoat.js has no request for it */
+  function fetchOwnDevices(userId: string) {
+    const api = client()!;
+    const [header, value] = api.authenticationHeader;
+    return fetch(
+      `${api.options.baseURL}/e2ee/devices/${encodeURIComponent(userId)}`,
+      { method: "GET", headers: { [header]: value } },
+    );
+  }
+
+  // Read while a chat is locked by its mark, and again on each click. A
+  // signal, not a resource: a pending resource would suspend the page.
+  const [devices, setDevices] = createSignal<OwnDevices>();
+  createEffect(
+    on(
+      () => (markLocked() ? client()!.user?.id : undefined),
+      (userId) => {
+        setDevices(undefined);
+        if (!userId) return;
+        let live = true;
+        onCleanup(() => {
+          live = false;
+        });
+        void readOwnDevices(() => fetchOwnDevices(userId)).then((answer) => {
+          if (live) setDevices(answer);
+        });
+      },
+    ),
+  );
+
+  /** The direct message the warning is open for */
+  const [confirming, setConfirming] = createSignal<Channel>();
+  const [busy, setBusy] = createSignal(false);
+  /** The direct message the server said no way out for */
+  const [hiddenIn, setHiddenIn] = createSignal<string>();
+  /** What the last attempt ended with, for one direct message */
+  const [result, setResult] = createSignal<{
+    channelId: string;
+    text: string;
+  }>();
+
+  const offerClear = () =>
+    markLocked() && hiddenIn() !== props.channel.id && hasNoDevice(devices());
+
+  const resultText = () => {
+    const shown = result();
+    return shown?.channelId === props.channel.id ? shown.text : undefined;
+  };
+
+  /** Words for an outcome, or `undefined` for none */
+  function outcomeText(outcome: ClearOutcome): string | undefined {
+    switch (outcome.kind) {
+      case "has-device":
+        return t`Your account has a device with encryption set up. Use the Sloga app on that device for this chat.`;
+      case "refused":
+        // The words of the composer's refusal for the same side
+        return describeError({
+          name: ENCRYPTED_ONLY_BLOCKED_ERROR_NAME,
+          reason: outcome.side,
+        });
+      case "unreadable":
+        return t`Could not check your devices. Try again.`;
+      default:
+        return undefined;
+    }
+  }
+
+  async function removeEncryption(channel: Channel) {
+    if (busy()) return;
+    setBusy(true);
+    setResult(undefined);
+    try {
+      const current = client()!;
+      const peerId = dmPeerId(current, channel);
+      const outcome = await clearDmMark({
+        ownEncryptedOnly: () => current.user?.e2eeOnly === true,
+        peerEncryptedOnly: () =>
+          !!peerId && current.users.get(peerId)?.e2eeOnly === true,
+        readOwnDevices: () => {
+          const userId = current.user?.id;
+          return userId
+            ? readOwnDevices(() => fetchOwnDevices(userId))
+            : Promise.resolve({ kind: "unreadable" as const });
+        },
+        loadMarks: () => dmMarks().load(),
+        marksState: () => dmMarks().state(),
+        askTicket: async () =>
+          (await mfaFlow(await current.account.mfa()))?.token,
+        clear: (ticket) => current.clearEncryptedDmMark(channel.id, ticket),
+        noteCleared: () => dmMarks().noteCleared(channel.id),
+      });
+
+      if (outcome.kind === "failed") {
+        showError(outcome.error);
+        return;
+      }
+      if (outcomeHidesOffer(outcome)) setHiddenIn(channel.id);
+      const text = outcomeText(outcome);
+      if (text) setResult({ channelId: channel.id, text });
+    } finally {
+      setBusy(false);
+    }
   }
 
   return (
@@ -244,6 +400,49 @@ function EncryptedOnlyPanel(props: { channel: Channel; panel: ChatPanel }) {
                 Open the Sloga app to read and send encrypted chats.
               </Trans>
             </PanelText>
+            <Show when={offerClear()}>
+              <Button
+                variant="tonal"
+                isDisabled={busy()}
+                onPress={() => setConfirming(props.channel)}
+              >
+                <Trans>Remove encryption from this chat</Trans>
+              </Button>
+            </Show>
+            <Show when={resultText()}>
+              {(text) => <GuestHint>{text()}</GuestHint>}
+            </Show>
+            <Dialog
+              show={confirming() !== undefined}
+              onClose={() => setConfirming(undefined)}
+              title={<Trans>Remove encryption from this chat?</Trans>}
+              actions={[
+                { text: <Trans>Cancel</Trans> },
+                {
+                  text: <Trans>Remove encryption</Trans>,
+                  destructive: true,
+                  onClick: () => {
+                    const channel = confirming();
+                    if (channel) void removeEncryption(channel);
+                  },
+                },
+              ]}
+            >
+              <DialogText>
+                <Trans>
+                  Sloga's server reports that your account has no device with
+                  encryption set up.
+                </Trans>
+              </DialogText>
+              <DialogText>
+                <Trans>
+                  Your friend's app may still show this chat as encrypted.
+                </Trans>
+              </DialogText>
+              <DialogText>
+                <Trans>New messages in this chat will not be encrypted.</Trans>
+              </DialogText>
+            </Dialog>
           </Match>
           <Match when={props.panel === "setup"}>
             <PanelText>
@@ -293,7 +492,17 @@ const PanelText = styled("p", {
 });
 
 /**
- * Second, quieter line of the guest notice
+ * One paragraph of the warning before the encrypted mark is taken off
+ */
+const DialogText = styled("p", {
+  base: {
+    margin: 0,
+    marginBottom: "var(--gap-md)",
+  },
+});
+
+/**
+ * Second, quieter line of the guest notice and of the chat panel
  */
 const GuestHint = styled("p", {
   base: {

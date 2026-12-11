@@ -1,4 +1,4 @@
-import { For, Show, createMemo, createSignal } from "solid-js";
+import { For, Show, createMemo, createSignal, onMount } from "solid-js";
 
 import { Trans, useLingui } from "@lingui-solid/solid/macro";
 import { EncryptedOnlyBlockedError } from "stoat.js";
@@ -6,7 +6,11 @@ import { EncryptedOnlyBlockedError } from "stoat.js";
 import { styled } from "styled-system/jsx";
 
 import { useClient, useE2EE } from "@revolt/client";
-import { buildPlainWriteInput } from "@revolt/client/encryptedOnlyGuard";
+import { dmMarks } from "@revolt/client/dmMarks";
+import {
+  buildPlainWriteInput,
+  settleDmMarksFor,
+} from "@revolt/client/encryptedOnlyGuard";
 import { useError } from "@revolt/i18n";
 import { useState } from "@revolt/state";
 import { Column, Dialog, DialogProps } from "@revolt/ui";
@@ -38,9 +42,15 @@ export function ScheduleMessageModal(
 
   // Encrypted-only chats: a scheduled message is stored unencrypted, so it
   // is refused wherever the policy refuses that, with the reason in words
-  const blocked = createMemo(() =>
-    writeRefusal("schedule", buildPlainWriteInput(client(), props.channel)),
-  );
+  // (a direct message that looks encrypted counts as marked until the
+  // marks answer, so they are asked on open and again at submit)
+  const blockedNow = () =>
+    writeRefusal(
+      "schedule",
+      buildPlainWriteInput(client(), props.channel, { kind: "schedule" }),
+    );
+  const blocked = createMemo(blockedNow);
+  onMount(() => void dmMarks().confirmOff());
 
   const [pending, setPending] = createSignal(false);
   const [refusal, setRefusal] = createSignal<string | undefined>();
@@ -116,6 +126,15 @@ export function ScheduleMessageModal(
     setPending(true);
     setRefusal(undefined);
     try {
+      // The policy again once the marks answered (bounded), before any
+      // native call or request
+      await settleDmMarksFor(client(), props.channel, "schedule");
+      const reason = blockedNow();
+      if (reason) {
+        showError(new EncryptedOnlyBlockedError(reason));
+        return;
+      }
+
       // Refused: no request is made and the modal stays open with the
       // chosen time and the draft untouched
       const refused = await e2eeRefusal();

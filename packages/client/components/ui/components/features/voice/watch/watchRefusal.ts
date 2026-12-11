@@ -13,6 +13,11 @@ import {
 
 /**
  * The reason to show for a watch error.
+ *
+ * In a direct message with the encrypted mark the policy lets a watch
+ * write through from a device that is set up, so a refusal there is the
+ * server's for the mark (the session is not bound to one of this account's
+ * devices): `dm`, the mark's own words.
  * @param errorType The watch store's error type
  * @param input The policy facts for the call's channel, if there is one
  * @returns The reason, or `null` when the error is another one or the
@@ -23,5 +28,9 @@ export function watchRefusalReason(
   input: PlainWriteInput | undefined,
 ): BlockReason | null {
   if (errorType !== ENCRYPTION_REQUIRED_ERROR_TYPE || !input) return null;
-  return guardReason("watch", input);
+  const reason = guardReason("watch", input);
+  if (reason === null && input.channel === "dm" && input.dmMarked) {
+    return "dm";
+  }
+  return reason;
 }

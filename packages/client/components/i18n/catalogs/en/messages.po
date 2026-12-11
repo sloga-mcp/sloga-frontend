@@ -82,6 +82,14 @@ msgid "This person may no longer use Encrypted-only chats. If you send anyway, y
 msgstr "This person may no longer use Encrypted-only chats. If you send anyway, your message may not be encrypted."
 
 #: components/i18n/errors.ts
+msgid "This chat is encrypted. Send from a device where encryption is set up."
+msgstr "This chat is encrypted. Send from a device where encryption is set up."
+
+#: components/i18n/errors.ts
+msgid "This chat is encrypted, and messages to your friend can't be encrypted right now. Try again later."
+msgstr "This chat is encrypted, and messages to your friend can't be encrypted right now. Try again later."
+
+#: components/i18n/errors.ts
 #: src/interface/channels/text/Composition.tsx
 msgid "Add a message to send with your first file."
 msgstr "Add a message to send with your first file."
@@ -15168,6 +15176,38 @@ msgstr "This channel isn't available to guests."
 #: src/interface/channels/ChannelPage.tsx
 msgid "Create your account to see everything."
 msgstr "Create your account to see everything."
+
+#: src/interface/channels/ChannelPage.tsx
+msgid "Your account has a device with encryption set up. Use the Sloga app on that device for this chat."
+msgstr "Your account has a device with encryption set up. Use the Sloga app on that device for this chat."
+
+#: src/interface/channels/ChannelPage.tsx
+msgid "Could not check your devices. Try again."
+msgstr "Could not check your devices. Try again."
+
+#: src/interface/channels/ChannelPage.tsx
+msgid "Remove encryption from this chat"
+msgstr "Remove encryption from this chat"
+
+#: src/interface/channels/ChannelPage.tsx
+msgid "Remove encryption from this chat?"
+msgstr "Remove encryption from this chat?"
+
+#: src/interface/channels/ChannelPage.tsx
+msgid "Remove encryption"
+msgstr "Remove encryption"
+
+#: src/interface/channels/ChannelPage.tsx
+msgid "Sloga's server reports that your account has no device with encryption set up."
+msgstr "Sloga's server reports that your account has no device with encryption set up."
+
+#: src/interface/channels/ChannelPage.tsx
+msgid "Your friend's app may still show this chat as encrypted."
+msgstr "Your friend's app may still show this chat as encrypted."
+
+#: src/interface/channels/ChannelPage.tsx
+msgid "New messages in this chat will not be encrypted."
+msgstr "New messages in this chat will not be encrypted."
 
 #: src/interface/channels/ChannelHeader.tsx
 msgid "View pinned messages"

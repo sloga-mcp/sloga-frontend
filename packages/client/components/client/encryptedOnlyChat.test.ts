@@ -71,6 +71,8 @@ function* inputs(): Generator<PlainWriteInput> {
                     device,
                     encrypted,
                     advert: "enforced",
+                    dmMarked: false,
+                    dmPlainConsented: false,
                   };
 }
 
@@ -84,6 +86,8 @@ const base: PlainWriteInput = {
   device: "ready",
   encrypted: false,
   advert: "enforced",
+  dmMarked: false,
+  dmPlainConsented: false,
 };
 
 test("panel: only a latched account, only a DM or group, only where this device cannot encrypt", () => {

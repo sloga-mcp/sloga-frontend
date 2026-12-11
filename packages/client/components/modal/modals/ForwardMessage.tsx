@@ -1,4 +1,4 @@
-import { For, Show, createMemo, createSignal } from "solid-js";
+import { For, Show, createMemo, createSignal, onMount } from "solid-js";
 
 import { Trans, useLingui } from "@lingui-solid/solid/macro";
 import type { Channel } from "stoat.js";
@@ -7,7 +7,11 @@ import { EncryptedOnlyBlockedError } from "stoat.js";
 import { styled } from "styled-system/jsx";
 
 import { useClient, useE2EE } from "@revolt/client";
-import { buildPlainWriteInput } from "@revolt/client/encryptedOnlyGuard";
+import { dmMarks } from "@revolt/client/dmMarks";
+import {
+  buildPlainWriteInput,
+  settleDmMarksFor,
+} from "@revolt/client/encryptedOnlyGuard";
 import { useError } from "@revolt/i18n";
 import { useState } from "@revolt/state";
 import { Column, Dialog, DialogProps } from "@revolt/ui";
@@ -48,9 +52,16 @@ export function ForwardMessageModal(
   /**
    * Encrypted-only chats: why a forward into this destination is refused,
    * or `null`. Such a destination stays listed, disabled, with the reason.
+   * A direct message that looks encrypted counts as marked until the
+   * marks answer (the `kind` passed to the facts), so they are asked on
+   * open and again at submit.
    */
   const forwardRefusal = (channel: Channel) =>
-    writeRefusal("forward", buildPlainWriteInput(client(), channel));
+    writeRefusal(
+      "forward",
+      buildPlainWriteInput(client(), channel, { kind: "forward" }),
+    );
+  onMount(() => void dmMarks().confirmOff());
 
   const [query, setQuery] = createSignal("");
   const [selected, setSelected] = createSignal<Channel | undefined>();
@@ -115,16 +126,18 @@ export function ForwardMessageModal(
     const destination = selected();
     if (!destination || pending()) return;
 
-    // The policy again at submit, before any native call or request
-    const refused = forwardRefusal(destination);
-    if (refused) {
-      setSelected(undefined);
-      showError(new EncryptedOnlyBlockedError(refused));
-      return;
-    }
-
     setPending(true);
     try {
+      // The policy again at submit, once the marks answered (bounded),
+      // before any native call or request
+      await settleDmMarksFor(client(), destination, "forward");
+      const refused = forwardRefusal(destination);
+      if (refused) {
+        setSelected(undefined);
+        showError(new EncryptedOnlyBlockedError(refused));
+        return;
+      }
+
       // Authoritative re-check at submit time: a fresh native verdict, with
       // the plaintext proof for a group that has no local row yet. A throw
       // or any verdict other than plaintext refuses the forward.

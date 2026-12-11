@@ -9,27 +9,38 @@
  * the adapter says this send goes out encrypted AND this device is ready;
  * a device that is not ready never counts as encrypted.
  *
- * | channel      | condition                                  | decision             | reason       |
- * |--------------|--------------------------------------------|----------------------|--------------|
- * | saved        | any                                        | allow-plain          |              |
- * | server       | any                                        | allow-plain          |              |
- * | dm, group    | encrypted                                  | send-encrypted       |              |
- * | dm, group    | latch on, website                          | block-open-app       | open-app     |
- * | dm, group    | latch on, encryption not set up here       | block-setup          | setup        |
- * | dm           | latch on                                   | block-peer           | sender       |
- * | dm           | peer flag on                               | block-peer           | recipient    |
- * | dm           | peer remembered, flag absent or off        | confirm-peer-changed | peer-changed |
- * | dm           | otherwise                                  | allow-plain          |              |
- * | group        | marked or remembered (latch on or off)     | block-group          | group        |
- * | group        | latch on, not marked, not remembered       | block-group          | sender       |
- * | group        | otherwise                                  | allow-plain          |              |
+ * | channel      | condition                                    | decision             | reason       |
+ * |--------------|----------------------------------------------|----------------------|--------------|
+ * | saved        | any                                          | allow-plain          |              |
+ * | server       | any                                          | allow-plain          |              |
+ * | dm, group    | encrypted                                    | send-encrypted       |              |
+ * | dm, group    | latch on, website                            | block-open-app       | open-app     |
+ * | dm, group    | latch on, encryption not set up here         | block-setup          | setup        |
+ * | dm           | latch on                                     | block-peer           | sender       |
+ * | dm           | peer flag on                                 | block-peer           | recipient    |
+ * | dm           | encrypted mark, plain not chosen, website    | block-open-app       | open-app     |
+ * | dm           | encrypted mark, plain not chosen, not set up | block-setup          | setup        |
+ * | dm           | encrypted mark, plain not chosen             | block-dm             | dm           |
+ * | dm           | peer remembered, flag absent or off          | confirm-peer-changed | peer-changed |
+ * | dm           | otherwise                                    | allow-plain          |              |
+ * | group        | marked or remembered (latch on or off)       | block-group          | group        |
+ * | group        | latch on, not marked, not remembered         | block-group          | sender       |
+ * | group        | otherwise                                    | allow-plain          |              |
  *
  * The reasons match the server's refusal: a direct message is refused for
- * the sender's own setting before the recipient's, a group for its mark
- * before the sender's setting. `peer-changed` has no server side: the peer
- * may have left the setting, and only the user can confirm one send. Only an
- * explicit off makes the app say the peer turned it off; that notice is not
- * this module's business.
+ * the sender's own setting before the recipient's, then for its encrypted
+ * mark; a group for its mark before the sender's setting. `peer-changed`
+ * has no server side: the peer may have left the setting, and only the user
+ * can confirm one send. Only an explicit off makes the app say the peer
+ * turned it off; that notice is not this module's business.
+ *
+ * The encrypted mark (`dmMarked`) is the server's record that a direct
+ * message carries encrypted messages; the caller works out whether it
+ * holds. Once the person chose plain text for that chat
+ * (`dmPlainConsented`) the mark decides nothing. A marked chat never asks
+ * the peer-changed confirmation: only an encrypted send, or the person's
+ * own choice of plain text, gets through. Without the mark, or with plain
+ * text chosen, every decision is the one it was before the mark existed.
  *
  * The server's advert (`features.e2ee.only`) is part of the input and decides
  * nothing: an absent advert, or enforcement switched off, never lifts the
@@ -41,6 +52,27 @@
  * allowed exactly when an unencrypted send would be `allow-plain`, so a
  * conversation where nobody asked for Encrypted-only keeps today's behaviour
  * even when it happens to be encrypted.
+ *
+ * In a marked direct message where plain text was not chosen (latch off,
+ * the peer's flag not on), the kinds follow their own table instead:
+ *
+ * | kind                  | device                 | decision             |
+ * |-----------------------|------------------------|----------------------|
+ * | schedule              | any                    | block-dm             |
+ * | any other             | website                | block-open-app       |
+ * | any other             | not set up             | block-setup          |
+ * | upload, forward, poll | ready                  | block-dm             |
+ * | edit, softres,        | ready                  | as without the mark  |
+ * | interaction, roll,    |                        |                      |
+ * | captions, watch       |                        |                      |
+ *
+ * A scheduled message is sent later without this device, so the server
+ * would refuse it. A plain file, a forwarded copy or a poll puts the
+ * person's content into an encrypted chat unencrypted, and the server
+ * keeps the mark, so the chat would look encrypted around it. The rest are
+ * accepted by the server from a device that is set up and never remove the
+ * mark, so the mark adds no refusal there and they are decided as in a chat
+ * without it.
  */
 import type { PlainWriteKind } from "stoat.js";
 
@@ -59,6 +91,7 @@ export type Decision =
   | "block-open-app"
   | "block-peer"
   | "block-group"
+  | "block-dm"
   | "confirm-peer-changed"
   | "allow-plain";
 
@@ -69,7 +102,8 @@ export type BlockReason =
   | "group"
   | "setup"
   | "open-app"
-  | "peer-changed";
+  | "peer-changed"
+  | "dm";
 
 /**
  * Where the write goes: a direct message, a group, Saved Notes, or any
@@ -112,7 +146,35 @@ export type PlainWriteInput = {
   encrypted: boolean;
   /** The server's advert */
   advert: Advert;
+  /**
+   * The direct message carries the encrypted mark, as far as this device
+   * knows (ignored outside a direct message)
+   */
+  dmMarked: boolean;
+  /**
+   * The person chose plain text for this direct message (ignored outside a
+   * direct message)
+   */
+  dmPlainConsented: boolean;
 };
+
+/**
+ * A direct message whose encrypted mark decides: marked, plain text not
+ * chosen, latch off and the peer's flag not on (those rows come first, as
+ * on the server). Anything not a group, Saved Notes or a server channel is
+ * held to the direct message rules, as in `decidePlainWrite`.
+ */
+function markedDm(input: PlainWriteInput): boolean {
+  return (
+    input.channel !== "group" &&
+    input.channel !== "saved" &&
+    input.channel !== "server" &&
+    !input.latched &&
+    input.peerFlag !== "on" &&
+    input.dmMarked === true &&
+    input.dmPlainConsented !== true
+  );
+}
 
 /**
  * Decide what a send into a conversation may do. See the table at the top of
@@ -143,6 +205,11 @@ export function decidePlainWrite(input: PlainWriteInput): Decision {
 
   // A direct message, and anything unknown is held to the same rules
   if (input.peerFlag === "on") return "block-peer";
+  if (markedDm(input)) {
+    if (input.device === "web") return "block-open-app";
+    if (input.device !== "ready") return "block-setup";
+    return "block-dm";
+  }
   if (input.peerRemembered) return "confirm-peer-changed";
 
   return "allow-plain";
@@ -181,6 +248,8 @@ export function reasonFor(
       return "peer-changed";
     case "block-group":
       return input.groupMarked || input.groupRemembered ? "group" : "sender";
+    case "block-dm":
+      return "dm";
     default: {
       const exhaustive: never = decision;
       return exhaustive;
@@ -208,11 +277,33 @@ export const NON_SEND_KINDS = (Object.keys(KINDS) as PlainWriteKind[]).filter(
 ) as readonly Exclude<PlainWriteKind, "send">[];
 
 /**
+ * In a marked direct message, the kinds the mark lets through from a device
+ * that is set up (see the per-kind table at the top of this file). A kind
+ * missing here at run time is refused.
+ */
+const MARKED_DM_READY_ALLOWS: Record<
+  Exclude<PlainWriteKind, "send">,
+  boolean
+> = {
+  edit: true,
+  forward: false,
+  schedule: false,
+  poll: false,
+  softres: true,
+  interaction: true,
+  roll: true,
+  upload: false,
+  captions: true,
+  watch: true,
+};
+
+/**
  * Decide what a write of the given kind may do. A send follows the table.
  * Any other kind is `allow-plain` only where an unencrypted send would be,
  * and is otherwise blocked with the decision that send would get
  * (`block-peer` in place of the confirmation, which only a send can ask for;
- * its reason stays `peer-changed`).
+ * its reason stays `peer-changed`). A marked direct message follows the
+ * per-kind table at the top of this file.
  * @param kind What is about to be written
  * @param input The facts
  * @returns The decision; never `send-encrypted` or `confirm-peer-changed`
@@ -224,8 +315,18 @@ export function decideForKind(
 ): Decision {
   if (kind === "send") return decidePlainWrite(input);
 
-  const plain = decidePlainWrite({ ...input, encrypted: false });
-  return plain === "confirm-peer-changed" ? "block-peer" : plain;
+  let plain: PlainWriteInput = { ...input, encrypted: false };
+  if (markedDm(plain)) {
+    if (kind === "schedule") return "block-dm";
+    if (plain.device === "web") return "block-open-app";
+    if (plain.device !== "ready") return "block-setup";
+    if (MARKED_DM_READY_ALLOWS[kind] !== true) return "block-dm";
+    // Accepted from a device that is set up: the rows without the mark
+    plain = { ...plain, dmMarked: false };
+  }
+
+  const decision = decidePlainWrite(plain);
+  return decision === "confirm-peer-changed" ? "block-peer" : decision;
 }
 
 /**

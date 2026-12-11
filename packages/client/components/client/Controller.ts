@@ -21,6 +21,7 @@ import {
   dismissMayDropSession,
   probeConfirmsRevoked,
 } from "./connectionPolicy";
+import { bindDmMarksSource, dmMarks } from "./dmMarks";
 import { E2EEBridge, nativeE2EEAvailable } from "./e2ee";
 import { installPlainWriteGuard } from "./encryptedOnlyGuard";
 import { bindLatchAccount } from "./encryptedOnlyLatch";
@@ -259,6 +260,13 @@ class Lifecycle {
         this.#controller.state.notifications.isChannelMuted(channel),
     });
 
+    // The encrypted direct message marks belong to the signed-in account.
+    // A new client (sign-out, another account) starts from "unknown", drops
+    // an answer still pending for the old one and loads through itself.
+    const marksClient = this.client;
+    bindDmMarksSource(() => marksClient.fetchEncryptedDmMarks());
+    dmMarks().reset();
+
     this.client.configuration = {
       revolt: String(),
       app: String(),
@@ -376,6 +384,10 @@ class Lifecycle {
         // The plain-chat timed message advert, for the same reason and the
         // same way: a failure keeps the last answer (`ephemeralDmFlag.ts`).
         void loadEphemeralDmFlag(this.client.api);
+        // Which direct messages the server has marked encrypted, on every
+        // connect (reconnects too). Not awaited and never rejects: a failure
+        // keeps what is known (`dmMarks.ts`).
+        void dmMarks().load();
         this.#controller.state.auth.markValid();
         this.#setLoadedOnce(true);
         this.#connectionFailures = 0;

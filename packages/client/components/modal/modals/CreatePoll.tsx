@@ -1,4 +1,4 @@
-import { Index, Show, createMemo, createSignal } from "solid-js";
+import { Index, Show, createMemo, createSignal, onMount } from "solid-js";
 
 import { createFormControl, createFormGroup } from "solid-forms";
 
@@ -7,7 +7,11 @@ import { EncryptedOnlyBlockedError } from "stoat.js";
 import { styled } from "styled-system/jsx";
 
 import { useClient, useE2EE } from "@revolt/client";
-import { buildPlainWriteInput } from "@revolt/client/encryptedOnlyGuard";
+import { dmMarks } from "@revolt/client/dmMarks";
+import {
+  buildPlainWriteInput,
+  settleDmMarksFor,
+} from "@revolt/client/encryptedOnlyGuard";
 import { useError } from "@revolt/i18n";
 import { useState } from "@revolt/state";
 import { Column, Dialog, DialogProps, Form2, IconButton, MenuItem } from "@revolt/ui";
@@ -38,9 +42,15 @@ export function CreatePollModal(
 
   // Encrypted-only chats: a poll is server-counted plaintext, so it is
   // refused wherever the policy refuses that, with the reason in words
-  const blocked = createMemo(() =>
-    writeRefusal("poll", buildPlainWriteInput(client(), props.channel)),
-  );
+  // (a direct message that looks encrypted counts as marked until the
+  // marks answer, so they are asked on open and again at submit)
+  const blockedNow = () =>
+    writeRefusal(
+      "poll",
+      buildPlainWriteInput(client(), props.channel, { kind: "poll" }),
+    );
+  const blocked = createMemo(blockedNow);
+  onMount(() => void dmMarks().confirmOff());
 
   const group = createFormGroup({
     question: createFormControl("", { required: true }),
@@ -117,6 +127,14 @@ export function CreatePollModal(
     setPending(true);
     setRefused(null);
     try {
+      // The policy again once the marks answered (bounded), before any
+      // native call or request
+      await settleDmMarksFor(client(), props.channel, "poll");
+      const reason = blockedNow();
+      if (reason) {
+        showError(new EncryptedOnlyBlockedError(reason));
+        return;
+      }
       const check = await encryptionCheck();
       if (check !== "allowed") {
         // Nothing was sent; the modal stays open with the input intact

@@ -41,8 +41,10 @@ export const ENCRYPTED_ONLY_BLOCKED_ERROR_NAME = "EncryptedOnlyBlockedError";
 
 /**
  * Why a write was refused for not being encrypted. The server sends
- * `sender`, `recipient`, `group` or `member` as `side`; the app's guard
- * gives `sender`, `recipient`, `group`, `setup` or `open-app` as `reason`.
+ * `sender`, `recipient`, `group`, `member` or `dm` as `side`; the app's
+ * guard gives `sender`, `recipient`, `group`, `setup`, `open-app` or `dm` as
+ * `reason`. `dm`: the direct message is marked encrypted and the write did
+ * not come from a device where encryption is set up.
  */
 export type EncryptionRequiredSide =
   | "sender"
@@ -50,7 +52,8 @@ export type EncryptionRequiredSide =
   | "group"
   | "member"
   | "setup"
-  | "open-app";
+  | "open-app"
+  | "dm";
 
 export const ENCRYPTION_REQUIRED_SIDES: readonly EncryptionRequiredSide[] = [
   "sender",
@@ -59,6 +62,7 @@ export const ENCRYPTION_REQUIRED_SIDES: readonly EncryptionRequiredSide[] = [
   "member",
   "setup",
   "open-app",
+  "dm",
 ];
 
 /**
