@@ -2,7 +2,7 @@
 // from packages/client:
 //   node --test --conditions=browser \
 //     components/ui/components/features/voice/watch/watchRefusal.test.ts
-// Declared test count: 3 (the runner also exits 0 when it finds no tests at
+// Declared test count: 4 (the runner also exits 0 when it finds no tests at
 // all, so compare this against its pass count).
 //
 // `WATCH_REFUSAL_TS=<path>` loads another copy of the module (for failing
@@ -35,6 +35,8 @@ const base: PlainWriteInput = {
   device: "ready",
   encrypted: false,
   advert: "enforced",
+  dmMarked: false,
+  dmPlainConsented: false,
 };
 
 test("an EncryptionRequired refusal says the policy's reason, not always the sender's", () => {
@@ -65,6 +67,44 @@ test("no reason when the policy names none: the error's own words are shown", ()
     null,
   );
   assert.equal(watchRefusalReason("EncryptionRequired", undefined), null);
+});
+
+test("a refusal in a direct message with the encrypted mark says dm", () => {
+  const marked = { ...base, dmMarked: true };
+  // The policy lets a watch write through from a device that is set up, so
+  // the refusal is the server's for the mark
+  assert.equal(guardReason("watch", marked), null);
+  assert.equal(watchRefusalReason("EncryptionRequired", marked), "dm");
+  assert.equal(
+    watchRefusalReason("EncryptionRequired", {
+      ...marked,
+      dmPlainConsented: true,
+    }),
+    "dm",
+  );
+
+  // Where the policy names a reason, that reason
+  const cases: [Partial<PlainWriteInput>, string][] = [
+    [{ device: "web" }, "open-app"],
+    [{ device: "not-set-up" }, "setup"],
+    [{ peerFlag: "on" }, "recipient"],
+    [{ peerRemembered: true, peerFlag: "off" }, "peer-changed"],
+    [{ latched: true }, "sender"],
+  ];
+  for (const [over, reason] of cases) {
+    assert.equal(
+      watchRefusalReason("EncryptionRequired", { ...marked, ...over }),
+      reason,
+      JSON.stringify(over),
+    );
+  }
+
+  // The mark is for direct messages only, and only for this error
+  assert.equal(
+    watchRefusalReason("EncryptionRequired", { ...marked, channel: "server" }),
+    null,
+  );
+  assert.equal(watchRefusalReason("NotInVoiceChannel", marked), null);
 });
 
 test("any other error is left alone", () => {

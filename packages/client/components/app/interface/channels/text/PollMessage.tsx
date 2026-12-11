@@ -15,6 +15,7 @@ import type { Client, Message, PollData } from "stoat.js";
 import { styled } from "styled-system/jsx";
 
 import { useClient, useE2EE } from "@revolt/client";
+import { settleDmMarksFor } from "@revolt/client/encryptedOnlyGuard";
 import { isGuestUser } from "@revolt/client/guestPolicy";
 import { useModals } from "@revolt/modal";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
@@ -182,6 +183,11 @@ export function PollMessage(props: Props) {
     if (busy() || closed() || expired() || encryptedContext()) return;
     setBusy(true);
     try {
+      // A vote is a plain write of the kind "poll": in a direct message,
+      // while the encrypted marks have no answer yet or read an `off` that
+      // is not fresh, the marks answer first (bounded)
+      const channel = props.message.channel;
+      if (channel) await settleDmMarksFor(client(), channel, "poll");
       await props.message.votePoll(answerIds);
       setStaged([]);
     } catch (error) {

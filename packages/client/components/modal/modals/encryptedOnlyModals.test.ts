@@ -35,6 +35,7 @@ const ALL: Decision[] = [
   "block-open-app",
   "block-peer",
   "block-group",
+  "block-dm",
   "confirm-peer-changed",
   "allow-plain",
 ];
@@ -49,6 +50,8 @@ const facts = (over: Partial<PlainWriteInput> = {}): PlainWriteInput => ({
   device: "ready",
   encrypted: false,
   advert: "enforced",
+  dmMarked: false,
+  dmPlainConsented: false,
   ...over,
 });
 
@@ -77,6 +80,7 @@ test("without the latch the way out follows the policy", () => {
   assert.equal(offersPlaintextExit(false, null), true);
   assert.equal(offersPlaintextExit(false, "allow-plain"), true);
   assert.equal(offersPlaintextExit(false, "confirm-peer-changed"), true);
+  assert.equal(offersPlaintextExit(false, "block-dm"), true);
   for (const decision of [
     "block-setup",
     "block-open-app",
@@ -96,6 +100,45 @@ test("a peer with the flag or a marked group gets no way out", () => {
   const remembered = facts({ channel: "group", groupRemembered: true });
   assert.equal(offersPlaintextExit(false, decidePlainWrite(remembered)), false);
   assert.equal(offersPlaintextExit(false, decidePlainWrite(facts())), true);
+});
+
+// The encrypted mark of a direct message: turning encryption off, or
+// accepting the peer's choice, is how the person picks plain text there
+test("a marked direct message keeps the way out on a device that is set up", () => {
+  const marked = facts({ dmMarked: true });
+  assert.equal(decidePlainWrite(marked), "block-dm");
+  assert.equal(offersPlaintextExit(false, decidePlainWrite(marked)), true);
+  // A remembered peer too
+  const remembered = facts({ dmMarked: true, peerRemembered: true });
+  assert.equal(offersPlaintextExit(false, decidePlainWrite(remembered)), true);
+
+  // Never under the latch, nor with the peer's flag on (refused anyway),
+  // nor on a device that cannot write there at all
+  assert.equal(offersPlaintextExit(true, decidePlainWrite(marked)), false);
+  for (const over of [
+    { peerFlag: "on" },
+    { device: "web" },
+    { device: "not-set-up" },
+  ] as const) {
+    const input = facts({ dmMarked: true, ...over });
+    assert.equal(
+      offersPlaintextExit(false, decidePlainWrite(input)),
+      false,
+      JSON.stringify(over),
+    );
+  }
+
+  // A scheduled message, a forward and a poll are refused there with the
+  // mark's own reason (a forward or a poll would put the person's content
+  // in the encrypted chat unencrypted); an edit is not
+  assert.equal(writeRefusal("schedule", marked), "dm");
+  assert.equal(writeRefusal("forward", marked), "dm");
+  assert.equal(writeRefusal("poll", marked), "dm");
+  assert.equal(writeRefusal("edit", marked), null);
+  assert.equal(
+    writeRefusal("poll", facts({ dmMarked: true, device: "web" })),
+    "open-app",
+  );
 });
 
 test("a dialog lets through only an allowed or encrypted write", () => {

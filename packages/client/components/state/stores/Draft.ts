@@ -13,6 +13,7 @@ import { CONFIGURATION, insecureUniqueId } from "@revolt/common";
 import { State } from "..";
 // Pure modules, by relative path: the @revolt/client barrel would cycle, and
 // the Draft specs load this file under plain node
+import { dmMarks, serverRefusedDm } from "../../client/dmMarks.ts";
 import type { E2EESendOptions } from "../../client/e2eeEphemeral.ts";
 import {
   attachE2EESendOptions,
@@ -21,6 +22,7 @@ import {
   newMid,
   refusedSendError,
 } from "../../client/e2eeEphemeral.ts";
+import { settleDmMarksFor } from "../../client/encryptedOnlyGuard.ts";
 import type { PreparedProtectedFile } from "../../client/protectedAttachmentBridge.ts";
 import { ProtectedAttachmentRefused } from "../../client/protectedAttachmentBridge.ts";
 import { isProtectedSendError } from "../../client/protectedSendError.ts";
@@ -1783,7 +1785,11 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
       // conversation they were already uploaded as ciphertext blobs above)
       if (files?.length && !e2eeAttachments) {
         // A plain upload asks the guard first: a refusal throws here,
-        // before any byte leaves, and fails the entry below
+        // before any byte leaves, and fails the entry below. In a direct
+        // message, while the encrypted marks have no answer yet or read
+        // an `off` that is not fresh, the marks answer first (bounded); no
+        // other chat waits.
+        await settleDmMarksFor(client, channel, "upload");
         client.plainWriteGuard?.(channel, "upload");
 
         // TODO: allow individual files to be cancelled
@@ -2813,6 +2819,11 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     idempotencyKey: string,
     error: unknown,
   ) {
+    // The server refused a plain send because the direct message carries
+    // its encrypted mark: the app's marks learn it (`dmMarks.ts`). A send
+    // the server refused, fresh or retried, is marked failed here once.
+    if (serverRefusedDm(error)) dmMarks().noteServerRefusedDm(channelId);
+
     // The encrypted core refused the id as deleted or run out: the message
     // is gone, so it leaves the entry
     const refusal = sendRefusalOf(error);

@@ -285,6 +285,8 @@ function groupInput(over: Partial<PlainWriteInput> = {}): PlainWriteInput {
     device: "ready",
     encrypted: false,
     advert: "enforced",
+    dmMarked: false,
+    dmPlainConsented: false,
     ...over,
   };
 }

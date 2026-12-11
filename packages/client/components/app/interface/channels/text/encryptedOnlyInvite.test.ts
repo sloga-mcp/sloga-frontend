@@ -97,6 +97,8 @@ function* inputs(): Generator<PlainWriteInput> {
                       device,
                       encrypted,
                       advert,
+                      dmMarked: false,
+                      dmPlainConsented: false,
                     };
 }
 
@@ -110,6 +112,8 @@ const group: PlainWriteInput = {
   device: "ready",
   encrypted: false,
   advert: "enforced",
+  dmMarked: false,
+  dmPlainConsented: false,
 };
 const dm: PlainWriteInput = { ...group, channel: "dm" };
 

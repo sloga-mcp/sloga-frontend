@@ -1043,6 +1043,7 @@ export function MessageComposition(props: Props) {
       case "group":
       case "setup":
       case "open-app":
+      case "dm":
       case "peer-changed":
         return describeError(new EncryptedOnlyBlockedError(notice));
       case "first-file":

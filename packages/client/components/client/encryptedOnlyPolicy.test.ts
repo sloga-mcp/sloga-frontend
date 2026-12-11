@@ -1,7 +1,7 @@
 // Unit spec for the Encrypted-only write policy. Run with Node's built-in
 // runner from packages/client:
 //   node --test --conditions=browser components/client/encryptedOnlyPolicy.test.ts
-// Declared test count: 17 (the runner also exits 0 when it finds no tests at
+// Declared test count: 26 (the runner also exits 0 when it finds no tests at
 // all, so compare this against its pass count).
 //
 // Focus: the whole input space (3456 combinations) against an expectation
@@ -10,8 +10,18 @@
 // each decision; the advert decides nothing; the reasons; every kind other
 // than a send is refused wherever an unencrypted send would be; and the
 // group cap is 24 here and in groupInclude.ts.
+//
+// The encrypted mark of a direct message (`dmMarked`, `dmPlainConsented`):
+// the 3456 inputs above all have both false, so the tests that read `ALL`
+// are the regression guards for a chat without the mark. The mark's own
+// tests read `ALL_MARKS` (13824 combinations, both facts either way): with
+// the mark off or plain text chosen, every input decides as before; with
+// it, the mark rows and the per-kind table, again against a separate
+// lookup.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+
+import type { PlainWriteKind } from "stoat.js";
 
 import {
   type Advert,
@@ -39,7 +49,10 @@ const DEVICES: DeviceState[] = ["ready", "not-set-up", "web"];
 const ADVERTS: Advert[] = ["absent", "enforced", "not-enforced"];
 const BOOLS = [false, true];
 
-/** Every combination of the nine inputs. */
+/**
+ * Every combination of the nine inputs that predate the encrypted mark, with
+ * no mark and plain text not chosen.
+ */
 function everyInput(): PlainWriteInput[] {
   const out: PlainWriteInput[] = [];
   for (const latched of BOOLS)
@@ -61,11 +74,25 @@ function everyInput(): PlainWriteInput[] {
                       device,
                       encrypted,
                       advert,
+                      dmMarked: false,
+                      dmPlainConsented: false,
                     });
   return out;
 }
 
 const ALL = everyInput();
+
+/** `ALL`, with the mark and the choice of plain text either way. */
+function everyInputWithMarks(): PlainWriteInput[] {
+  const out: PlainWriteInput[] = [];
+  for (const input of ALL)
+    for (const dmMarked of BOOLS)
+      for (const dmPlainConsented of BOOLS)
+        out.push({ ...input, dmMarked, dmPlainConsented });
+  return out;
+}
+
+const ALL_MARKS = everyInputWithMarks();
 
 /** An ordinary account in the app, writing to an ordinary peer. */
 const BASE: PlainWriteInput = {
@@ -78,6 +105,8 @@ const BASE: PlainWriteInput = {
   device: "ready",
   encrypted: false,
   advert: "enforced",
+  dmMarked: false,
+  dmPlainConsented: false,
 };
 
 // The expectation, written out as lookups. Keys:
@@ -163,6 +192,98 @@ function expected(input: PlainWriteInput): Decision {
   const row = GROUP_PLAIN[`${latch} ${group || "-"}`];
   assert.ok(row, "group row");
   return row;
+}
+
+/**
+ * Whether the encrypted mark decides for this input, written from the plan's
+ * rows: a direct message, marked, plain text not chosen, latch off and the
+ * peer's flag not on (the server reads those two first).
+ */
+function markDecides(input: PlainWriteInput): boolean {
+  return (
+    input.channel === "dm" &&
+    input.dmMarked &&
+    !input.dmPlainConsented &&
+    !input.latched &&
+    input.peerFlag !== "on"
+  );
+}
+
+/** A send in a marked direct message, by device and verdict. */
+const MARKED_SEND: Record<string, Decision> = {
+  RE: "send-encrypted",
+  RP: "block-dm",
+  NE: "block-setup",
+  NP: "block-setup",
+  WE: "block-open-app",
+  WP: "block-open-app",
+};
+
+function expectedWithMarks(input: PlainWriteInput): Decision {
+  if (!markDecides(input)) return expected(input);
+  const row =
+    MARKED_SEND[DEVICE_LETTER[input.device] + (input.encrypted ? "E" : "P")];
+  assert.ok(row, "marked send row");
+  return row;
+}
+
+/** A kind other than a send in a marked direct message, by device. */
+const MARKED_KIND: Record<
+  Exclude<PlainWriteKind, "send">,
+  Record<DeviceState, Decision | "as-unmarked">
+> = {
+  schedule: { ready: "block-dm", "not-set-up": "block-dm", web: "block-dm" },
+  upload: {
+    ready: "block-dm",
+    "not-set-up": "block-setup",
+    web: "block-open-app",
+  },
+  edit: {
+    ready: "as-unmarked",
+    "not-set-up": "block-setup",
+    web: "block-open-app",
+  },
+  forward: {
+    ready: "block-dm",
+    "not-set-up": "block-setup",
+    web: "block-open-app",
+  },
+  poll: {
+    ready: "block-dm",
+    "not-set-up": "block-setup",
+    web: "block-open-app",
+  },
+  softres: {
+    ready: "as-unmarked",
+    "not-set-up": "block-setup",
+    web: "block-open-app",
+  },
+  interaction: {
+    ready: "as-unmarked",
+    "not-set-up": "block-setup",
+    web: "block-open-app",
+  },
+  roll: {
+    ready: "as-unmarked",
+    "not-set-up": "block-setup",
+    web: "block-open-app",
+  },
+  captions: {
+    ready: "as-unmarked",
+    "not-set-up": "block-setup",
+    web: "block-open-app",
+  },
+  watch: {
+    ready: "as-unmarked",
+    "not-set-up": "block-setup",
+    web: "block-open-app",
+  },
+};
+
+/** What a kind other than a send gets in a chat without the mark. */
+function expectedKindUnmarked(input: PlainWriteInput): Decision {
+  const plain = expected({ ...input, encrypted: false });
+  return plain === "confirm-peer-changed" ? "block-peer" : plain;
 }
 
 // ---------------------------------------------------------------------------
@@ -752,6 +873,373 @@ test("the guard refuses an unencrypted send whatever the verdict said", () => {
     guardReason("send", { ...BASE, latched: true, encrypted: true }),
     "sender",
   );
+});
+
+// ---------------------------------------------------------------------------
+// The encrypted mark of a direct message
+// ---------------------------------------------------------------------------
+
+// Regression guard: the mark facts change nothing unless the mark decides
+test("regression guard: without the mark, or with plain text chosen, every input decides as before", () => {
+  let seen = 0;
+  for (const input of ALL_MARKS) {
+    if (markDecides(input)) continue;
+    seen += 1;
+    const before = { ...input, dmMarked: false, dmPlainConsented: false };
+    const where = JSON.stringify(input);
+
+    const decision = decidePlainWrite(input);
+    assert.equal(decision, expected(input), where);
+    assert.equal(decision, decidePlainWrite(before), where);
+    assert.equal(reasonFor(decision, input), reasonFor(decision, before));
+    for (const kind of ["send", ...NON_SEND_KINDS] as const) {
+      assert.equal(
+        decideForKind(kind, input),
+        decideForKind(kind, before),
+        `${kind} ${where}`,
+      );
+      assert.equal(
+        guardReason(kind, input),
+        guardReason(kind, before),
+        `${kind} ${where}`,
+      );
+    }
+  }
+  // All but the 288 marked direct messages the mark decides: of the 864
+  // marked without plain text chosen, 432 are latched and 144 more have the
+  // peer's flag on
+  assert.equal(seen, 13824 - (864 - 432 - 144));
+});
+
+test("every one of the 13824 inputs with the mark facts gets the expected decision", () => {
+  assert.equal(ALL_MARKS.length, 13824);
+  for (const input of ALL_MARKS) {
+    assert.equal(
+      decidePlainWrite(input),
+      expectedWithMarks(input),
+      JSON.stringify(input),
+    );
+  }
+});
+
+test("how many of the 13824 inputs get each decision", () => {
+  const counts: Record<string, number> = {};
+  for (const input of ALL_MARKS) {
+    const decision = decidePlainWrite(input);
+    counts[decision] = (counts[decision] ?? 0) + 1;
+  }
+
+  // Worked out by hand: four copies of the counts above, with the 288
+  // marked direct messages (latch off, peer's flag not on, plain text not
+  // chosen) moved from their old rows to the mark's rows
+  assert.deepEqual(counts, {
+    "allow-plain": 7632,
+    "send-encrypted": 1152,
+    "block-open-app": 1248,
+    "block-setup": 1248,
+    "block-peer": 768,
+    "block-group": 1368,
+    "confirm-peer-changed": 360,
+    "block-dm": 48,
+  });
+});
+
+const MARKED: Partial<PlainWriteInput> = { dmMarked: true };
+
+const NAMED_MARKS: Named[] = [
+  {
+    name: "marked, ready, the adapter says encrypted",
+    input: { ...MARKED, encrypted: true },
+    decision: "send-encrypted",
+    reason: null,
+  },
+  {
+    name: "marked, ready, the send would go out plain",
+    input: MARKED,
+    decision: "block-dm",
+    reason: "dm",
+  },
+  {
+    name: "marked, website",
+    input: { ...MARKED, device: "web" },
+    decision: "block-open-app",
+    reason: "open-app",
+  },
+  // The website cannot encrypt, so a claimed verdict changes nothing
+  {
+    name: "marked, website, verdict claims encrypted",
+    input: { ...MARKED, device: "web", encrypted: true },
+    decision: "block-open-app",
+    reason: "open-app",
+  },
+  {
+    name: "marked, encryption not set up",
+    input: { ...MARKED, device: "not-set-up" },
+    decision: "block-setup",
+    reason: "setup",
+  },
+  {
+    name: "marked, encryption not set up, verdict claims encrypted",
+    input: { ...MARKED, device: "not-set-up", encrypted: true },
+    decision: "block-setup",
+    reason: "setup",
+  },
+  // A marked chat never asks the peer-changed confirmation
+  {
+    name: "marked, remembered peer now explicitly off",
+    input: { ...MARKED, peerRemembered: true, peerFlag: "off" },
+    decision: "block-dm",
+    reason: "dm",
+  },
+  // The server refuses for the peer's flag before the mark
+  {
+    name: "marked, peer flag on",
+    input: { ...MARKED, peerFlag: "on" },
+    decision: "block-peer",
+    reason: "recipient",
+  },
+  {
+    name: "marked, website, peer flag on",
+    input: { ...MARKED, peerFlag: "on", device: "web" },
+    decision: "block-peer",
+    reason: "recipient",
+  },
+  // The latch rows come first
+  {
+    name: "marked, latch on",
+    input: { ...MARKED, latched: true },
+    decision: "block-peer",
+    reason: "sender",
+  },
+  {
+    name: "marked, latch on, website",
+    input: { ...MARKED, latched: true, device: "web" },
+    decision: "block-open-app",
+    reason: "open-app",
+  },
+  // Plain text chosen for this chat: as without the mark
+  {
+    name: "marked, plain text chosen",
+    input: { ...MARKED, dmPlainConsented: true },
+    decision: "allow-plain",
+    reason: null,
+  },
+  {
+    name: "marked, plain text chosen, website",
+    input: { ...MARKED, dmPlainConsented: true, device: "web" },
+    decision: "allow-plain",
+    reason: null,
+  },
+  {
+    name: "marked, plain text chosen, remembered peer",
+    input: { ...MARKED, dmPlainConsented: true, peerRemembered: true },
+    decision: "confirm-peer-changed",
+    reason: "peer-changed",
+  },
+  // The choice of plain text never lifts the peer's flag
+  {
+    name: "plain text chosen, peer flag on",
+    input: { ...MARKED, dmPlainConsented: true, peerFlag: "on" },
+    decision: "block-peer",
+    reason: "recipient",
+  },
+  // The mark is for direct messages only
+  {
+    name: "group with the direct message mark set",
+    input: { ...MARKED, channel: "group" },
+    decision: "allow-plain",
+    reason: null,
+  },
+  {
+    name: "Saved Notes with the direct message mark set",
+    input: { ...MARKED, channel: "saved", device: "web" },
+    decision: "allow-plain",
+    reason: null,
+  },
+  {
+    name: "server channel with the direct message mark set",
+    input: { ...MARKED, channel: "server", device: "not-set-up" },
+    decision: "allow-plain",
+    reason: null,
+  },
+  // The advert decides nothing for the mark either
+  {
+    name: "marked, enforcement off",
+    input: { ...MARKED, advert: "not-enforced" },
+    decision: "block-dm",
+    reason: "dm",
+  },
+  {
+    name: "marked, advert absent, website",
+    input: { ...MARKED, advert: "absent", device: "web" },
+    decision: "block-open-app",
+    reason: "open-app",
+  },
+];
+
+test("named cases for the encrypted mark", () => {
+  assert.equal(NAMED_MARKS.length, 20);
+  for (const row of NAMED_MARKS) {
+    const input = { ...BASE, ...row.input };
+    const decision = decidePlainWrite(input);
+    assert.equal(decision, row.decision, row.name);
+    assert.equal(reasonFor(decision, input), row.reason, row.name);
+  }
+});
+
+test("kinds other than send in a marked direct message follow the per-kind table", () => {
+  let seen = 0;
+  for (const input of ALL_MARKS) {
+    if (!markDecides(input)) continue;
+    for (const kind of NON_SEND_KINDS) {
+      const row = MARKED_KIND[kind][input.device];
+      const want = row === "as-unmarked" ? expectedKindUnmarked(input) : row;
+      const decision = decideForKind(kind, input);
+      const where = `${kind} ${JSON.stringify(input)}`;
+      assert.equal(decision, want, where);
+      assert.equal(
+        guardReason(kind, input),
+        reasonFor(want, { ...input, encrypted: false }),
+        where,
+      );
+      seen += 1;
+    }
+  }
+  // 288 marked direct messages that the mark decides, times ten kinds
+  assert.equal(seen, 288 * 10);
+});
+
+test("named cases for kinds other than send in a marked direct message", () => {
+  const marked = { ...BASE, dmMarked: true };
+
+  // Sent later without this device: refused wherever it is written
+  for (const device of DEVICES) {
+    assert.equal(decideForKind("schedule", { ...marked, device }), "block-dm");
+    assert.equal(guardReason("schedule", { ...marked, device }), "dm");
+  }
+
+  // A plain file does not go into an encrypted chat
+  assert.equal(decideForKind("upload", marked), "block-dm");
+  assert.equal(guardReason("upload", marked), "dm");
+  assert.equal(
+    decideForKind("upload", { ...marked, encrypted: true }),
+    "block-dm",
+  );
+
+  // A forward or a poll is the person's content, unencrypted: refused on a
+  // device that is set up too
+  for (const kind of ["forward", "poll"] as const) {
+    assert.equal(decideForKind(kind, marked), "block-dm", kind);
+    assert.equal(guardReason(kind, marked), "dm", kind);
+  }
+
+  // From a device that is set up the rest go, as in a chat without the mark
+  for (const kind of NON_SEND_KINDS) {
+    if (["schedule", "upload", "forward", "poll"].includes(kind)) continue;
+    assert.equal(decideForKind(kind, marked), "allow-plain", kind);
+    assert.equal(guardReason(kind, marked), null, kind);
+    // ...and a remembered peer still refuses them, with peer-changed
+    const changed = {
+      ...marked,
+      peerRemembered: true,
+      peerFlag: "off" as const,
+    };
+    assert.equal(decideForKind(kind, changed), "block-peer", kind);
+    assert.equal(guardReason(kind, changed), "peer-changed", kind);
+    // ...and a peer whose flag is on, with recipient
+    const peerOn = { ...marked, peerFlag: "on" as const };
+    assert.equal(guardReason(kind, peerOn), "recipient", kind);
+  }
+
+  // The website and an app without encryption get their own panels
+  assert.equal(
+    decideForKind("edit", { ...marked, device: "web" }),
+    "block-open-app",
+  );
+  assert.equal(guardReason("poll", { ...marked, device: "web" }), "open-app");
+  assert.equal(
+    decideForKind("roll", { ...marked, device: "not-set-up" }),
+    "block-setup",
+  );
+  assert.equal(
+    guardReason("upload", { ...marked, device: "not-set-up" }),
+    "setup",
+  );
+
+  // A kind this build does not know is refused there
+  const unknown = "something-new" as PlainWriteKind;
+  assert.equal(decideForKind(unknown, marked), "block-dm");
+  assert.equal(guardReason(unknown, marked), "dm");
+
+  // Plain text chosen: as without the mark
+  const chosen = { ...marked, dmPlainConsented: true };
+  for (const kind of NON_SEND_KINDS) {
+    assert.equal(decideForKind(kind, chosen), "allow-plain", kind);
+    assert.equal(guardReason(kind, chosen), null, kind);
+  }
+});
+
+// The way out of a marked chat is encryption or the person's own choice
+test("in a marked direct message without plain text chosen nothing goes out plain", () => {
+  let seen = 0;
+  for (const input of ALL_MARKS) {
+    if (
+      !(input.channel === "dm" && input.dmMarked && !input.dmPlainConsented)
+    ) {
+      continue;
+    }
+    seen += 1;
+    const where = JSON.stringify(input);
+    assert.notEqual(guardReason("send", input), null, where);
+    assert.notEqual(guardReason("upload", input), null, where);
+    assert.notEqual(guardReason("schedule", input), null, where);
+    assert.notEqual(guardReason("forward", input), null, where);
+    assert.notEqual(guardReason("poll", input), null, where);
+    const decision = decidePlainWrite(input);
+    assert.notEqual(decision, "allow-plain", where);
+    assert.notEqual(decision, "confirm-peer-changed", where);
+  }
+  assert.equal(seen, 864);
+});
+
+test("the mark only adds refusals: nothing refused without it is allowed with it", () => {
+  for (const input of ALL_MARKS) {
+    const unmarked = { ...input, dmMarked: false };
+    for (const kind of ["send", ...NON_SEND_KINDS] as const) {
+      if (guardReason(kind, unmarked) === null) continue;
+      assert.notEqual(
+        guardReason(kind, input),
+        null,
+        `${kind} ${JSON.stringify(input)}`,
+      );
+    }
+    if (decidePlainWrite(unmarked) !== "allow-plain") {
+      assert.notEqual(decidePlainWrite(input), "allow-plain");
+    }
+  }
+});
+
+test("reasons with the mark: block-dm is always dm, and the old pairs hold", () => {
+  const byDecision: Record<string, Set<string>> = {};
+  for (const input of ALL_MARKS) {
+    const decision = decidePlainWrite(input);
+    const reason = reasonFor(decision, input);
+    (byDecision[decision] ??= new Set()).add(String(reason));
+    if (decision === "block-peer") {
+      assert.equal(reason, input.latched ? "sender" : "recipient");
+    }
+  }
+
+  const sorted = (decision: Decision) => [...byDecision[decision]].sort();
+  assert.deepEqual(sorted("allow-plain"), ["null"]);
+  assert.deepEqual(sorted("send-encrypted"), ["null"]);
+  assert.deepEqual(sorted("block-setup"), ["setup"]);
+  assert.deepEqual(sorted("block-open-app"), ["open-app"]);
+  assert.deepEqual(sorted("block-peer"), ["recipient", "sender"]);
+  assert.deepEqual(sorted("block-group"), ["group", "sender"]);
+  assert.deepEqual(sorted("confirm-peer-changed"), ["peer-changed"]);
+  assert.deepEqual(sorted("block-dm"), ["dm"]);
+  assert.equal(reasonFor("block-dm", BASE), "dm");
 });
 
 // ---------------------------------------------------------------------------

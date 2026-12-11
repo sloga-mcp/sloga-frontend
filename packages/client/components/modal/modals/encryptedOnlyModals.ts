@@ -21,7 +21,10 @@ import {
  * (accept a peer's downgrade, turn encryption off, allow a group to go
  * unencrypted). Never under the latch, and never where an unencrypted send
  * would be refused anyway. A remembered peer still gets the choice: the
- * send itself asks for the confirmation.
+ * send itself asks for the confirmation. So does a direct message refused
+ * only for its encrypted mark (`block-dm`, a device that is set up): this
+ * choice is how the person picks plain text for it, and the server takes
+ * it from such a device.
  * @param latched This account's latch on this device
  * @param plainDecision What an unencrypted send into the conversation would
  * get (`decidePlainWrite` with `encrypted: false`), or `null` when the
@@ -36,7 +39,8 @@ export function offersPlaintextExit(
   return (
     plainDecision === null ||
     plainDecision === "allow-plain" ||
-    plainDecision === "confirm-peer-changed"
+    plainDecision === "confirm-peer-changed" ||
+    plainDecision === "block-dm"
   );
 }
 

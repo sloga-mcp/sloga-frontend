@@ -175,6 +175,7 @@ export function actionFor(
       return "send-anyway";
     case "sender":
     case "open-app":
+    case "dm":
       return null;
     default: {
       const exhaustive: never = reason;
@@ -236,6 +237,7 @@ const REASONS: Record<BlockReason, true> = {
   setup: true,
   "open-app": true,
   "peer-changed": true,
+  dm: true,
 };
 
 /**

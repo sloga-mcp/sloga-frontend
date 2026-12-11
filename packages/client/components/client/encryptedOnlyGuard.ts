@@ -17,14 +17,16 @@
  * read with `latchedForClient` (see `encryptedOnlyLatch.ts`).
  *
  * Nothing here imports the encryption bridge: the adapter is read through
- * the two maps it exposes (`status`, `sendModes`), so `node --test` loads
- * this file (`encryptedOnlyGuard.test.ts`).
+ * the maps it exposes (`status`, `sendModes`, `plainChosen`), so
+ * `node --test` loads this file (`encryptedOnlyGuard.test.ts`). The
+ * encrypted direct message marks come from `dmMarks.ts`.
  */
 import { createSignal } from "solid-js";
 
 import type { Channel, Client, PlainWriteKind } from "stoat.js";
 import { EncryptedOnlyBlockedError } from "stoat.js";
 
+import { dmMarks } from "./dmMarks.ts";
 import {
   forgetSeen,
   isSeen,
@@ -41,10 +43,11 @@ import {
   type PlainWriteInput,
   guardReason,
 } from "./encryptedOnlyPolicy.ts";
+import { bindEncryptionReady } from "./encryptionReady.ts";
 
 /**
  * The parts of the encryption bridge (`E2EEBridge` in e2ee.ts) read here.
- * Both are reactive maps there, so a read inside a computation tracks.
+ * All are reactive maps there, so a read inside a computation tracks.
  */
 type AdapterView = {
   /** Native status under the key "state"; unset until first resolved */
@@ -57,6 +60,11 @@ type AdapterView = {
   };
   /** Last send mode per direct message peer id or group channel id */
   sendModes?: { get(key: string): string | undefined };
+  /**
+   * Conversations where the person chose plain text, a direct message by
+   * its peer's id
+   */
+  plainChosen?: { has(key: string): boolean };
 };
 
 function adapterOf(client: Client): AdapterView | undefined {
@@ -199,6 +207,22 @@ export function advertOf(client: Client): Advert {
 }
 
 /**
+ * The kinds of write whose `dmMarked` counts a likely encrypted direct
+ * message as marked while the marks are unknown, wherever the facts are
+ * built: each puts the person's content into the chat with no encrypted
+ * form (see the per-kind table in `encryptedOnlyPolicy.ts`), so they fail
+ * closed before the first answer, and after an `off` that this session did
+ * not answer within the TTL (`markedForSend`). Their screens and the upload
+ * ask for an answer first (`settleDmMarksFor`).
+ */
+const LIKELY_MARKED_KINDS: ReadonlySet<PlainWriteKind> = new Set([
+  "forward",
+  "poll",
+  "upload",
+  "schedule",
+]);
+
+/**
  * Gather the facts for a write into a channel. The one place the policy
  * input is built, for the guard and the encryption bridge alike. Reads only;
  * every read is tracked where its source is reactive.
@@ -206,25 +230,73 @@ export function advertOf(client: Client): Advert {
  * `encrypted` is the adapter's last known send mode for the conversation
  * and is true only for "encrypt". Unknown, or no adapter, is false. The
  * guard does not use it.
+ *
+ * In a direct message, `dmMarked` is the marks store's answer
+ * (`dmMarks.ts`). While the store has no answer yet (`unknown`) a chat
+ * counts as marked only where the server refused a plain write, so the
+ * panels, the composer and the plain write guard show and refuse nothing
+ * new on a node with the marks switched off. A chat that is likely
+ * encrypted counts as marked too (the peer advertises encryption, the
+ * peer's user is not loaded yet so nothing says otherwise, or this device
+ * has a record of the chat: a send mode other than "plaintext", or a
+ * downgrade) in two cases:
+ * - the encryption bridge's send decision, after it waited for the marks,
+ *   passes `likelyEncryptedMarks`;
+ * - a forward, a poll, an upload or a scheduled message (`kind`, from the
+ *   guard and the screens that offer them).
+ * In both an `off` that this session did not answer within the TTL (kept
+ * in storage, older, or contradicted by a server refusal) counts like
+ * `unknown` too, and a chat the server refused a plain write in counts as
+ * marked (`markedForSend`). Before such a write goes out, the caller waits
+ * for an answer (`settleDmMarksFor`, or the bridge's own wait).
+ * `dmPlainConsented` is the adapter's record that the person chose plain
+ * text for it (a downgrade, or an accepted peer downgrade). Both are false
+ * outside a direct message, and the consent is false without an adapter or
+ * a peer.
  * @param client Client
  * @param channel Channel
+ * @param options `likelyEncryptedMarks`: count a likely encrypted chat as
+ * marked while the marks are unknown (the bridge's send decision only).
+ * `kind`: the write the facts are for, when they decide one kind only
  * @returns The policy input
  */
 export function buildPlainWriteInput(
   client: Client,
   channel: Channel,
+  options?: { likelyEncryptedMarks?: boolean; kind?: PlainWriteKind },
 ): PlainWriteInput {
   const me = accountOf(client);
   const kind = channelKindOf(channel);
   const peerId = dmPeerId(client, channel);
   const peer = peerId ? client.users.get(peerId) : undefined;
+  const adapter = adapterOf(client);
 
   let peerFlag: PeerFlag = "absent";
   if (peer?.e2eeOnly === true) peerFlag = "on";
   else if (peerId && peerTurnedOff(client, peerId)) peerFlag = "off";
 
   const modeKey = kind === "dm" ? peerId : channel.id;
-  const mode = modeKey ? adapterOf(client)?.sendModes?.get(modeKey) : undefined;
+  const mode = modeKey ? adapter?.sendModes?.get(modeKey) : undefined;
+
+  let dmMarked = false;
+  let dmPlainConsented = false;
+  if (kind === "dm") {
+    dmPlainConsented =
+      peerId !== undefined && adapter?.plainChosen?.has(peerId) === true;
+    const likelyEncrypted = () =>
+      peer?.e2eeEnabled === true ||
+      (peerId !== undefined && !peer) ||
+      (mode !== undefined && mode !== "plaintext") ||
+      dmPlainConsented;
+    if (
+      options?.likelyEncryptedMarks === true ||
+      (options?.kind && LIKELY_MARKED_KINDS.has(options.kind))
+    ) {
+      dmMarked = dmMarks().markedForSend(channel.id, likelyEncrypted());
+    } else {
+      dmMarked = dmMarks().markedFor(channel.id, false);
+    }
+  }
 
   return {
     latched: latchedForClient(client.user?.id),
@@ -236,7 +308,52 @@ export function buildPlainWriteInput(
     device: deviceStateOf(client),
     encrypted: mode === "encrypt",
     advert: advertOf(client),
+    dmMarked,
+    dmPlainConsented,
   };
+}
+
+/**
+ * Before a write of this kind goes out unencrypted into a direct message
+ * (a forward, a poll or a vote, an upload, a scheduled message): while the
+ * marks have no answer this session (`unknown`), or read an `off` that is
+ * not fresh (`offFresh`: kept in storage, older than the TTL, or
+ * contradicted by a server refusal), ask for an answer and wait for it.
+ * This holds in every direct message, whether or not it looks encrypted
+ * here: a device without a record of the chat, or a peer that turned
+ * encryption off, can still face a mark the server keeps.
+ * - `unknown`: `refreshIfStale`, so a node with the marks switched off
+ *   answers before the write is decided, and nothing is refused for want
+ *   of a first answer.
+ * - `off` not fresh: `confirmOff`.
+ * Both join a request already pending, ask nothing inside the retry delay
+ * after a request without an answer, and wait at most `DM_MARKS_WAIT_MS`.
+ * An `on`, a fresh `off`, a chat where plain text was chosen (the mark
+ * decides nothing there), another kind of write and any other kind of
+ * channel resolve at once. Never rejects. The caller reads the facts again
+ * afterwards; the guard does that by itself.
+ * @param client Client
+ * @param channel Where the write goes
+ * @param kind What is about to be written
+ */
+export async function settleDmMarksFor(
+  client: Client,
+  channel: Channel,
+  kind: PlainWriteKind,
+): Promise<void> {
+  try {
+    if (!LIKELY_MARKED_KINDS.has(kind)) return;
+    if (channelKindOf(channel) !== "dm") return;
+    const marks = dmMarks();
+    const state = marks.state();
+    if (state === "on" || (state === "off" && marks.offFresh())) return;
+    const facts = buildPlainWriteInput(client, channel, { kind });
+    if (facts.dmPlainConsented) return;
+    if (state === "unknown") await marks.refreshIfStale();
+    else await marks.confirmOff();
+  } catch {
+    // Nothing waited for: the facts read afterwards still decide.
+  }
 }
 
 /** Feed the latch from this account's own flag. Only "on" changes it. */
@@ -409,7 +526,10 @@ export function checkPlainWrite(
   syncOwnFlag(client);
   noteChannel(client, channel);
 
-  const reason = guardReason(kind, buildPlainWriteInput(client, channel));
+  const reason = guardReason(
+    kind,
+    buildPlainWriteInput(client, channel, { kind }),
+  );
   if (reason) throw new EncryptedOnlyBlockedError(reason);
 }
 
@@ -430,9 +550,14 @@ export function installPlainWriteGuard(client: Client): () => void {
   const onEvent = (event: unknown) => noteEvent(client, event);
   client.on("ready", onReady);
   client.events.on("event", onEvent);
+  // The words of the encrypted mark's refusal follow this device
+  const unbindReady = bindEncryptionReady(
+    () => deviceStateOf(client) === "ready",
+  );
 
   return () => {
     client.off("ready", onReady);
     client.events.off("event", onEvent);
+    unbindReady();
   };
 }

@@ -1,8 +1,11 @@
 // Unit spec for the Encrypted-only plain write guard. Run with Node's
 // built-in runner from packages/client:
 //   node --test --conditions=browser components/client/encryptedOnlyGuard.test.ts
-// Declared test count: 27 (the runner also exits 0 when it finds no tests at
-// all, so compare this against its pass count).
+// Declared test count: 46 (the runner also exits 0 when it finds no tests at
+// all, so compare this against its pass count). The dm_mark tests drive the
+// app's real marks store (`dmMarks.ts`); every other test runs with that
+// store never loaded. `ENCRYPTED_ONLY_MODALS_DIR=<dir>` reads the dialogs
+// from another directory (for failing controls).
 //
 // Focus: the policy input is gathered correctly from a client for direct
 // messages, groups, Saved Notes and server channels; the guard throws
@@ -14,12 +17,16 @@
 // The latch module keeps state per account for the life of the process, so
 // every test signs in as a new account id over an emptied fake storage.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { beforeEach, test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import type { Channel, Client, PlainWriteKind } from "stoat.js";
 import { EncryptedOnlyBlockedError } from "stoat.js";
 
 import { encryptionRequiredSide } from "./apiErrorType.ts";
+import { bindDmMarksSource, dmMarks } from "./dmMarks.ts";
 import {
   advertOf,
   buildPlainWriteInput,
@@ -30,6 +37,7 @@ import {
   installPlainWriteGuard,
   noteEvent,
   peerTurnedOff,
+  settleDmMarksFor,
   syncOnReady,
 } from "./encryptedOnlyGuard.ts";
 import {
@@ -77,7 +85,12 @@ function newAccount(): string {
   return `01ME${String(accounts).padStart(22, "0")}`;
 }
 
-type FakeUser = { id: string; e2eeOnly: boolean; flags?: number };
+type FakeUser = {
+  id: string;
+  e2eeOnly: boolean;
+  flags?: number;
+  e2eeEnabled?: boolean;
+};
 type FakeChannel = {
   id: string;
   type: string;
@@ -110,10 +123,12 @@ function bridge(
     | { enabled: boolean; published: boolean; device_id?: string | null }
     | undefined,
   modes: Record<string, string> = {},
+  plainChosen: string[] = [],
 ) {
   return {
     status: new Map(status ? [["state", status]] : []),
     sendModes: new Map(Object.entries(modes)),
+    plainChosen: new Map(plainChosen.map((id) => [id, true as const])),
   };
 }
 
@@ -246,6 +261,8 @@ test("a plain direct message on the website gathers the defaults", () => {
     device: "web",
     encrypted: false,
     advert: "absent",
+    dmMarked: false,
+    dmPlainConsented: false,
   });
 });
 
@@ -267,6 +284,11 @@ test("a direct message reads the peer flag, the latch, the device and the verdic
     device: "ready",
     encrypted: true,
     advert: "enforced",
+    // dm_mark: the marks store never loaded here. The screens' and the
+    // guard's builder counts nothing as marked then; only the bridge's send
+    // decision (`likelyEncryptedMarks`) counts this "encrypt" chat
+    dmMarked: false,
+    dmPlainConsented: false,
   });
   assert.equal(dmPeerId(f.client, f.dm), PEER);
 });
@@ -289,6 +311,8 @@ test("a group reads its mark and the verdict by channel id, never a member's fla
     device: "ready",
     encrypted: true,
     advert: "not-enforced",
+    dmMarked: false,
+    dmPlainConsented: false,
   });
   assert.equal(dmPeerId(f.client, f.group), undefined);
 });
@@ -306,6 +330,692 @@ test("only the send mode encrypt counts as an encrypted verdict", () => {
   const unknown = fake({ e2ee: bridge(READY) });
   const input = buildPlainWriteInput(unknown.client, unknown.dm);
   assert.equal(input.encrypted, false);
+});
+
+// ---------------------------------------------------------------------------
+// Encrypted direct message marks (dm_mark)
+// ---------------------------------------------------------------------------
+
+/** Load the app's marks store with this answer, as a connect would. */
+async function marksSay(answer: string[] | "off"): Promise<void> {
+  const store = dmMarks();
+  store.reset();
+  bindDmMarksSource(() =>
+    answer === "off"
+      ? Promise.reject({ type: "FeatureDisabled", feature: "e2ee_dm_mark" })
+      : Promise.resolve(answer),
+  );
+  await store.load();
+  assert.equal(store.state(), answer === "off" ? "off" : "on");
+}
+
+/** Back to a store that never loaded, as every other test runs with. */
+function marksUnknown(): void {
+  bindDmMarksSource(undefined);
+  dmMarks().reset();
+}
+
+test("a direct message's mark is the marks store's answer: listed, not listed, switched off", async () => {
+  try {
+    const f = fake({ e2ee: bridge(READY, { [PEER]: "encrypt" }) });
+    await marksSay([DM]);
+    assert.equal(buildPlainWriteInput(f.client, f.dm).dmMarked, true);
+    // Never outside a direct message, even under the same id
+    assert.equal(buildPlainWriteInput(f.client, f.group).dmMarked, false);
+
+    await marksSay([GROUP, SAVED, TEXT]);
+    assert.equal(buildPlainWriteInput(f.client, f.dm).dmMarked, false);
+    for (const channel of [f.group, f.saved, f.text]) {
+      assert.equal(buildPlainWriteInput(f.client, channel).dmMarked, false);
+    }
+
+    await marksSay("off");
+    assert.equal(buildPlainWriteInput(f.client, f.dm).dmMarked, false);
+  } finally {
+    marksUnknown();
+  }
+});
+
+test("a store that never loaded counts a direct message as marked for the bridge's send decision when the peer advertises encryption or the adapter holds a mode other than plaintext, and never for the screens", () => {
+  marksUnknown();
+  const send = { likelyEncryptedMarks: true };
+  const none = fake({ e2ee: bridge(READY) });
+  assert.equal(
+    buildPlainWriteInput(none.client, none.dm, send).dmMarked,
+    false,
+  );
+  const web = fake();
+  assert.equal(buildPlainWriteInput(web.client, web.dm, send).dmMarked, false);
+
+  const plain = fake({ e2ee: bridge(READY, { [PEER]: "plaintext" }) });
+  assert.equal(
+    buildPlainWriteInput(plain.client, plain.dm, send).dmMarked,
+    false,
+  );
+  plain.users.get(PEER)!.e2eeEnabled = true;
+  assert.equal(
+    buildPlainWriteInput(plain.client, plain.dm, send).dmMarked,
+    true,
+  );
+  assert.equal(buildPlainWriteInput(plain.client, plain.dm).dmMarked, false);
+
+  for (const mode of ["encrypt", "blocked", "peer_downgraded"]) {
+    const f = fake({ e2ee: bridge(READY, { [PEER]: mode }) });
+    assert.equal(
+      buildPlainWriteInput(f.client, f.dm, send).dmMarked,
+      true,
+      mode,
+    );
+    assert.equal(buildPlainWriteInput(f.client, f.dm).dmMarked, false, mode);
+  }
+  // A mode stored under the channel id is not the peer's
+  const byChannel = fake({ e2ee: bridge(READY, { [DM]: "encrypt" }) });
+  assert.equal(
+    buildPlainWriteInput(byChannel.client, byChannel.dm, send).dmMarked,
+    false,
+  );
+});
+
+test("for the bridge's send decision a peer not loaded yet, or a downgrade on record, also counts as likely encrypted, and an off this session did not answer within the TTL reads like unknown; never for the screens", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+  const send = { likelyEncryptedMarks: true };
+  try {
+    marksUnknown();
+    const missing = fake({ e2ee: bridge(READY, { [PEER]: "plaintext" }) });
+    missing.users.delete(PEER);
+    assert.equal(
+      buildPlainWriteInput(missing.client, missing.dm, send).dmMarked,
+      true,
+      "a peer not loaded",
+    );
+    assert.equal(
+      buildPlainWriteInput(missing.client, missing.dm).dmMarked,
+      false,
+    );
+
+    const downgraded = fake({
+      e2ee: bridge(READY, { [PEER]: "plaintext" }, [PEER]),
+    });
+    const facts = buildPlainWriteInput(downgraded.client, downgraded.dm, send);
+    assert.equal(facts.dmMarked, true, "a downgrade on record");
+    assert.equal(facts.dmPlainConsented, true);
+    assert.equal(
+      buildPlainWriteInput(downgraded.client, downgraded.dm).dmMarked,
+      false,
+    );
+
+    // This session's off, within the TTL: nothing is marked
+    await marksSay("off");
+    assert.equal(
+      buildPlainWriteInput(missing.client, missing.dm, send).dmMarked,
+      false,
+    );
+    // Older than the TTL: like unknown for the send decision only
+    t.mock.timers.tick(60_000);
+    assert.equal(
+      buildPlainWriteInput(missing.client, missing.dm, send).dmMarked,
+      true,
+      "a stale off",
+    );
+    assert.equal(
+      buildPlainWriteInput(missing.client, missing.dm).dmMarked,
+      false,
+    );
+
+    // The marks answer with a list: it decides, whatever the chat looks like
+    await marksSay([]);
+    assert.equal(
+      buildPlainWriteInput(missing.client, missing.dm, send).dmMarked,
+      false,
+    );
+  } finally {
+    marksUnknown();
+  }
+});
+
+test("the choice of plain text is the adapter's record for that peer, and nothing without an adapter or outside a direct message", () => {
+  const chosen = fake({ e2ee: bridge(READY, {}, [PEER, GROUP]) });
+  assert.equal(
+    buildPlainWriteInput(chosen.client, chosen.dm).dmPlainConsented,
+    true,
+  );
+  assert.equal(
+    buildPlainWriteInput(chosen.client, chosen.group).dmPlainConsented,
+    false,
+  );
+
+  const other = fake({ e2ee: bridge(READY, {}, [PEER2, DM]) });
+  assert.equal(
+    buildPlainWriteInput(other.client, other.dm).dmPlainConsented,
+    false,
+    "another peer, or the channel id",
+  );
+
+  const web = fake();
+  assert.equal(
+    buildPlainWriteInput(web.client, web.dm).dmPlainConsented,
+    false,
+  );
+});
+
+test("the guard in a marked direct message: per kind as the policy says, our words on the website, nothing once plain text was chosen", async () => {
+  try {
+    await marksSay([DM]);
+    const ready = fake({ e2ee: bridge(READY) });
+    for (const kind of ALL_KINDS) {
+      const expected = [
+        "send",
+        "schedule",
+        "upload",
+        "forward",
+        "poll",
+      ].includes(kind)
+        ? "dm"
+        : null;
+      assert.equal(refusal(ready, ready.dm, kind), expected, `kind ${kind}`);
+    }
+
+    const notSetUp = fake({ e2ee: bridge({ ...READY, published: false }) });
+    for (const kind of ALL_KINDS) {
+      assert.equal(
+        refusal(notSetUp, notSetUp.dm, kind),
+        kind === "schedule" ? "dm" : "setup",
+        `kind ${kind}`,
+      );
+    }
+
+    const web = fake();
+    for (const kind of ALL_KINDS) {
+      assert.equal(
+        refusal(web, web.dm, kind),
+        kind === "schedule" ? "dm" : "open-app",
+        `kind ${kind}`,
+      );
+    }
+
+    const chosen = fake({ e2ee: bridge(READY, {}, [PEER]) });
+    allKinds(chosen, chosen.dm, null);
+  } finally {
+    marksUnknown();
+  }
+});
+
+test("regression guard: with the marks switched off, the guard decides every kind as before marks, whatever the adapter holds", async () => {
+  try {
+    await marksSay("off");
+    const f = fake({ e2ee: bridge(READY, { [PEER]: "encrypt" }) });
+    f.users.get(PEER)!.e2eeEnabled = true;
+    allKinds(f, f.dm, null);
+    const web = fake();
+    web.users.get(PEER)!.e2eeEnabled = true;
+    allKinds(web, web.dm, null);
+  } finally {
+    marksUnknown();
+  }
+});
+
+/** The kinds a direct message that looks encrypted refuses while unknown */
+const LIKELY_KINDS: readonly PlainWriteKind[] = [
+  "forward",
+  "poll",
+  "upload",
+  "schedule",
+];
+
+test("while the marks are unknown, a forward, poll, upload or scheduled message into a direct message that looks encrypted is refused; every other kind as before", () => {
+  marksUnknown();
+  const encrypt = fake({ e2ee: bridge(READY, { [PEER]: "encrypt" }) });
+  for (const kind of ALL_KINDS) {
+    assert.equal(
+      refusal(encrypt, encrypt.dm, kind),
+      LIKELY_KINDS.includes(kind) ? "dm" : null,
+      `kind ${kind}`,
+    );
+    // The dialogs that offer these kinds build the same facts
+    assert.equal(
+      buildPlainWriteInput(encrypt.client, encrypt.dm, { kind }).dmMarked,
+      LIKELY_KINDS.includes(kind),
+      `facts for ${kind}`,
+    );
+  }
+  // Never outside a direct message
+  for (const channel of [encrypt.group, encrypt.saved, encrypt.text]) {
+    allKinds(encrypt, channel, null);
+  }
+
+  // The peer advertises encryption; this device is not set up
+  const notSetUp = fake({ e2ee: bridge({ ...READY, published: false }) });
+  notSetUp.users.get(PEER)!.e2eeEnabled = true;
+  // The website, the peer's user not loaded yet
+  const web = fake();
+  web.users.delete(PEER);
+  for (const kind of ALL_KINDS) {
+    const likely = LIKELY_KINDS.includes(kind);
+    assert.equal(
+      refusal(notSetUp, notSetUp.dm, kind),
+      kind === "schedule" ? "dm" : likely ? "setup" : null,
+      `not set up, kind ${kind}`,
+    );
+    assert.equal(
+      refusal(web, web.dm, kind),
+      kind === "schedule" ? "dm" : likely ? "open-app" : null,
+      `website, kind ${kind}`,
+    );
+  }
+
+  // A downgrade on record is the person's choice of plain text
+  const chosen = fake({ e2ee: bridge(READY, { [PEER]: "plaintext" }, [PEER]) });
+  allKinds(chosen, chosen.dm, null);
+});
+
+/**
+ * In a direct message that looks encrypted, on a device that is set up:
+ * the four kinds refused for the mark, every other kind let through
+ */
+function likelyKindsRefused(f: Fake, label: string): void {
+  for (const kind of ALL_KINDS) {
+    assert.equal(
+      refusal(f, f.dm, kind),
+      LIKELY_KINDS.includes(kind) ? "dm" : null,
+      `${label}, kind ${kind}`,
+    );
+  }
+}
+
+test("a forward, poll, upload or scheduled message is allowed as before once this session answered off (within the TTL, or no route), and while unknown in a chat that does not look encrypted; an off older than the TTL or kept in storage refuses them where the chat looks encrypted", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+  try {
+    marksUnknown();
+    const plain = fake({ e2ee: bridge(READY, { [PEER]: "plaintext" }) });
+    allKinds(plain, plain.dm, null);
+    const web = fake();
+    allKinds(web, web.dm, null);
+
+    const likely = fake({ e2ee: bridge(READY, { [PEER]: "encrypt" }) });
+    likely.users.get(PEER)!.e2eeEnabled = true;
+    await marksSay("off");
+    allKinds(likely, likely.dm, null);
+    t.mock.timers.tick(60_000);
+    assert.equal(dmMarks().offFresh(), false);
+    likelyKindsRefused(likely, "an off older than the TTL");
+    // A chat that does not look encrypted: as before
+    allKinds(plain, plain.dm, null);
+
+    // A server without the marks route: off for this session
+    const store = dmMarks();
+    store.reset();
+    bindDmMarksSource(() => Promise.reject({ type: "NotFound" }));
+    await store.load();
+    assert.equal(store.state(), "off");
+    allKinds(likely, likely.dm, null);
+
+    // An off kept in storage from an earlier session, nothing answered yet
+    marksUnknown();
+    items.set(`e2ee-dm-marks-off:${likely.me}`, "off");
+    bindLatchAccount(likely.me);
+    assert.equal(store.state(), "off");
+    assert.equal(store.offFresh(), false);
+    likelyKindsRefused(likely, "an off kept in storage");
+  } finally {
+    marksUnknown();
+    bindLatchAccount(undefined);
+  }
+});
+
+/**
+ * A direct message that looks encrypted, on a device that is set up, for
+ * an account whose last marks answer, as stored, was "off"
+ */
+function storedOffLikely(): Fake {
+  const f = fake({ e2ee: bridge(READY, { [PEER]: "encrypt" }) });
+  f.users.get(PEER)!.e2eeEnabled = true;
+  items.set(`e2ee-dm-marks-off:${f.me}`, "off");
+  bindLatchAccount(f.me);
+  return f;
+}
+
+/** Point the app's marks store at a loader; returns its request count */
+function marksFrom(answer: () => Promise<string[]>): () => number {
+  let calls = 0;
+  bindDmMarksSource(() => {
+    calls++;
+    return answer();
+  });
+  return () => calls;
+}
+
+const MARKS_DISABLED = { type: "FeatureDisabled", feature: "e2ee_dm_mark" };
+
+test("an off kept in storage and a marks request that fails (network, 429, server error): a forward, poll, upload or scheduled message into a chat that looks encrypted stays refused", async () => {
+  try {
+    marksUnknown();
+    for (const error of [
+      new Error("network"),
+      { type: "TooManyRequests", retry_after: 30_000 },
+      { type: "InternalError" },
+    ]) {
+      dmMarks().reset();
+      const f = storedOffLikely();
+      const calls = marksFrom(() => Promise.reject(error));
+      assert.equal(dmMarks().state(), "off");
+      for (const kind of LIKELY_KINDS) {
+        await settleDmMarksFor(f.client, f.dm, kind);
+      }
+      assert.equal(calls(), 1, "asked once, then not inside the retry delay");
+      assert.equal(dmMarks().offFresh(), false);
+      likelyKindsRefused(f, `after ${JSON.stringify(error)}`);
+    }
+  } finally {
+    marksUnknown();
+    bindLatchAccount(undefined);
+  }
+});
+
+test("an off kept in storage that the server confirms (FeatureDisabled) lets a forward, poll, upload or scheduled message through: a node with the marks switched off refuses nothing", async () => {
+  try {
+    marksUnknown();
+    const f = storedOffLikely();
+    const calls = marksFrom(() => Promise.reject(MARKS_DISABLED));
+    likelyKindsRefused(f, "before the answer");
+
+    await settleDmMarksFor(f.client, f.dm, "forward");
+    assert.equal(calls(), 1);
+    assert.equal(dmMarks().offFresh(), true);
+    allKinds(f, f.dm, null);
+    // The answer is fresh: the other kinds ask nothing more
+    for (const kind of LIKELY_KINDS) {
+      await settleDmMarksFor(f.client, f.dm, kind);
+    }
+    assert.equal(calls(), 1);
+  } finally {
+    marksUnknown();
+    bindLatchAccount(undefined);
+  }
+});
+
+test("a fresh off asks nothing before a forward, poll, upload or scheduled message and lets it through", async () => {
+  try {
+    const f = fake({ e2ee: bridge(READY, { [PEER]: "encrypt" }) });
+    f.users.get(PEER)!.e2eeEnabled = true;
+    await marksSay("off");
+    const calls = marksFrom(() => Promise.resolve([DM]));
+    for (const kind of LIKELY_KINDS) {
+      await settleDmMarksFor(f.client, f.dm, kind);
+    }
+    assert.equal(calls(), 0, "a fresh off asked again");
+    allKinds(f, f.dm, null);
+  } finally {
+    marksUnknown();
+  }
+});
+
+/** Whether a settle resolves before the next turn of the event loop */
+async function settlesAtOnce(
+  f: Fake,
+  channel: Channel,
+  kind: PlainWriteKind,
+): Promise<boolean> {
+  const settled = await Promise.race([
+    settleDmMarksFor(f.client, channel, kind).then(() => "settled"),
+    new Promise((resolve) => setImmediate(() => resolve("waiting"))),
+  ]);
+  return settled === "settled";
+}
+
+test("plain text chosen, another kind of channel, an answer this session or another kind of write never waits for the marks, whatever the state", async () => {
+  try {
+    marksUnknown();
+    // A request that never answers: a wait would never end
+    const calls = marksFrom(() => new Promise<string[]>(() => {}));
+    const plainChat = () =>
+      fake({ e2ee: bridge(READY, { [PEER]: "plaintext" }) });
+    const chosenChat = () => {
+      const f = fake({ e2ee: bridge(READY, { [PEER]: "encrypt" }, [PEER]) });
+      f.users.get(PEER)!.e2eeEnabled = true;
+      return f;
+    };
+    for (const make of [plainChat, chosenChat]) {
+      // Unknown, then an off kept in storage (a new account each, as the
+      // store reads an account's storage once)
+      for (const stored of [false, true]) {
+        const f = make();
+        if (stored) items.set(`e2ee-dm-marks-off:${f.me}`, "off");
+        bindLatchAccount(f.me);
+        assert.equal(dmMarks().state(), stored ? "off" : "unknown");
+        const channels = make === chosenChat ? [f.dm] : [];
+        channels.push(f.group, f.saved, f.text);
+        for (const channel of channels) {
+          for (const kind of LIKELY_KINDS) {
+            assert.ok(
+              await settlesAtOnce(f, channel, kind),
+              `${channel.type}, ${kind}, stored ${stored}`,
+            );
+          }
+        }
+        // The kinds that never read the marks for a send
+        for (const kind of ALL_KINDS) {
+          if (LIKELY_KINDS.includes(kind)) continue;
+          assert.ok(await settlesAtOnce(f, f.dm, kind), `kind ${kind}`);
+        }
+        if (make === chosenChat) allKinds(f, f.dm, null);
+        bindLatchAccount(undefined);
+      }
+    }
+    assert.equal(calls(), 0, "the marks were asked");
+
+    // An answer this session: a list, then a fresh off
+    for (const answer of [[DM], "off"] as Array<string[] | "off">) {
+      await marksSay(answer);
+      const asked = marksFrom(() => new Promise<string[]>(() => {}));
+      for (const f of [plainChat(), chosenChat()]) {
+        for (const kind of LIKELY_KINDS) {
+          assert.ok(await settlesAtOnce(f, f.dm, kind), `${answer}, ${kind}`);
+        }
+      }
+      assert.equal(asked(), 0, `asked after the answer ${String(answer)}`);
+    }
+  } finally {
+    marksUnknown();
+    bindLatchAccount(undefined);
+  }
+});
+
+test("a first sign-in on a node with the marks switched off: while unknown, a forward, poll, upload or scheduled message into a chat that looks encrypted waits for the answer and goes out once it is FeatureDisabled", async () => {
+  try {
+    marksUnknown();
+    const f = fake({ e2ee: bridge(READY, { [PEER]: "encrypt" }) });
+    f.users.get(PEER)!.e2eeEnabled = true;
+    bindLatchAccount(f.me);
+    const calls = marksFrom(() => Promise.reject(MARKS_DISABLED));
+    assert.equal(dmMarks().state(), "unknown");
+    likelyKindsRefused(f, "before the answer");
+
+    await settleDmMarksFor(f.client, f.dm, "forward");
+    assert.equal(calls(), 1, "the marks were not asked");
+    assert.equal(dmMarks().state(), "off");
+    assert.equal(dmMarks().offFresh(), true);
+    allKinds(f, f.dm, null);
+    for (const kind of LIKELY_KINDS) {
+      await settleDmMarksFor(f.client, f.dm, kind);
+    }
+    assert.equal(calls(), 1, "a fresh off asked again");
+  } finally {
+    marksUnknown();
+    bindLatchAccount(undefined);
+  }
+});
+
+test("while unknown and the marks request fails, a chat that looks encrypted stays refused and one that does not is allowed, after one request", async () => {
+  try {
+    for (const error of [
+      new Error("network"),
+      { type: "TooManyRequests", retry_after: 30_000 },
+    ]) {
+      marksUnknown();
+      const likely = fake({ e2ee: bridge(READY, { [PEER]: "encrypt" }) });
+      likely.users.get(PEER)!.e2eeEnabled = true;
+      const plain = fake({ e2ee: bridge(READY, { [PEER]: "plaintext" }) });
+      const calls = marksFrom(() => Promise.reject(error));
+      for (const f of [likely, plain]) {
+        for (const kind of LIKELY_KINDS) {
+          await settleDmMarksFor(f.client, f.dm, kind);
+        }
+      }
+      assert.equal(calls(), 1, "asked once, then not inside the retry delay");
+      assert.equal(dmMarks().state(), "unknown");
+      likelyKindsRefused(likely, `after ${JSON.stringify(error)}`);
+      allKinds(plain, plain.dm, null);
+    }
+  } finally {
+    marksUnknown();
+  }
+});
+
+test("a direct message that does not look encrypted asks the marks first, with an off kept in storage or nothing known, and a list that names it refuses a forward, poll, upload or scheduled message", async () => {
+  try {
+    for (const stored of [true, false]) {
+      marksUnknown();
+      // A device with no record of the chat; the peer advertises nothing
+      const f = fake({ e2ee: bridge(READY) });
+      if (stored) items.set(`e2ee-dm-marks-off:${f.me}`, "off");
+      bindLatchAccount(f.me);
+      assert.equal(dmMarks().state(), stored ? "off" : "unknown");
+      allKinds(f, f.dm, null);
+
+      const calls = marksFrom(() => Promise.resolve([DM]));
+      for (const kind of LIKELY_KINDS) {
+        await settleDmMarksFor(f.client, f.dm, kind);
+      }
+      assert.equal(calls(), 1, `stored ${stored}: the marks were not asked`);
+      assert.equal(dmMarks().state(), "on");
+      for (const kind of LIKELY_KINDS) {
+        assert.equal(refusal(f, f.dm, kind), "dm", `stored ${stored}, ${kind}`);
+      }
+      bindLatchAccount(undefined);
+    }
+  } finally {
+    marksUnknown();
+    bindLatchAccount(undefined);
+  }
+});
+
+test("a settle waits at most about 3 seconds for a request that never answers, then the facts decide", async (t) => {
+  t.mock.timers.enable({
+    apis: ["Date", "setTimeout"],
+    now: 1_800_000_000_000,
+  });
+  /** Let pending promise reactions run without moving the mocked clock */
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  try {
+    for (const looksEncrypted of [true, false]) {
+      for (const stored of [false, true]) {
+        marksUnknown();
+        const f = fake({
+          e2ee: bridge(READY, looksEncrypted ? { [PEER]: "encrypt" } : {}),
+        });
+        f.users.get(PEER)!.e2eeEnabled = looksEncrypted;
+        if (stored) items.set(`e2ee-dm-marks-off:${f.me}`, "off");
+        bindLatchAccount(f.me);
+        const calls = marksFrom(() => new Promise<string[]>(() => {}));
+        let done = false;
+        void settleDmMarksFor(f.client, f.dm, "upload").then(() => {
+          done = true;
+        });
+        await flush();
+        const label = `looks encrypted ${looksEncrypted}, stored ${stored}`;
+        assert.equal(calls(), 1, `${label}: not asked`);
+        t.mock.timers.tick(2_999);
+        await flush();
+        assert.equal(done, false, `${label}: did not wait`);
+        t.mock.timers.tick(1);
+        await flush();
+        assert.equal(done, true, `${label}: waited past 3 s`);
+        if (looksEncrypted) likelyKindsRefused(f, label);
+        else allKinds(f, f.dm, null);
+        bindLatchAccount(undefined);
+      }
+    }
+  } finally {
+    marksUnknown();
+    bindLatchAccount(undefined);
+  }
+});
+
+test("the forward, poll and schedule dialogs build their facts for their own kind", () => {
+  const dir =
+    process.env.ENCRYPTED_ONLY_MODALS_DIR ??
+    join(dirname(fileURLToPath(import.meta.url)), "../modal/modals");
+  for (const [file, kind] of [
+    ["ForwardMessage.tsx", "forward"],
+    ["CreatePoll.tsx", "poll"],
+    ["ScheduleMessage.tsx", "schedule"],
+  ] as const) {
+    const code = readFileSync(join(dir, file), "utf8").replace(/\s+/g, " ");
+    const calls = code.match(/buildPlainWriteInput\(/g) ?? [];
+    const forKind =
+      code.match(
+        new RegExp(
+          `buildPlainWriteInput\\( ?client\\(\\), [\\w.]+, \\{ kind: "${kind}" \\},? ?\\)`,
+          "g",
+        ),
+      ) ?? [];
+    assert.ok(calls.length > 0, `${file}: no facts built`);
+    assert.equal(
+      forKind.length,
+      calls.length,
+      `${file}: not built for ${kind}`,
+    );
+  }
+});
+
+test("the forward, poll and schedule dialogs ask the marks when they open, and wait for them before the check at submit", () => {
+  const dir =
+    process.env.ENCRYPTED_ONLY_MODALS_DIR ??
+    join(dirname(fileURLToPath(import.meta.url)), "../modal/modals");
+  for (const [file, kind, check, request] of [
+    [
+      "ForwardMessage.tsx",
+      "forward",
+      "forwardRefusal(destination)",
+      ".forwardTo(",
+    ],
+    ["CreatePoll.tsx", "poll", "blockedNow()", ".createPoll("],
+    ["ScheduleMessage.tsx", "schedule", "blockedNow()", ".scheduleMessage("],
+  ] as const) {
+    const code = readFileSync(join(dir, file), "utf8").replace(/\s+/g, " ");
+    assert.match(
+      code,
+      /onMount\(\(\) => void dmMarks\(\)\.confirmOff\(\)\)/,
+      `${file}: the marks are not asked on open`,
+    );
+    const settle = code.search(
+      new RegExp(
+        `await settleDmMarksFor\\(client\\(\\), [\\w.]+, "${kind}"\\)`,
+      ),
+    );
+    assert.ok(settle > 0, `${file}: no wait for the marks at submit`);
+    const checked = code.indexOf(check, settle);
+    assert.ok(checked > settle, `${file}: no check after the wait`);
+    assert.ok(
+      code.indexOf(request, checked) > checked,
+      `${file}: no request after the check`,
+    );
+  }
+});
+
+test("a poll vote waits for the marks before the vote goes out", () => {
+  const file =
+    process.env.POLL_MESSAGE_TSX ??
+    join(
+      dirname(fileURLToPath(import.meta.url)),
+      "../app/interface/channels/text/PollMessage.tsx",
+    );
+  const code = readFileSync(file, "utf8").replace(/\s+/g, " ");
+  const settle = code.search(
+    /await settleDmMarksFor\(client\(\), channel, "poll"\)/,
+  );
+  assert.ok(settle > 0, "no wait for the marks before a vote");
+  assert.ok(code.indexOf(".votePoll(", settle) > settle, "no vote after it");
 });
 
 test("Saved Notes and server channels get their own kinds; an unknown channel outside a server is held as a direct message", () => {
