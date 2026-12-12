@@ -594,8 +594,12 @@ export const ServerList = (props: Props) => {
                         entry.item.unreadHasAttachments,
                       ),
                     )}
+                    holepunchBottomRight={entry.item.owner?.self === true}
                     overlay={
                       <>
+                        <Show when={entry.item.owner?.self === true}>
+                          <OwnerCrown />
+                        </Show>
                         <Show
                           when={
                             entry.item.unread &&
@@ -677,6 +681,30 @@ export const ServerList = (props: Props) => {
     </ServerListBase>
   );
 };
+
+/**
+ * Gold crown badge for a server you own, drawn in the avatar's 32x32
+ * viewBox and sat in its bottom-right cut-out (`holepunchBottomRight`)
+ */
+function OwnerCrown() {
+  return (
+    <g>
+      <circle
+        cx="27"
+        cy="27"
+        r="5"
+        fill="var(--md-sys-color-surface-container-low)"
+      />
+      <polygon
+        points="24.3,29.1 23.9,25.3 25.6,26.9 27,24.5 28.4,26.9 30.1,25.3 29.7,29.1"
+        fill="#F5C542"
+        stroke="#F5C542"
+        stroke-width="0.5"
+        stroke-linejoin="round"
+      />
+    </g>
+  );
+}
 
 /**
  * Server list container
