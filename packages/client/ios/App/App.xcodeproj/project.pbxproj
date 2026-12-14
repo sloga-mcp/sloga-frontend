@@ -453,7 +453,7 @@
 				CURRENT_PROJECT_VERSION = 10;
 				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
 				INFOPLIST_FILE = App/Info.plist;
-				SLOGA_MEDIA_E2EE = NO;
+				SLOGA_MEDIA_E2EE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
