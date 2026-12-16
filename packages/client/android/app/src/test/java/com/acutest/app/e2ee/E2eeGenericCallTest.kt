@@ -368,6 +368,78 @@ class E2eeGenericCallTest {
         }
     }
 
+    // ---- Phase 4 slice 4: chunked downloads ----
+
+    /**
+     * By calling the reader on Capacitor's own call object: only a JSON `true` allows the direct
+     * transport (the desktop shells' `allow_direct_arg`). The string "true", 1, an object, an
+     * array, JSON null, `false` and an absent key are all `false`.
+     */
+    @Test
+    fun allowDirectIsTrueOnlyForAJsonTrue() {
+        val data =
+            JSObject(
+                "{\"yes\":true,\"no\":false,\"word\":\"true\",\"one\":1,\"nil\":null," +
+                    "\"list\":[true],\"object\":{\"allowDirect\":true}}",
+            )
+        val keys = listOf("yes", "no", "word", "one", "nil", "list", "object", "absent")
+        for (key in keys) {
+            val one = JSObject()
+            if (data.has(key)) one.put("allowDirect", data.get(key))
+            val call = PluginCall(null, "E2ee", "1", "attachmentFetchChunked", one)
+            assertEquals("allowDirect from '$key'", key == "yes", allowDirectArg(call.data))
+        }
+    }
+
+    @Test
+    fun chunkedFetchesReadAllowDirectOnlyThroughItsReader() {
+        assertEquals("the literal appears only in the reader", 1, count(code, "\"allowDirect\""))
+        assertFalse(code.contains("getBoolean(\"allowDirect\""))
+        for (signature in listOf(
+            "fun attachmentFetchChunked(call: PluginCall)",
+            "fun textAttachmentFetchChunked(call: PluginCall)",
+        )) {
+            val method = code.substring(body(signature))
+            assertEquals("$signature reads allowDirect once", 1, count(method, "allowDirectArg(call.data)"))
+            assertEquals("$signature passes what it read", 1, count(method, "allowDirect,"))
+        }
+    }
+
+    /**
+     * The autumn pin is native setup: one call, in [E2eeNative.engine]'s synchronized creation,
+     * with the BuildConfig value, after the engine is constructed and before it is stored or
+     * returned, so no caller ever gets an unpinned engine. Only the core's exception is caught.
+     * The plugin never names the pin, and nothing reachable from the page does.
+     */
+    @Test
+    fun theAutumnPinIsNativeSetupOnly() {
+        val native = lex(read("src/main/java/com/acutest/app/e2ee/E2eeNative.kt"), blankStrings = false)
+        assertEquals("pinAutumnBases( appears once in E2eeNative", 1, count(native, "pinAutumnBases("))
+        val locked = native.indexOf("synchronized(this) {")
+        val built = native.indexOf("val built = E2eeEngine(")
+        val pin = native.indexOf(
+            "built.pinAutumnBases(listOf(BuildConfig.AUTUMN_BASE).filter { it.isNotEmpty() })",
+        )
+        val stored = native.indexOf("engine = built\n")
+        val returned = native.indexOf("built\n", stored + "engine = built\n".length)
+        assertTrue("no synchronized creation", locked >= 0)
+        assertTrue("the engine is not constructed as 'built'", built > locked)
+        assertTrue("the pin is not the BuildConfig value on the new engine", pin >= 0)
+        assertTrue("the pin must come after the constructor", pin > built)
+        assertTrue("the pin must come before the engine is stored", stored > pin)
+        assertTrue("the engine must be returned after it is stored", returned > stored)
+        assertEquals("one construction", 1, count(native, "E2eeEngine("))
+        assertEquals("one store of the engine", 1, count(native, "engine = "))
+        val guard = native.substring(pin, stored)
+        assertTrue("only the core's exception is caught", guard.contains("catch (error: E2eeException)"))
+        assertFalse(guard.contains("Throwable"))
+        assertEquals("BuildConfig.AUTUMN_BASE is read once", 1, count(native, "BuildConfig.AUTUMN_BASE"))
+        assertFalse("the plugin names the pin", code.contains("pinAutumnBases"))
+        assertFalse("the plugin reads the base", code.contains("AUTUMN_BASE"))
+        assertFalse(code.contains("JavascriptInterface"))
+        assertFalse("call() names the pin", code.substring(body("fun call(call: PluginCall)")).contains("autumn"))
+    }
+
     @Test
     fun lexerPreconditionsHold() {
         assertFalse("raw strings would defeat the lexer", source.contains("\"\"\""))

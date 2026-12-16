@@ -73,6 +73,13 @@ android {
         // one exists, gets its own relying-party ID in native code and never
         // a second value here.
         buildConfigField "String", "PASSKEY_RP_ID", "\"app.sloga.gg\""
+        // The one autumn base E2eeNative.engine() pins in the native core: the
+        // core sends the session token to no other origin and refuses a
+        // chunked download whose base differs. It must equal the server's
+        // features.autumn.url. Defined here and nowhere else, so play,
+        // sideload and foss all take it (check-android-e2ee-fetch.mjs pins
+        // one definition and no flavor override).
+        buildConfigField "String", "AUTUMN_BASE", "\"https://app.sloga.gg/media\""
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
              // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61

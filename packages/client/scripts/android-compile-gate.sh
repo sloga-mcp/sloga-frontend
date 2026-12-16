@@ -32,6 +32,13 @@
 #   3c. check-android-e2ee-libs.mjs: the native E2EE libraries and their
 #      uniffi bindings must match e2ee-native-PROVENANCE.txt. A missing
 #      checker fails the gate.
+#   3d. check-android-e2ee-fetch.mjs: the chunked attachment downloads
+#      (Phase 4 slice 4). The autumn pin is native setup only (E2eeNative.engine,
+#      BuildConfig.AUTUMN_BASE), never reachable from the page; allowDirect is
+#      true only for a JSON true; the progress sink never reaches the engine;
+#      the manifests, the network security config and the one-shot
+#      attachmentFetch are unchanged since the slice began. A missing checker
+#      fails the gate.
 #   4. gradle compile{Sideload,Play,Foss}DebugJavaWithJavac. In each variant
 #      javac runs after kotlinc (it depends on it), so one task per flavor
 #      checks both languages, and every flavor-only source set (src/sideload,
@@ -107,7 +114,7 @@ GATE_TESTS=(
 # treat them exactly like the screen-share rows.
 GATE_E2EE_TEST_PKG=com.acutest.app.e2ee
 GATE_E2EE_TESTS=(
-  E2eeGenericCallTest:51
+  E2eeGenericCallTest:54
 )
 # The JVM unit tests in the app's own package, same row format:
 # android/app/src/test/java/com/acutest/app/<class>.java (PasskeyJsonTest is
@@ -339,6 +346,27 @@ node "$LIBS_CHECK" || libs_rc=$?
   fail 7 "$LIBS_CHECK exited $libs_rc: the native E2EE libraries or their" \
     "bindings do not match $ANDROID/app/e2ee-native-PROVENANCE.txt (output above)"
 echo "native E2EE libraries: $LIBS_CHECK passed"
+
+# --- 3d. the chunked attachment downloads --------------------------------------------
+#
+# check-android-e2ee-fetch.mjs reads E2eePlugin.kt, the other app sources,
+# build.gradle and the manifests: the autumn pin is set from BuildConfig when
+# E2eeNative builds the engine, before anyone gets it, and nothing the page can
+# call reaches it, allowDirect defaults to
+# false, and the progress sink cannot call the engine (a sink that called wipe
+# would deadlock on the transfer slot). kotlinc proves none of it. In a shallow
+# checkout it compares the baseline files with its pinned SHA-256 values. A
+# missing or empty checker fails the gate; it is never skipped. Judged on
+# node's own exit status.
+FETCH_CHECK="$CLIENT/scripts/check-android-e2ee-fetch.mjs"
+[ -s "$FETCH_CHECK" ] ||
+  fail 8 "$FETCH_CHECK is missing or empty: the chunked download bridge is unchecked"
+fetch_rc=0
+node "$FETCH_CHECK" || fetch_rc=$?
+[ "$fetch_rc" -eq 0 ] ||
+  fail 8 "$FETCH_CHECK exited $fetch_rc: the chunked download bridge breaks a" \
+    "rule above (output above)"
+echo "chunked download bridge: $FETCH_CHECK passed"
 
 # --- 4. compile ----------------------------------------------------------------------
 TASKS=()

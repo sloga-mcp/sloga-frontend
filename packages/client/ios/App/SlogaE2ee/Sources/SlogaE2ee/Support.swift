@@ -191,6 +191,18 @@ final class E2eeRuntime: @unchecked Sendable {
             confirm: NativeConfirmPresenter.shared,
             keysChanged: KeysChangedRelay.shared
         )
+        // Pin the autumn base (Phase 4 slice 4) before the engine is stored
+        // or handed to any caller, so no chunked fetch or ack flush can run
+        // on an engine without its pin. The engine sends the session token
+        // only to a base equal to the pin, which is set once per engine. The
+        // value is the native build's Info.plist entry, never anything from
+        // the webview; a missing entry pins an empty list, which the core
+        // refuses, and the engine then fails every chunked fetch closed
+        // (`bad_base`). The refusal itself is ignored. A launch whose
+        // construction fails (the store directory refused) pins nothing and
+        // caches nothing; the first construction that succeeds pins.
+        let origin = Bundle.main.object(forInfoDictionaryKey: "SlogaAutumnOrigin") as? String ?? ""
+        _ = try? engine.pinAutumnBases(bases: origin.isEmpty ? [] : [origin])
         cached = engine
         return engine
     }

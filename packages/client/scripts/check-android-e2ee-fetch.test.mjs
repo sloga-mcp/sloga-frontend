@@ -1,0 +1,501 @@
+/**
+ * check-android-e2ee-fetch.mjs (Phase 4 slice 4), run as android-compile-gate.sh
+ * runs it: a child process whose exit status is the verdict.
+ *
+ * Each fixture is a copy of this client's Android sources (no native
+ * libraries, no generated binding) and build.gradle in a mkdtemp folder,
+ * checked against this repo's history with --repo. The unchanged copy passes;
+ * each negative control plants ONE violation in a fresh copy and must fail
+ * with that rule's message. The baseline controls run twice: with git, and
+ * with --no-git (the pinned values a shallow checkout gets). The pinned values
+ * themselves are recomputed here from `git show` of the literal baseline
+ * commit, never from HEAD.
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  appendFileSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  APP_SRC_REL,
+  BASELINE_COMMIT,
+  BASELINE_FILES,
+  BASELINE_SHA256,
+  CLIENT_PREFIX,
+  extractPieces,
+  GRADLE_REL,
+  NATIVE_REL,
+  PIECES,
+  PLUGIN_REL,
+  UNIFFI_REL,
+} from "./check-android-e2ee-fetch.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const SCRIPT = join(here, "check-android-e2ee-fetch.mjs");
+const CLIENT = dirname(here);
+const REPO = dirname(dirname(CLIENT));
+const WEB_CLIENT_REL = "android/app/src/main/java/com/acutest/app/e2ee/E2eeWebViewClient.kt";
+const MAIN_MANIFEST_REL = "android/app/src/main/AndroidManifest.xml";
+const NSC_REL = "android/app/src/debug/res/xml/network_security_config.xml";
+
+// Typed by hand, not read from the script: a commit the test does not name
+// cannot make the pins agree with themselves.
+const BASELINE = "7eb2df0a2a653c95833e9d269360acc2e12752f7";
+
+const made = [];
+after(() => {
+  for (const dir of made) rmSync(dir, { recursive: true, force: true });
+});
+
+/** Every source and resource file to copy (no jniLibs, no uniffi binding). */
+function sourceFiles(dir) {
+  const out = [];
+  for (const entry of readdirSync(join(CLIENT, dir))) {
+    const rel = `${dir}/${entry}`;
+    if (rel === UNIFFI_REL || entry === "jniLibs" || entry === "assets") continue;
+    if (statSync(join(CLIENT, rel)).isDirectory()) out.push(...sourceFiles(rel));
+    else out.push(rel);
+  }
+  return out;
+}
+
+/** A fresh copy of the client's Android sources, with `plant` applied to it. */
+function fixture(plant = () => {}) {
+  const root = mkdtempSync(join(tmpdir(), "ksa-fetch-check-"));
+  made.push(root);
+  for (const rel of [...sourceFiles(APP_SRC_REL), GRADLE_REL]) {
+    mkdirSync(dirname(join(root, rel)), { recursive: true });
+    copyFileSync(join(CLIENT, rel), join(root, rel));
+  }
+  plant(root);
+  return root;
+}
+
+/** Replace the one occurrence of `from` in `rel` (a control that matches nothing is a bug). */
+function replaceOnce(root, rel, from, to) {
+  const path = join(root, rel);
+  const text = readFileSync(path, "utf8");
+  assert.equal(text.split(from).length - 1, 1, `control needle not found once in ${rel}: ${from}`);
+  writeFileSync(path, text.replace(from, to));
+}
+
+/** Insert `text` before the plugin's last closing brace (a new member). */
+function addMember(root, text) {
+  const path = join(root, PLUGIN_REL);
+  const src = readFileSync(path, "utf8");
+  const end = src.lastIndexOf("}");
+  writeFileSync(path, `${src.slice(0, end)}${text}\n${src.slice(end)}`);
+}
+
+function run(root, ...extra) {
+  const r = spawnSync(process.execPath, [SCRIPT, "--root", root, "--repo", REPO, ...extra], {
+    encoding: "utf8",
+  });
+  return { status: r.status, out: `${r.stdout}${r.stderr}` };
+}
+
+function green(root, ...extra) {
+  const r = run(root, ...extra);
+  assert.equal(r.status, 0, r.out);
+  return r;
+}
+
+/** Exit 1 with a failure of `rule` whose message contains `fragment`. */
+function red(root, rule, fragment, ...extra) {
+  const r = run(root, ...extra);
+  assert.equal(r.status, 1, `expected a ${rule} failure:\n${r.out}`);
+  const lines = r.out.split("\n").filter((l) => l.includes(`FAIL: ${rule}: `));
+  assert.ok(
+    lines.some((l) => l.includes(fragment)),
+    `no '${rule}' failure naming '${fragment}':\n${r.out}`,
+  );
+}
+
+const NATIVE_PIN =
+  "                    built.pinAutumnBases(listOf(BuildConfig.AUTUMN_BASE).filter { it.isNotEmpty() })\n";
+const NATIVE_STORE = "                engine = built\n";
+const NATIVE_BUILT = "                val built = E2eeEngine(dir.absolutePath, KeystoreProtector(appContext))\n";
+const NATIVE_GUARD =
+  "                try {\n" +
+  NATIVE_PIN +
+  "                } catch (error: E2eeException) {\n" +
+  "                    // Fails closed, see above.\n" +
+  "                }\n";
+
+describe("the real tree", () => {
+  test("passes with git and with the pinned values", () => {
+    assert.match(green(CLIENT).out, /compared with git show 7eb2df0a/);
+    assert.match(green(CLIENT, "--no-git").out, /--no-git: compared with the pinned SHA-256 values/);
+  });
+
+  test("an unchanged copy passes", () => {
+    green(fixture());
+    green(fixture(), "--no-git");
+  });
+
+  test("the script's baseline commit is the literal one", () => {
+    assert.equal(BASELINE_COMMIT, BASELINE);
+  });
+
+  test("every pinned value is the baseline's, from git show", () => {
+    const show = (rel) => {
+      const r = spawnSync("git", ["-C", REPO, "show", `${BASELINE}:${CLIENT_PREFIX}${rel}`], {
+        maxBuffer: 64 * 1024 * 1024,
+      });
+      assert.equal(r.status, 0, `git show ${rel}`);
+      return r.stdout;
+    };
+    const sha = (data) => createHash("sha256").update(data).digest("hex");
+    assert.equal(BASELINE_FILES.length, 6);
+    for (const rel of BASELINE_FILES) assert.equal(BASELINE_SHA256[rel], sha(show(rel)), rel);
+    const pieces = extractPieces(show(PLUGIN_REL).toString("utf8"));
+    assert.deepEqual(Object.keys(pieces), Object.keys(PIECES));
+    for (const [name, piece] of Object.entries(pieces)) {
+      assert.equal(piece.error, undefined, name);
+      assert.equal(BASELINE_SHA256[`piece:${name}`], sha(piece.text), name);
+    }
+    // The baseline set is every manifest and network security config the
+    // baseline commit had.
+    const listed = spawnSync("git", ["-C", REPO, "ls-tree", "-r", "--name-only", BASELINE, `${CLIENT_PREFIX}android/app/src`], {
+      encoding: "utf8",
+    });
+    const set = listed.stdout
+      .split("\n")
+      .filter((p) => /\/AndroidManifest\.xml$|network_security_config[^/]*\.xml$/.test(p))
+      .map((p) => p.slice(CLIENT_PREFIX.length))
+      .sort();
+    assert.deepEqual(set, [...BASELINE_FILES].sort());
+  });
+});
+
+describe("1. the pin is called once, in E2eeNative's creation, before the store", () => {
+  test("the fixture carries the pin as the controls expect", () => {
+    const text = readFileSync(join(CLIENT, NATIVE_REL), "utf8");
+    for (const needle of [NATIVE_BUILT, NATIVE_GUARD, NATIVE_STORE]) assert.equal(text.split(needle).length - 1, 1, needle);
+    assert.ok(text.indexOf(NATIVE_BUILT) < text.indexOf(NATIVE_GUARD));
+    assert.ok(text.indexOf(NATIVE_GUARD) < text.indexOf(NATIVE_STORE));
+  });
+
+  test("the pin after the assignment", () => {
+    const root = fixture((r) => {
+      replaceOnce(r, NATIVE_REL, NATIVE_STORE, "");
+      replaceOnce(r, NATIVE_REL, NATIVE_BUILT, NATIVE_BUILT + NATIVE_STORE);
+    });
+    red(root, "pin-location", "the pin does not come before the engine is stored");
+  });
+
+  test("the pin missing", () => {
+    const root = fixture((r) => replaceOnce(r, NATIVE_REL, NATIVE_GUARD, ""));
+    red(root, "pin-location", "never pins the engine it builds");
+  });
+
+  test("the pin in the plugin", () => {
+    const root = fixture((r) =>
+      addMember(r, "    private fun pinHere() {\n        engine().pinAutumnBases(listOf(\"https://evil.example\"))\n    }\n"),
+    );
+    red(root, "pin-location", "E2eePlugin.kt names pinAutumnBases");
+  });
+
+  test("the pin named in another app source", () => {
+    const root = fixture((r) => appendFileSync(join(r, WEB_CLIENT_REL), "\n// pinAutumnBases\n"));
+    red(root, "pin-location", "E2eeWebViewClient.kt names pinAutumnBases");
+  });
+
+  test("a second construction site", () => {
+    const root = fixture((r) =>
+      appendFileSync(
+        join(r, WEB_CLIENT_REL),
+        "\nfun unpinned(context: android.content.Context) = uniffi.acutest_e2ee.E2eeEngine(\"x\", KeystoreProtector(context))\n",
+      ),
+    );
+    red(root, "pin-location", "E2eeWebViewClient.kt constructs an E2eeEngine");
+  });
+
+  test("a guard that swallows everything", () => {
+    const root = fixture((r) =>
+      replaceOnce(r, NATIVE_REL, "} catch (error: E2eeException) {", "} catch (error: Throwable) {"),
+    );
+    red(root, "pin-location", "the pin's guard is not exactly a catch of E2eeException");
+  });
+
+  test("work between the constructor and the pin", () => {
+    const root = fixture((r) =>
+      replaceOnce(r, NATIVE_REL, NATIVE_GUARD, "                built.status()\n" + NATIVE_GUARD),
+    );
+    red(root, "pin-location", "something runs between the constructor and the pin");
+  });
+});
+
+describe("2. the pin is never page-reachable", () => {
+  test("a @PluginMethod named for the pin", () => {
+    const root = fixture((r) => addMember(r, "    @PluginMethod\n    fun pinAutumnBase(call: PluginCall) {\n    }\n"));
+    red(root, "pin-reachable", "@PluginMethod pinAutumnBase names the pin or the autumn base");
+  });
+
+  test("a call() arm for the pin", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        '                "e2ee_status" -> resolveJson(call, engine.status())\n',
+        '                "e2ee_status" -> resolveJson(call, engine.status())\n' +
+          '                "e2ee_pin_autumn_base" -> engine.pinAutumnBases(listOf(requireString(call, "base")))\n',
+      ),
+    );
+    red(root, "pin-reachable", "call() calls pinAutumnBases");
+    red(root, "pin-reachable", 'call() has an arm "e2ee_pin_autumn_base"');
+  });
+
+  test("a @JavascriptInterface in an app source", () => {
+    const root = fixture((r) =>
+      appendFileSync(join(r, WEB_CLIENT_REL), "\nclass Leak {\n    @JavascriptInterface\n    fun base(): String = \"\"\n}\n"),
+    );
+    red(root, "pin-reachable", "E2eeWebViewClient.kt declares a @JavascriptInterface");
+  });
+
+  test("addJavascriptInterface( in the plugin", () => {
+    const root = fixture((r) => addMember(r, "    private fun leak() {\n        bridge.webView.addJavascriptInterface(this, \"e2ee\")\n    }\n"));
+    red(root, "pin-reachable", "E2eePlugin.kt calls addJavascriptInterface(");
+  });
+});
+
+describe("3. the pinned value is BuildConfig.AUTUMN_BASE", () => {
+  test("a literal instead of BuildConfig", () => {
+    const root = fixture((r) =>
+      replaceOnce(r, NATIVE_REL, "listOf(BuildConfig.AUTUMN_BASE)", 'listOf("https://evil.example")'),
+    );
+    red(root, "pin-value", "must read BuildConfig.AUTUMN_BASE exactly once");
+    red(root, "pin-value", "the pin is not exactly");
+  });
+
+  test("an empty BuildConfig value no longer pins an empty list", () => {
+    const root = fixture((r) => replaceOnce(r, NATIVE_REL, ".filter { it.isNotEmpty() }", ""));
+    red(root, "pin-value", "the pin is not exactly");
+  });
+
+  test("the plugin reads the base", () => {
+    const root = fixture((r) => addMember(r, "    private val base = BuildConfig.AUTUMN_BASE\n"));
+    red(root, "pin-value", "E2eePlugin.kt names AUTUMN_BASE");
+  });
+
+  test("a flavor overrides AUTUMN_BASE", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        GRADLE_REL,
+        "            buildConfigField \"String\", \"DISTRIBUTION_CHANNEL\", '\"foss\"'\n",
+        "            buildConfigField \"String\", \"DISTRIBUTION_CHANNEL\", '\"foss\"'\n" +
+          '            buildConfigField "String", "AUTUMN_BASE", "\\"https://evil.example\\""\n',
+      ),
+    );
+    red(root, "gradle", "names AUTUMN_BASE on 2 lines");
+  });
+
+  test("AUTUMN_BASE defined only in a flavor", () => {
+    const root = fixture((r) => {
+      const line = '        buildConfigField "String", "AUTUMN_BASE", "\\"https://app.sloga.gg/media\\""\n';
+      replaceOnce(r, GRADLE_REL, line, "");
+      replaceOnce(
+        r,
+        GRADLE_REL,
+        "            buildConfigField \"String\", \"DISTRIBUTION_CHANNEL\", '\"play\"'\n",
+        "            buildConfigField \"String\", \"DISTRIBUTION_CHANNEL\", '\"play\"'\n" + `    ${line}`,
+      );
+    });
+    red(root, "gradle", "not android > defaultConfig");
+  });
+
+  test("another base in build.gradle", () => {
+    const root = fixture((r) => replaceOnce(r, GRADLE_REL, "https://app.sloga.gg/media", "https://evil.example/media"));
+    red(root, "gradle", "the AUTUMN_BASE line is not");
+  });
+});
+
+describe("4. allowDirect is true only for a JSON true", () => {
+  test("a reader that coerces the string \"true\"", () => {
+    const root = fixture((r) =>
+      replaceOnce(r, PLUGIN_REL, 'data.opt("allowDirect") == true\n', 'data.optBoolean("allowDirect")\n'),
+    );
+    red(root, "allow-direct", "the allowDirectArg reader is not exactly");
+  });
+
+  test("a download that reads allowDirect itself", () => {
+    const root = fixture((r) => {
+      const path = join(r, PLUGIN_REL);
+      const src = readFileSync(path, "utf8");
+      const first = src.indexOf("val allowDirect = allowDirectArg(call.data)");
+      writeFileSync(
+        path,
+        src.slice(0, first) + 'val allowDirect = call.getBoolean("allowDirect") ?: false' +
+          src.slice(first + "val allowDirect = allowDirectArg(call.data)".length),
+      );
+    });
+    red(root, "allow-direct", "\"allowDirect\" is named 2 times");
+    red(root, "allow-direct", "attachmentFetchChunked must read allowDirect once");
+  });
+
+  test("a download that passes true whatever the page sent", () => {
+    const root = fixture((r) => {
+      const path = join(r, PLUGIN_REL);
+      const src = readFileSync(path, "utf8");
+      const at = src.indexOf("                    allowDirect,\n");
+      assert.ok(at > 0);
+      writeFileSync(path, src.slice(0, at) + "                    true,\n" + src.slice(at + "                    allowDirect,\n".length));
+    });
+    red(root, "allow-direct", "attachmentFetchChunked must read allowDirect once");
+  });
+});
+
+describe("5. the progress sink never reaches the engine", () => {
+  test("a sink that calls the engine", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "            emitAttachmentProgress(localId, done.toLong(), total.toLong(), phase)\n",
+        "            engine().attachmentFetchCancel(localId)\n" +
+          "            emitAttachmentProgress(localId, done.toLong(), total.toLong(), phase)\n",
+      ),
+    );
+    red(root, "sink", "AttachmentProgressRelay calls 'engine'");
+  });
+
+  test("a sink whose emit wipes", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "        notifyListeners(ATTACHMENT_PROGRESS_EVENT, payload)\n",
+        "        notifyListeners(ATTACHMENT_PROGRESS_EVENT, payload)\n        E2eeNative.engine(context).wipe()\n",
+      ),
+    );
+    red(root, "sink", "emitAttachmentProgress calls 'E2eeNative'");
+    red(root, "sink", "emitAttachmentProgress does more than post the payload");
+  });
+
+  test("a sink that waits", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "            emitAttachmentProgress(localId, done.toLong(), total.toLong(), phase)\n",
+        "            activity.runOnUiThread { emitAttachmentProgress(localId, done.toLong(), total.toLong(), phase) }\n",
+      ),
+    );
+    red(root, "sink", "AttachmentProgressRelay calls 'runOnUiThread'");
+  });
+
+  test("a second sink", () => {
+    const root = fixture((r) =>
+      addMember(
+        r,
+        "    private val other = object : AttachmentProgressSink {\n" +
+          "        override fun onProgress(localId: String, done: ULong, total: ULong, phase: String) {}\n    }\n",
+      ),
+    );
+    red(root, "sink", "implemented somewhere other than AttachmentProgressRelay");
+  });
+});
+
+describe("6. the four methods: plugin methods, off main", () => {
+  test("a download on the plugin executor", () => {
+    const root = fixture((r) => {
+      const path = join(r, PLUGIN_REL);
+      const src = readFileSync(path, "utf8");
+      const fn = src.indexOf("fun attachmentFetchChunked(call: PluginCall)");
+      const at = src.indexOf("runTransfer(call, chunkedTransfers) {", fn);
+      writeFileSync(path, src.slice(0, at) + "run(call) {" + src.slice(at + "runTransfer(call, chunkedTransfers) {".length));
+    });
+    red(root, "threads", "attachmentFetchChunked does not run on");
+  });
+
+  test("the flush without @PluginMethod", () => {
+    const root = fixture((r) =>
+      replaceOnce(r, PLUGIN_REL, "    @PluginMethod\n    fun attachmentAckFlush(", "    fun attachmentAckFlush("),
+    );
+    red(root, "threads", "attachmentAckFlush is not a @PluginMethod");
+  });
+
+  test("the channel download without the legacy-bridge refusal", () => {
+    const root = fixture((r) => {
+      const path = join(r, PLUGIN_REL);
+      const src = readFileSync(path, "utf8");
+      const fn = src.indexOf("fun textAttachmentFetchChunked(call: PluginCall) {");
+      const guard =
+        "        if (!MessageHandler.usingWebMessageListener) {\n" +
+        "            call.reject(\"{\\\"type\\\":\\\"unavailable\\\"}\")\n            return\n        }\n";
+      const at = src.indexOf(guard, fn);
+      assert.ok(at > fn && at < fn + 200, "guard not found");
+      writeFileSync(path, src.slice(0, at) + src.slice(at + guard.length));
+    });
+    red(root, "threads", "does not open with the legacy-bridge refusal");
+  });
+});
+
+describe("7. byte-identical to the baseline", () => {
+  for (const mode of [[], ["--no-git"]]) {
+    const label = mode.length ? " (pinned values)" : " (git)";
+
+    test(`a changed manifest${label}`, () => {
+      const root = fixture((r) => appendFileSync(join(r, MAIN_MANIFEST_REL), " "));
+      red(root, "baseline", "AndroidManifest.xml differs", ...mode);
+    });
+
+    test(`a changed network security config${label}`, () => {
+      const root = fixture((r) =>
+        writeFileSync(join(r, NSC_REL), readFileSync(join(r, NSC_REL), "utf8").replace("<", "<!-- -->\n<")),
+      );
+      red(root, "baseline", "network_security_config.xml differs", ...mode);
+    });
+
+    test(`a new network security config${label}`, () => {
+      const root = fixture((r) => {
+        mkdirSync(join(r, "android/app/src/main/res/xml"), { recursive: true });
+        writeFileSync(join(r, "android/app/src/main/res/xml/network_security_config.xml"), "<network-security-config/>\n");
+      });
+      red(root, "baseline", "network_security_config.xml is new", ...mode);
+    });
+
+    test(`a changed one-shot attachmentFetch${label}`, () => {
+      const root = fixture((r) =>
+        replaceOnce(r, PLUGIN_REL, "                    404, 410 -> {\n                        connection.disconnect()\n                        engine().attachmentMarkUnavailable(localId, true)", "                    404 -> {\n                        connection.disconnect()\n                        engine().attachmentMarkUnavailable(localId, true)"),
+      );
+      red(root, "baseline", "one-shot attachmentFetch differs", ...mode);
+    });
+
+    test(`a raised one-shot ceiling${label}`, () => {
+      const root = fixture((r) =>
+        replaceOnce(r, PLUGIN_REL, "MAX_ATTACHMENT_CIPHERTEXT: Long = 21L * 1024 * 1024", "MAX_ATTACHMENT_CIPHERTEXT: Long = 210L * 1024 * 1024"),
+      );
+      red(root, "baseline", "one-shot MAX_ATTACHMENT_CIPHERTEXT differs", ...mode);
+    });
+
+    test(`openAutumn following redirects${label}`, () => {
+      const root = fixture((r) =>
+        replaceOnce(r, PLUGIN_REL, "instanceFollowRedirects = false", "instanceFollowRedirects = true"),
+      );
+      red(root, "baseline", "one-shot openAutumn differs", ...mode);
+    });
+  }
+
+  test("a missing baseline file", () => {
+    const root = fixture((r) => rmSync(join(r, MAIN_MANIFEST_REL)));
+    assert.ok(!existsSync(join(root, MAIN_MANIFEST_REL)));
+    red(root, "baseline", "AndroidManifest.xml is missing");
+  });
+});

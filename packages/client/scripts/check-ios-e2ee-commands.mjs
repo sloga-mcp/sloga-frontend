@@ -488,6 +488,87 @@
  *                      ForeignBytes, FfiConverter*, @_silgen_name, @_cdecl,
  *                      dlsym/dlopen, and no string literal naming a uniffi /
  *                      ffi_acutest_ symbol
+ * Phase 4 slice 4, chunked attachment downloads. "On" means the bindings
+ * export all four fetch methods (FETCH_TARGETS); "off" means none (as the
+ * bindings before the regeneration, and the fixture worlds of the tests).
+ *   G6-fetch-route     on: e2ee_attachment_fetch_chunked,
+ *                      e2ee_text_attachment_fetch_chunked and
+ *                      e2ee_attachment_ack_flush are each a `.chunkedFetch`
+ *                      line, e2ee_attachment_fetch_cancel a
+ *                      `.chunkedFetchCancel` line, no other name is either,
+ *                      and `static let chunkedFetchCount = 3` /
+ *                      `chunkedFetchCancelCount = 1` match the lines. Off:
+ *                      each of the four is absent or `.out`, and no line is
+ *                      either route. Some but not all four exported fails.
+ *                      The route names share no name with a function: the
+ *                      G8b graph resolves `.x` by bare name
+ *   G6-fetch-case      on: runFetch's `switch name` is exactly the three
+ *                      `.chunkedFetch` names and runFetchCancel's the one
+ *                      `.chunkedFetchCancel` name (as G6-generic-case)
+ *   G6-fetch-binding   on: each fetch name's method (FETCH_TARGETS: the
+ *                      channel fetch is channelAttachmentFetchChunked) is an
+ *                      E2eeEngine export
+ *   G6-fetch-arm       each fetch arm calls exactly its own engine method
+ *   G6-fetch-args      each fetch arm is exactly its pinned text
+ *                      (FETCH_ARMS, whitespace and comments aside): the
+ *                      Tauri argument names, required strings, the progress
+ *                      relay, and `allowDirect` read only by
+ *                      `args.isTrue("allowDirect")`; isTrue's whole body is
+ *                      pinned (true only for a JSON boolean true: absent,
+ *                      null, 1 or "true" is false, never an error); runFetch
+ *                      and runFetchCancel have their pinned heads; and the
+ *                      literal "allowDirect" appears nowhere else
+ *   G7-fetch-worker    on: runFetch is called once, from a
+ *                      `fetchWorker.submit` closure, runFetchCancel once,
+ *                      from a `fetchCancelWorker.submit` closure, and each
+ *                      worker is declared once, in E2eePlugin, as `private
+ *                      static let <w> = WorkerPool(name: "<q>", threads: 1)`
+ *                      with its own queue name (gg.sloga.e2ee.fetch,
+ *                      gg.sloga.e2ee.fetch-cancel): never the engine or call
+ *                      worker
+ *   G8b-pin            the autumn base pin (wave 3 audit M1, pin re-check
+ *                      MINOR-4, wave 4 fold: pinned where the engine is
+ *                      built, as Android does). The shipped code (the
+ *                      SlogaE2ee sources, the App target and its ObjC;
+ *                      not the test target, whose engines live on
+ *                      temporary directories) builds E2eeEngine exactly
+ *                      once, in E2eeRuntime.engine() of Support.swift, and
+ *                      no type extends it. When the bindings export
+ *                      pinAutumnBases: it is named exactly once in the
+ *                      sources, directly in that function's body (no
+ *                      closure or block), after the constructor and before
+ *                      every `cached =` and `return` after it, and the
+ *                      function's whole body is pinned (the value is
+ *                      Info.plist SlogaAutumnOrigin, an empty list when it
+ *                      is missing, the refusal ignored; a failed build pins
+ *                      and caches nothing, so the first build that
+ *                      succeeds pins). In the call graph no other node
+ *                      names it, so it is reachable only through a
+ *                      construction; no table line maps to it, it is no
+ *                      plugin method, and no string literal of the sources
+ *                      names it. No other file of the app names it (the
+ *                      test target only inside a string literal, as an
+ *                      unroutable name). Not exported: named nowhere
+ *   G8b-progress-sink  every type conforming to AttachmentProgressSink is
+ *                      the one pinned AttachmentProgressRelay of
+ *                      E2eePlugin.swift, its whole text pinned (a weak
+ *                      CAPPlugin, an init that stores it, and onProgress =
+ *                      one DispatchQueue.main.async emit); no engine call
+ *                      and no name of the engine, the runtime, a wipe, a
+ *                      restore, the recovery sheet, the transfer code or a
+ *                      wait appears in it (the core calls onProgress inside
+ *                      the fetch, which holds the fetch slot a wipe or
+ *                      restore waits for: one would deadlock); on, it exists
+ *                      and is built exactly once, as
+ *                      `AttachmentProgressRelay(self)` in E2eePlugin.call;
+ *                      its onProgress is a call-graph root
+ *   G8b-event (4)      on: "e2ee-attachment-progress" is
+ *                      E2eePlugin.attachmentProgressEvent, declared once as
+ *                      `static let` of that literal, which appears nowhere
+ *                      else; the one notifyListeners for it is the relay's
+ *                      (pinned above) with exactly local_id, done, total and
+ *                      phase. Off: the relay's notifyListeners is refused
+ *                      like any other
  *
  * The G8b call graph (conservative: it may report a path that cannot run,
  * it must not miss one that can):
@@ -511,9 +592,9 @@
  *     `@objc func m(_: CAPPluginCall)` of ANY file (the dedicated methods,
  *     SlogaCallAudio's start/stop), every func named webView or
  *     userContentController, every `override` func of a type inheriting from
- *     a CAP* class, and the `confirm` of a NativeConfirm type and the
- *     `keysChanged` of a NativeKeysChanged type (core calls both
- *     mid-command).
+ *     a CAP* class, and the `confirm` of a NativeConfirm type, the
+ *     `keysChanged` of a NativeKeysChanged type and the `onProgress` of an
+ *     AttachmentProgressSink type (core calls all three mid-command).
  *   Limits: a call through a value whose name is not a function or property
  *   of these sources (a closure parameter or a stored property with no
  *   initializer) adds no edge; (b) is what still catches the code that made
@@ -686,6 +767,114 @@ const DEDICATED_METHODS = [
 const COUNTS = { generic: 47, native: 2, call: 22, dedicated: 8, out: 47 };
 /** Every route of the table, in the order the counts are reported. */
 const ROUTES = ["generic", "native", "call", "dedicated", "out"];
+
+/**
+ * Phase 4 slice 4: the chunked download commands → the E2eeEngine method
+ * each arm must call. The channel fetch's method is
+ * channelAttachmentFetchChunked, so these are pinned here rather than
+ * derived from the name. Routed only while the bindings export all four.
+ */
+const FETCH = {
+  e2ee_attachment_fetch_chunked: "attachmentFetchChunked",
+  e2ee_text_attachment_fetch_chunked: "channelAttachmentFetchChunked",
+  e2ee_attachment_ack_flush: "attachmentAckFlush",
+};
+const FETCH_CANCEL = {
+  e2ee_attachment_fetch_cancel: "attachmentFetchCancel",
+};
+const FETCH_TARGETS = { ...FETCH, ...FETCH_CANCEL };
+/** The two fetch routes: table route → its mux, worker and count pin. */
+const FETCH_ROUTES = {
+  chunkedFetch: {
+    names: FETCH,
+    count: 3,
+    fn: "runFetch",
+    worker: "fetchWorker",
+    queue: "gg.sloga.e2ee.fetch",
+    head: "funcrunFetch(_name:String,_args:E2eeCallArgs,_progress:AttachmentProgressRelay)throws->String",
+    caseRule: "G6-fetch-case",
+  },
+  chunkedFetchCancel: {
+    names: FETCH_CANCEL,
+    count: 1,
+    fn: "runFetchCancel",
+    worker: "fetchCancelWorker",
+    queue: "gg.sloga.e2ee.fetch-cancel",
+    head: "funcrunFetchCancel(_name:String,_args:E2eeCallArgs)throws->String",
+    caseRule: "G6-fetch-case",
+  },
+};
+/**
+ * Each fetch arm's whole body, whitespace and comments dropped
+ * (G6-fetch-args): the Tauri argument names, each id, the base and the
+ * token a required string, `allowDirect` only through isTrue, the relay.
+ */
+const FETCH_ARMS = {
+  e2ee_attachment_fetch_chunked:
+    'returntryjsonQuote(engine.attachmentFetchChunked(localId:args.string("localId"),autumnBase:args.string("autumnBase"),sessionToken:args.string("sessionToken"),allowDirect:args.isTrue("allowDirect"),progress:progress))',
+  e2ee_text_attachment_fetch_chunked:
+    'returntryjsonQuote(engine.channelAttachmentFetchChunked(channelId:args.string("channelId"),localId:args.string("localId"),autumnBase:args.string("autumnBase"),sessionToken:args.string("sessionToken"),allowDirect:args.isTrue("allowDirect"),progress:progress))',
+  e2ee_attachment_ack_flush:
+    'tryengine.attachmentAckFlush(autumnBase:args.string("autumnBase"),sessionToken:args.string("sessionToken"))return"null"',
+  e2ee_attachment_fetch_cancel:
+    'tryengine.attachmentFetchCancel(localId:args.string("localId"))return"null"',
+};
+/** The one lenient reader (mutation 19: `allowDirect` absent → false). */
+const IS_TRUE = {
+  name: "isTrue",
+  key: "allowDirect",
+  head: "funcisTrue(_key:String)->Bool",
+  body: "{guardletnumber=value(key)as?NSNumber,CFGetTypeID(number)==CFBooleanGetTypeID()else{returnfalse}returnnumber.boolValue}",
+};
+/** G8b-pin: the autumn base pin, set once where the engine is built. */
+const PIN = {
+  method: "pinAutumnBases",
+  /** The one construction site of the app's engine, and of the pin. */
+  file: "Support.swift",
+  type: "E2eeRuntime",
+  fn: "engine",
+  home: "E2eeRuntime.engine()",
+  /**
+   * Its whole body: build, pin with the Info.plist value (an empty list
+   * when it is missing, the refusal ignored), and only then store and
+   * return. A failed build pins and caches nothing.
+   */
+  body:
+    "{dispatchPrecondition(condition:.notOnQueue(.main))lock.lock()defer{lock.unlock()}" +
+    "ifletengine=cached{returnengine}" +
+    "letdirectory=tryE2eeStore.prepareStoreDirectory()" +
+    "letengine=tryE2eeEngine(storeDir:directory.path,confirm:NativeConfirmPresenter.shared,keysChanged:KeysChangedRelay.shared)" +
+    'letorigin=Bundle.main.object(forInfoDictionaryKey:"SlogaAutumnOrigin")as?String??""' +
+    "_=try?engine.pinAutumnBases(bases:origin.isEmpty?[]:[origin])" +
+    "cached=enginereturnengine}",
+};
+/** A construction (or `.init`) of the generated engine class. */
+const ENGINE_CTOR = /\bE2eeEngine\s*(?:\.\s*init\s*)?\(/g;
+/** G8b-progress-sink and G8b-event (4): the download progress relay. */
+const PROGRESS = {
+  protocol: "AttachmentProgressSink",
+  type: "AttachmentProgressRelay",
+  file: "E2eePlugin.swift",
+  event: "e2ee-attachment-progress",
+  constant: "attachmentProgressEvent",
+  /** The whole type, from `class` to its closing brace. */
+  text:
+    "classAttachmentProgressRelay:AttachmentProgressSink,@uncheckedSendable{" +
+    "privateweakvarplugin:CAPPlugin?" +
+    "init(_plugin:CAPPlugin){self.plugin=plugin}" +
+    "funconProgress(localId:String,done:UInt64,total:UInt64,phase:String)throws{" +
+    "DispatchQueue.main.async{self.plugin?.notifyListeners(E2eePlugin.attachmentProgressEvent," +
+    'data:["local_id":localId,"done":NSNumber(value:done),"total":NSNumber(value:total),"phase":phase])}}}',
+  /** The one construction, in E2eePlugin.call. */
+  build: "AttachmentProgressRelay(self)",
+  /**
+   * Names a sink may not mention: it runs inside the fetch, which holds the
+   * fetch slot a wipe or restore waits for, so it never reaches the engine,
+   * a wipe, a restore or anything that waits.
+   */
+  forbidden:
+    /\b(?:E2eeEngine|E2eeEngineProtocol|E2eeRuntime|engine|wipe\w*|restore\w*|recovery\w*|RecoverySheet|AttachmentTransfer|NativeConfirmPresenter|KeysChangedRelay|settle|submit|sync|asyncAndWait|wait|DispatchSemaphore|DispatchGroup|NSCondition|NSLock|Thread|sleep|usleep)\b/g,
+};
 
 /**
  * The call-plane engine methods the bindings must export (G8a-export): the
@@ -1961,7 +2150,7 @@ function arrayLines(file, { open, close }) {
 function parseCommands(file, add) {
   const entries = [];
   const shape =
-    /^\s*\(\s*"\s*"\s*,\s*\.(generic|native|call|out|dedicated\s*\(\s*"\s*"\s*\))\s*\)\s*,\s*$/;
+    /^\s*\(\s*"\s*"\s*,\s*\.(generic|native|call|out|chunkedFetchCancel|chunkedFetch|dedicated\s*\(\s*"\s*"\s*\))\s*\)\s*,\s*$/;
   const table = arrayLiteral(
     file,
     /\bstatic\s+let\s+table\s*:[^=]*=\s*\[/,
@@ -1974,7 +2163,7 @@ function parseCommands(file, add) {
     const bad = (why) => add("G6-table-shape", file, p, `${why}: ${raw}`);
     if (!m) {
       bad(
-        'table line is not `("e2ee_x", .generic|.native|.call|.out|.dedicated("m")),`',
+        'table line is not `("e2ee_x", .generic|.native|.call|.out|.chunkedFetch|.chunkedFetchCancel|.dedicated("m")),`',
       );
       continue;
     }
@@ -2021,6 +2210,14 @@ function parseCommands(file, add) {
 
   const counts = {};
   for (const k of ROUTES) {
+    const m = new RegExp(
+      `\\bstatic\\s+let\\s+${k}Count\\s*=\\s*(\\d+)\\b`,
+    ).exec(file.code);
+    counts[k] = m ? { value: Number(m[1]), p: m.index } : null;
+  }
+  // The fetch routes (Phase 4 slice 4) pin their counts apart from ROUTES:
+  // neither exists while the bindings predate the fetch methods.
+  for (const k of Object.keys(FETCH_ROUTES)) {
     const m = new RegExp(
       `\\bstatic\\s+let\\s+${k}Count\\s*=\\s*(\\d+)\\b`,
     ).exec(file.code);
@@ -3260,6 +3457,10 @@ function buildGraph(ctx) {
         (n.name === "keysChanged" &&
           /:[^{]*\bNativeKeysChanged\b/.test(
             type ? n.file.code.slice(type.declPos, type.open) : "",
+          )) ||
+        (n.name === "onProgress" &&
+          new RegExp(`:[^{]*\\b${PROGRESS.protocol}\\b`).test(
+            type ? n.file.code.slice(type.declPos, type.open) : "",
           ))) &&
       type
     ) {
@@ -3404,6 +3605,39 @@ function checkReach(ctx, add) {
       null,
       `${FRAME_KEYS_ARM} not found or does not name ${FRAME_KEYS_METHOD}`,
     );
+  }
+
+  // (e) G8b-pin: the ONLY node of the call graph that names
+  // pinAutumnBases is E2eeRuntime.engine(), the engine's one construction
+  // site. Every command reaches engine(), and so the pin, but only through
+  // a construction: the pin runs once per engine, before any caller holds
+  // it, with the Info.plist value, and the core refuses any later pin. No
+  // other function (load(), the mux, an arm, an @objc method, a helper) can
+  // reach the pin except by building the engine.
+  if (ctx.pinOn) {
+    const pinRe = new RegExp(`\\b${PIN.method}\\b`);
+    const pinNames = nodes.filter((n) =>
+      n.ranges.some(([a, b]) => pinRe.test(n.file.code.slice(a, b))),
+    );
+    const isHome = (n) =>
+      n.file.rel === PIN.file && n.type === PIN.type && n.name === PIN.fn;
+    for (const n of pinNames) {
+      if (isHome(n)) continue;
+      add(
+        "G8b-pin",
+        n.file,
+        n.p,
+        `${n.id} names ${PIN.method}; only ${PIN.home} may (the pin is reachable only through the engine's construction)`,
+      );
+    }
+    if (!pinNames.some(isHome)) {
+      add(
+        "G8b-pin",
+        ctx.plugin,
+        null,
+        `${PIN.home} not found or does not name ${PIN.method}`,
+      );
+    }
   }
 
   // (c) What those paths can hand back to the webview.
@@ -3911,10 +4145,106 @@ function checkRawFfi(swift, add) {
   }
 }
 
+/**
+ * G8b-progress-sink (Phase 4 slice 4, wave 4 audit): every type conforming
+ * to AttachmentProgressSink is the one pinned relay. The core calls its
+ * onProgress inside the fetch, on the fetch's thread, while that fetch holds
+ * the fetch slot; a wipe or restore cancels and then WAITS for that slot. So
+ * a sink that reached the engine, a wipe, a restore or anything that waits
+ * would deadlock or re-enter the core: no engine call and none of those
+ * names, the type's whole text pinned, built once, in E2eePlugin.call.
+ */
+function checkProgressSink(swift, plugin, calls, fetchOn, add) {
+  const P = PROGRESS;
+  const conforms = new RegExp(`:[^{]*\\b${P.protocol}\\b`);
+  const sinks = [];
+  for (const f of swift) {
+    for (const t of f.frames) {
+      if (t.kind === "type" && conforms.test(f.code.slice(t.declPos, t.open))) {
+        sinks.push({ f, t });
+      }
+    }
+  }
+  let pinned = 0;
+  for (const { f, t } of sinks) {
+    for (const c of calls.get(f.rel) ?? []) {
+      if (t.open < c.p && c.p < t.close) {
+        add(
+          "G8b-progress-sink",
+          f,
+          c.p,
+          `engine .${c.member} inside ${t.name}: a progress sink runs inside the fetch and must never call the engine`,
+        );
+      }
+    }
+    const re = new RegExp(P.forbidden.source, "g");
+    re.lastIndex = t.open;
+    for (let m; (m = re.exec(f.code)) && m.index < t.close; ) {
+      add(
+        "G8b-progress-sink",
+        f,
+        m.index,
+        `${t.name} names ${m[0]}: a progress sink returns at once and never reaches the engine, a wipe, a restore or a wait (the fetch holds the slot they wait for)`,
+      );
+    }
+    const ok =
+      f.rel === P.file &&
+      t.name === P.type &&
+      /\bfinal\s+$/.test(f.code.slice(Math.max(0, t.declPos - 12), t.declPos)) &&
+      normalized(f, t.declPos, t.close + 1) === P.text;
+    if (ok) {
+      pinned++;
+    } else {
+      add(
+        "G8b-progress-sink",
+        f,
+        t.declPos,
+        `${t.name} conforms to ${P.protocol}; the one sink is final ${P.text.slice(0, P.text.indexOf("{"))} in ${P.file}, exactly \`${P.text}\``,
+      );
+    }
+  }
+  if (fetchOn && pinned !== 1) {
+    add(
+      "G8b-progress-sink",
+      plugin,
+      null,
+      `exactly one ${P.type} (the pinned progress sink) must exist in ${P.file} (found ${pinned})`,
+    );
+  }
+  // Built once: `AttachmentProgressRelay(self)` in E2eePlugin.call.
+  const builds = swift.flatMap((f) =>
+    [...f.code.matchAll(new RegExp(`\\b${P.type}\\s*(?:\\.\\s*init\\s*)?\\(`, "g"))].map(
+      (m) => ({ f, p: m.index, open: m.index + m[0].length - 1 }),
+    ),
+  );
+  for (const b of builds) {
+    const ok =
+      b.f === plugin &&
+      funcAt(b.f, b.p)?.name === "call" &&
+      normalized(b.f, b.p, b.f.match.get(b.open) + 1) === P.build;
+    if (!ok) {
+      add(
+        "G8b-progress-sink",
+        b.f,
+        b.p,
+        `${P.type} is built only in E2eePlugin.call, as ${P.build}`,
+      );
+    }
+  }
+  if (fetchOn && builds.length !== 1) {
+    add(
+      "G8b-progress-sink",
+      plugin,
+      null,
+      `${P.type} must be built exactly once, in E2eePlugin.call (found ${builds.length})`,
+    );
+  }
+}
+
 const EVENT_NAME = "backupBundleWaiting";
 
 /** G8b-event: the one page event and its empty payload (audit M2). */
-function checkEvents(swift, plugin, add) {
+function checkEvents(swift, plugin, add, fetchOn = false) {
   const fn = (name) =>
     plugin.frames.find((f) => f.kind === "func" && f.name === name);
   const load = fn("load");
@@ -3922,6 +4252,7 @@ function checkEvents(swift, plugin, add) {
   const removedEmitter = fn(REMOVED_EVENT.emitter);
   let relaySites = 0;
   let removedSites = 0;
+  let progressSites = 0;
   for (const f of swift) {
     for (const m of f.code.matchAll(/\bnotifyListeners\s*\(/g)) {
       const open = m.index + m[0].length - 1;
@@ -3929,6 +4260,17 @@ function checkEvents(swift, plugin, add) {
         relaySites++;
         const why = relayEmitProblem(f, m.index, open);
         if (why) add("G8b-event", f, m.index, why);
+        continue;
+      }
+      // The fourth event (Phase 4 slice 4): the progress relay's one emit,
+      // whose whole type G8b-progress-sink pins.
+      if (
+        fetchOn &&
+        f.rel === PROGRESS.file &&
+        funcAt(f, m.index)?.name === "onProgress" &&
+        frameAt(f, m.index, (fr) => fr.kind === "type")?.name === PROGRESS.type
+      ) {
+        progressSites++;
         continue;
       }
       // The third event: its emitter's whole body is pinned below.
@@ -4028,6 +4370,56 @@ function checkEvents(swift, plugin, add) {
   }
 
   checkRemovedEvent(swift, plugin, removedEmitter, removedSites, add);
+
+  // The fourth event's constant, its literal nowhere else, one emit site.
+  if (fetchOn) {
+    const P = PROGRESS;
+    if (progressSites !== 1) {
+      add(
+        "G8b-event",
+        plugin,
+        null,
+        `${P.type}.onProgress must emit ${P.event} exactly once (found ${progressSites})`,
+      );
+    }
+    const decls = [
+      ...plugin.code.matchAll(new RegExp(`\\b${P.constant}\\s*=\\s*(?=")`, "g")),
+    ];
+    const lit =
+      decls.length === 1
+        ? plugin.strings.get(decls[0].index + decls[0][0].length)
+        : null;
+    const constOk =
+      !!lit &&
+      !lit.interpolated &&
+      lit.value === P.event &&
+      /\bstatic\s+let\s+$/.test(
+        plugin.code.slice(Math.max(0, decls[0].index - 24), decls[0].index),
+      ) &&
+      frameAt(plugin, decls[0].index, (fr) => fr.kind === "type")?.name ===
+        "E2eePlugin";
+    if (!constOk) {
+      add(
+        "G8b-event",
+        plugin,
+        decls[0]?.index ?? null,
+        `${P.constant} must be declared once, in E2eePlugin, as static let ${P.constant} = "${P.event}"`,
+      );
+    }
+    for (const f of swift) {
+      for (const s of f.strings.values()) {
+        if (s.value !== P.event || (constOk && f === plugin && s === lit)) {
+          continue;
+        }
+        add(
+          "G8b-event",
+          f,
+          s.start,
+          `the "${P.event}" literal outside E2eePlugin.${P.constant} (name the constant)`,
+        );
+      }
+    }
+  }
 
   // The second event, callKeysChanged: one emit site, in the relay.
   if (relaySites !== 1) {
@@ -6326,13 +6718,20 @@ function check(opts) {
       );
     }
   }
+  // Phase 4 slice 4: which of the four fetch methods the bindings export.
+  const fetchTargetNames = Object.values(FETCH_TARGETS);
+  const fetchExported = fetchTargetNames.filter((name) => methods.has(name));
+  const fetchOn = fetchExported.length === fetchTargetNames.length;
+  const pinOn = methods.has(PIN.method);
   for (const m of methods.values()) {
     const known =
       genericTargets.has(m.name) ||
       callTargets.has(m.name) ||
       has(GATED, m.name) ||
       has(NATIVE_ONLY, m.name) ||
-      has(TRANSFER_SHARED, m.name);
+      has(TRANSFER_SHARED, m.name) ||
+      fetchTargetNames.includes(m.name) ||
+      m.name === PIN.method;
     if (!known && !OUT_EXPORT_NAME.test(m.name)) {
       add(
         "G8a-unclassified",
@@ -6356,6 +6755,63 @@ function check(opts) {
         commands,
         e ? e.p : null,
         `${name} must be .${want} (the bindings ${exported ? "export" : "do not export"} E2eeEngine.${lowerCamel(name.slice("e2ee_".length))}), is ${e ? `.${e.route}` : "missing"}`,
+      );
+    }
+  }
+  // G6-fetch-route / G6-fetch-binding (Phase 4 slice 4): the four rows
+  // follow the bindings, all or nothing, and the two count pins.
+  if (fetchExported.length && !fetchOn) {
+    add(
+      "G6-fetch-binding",
+      bindings,
+      null,
+      `the bindings export [${fetchExported.join(", ")}] but not [${fetchTargetNames.filter((n) => !fetchExported.includes(n)).join(", ")}]: the chunked fetch methods come all four or none`,
+    );
+  }
+  for (const [route, spec] of Object.entries(FETCH_ROUTES)) {
+    for (const [name, method] of Object.entries(spec.names)) {
+      const e = table.get(name);
+      const ok = fetchOn
+        ? e?.route === route
+        : !e || e.route === "out";
+      if (!ok) {
+        add(
+          "G6-fetch-route",
+          commands,
+          e ? e.p : null,
+          `${name} must be ${fetchOn ? `.${route}` : "absent or .out"} (the bindings ${fetchOn ? "export" : "do not export"} E2eeEngine.${method}), is ${e ? `.${e.route}` : "missing"}`,
+        );
+      }
+    }
+    const rows = parsed.entries.filter((e) => e.route === route);
+    for (const e of rows) {
+      if (fetchOn && has(spec.names, e.name)) continue;
+      add(
+        "G6-fetch-route",
+        commands,
+        e.p,
+        fetchOn
+          ? `${e.name} is .${route}; only [${Object.keys(spec.names).join(", ")}] are`
+          : `${e.name} is .${route}, but the bindings export no chunked fetch method`,
+      );
+    }
+    const stat = parsed.counts[route];
+    if (fetchOn && !stat) {
+      add("G6-count", commands, null, `static let ${route}Count not found`);
+    } else if (stat && stat.value !== rows.length) {
+      add(
+        "G6-count",
+        commands,
+        stat.p,
+        `${route}Count = ${stat.value} but the table has ${rows.length} .${route} lines`,
+      );
+    }
+    if (fetchOn && rows.length !== spec.count) {
+      add(
+        "G6-count",
+        commands,
+        null,
+        `the table has ${rows.length} .${route} lines; the contract pins ${spec.count}`,
       );
     }
   }
@@ -6489,6 +6945,37 @@ function check(opts) {
     sw: callSwitch,
     named: callArmNames,
   } = dispatcherSwitch("runCallPlane", "call", callEntries, "G6-call-case");
+  // G6-fetch-case (Phase 4 slice 4): each fetch route's own switch, while
+  // the bindings export the fetch methods.
+  const fetchSwitches = new Map();
+  if (fetchExported.length) {
+    for (const [route, spec] of Object.entries(FETCH_ROUTES)) {
+      const found = plugin.frames.filter(
+        (f) => f.kind === "func" && f.name === spec.fn,
+      );
+      if (found.length !== 1) {
+        add(
+          spec.caseRule,
+          plugin,
+          null,
+          `expected one func ${spec.fn} (the .${route} mux), found ${found.length}`,
+        );
+        continue;
+      }
+      const entries = parsed.entries.filter((e) => e.route === route);
+      fetchSwitches.set(
+        route,
+        dispatcherSwitch(spec.fn, route, entries, spec.caseRule),
+      );
+    }
+  }
+  const fetchArmOf = (p) => {
+    for (const { sw, named } of fetchSwitches.values()) {
+      if (!(sw.open < p && p < sw.close)) continue;
+      for (const [name, a] of named) if (a.body <= p && p < a.end) return name;
+    }
+    return null;
+  };
   const nativeJob = onlyFunc(plugin, "nativeJob");
   const nativeSwitch = switchOn(plugin, nativeJob, "name");
   if (!nativeSwitch) {
@@ -6736,7 +7223,7 @@ function check(opts) {
     }
   }
   for (const c of calls.get(plugin.rel)) {
-    const arm = armOf(c.p) ?? callArmOf(c.p);
+    const arm = armOf(c.p) ?? callArmOf(c.p) ?? fetchArmOf(c.p);
     if (arm) continue;
     if (has(GATED, c.member) && objcOf(plugin, c.p) === GATED[c.member]) {
       continue;
@@ -6770,6 +7257,85 @@ function check(opts) {
   };
   armCalls(armNames, "G6-generic-arm");
   armCalls(callArmNames, "G6-call-arm");
+
+  // Phase 4 slice 4: the fetch arms. Each calls exactly its own method
+  // (G6-fetch-arm) and is its pinned text (G6-fetch-args); the muxes have
+  // their pinned heads; isTrue is the one lenient reader.
+  for (const [route, { fn, named }] of fetchSwitches) {
+    const spec = FETCH_ROUTES[route];
+    if (
+      !/\bstatic\s+$/.test(plugin.code.slice(Math.max(0, fn.declPos - 12), fn.declPos)) ||
+      normalized(plugin, fn.declPos, fn.open) !== spec.head
+    ) {
+      add(
+        "G6-fetch-args",
+        plugin,
+        fn.declPos,
+        `${spec.fn} must be declared static ${spec.head.replace(/^func/, "func ")}`,
+      );
+    }
+    for (const [name, a] of named) {
+      const target = FETCH_TARGETS[name];
+      if (!target) continue;
+      const members = new Set(
+        calls
+          .get(plugin.rel)
+          .filter((c) => a.body <= c.p && c.p < a.end)
+          .map((c) => c.member),
+      );
+      if (!members.has(target) || members.size !== 1) {
+        add(
+          "G6-fetch-arm",
+          plugin,
+          a.p,
+          `case "${name}" calls engine [${[...members].join(", ")}]; it must call exactly ${target}`,
+        );
+      }
+      if (normalized(plugin, a.body, a.end) !== FETCH_ARMS[name]) {
+        add(
+          "G6-fetch-args",
+          plugin,
+          a.p,
+          `case "${name}" must be exactly \`${FETCH_ARMS[name]}\` (whitespace and comments aside): the Tauri argument names, required strings, allowDirect only through args.isTrue, nothing else`,
+        );
+      }
+    }
+  }
+  if (fetchOn) {
+    const readers = plugin.frames.filter(
+      (f) =>
+        f.kind === "func" &&
+        f.name === IS_TRUE.name &&
+        frameAt(plugin, f.declPos, (t) => t.kind === "type")?.name ===
+          "E2eeCallArgs",
+    );
+    const r = readers.length === 1 ? readers[0] : null;
+    if (
+      !r ||
+      normalized(plugin, r.declPos, r.open) !== IS_TRUE.head ||
+      normalized(plugin, r.open, r.close + 1) !== IS_TRUE.body
+    ) {
+      add(
+        "G6-fetch-args",
+        plugin,
+        r?.declPos ?? null,
+        `E2eeCallArgs.${IS_TRUE.name} must be declared once, exactly \`${IS_TRUE.head}${IS_TRUE.body}\`: true only for a JSON boolean true, false for anything else, never an error`,
+      );
+    }
+  }
+  // The allowDirect key is read nowhere but in the pinned fetch arms.
+  for (const f of swift) {
+    for (const s of f.strings.values()) {
+      if (s.value !== IS_TRUE.key) continue;
+      if (f === plugin && fetchArmOf(s.start)) continue;
+      add(
+        "G6-fetch-args",
+        f,
+        s.start,
+        `"${IS_TRUE.key}" outside the fetch arms (only args.${IS_TRUE.name}("${IS_TRUE.key}") there reads it)`,
+      );
+    }
+  }
 
   // G7-dedicated-thread / G7-generic-worker.
   for (const name of DEDICATED_METHODS) {
@@ -6883,6 +7449,43 @@ function check(opts) {
     "G7-call-worker",
     "runCallPlane must be called once, from a callWorker.submit closure",
   );
+  // G7-fetch-worker (Phase 4 slice 4): each fetch mux on its own serial
+  // worker, declared in E2eePlugin, never the engine or call worker.
+  for (const spec of fetchOn ? Object.values(FETCH_ROUTES) : []) {
+    workerSite(
+      spec.fn,
+      spec.worker,
+      "G7-fetch-worker",
+      `${spec.fn} must be called once, from a ${spec.worker}.submit closure`,
+    );
+    const decls = swift.flatMap((f) =>
+      [...f.code.matchAll(new RegExp(`\\b(?:let|var)\\s+${spec.worker}\\b`, "g"))].map(
+        (m) => ({ f, p: m.index }),
+      ),
+    );
+    const d = decls.length === 1 && decls[0].f === plugin ? decls[0] : null;
+    const m = d
+      ? /^let\s+\w+\s*(?::\s*WorkerPool\s*)?=\s*WorkerPool\s*\(\s*name\s*:\s*(?=")/.exec(
+          plugin.code.slice(d.p),
+        )
+      : null;
+    const lit = m ? plugin.strings.get(d.p + m[0].length) : null;
+    const ok =
+      !!lit &&
+      !lit.interpolated &&
+      lit.value === spec.queue &&
+      /^\s*,\s*threads\s*:\s*1\s*\)/.test(plugin.code.slice(lit.end)) &&
+      /\bprivate\s+static\s+$/.test(plugin.code.slice(Math.max(0, d.p - 20), d.p)) &&
+      frameAt(plugin, d.p, (fr) => fr.kind !== "control")?.name === "E2eePlugin";
+    if (!ok) {
+      add(
+        "G7-fetch-worker",
+        d?.f ?? decls[0]?.f ?? plugin,
+        d?.p ?? decls[0]?.p ?? null,
+        `E2eePlugin.${spec.worker} must be declared once, as private static let ${spec.worker} = WorkerPool(name: "${spec.queue}", threads: 1)`,
+      );
+    }
+  }
   {
     // The call worker is its own serial WorkerPool (C-W2-2), not an alias
     // of the engine worker.
@@ -6981,7 +7584,164 @@ function check(opts) {
       );
     }
   }
-  checkEvents(swift, plugin, add);
+  // G8b-pin (Phase 4 slice 4, wave 3 audit M1, MINOR-4, wave 4 fold): the
+  // autumn base pin is named once, in the engine's one construction site
+  // (E2eeRuntime.engine()), after the constructor and before the engine is
+  // stored or returned, with the Info.plist value; no other function names
+  // it (the call-graph half is in checkReach).
+  {
+    const re = new RegExp(`\\b${PIN.method}\\b`, "g");
+    const sites = swift.flatMap((f) =>
+      [...f.code.matchAll(re)].map((m) => ({ f, p: m.index })),
+    );
+    for (const f of swift) {
+      for (const s of f.strings.values()) {
+        if (s.value.includes(PIN.method)) {
+          add("G8b-pin", f, s.start, `a string literal names ${PIN.method}`);
+        }
+      }
+    }
+    // The rest of the app: the App target and the ObjC never name it; the
+    // test target only as a string literal (the unroutable-name tests),
+    // never as code.
+    for (const f of app.swift) {
+      const tests = /(^|\/)Tests\//.test(f.rel);
+      const text = tests ? f.code : f.src;
+      for (const m of text.matchAll(re)) {
+        add(
+          "G8b-pin",
+          f,
+          m.index,
+          tests
+            ? `${PIN.method} as code in the test target (only ${PIN.home} pins)`
+            : `${PIN.method} named outside the SlogaE2ee sources`,
+        );
+      }
+    }
+    for (const f of app.other) {
+      for (const m of f.src.matchAll(re)) {
+        add("G8b-pin", f, m.index, `${PIN.method} named outside the SlogaE2ee sources`);
+      }
+    }
+    // The app's engine is built in exactly one place, E2eeRuntime.engine(),
+    // and no type extends the generated class: an engine built anywhere
+    // else would carry no pin. The test target builds its own engines on
+    // temporary directories and is not scanned here.
+    const homeFile = swift.find((f) => f.rel === PIN.file) ?? null;
+    const homeFns = homeFile
+      ? homeFile.frames.filter(
+          (fr) =>
+            fr.kind === "func" &&
+            fr.name === PIN.fn &&
+            frameAt(homeFile, fr.declPos, (t) => t.kind === "type")?.name ===
+              PIN.type,
+        )
+      : [];
+    const homeFn = homeFns.length === 1 ? homeFns[0] : null;
+    if (!homeFn) {
+      add(
+        "G8b-pin",
+        homeFile,
+        null,
+        `expected one func ${PIN.home} in ${PIN.file} (found ${homeFns.length})`,
+      );
+    }
+    const shipped = [
+      ...swift.map((f) => ({ f, text: f.code })),
+      ...app.swift
+        .filter((f) => !/(^|\/)Tests\//.test(f.rel))
+        .map((f) => ({ f, text: f.code })),
+      ...app.other.map((f) => ({ f, text: f.src })),
+    ];
+    const ctors = [];
+    for (const { f, text } of shipped) {
+      for (const m of text.matchAll(ENGINE_CTOR)) ctors.push({ f, p: m.index });
+      for (const m of text.matchAll(/\b(?:class|struct|extension)\s+\w+[^{]*:\s*[^{]*\bE2eeEngine\b(?!Protocol)/g)) {
+        add("G8b-pin", f, m.index, "a type extends E2eeEngine: the app's engine is the generated class, built only in " + PIN.home);
+      }
+    }
+    for (const { f, p } of ctors) {
+      if (homeFn && f === homeFile && funcAt(f, p) === homeFn && ctors.length === 1) continue;
+      add(
+        "G8b-pin",
+        f,
+        p,
+        `E2eeEngine built here; the app builds its engine only in ${PIN.home}, which pins it (found ${ctors.length} construction sites)`,
+      );
+    }
+    if (!pinOn) {
+      for (const { f, p } of sites) {
+        add("G8b-pin", f, p, `${PIN.method} named, but the bindings do not export it`);
+      }
+    } else {
+      if (sites.length !== 1) {
+        add(
+          "G8b-pin",
+          homeFile,
+          null,
+          `${PIN.method} must be named exactly once in the sources, in ${PIN.home} (found ${sites.length})`,
+        );
+      }
+      for (const { f, p } of sites) {
+        const fn = funcAt(f, p);
+        const ok =
+          !!homeFn &&
+          f === homeFile &&
+          fn === homeFn &&
+          // Directly in the body: no closure or control block around it.
+          frameAt(f, p, () => true) === homeFn;
+        if (!ok) {
+          add(
+            "G8b-pin",
+            f,
+            p,
+            `${PIN.method} only in ${PIN.home}, directly in its body (never load(), a mux, an arm, a plugin method or a closure)`,
+          );
+          continue;
+        }
+        // After the constructor, before every store and return after it.
+        const inFn = (re) =>
+          [...f.code.slice(fn.open, fn.close).matchAll(re)].map(
+            (m) => fn.open + m.index,
+          );
+        const built = ctors.filter((c) => c.f === f && funcAt(f, c.p) === fn).map((c) => c.p);
+        const after = built.length === 1 ? built[0] : null;
+        const handOffs =
+          after == null
+            ? []
+            : [...inFn(/\bcached\s*=(?!=)/g), ...inFn(/\breturn\b/g)].filter(
+                (q) => q > after,
+              );
+        if (after == null || p < after || handOffs.some((q) => q < p) || !handOffs.length) {
+          add(
+            "G8b-pin",
+            f,
+            p,
+            `${PIN.method} must come after the E2eeEngine constructor and before the engine is stored (cached =) or returned`,
+          );
+        }
+        if (normalized(f, fn.open, fn.close + 1) !== PIN.body) {
+          add(
+            "G8b-pin",
+            f,
+            fn.declPos,
+            `${PIN.home} must be exactly \`${PIN.body}\` (whitespace and comments aside): build, pin with the Info.plist SlogaAutumnOrigin value (never one from the webview), then store and return`,
+          );
+        }
+      }
+      for (const e of parsed.entries) {
+        if (e.route === "out") continue;
+        if (targetOf(e.name)?.name === PIN.method || FETCH_TARGETS[e.name] === PIN.method) {
+          add("G8b-pin", commands, e.p, `${e.name} is .${e.route} but maps to ${PIN.method}`);
+        }
+      }
+      if (objc.has(PIN.method) || dedicatedMethods.includes(PIN.method)) {
+        add("G8b-pin", plugin, objc.get(PIN.method)?.p ?? null, `${PIN.method} is a plugin method`);
+      }
+    }
+  }
+  checkProgressSink(swift, plugin, calls, fetchOn, add);
+  checkEvents(swift, plugin, add, fetchOn);
   checkRawFfi(swift, add);
   checkPluginClassSet(swift, add);
   checkLeafPlugin(swift, add, AUDIO);
@@ -7010,6 +7770,7 @@ function check(opts) {
       objc,
       targetOf,
       engineMethods: [...methods.values()].map((m) => m.name),
+      pinOn,
     },
     add,
   );
@@ -7218,6 +7979,14 @@ function check(opts) {
       .filter((e) => e.route === "dedicated")
       .map((e) => `${e.name}->${e.method}`),
     out: parsed.entries.filter((e) => e.route === "out").map((e) => e.name),
+    chunkedFetch: parsed.entries
+      .filter((e) => e.route === "chunkedFetch")
+      .map((e) => e.name),
+    chunkedFetchCancel: parsed.entries
+      .filter((e) => e.route === "chunkedFetchCancel")
+      .map((e) => e.name),
+    fetchOn,
+    pinOn,
     exports: methods.size,
     feNames: new Set(feNames.map((s) => s.value)).size,
     invokeSites,
@@ -7252,13 +8021,16 @@ function main() {
   }
   console.log(
     `ok: table generic ${summary.generic.length}, native ${summary.native.length}, call ${summary.call.length}, dedicated ${summary.dedicated.length}, out ${summary.out.length}; ` +
+      (summary.fetchOn
+        ? `chunked fetch ${summary.chunkedFetch.length} + cancel ${summary.chunkedFetchCancel.length}, autumn base ${summary.pinOn ? "pinned once at engine construction" : "pin not exported"}; `
+        : "chunked fetch off (the bindings predate it); ") +
       `bindings export ${summary.exports} E2eeEngine methods; e2ee.ts ${summary.feNames} e2ee_ names, ${summary.invokeSites} #invoke sites; ` +
       `${summary.engineCalls} engine calls in ${summary.bodies} preconditioned bodies across ${summary.files} Swift files; ` +
       `call graph ${summary.reach.nodes} nodes, ${summary.reach.roots} roots, ${summary.reach.reaches} native-only callers; ` +
       `passkey rules over ${summary.scanned} native files of the app`,
   );
   if (opts.list) {
-    for (const k of ROUTES) {
+    for (const k of [...ROUTES, ...Object.keys(FETCH_ROUTES)]) {
       console.log(`${k} (${summary[k].length}): ${summary[k].join(" ")}`);
     }
     console.log(

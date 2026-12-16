@@ -17,7 +17,20 @@
 //     blocks (a native dialog, the recovery sheet, the network) and an open
 //     dialog must never stall decrypt and send on the engine worker (D1 a).
 //     The whole-call downgrade confirm is one of them;
+//   - chunkedFetch: `call` runs a chunked attachment download or the ack
+//     flush (Phase 4 slice 4) on the serial FETCH worker, `fetchWorker`, a
+//     queue of its own: a download blocks for its whole length and must
+//     never hold the engine worker. Each download's progress goes to the
+//     page as `e2ee-attachment-progress` through an AttachmentProgressRelay;
+//   - chunkedFetchCancel: `call` runs the cancel on `fetchCancelWorker`, so
+//     it never waits behind the download it stops;
 //   - out: refused as an unknown command.
+// The autumn base the engine may send the session token to is pinned once,
+// where the engine is built (E2eeRuntime.engine(), Support.swift), from
+// Info.plist `SlogaAutumnOrigin`, before any caller gets the engine. No
+// command, argument or method of this plugin names the pin; a page's
+// `autumnBase` that is not the pinned one is `transfer_failed{bad_base}`
+// in the engine, before any request. Swift checks no URL of its own.
 // The one secret that leaves native code through this plugin is the result
 // of `e2ee_call_frame_keys`: per-sender frame-key material for the media
 // worker in the webview, the same egress Android has (media plan section
@@ -25,8 +38,9 @@
 // Capacitor calls these methods on its bridge queue, so each one only reads
 // its arguments and hands off. Nothing here runs on the main thread except
 // `load()` (it hooks the empty `backupBundleWaiting` event), that event's
-// emit and the `e2ee-messages-removed` emit (ids of rows the core removed,
-// posted after the mux); the key-push relay is attached by
+// emit, the `e2ee-messages-removed` emit (ids of rows the core removed,
+// posted after the mux) and the `e2ee-attachment-progress` emit; the
+// key-push relay is attached by
 // SlogaBridgeViewController. Nothing
 // here is logged: no argument and no result, frame keys included.
 import AcutestE2eeBindings
@@ -70,6 +84,19 @@ public final class E2eePlugin: CAPPlugin, CAPBridgedPlugin {
         }
         return isArmed
     }
+
+    /// The serial worker chunked downloads and the ack flush run on (Phase 4
+    /// slice 4). Not the engine worker: a download blocks for its whole
+    /// length.
+    private static let fetchWorker = WorkerPool(name: "gg.sloga.e2ee.fetch", threads: 1)
+
+    /// The worker a fetch cancel runs on, so it never queues behind the
+    /// download it stops. The cancel only sets the running fetch's flag.
+    private static let fetchCancelWorker = WorkerPool(name: "gg.sloga.e2ee.fetch-cancel", threads: 1)
+
+    /// Progress of a chunked download: `{local_id, done, total, phase}`,
+    /// counts and the core's phase word only (AttachmentProgressRelay).
+    static let attachmentProgressEvent = "e2ee-attachment-progress"
 
     /// Tells the page that a recovery sheet which outlived its page kept a
     /// bundle for it (RecoverySheet, "Orphaned bundle"). Always an empty
@@ -163,6 +190,26 @@ public final class E2eePlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
             Self.onDedicatedThread(call, "gg.sloga.e2ee.attachment-export", job)
+        case .chunkedFetch:
+            // One download or flush at a time, in order; the progress of
+            // this call goes to this plugin instance's listeners.
+            let progress = AttachmentProgressRelay(self)
+            Self.fetchWorker.submit {
+                dispatchPrecondition(condition: .notOnQueue(.main))
+                Self.settle(call) {
+                    let json = try E2eeRuntime.shared.withBackgroundTask("gg.sloga.e2ee.fetch") {
+                        try Self.runFetch(name, E2eeCallArgs(call), progress)
+                    }
+                    return .json(json)
+                }
+            }
+        case .chunkedFetchCancel:
+            Self.fetchCancelWorker.submit {
+                dispatchPrecondition(condition: .notOnQueue(.main))
+                Self.settle(call) {
+                    return .json(try Self.runFetchCancel(name, E2eeCallArgs(call)))
+                }
+            }
         case .dedicated, .out:
             // A dedicated command sent through `call` would skip its own
             // method and thread: refuse it exactly like an unknown one.
@@ -939,14 +986,107 @@ private extension E2eePlugin {
             throw E2eeReject.invalidArgument("name")
         }
     }
+
+    /// Chunked attachment downloads and the ack flush (Phase 4 slice 4), on
+    /// the fetch worker. The case labels are exactly the three
+    /// `.chunkedFetch` names of E2eeCommands. The arguments are ids, the
+    /// autumn base and the session token VALUE, under the names the Tauri
+    /// commands take; the engine builds every request and refuses any base
+    /// but the pinned one before sending anything, so nothing here looks at
+    /// a URL.
+    /// `allowDirect` is true only for a JSON `true` (absent, null or any
+    /// other value is false, never an error). A fetch resolves the row's
+    /// state as a JSON string, the flush `null`; errors are the core's
+    /// JSON. Neither the token nor any other argument or result is logged.
+    static func runFetch(_ name: String, _ args: E2eeCallArgs, _ progress: AttachmentProgressRelay) throws -> String {
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        let engine = try E2eeRuntime.shared.engine()
+        switch name {
+        case "e2ee_attachment_fetch_chunked":
+            return try jsonQuote(engine.attachmentFetchChunked(
+                localId: args.string("localId"),
+                autumnBase: args.string("autumnBase"),
+                sessionToken: args.string("sessionToken"),
+                allowDirect: args.isTrue("allowDirect"),
+                progress: progress
+            ))
+        case "e2ee_text_attachment_fetch_chunked":
+            return try jsonQuote(engine.channelAttachmentFetchChunked(
+                channelId: args.string("channelId"),
+                localId: args.string("localId"),
+                autumnBase: args.string("autumnBase"),
+                sessionToken: args.string("sessionToken"),
+                allowDirect: args.isTrue("allowDirect"),
+                progress: progress
+            ))
+        case "e2ee_attachment_ack_flush":
+            try engine.attachmentAckFlush(
+                autumnBase: args.string("autumnBase"),
+                sessionToken: args.string("sessionToken")
+            )
+            return "null"
+        default:
+            throw E2eeReject.invalidArgument("name")
+        }
+    }
+
+    /// The fetch cancel, on the cancel worker: sets the running fetch's
+    /// flag (it then answers `transfer_paused{cancelled}` and keeps its
+    /// partial file). A no-op when no fetch of that id runs, including one
+    /// still waiting on the fetch worker.
+    static func runFetchCancel(_ name: String, _ args: E2eeCallArgs) throws -> String {
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        let engine = try E2eeRuntime.shared.engine()
+        switch name {
+        case "e2ee_attachment_fetch_cancel":
+            try engine.attachmentFetchCancel(localId: args.string("localId"))
+            return "null"
+        default:
+            throw E2eeReject.invalidArgument("name")
+        }
+    }
+}
+
+/// The progress sink of ONE chunked download (Phase 4 slice 4), handed to
+/// the engine with the call. The core has already throttled the events
+/// (250 ms, every phase change, the last one); each goes to the page as it
+/// is, as `e2ee-attachment-progress` with exactly `{local_id, done, total,
+/// phase}`. No URL, token or file byte ever reaches it.
+///
+/// The core calls `onProgress` on the download's own thread, INSIDE the
+/// engine call, while that call holds the engine's fetch slot. So it posts
+/// one main-queue hop and returns at once: it never blocks, never waits on
+/// any queue, and never calls the engine, a wipe or a restore. A wipe (or
+/// restore) first cancels and then waits for the fetch slot, which the call
+/// waiting on this sink holds: a sink that reached one would deadlock. It
+/// never throws, although the generated signature allows it.
+///
+/// The plugin is held weakly: the page's plugin may go away mid-download,
+/// and the event is then dropped while the download goes on.
+final class AttachmentProgressRelay: AttachmentProgressSink, @unchecked Sendable {
+    private weak var plugin: CAPPlugin?
+
+    init(_ plugin: CAPPlugin) {
+        self.plugin = plugin
+    }
+
+    func onProgress(localId: String, done: UInt64, total: UInt64, phase: String) throws {
+        DispatchQueue.main.async {
+            self.plugin?.notifyListeners(
+                E2eePlugin.attachmentProgressEvent,
+                data: ["local_id": localId, "done": NSNumber(value: done), "total": NSNumber(value: total), "phase": phase]
+            )
+        }
+    }
 }
 
 /// Strict readers over one call's arguments. A wrong type is rejected as
 /// `invalid_argument{field}`, never coerced: a string where a number was
 /// expected must not become 0, a boolean must not pass as 1, and a
 /// fraction or negative must not be truncated or wrapped (Android audit
-/// LOW-2). JSON `null` counts as absent.
-private struct E2eeCallArgs {
+/// LOW-2). JSON `null` counts as absent. Internal (not private) only so the
+/// test target can read `isTrue` directly.
+struct E2eeCallArgs {
     let call: CAPPluginCall
 
     init(_ call: CAPPluginCall) {
@@ -1110,6 +1250,16 @@ private struct E2eeCallArgs {
         }
         guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
             throw invalid(key)
+        }
+        return number.boolValue
+    }
+
+    /// True only for a JSON `true`. Absent, null, `false`, the number 1, the
+    /// string "true" or anything else is false, never an error: the one
+    /// lenient reader, for a flag whose safe value is off (`allowDirect`).
+    func isTrue(_ key: String) -> Bool {
+        guard let number = value(key) as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+            return false
         }
         return number.boolValue
     }

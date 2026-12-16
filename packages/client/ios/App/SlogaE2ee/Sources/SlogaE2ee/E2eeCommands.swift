@@ -83,6 +83,22 @@
 // {"moved":false} on an unprovisioned store).
 // 126 = 47 generic + 2 native + 22 call + 8 dedicated + 47 out.
 //
+// Chunked attachment downloads (Phase 4 slice 4) add four names, the same
+// four commands Tauri and Electron serve: e2ee_attachment_fetch_chunked,
+// e2ee_text_attachment_fetch_chunked and e2ee_attachment_ack_flush are
+// `.chunkedFetch` (their own serial FETCH worker: a download blocks for its
+// whole length, so it must never hold the engine worker), and
+// e2ee_attachment_fetch_cancel is `.chunkedFetchCancel` (a worker of its
+// own, so a cancel never waits behind the download it stops). No FE file
+// sends them yet (slice 4 changes no renderer file), so the grep above does
+// not find them. The channel fetch is routed although iOS never builds the text
+// manager: its engine method finds no channel row and answers
+// attachment_unavailable. The autumn base is pinned in the engine by
+// `E2eePlugin.load()` from Info.plist `SlogaAutumnOrigin`; the pin is no
+// command and has no route.
+// 130 = 47 generic + 2 native + 22 call + 8 dedicated + 3 chunkedFetch +
+// 1 chunkedFetchCancel + 47 out.
+//
 // e2ee_recovery_* (context/create/rotate/restore/finish) are NOT here: no FE
 // file sends them (only the desktop recovery window does). They are unknown
 // names, so `route(for:)` answers `.out` for them anyway.
@@ -98,6 +114,11 @@ enum E2eeRoute: Equatable {
     case call
     /// Only through this dedicated plugin method; never handled by `call`.
     case dedicated(String)
+    /// `call` mux on the FETCH worker: a chunked download or the ack flush,
+    /// with ids, the autumn base and the session token value only.
+    case chunkedFetch
+    /// `call` mux on the fetch CANCEL worker, never behind a running fetch.
+    case chunkedFetchCancel
     /// Not on iOS: `call` rejects `invalid_argument{field:"name"}`.
     case out
 }
@@ -221,6 +242,15 @@ enum E2eeCommands {
         ("e2ee_call_confirm_downgrade", .dedicated("callConfirmDowngrade")),
         ("e2ee_split_begin", .dedicated("splitBegin")),
 
+        // Fetch (3): `call` mux on the fetch worker (Phase 4 slice 4). The
+        // engine checks the autumn base against the one load() pinned.
+        ("e2ee_attachment_fetch_chunked", .chunkedFetch),
+        ("e2ee_text_attachment_fetch_chunked", .chunkedFetch),
+        ("e2ee_attachment_ack_flush", .chunkedFetch),
+
+        // Fetch cancel (1): `call` mux on the cancel worker.
+        ("e2ee_attachment_fetch_cancel", .chunkedFetchCancel),
+
         // Out (47): desktop-only. `call` rejects invalid_argument{field:"name"}.
         // Desktop binary attachment path (iOS moves ciphertext natively)
         ("e2ee_attachment_ciphertext", .out),
@@ -301,6 +331,8 @@ enum E2eeCommands {
     static let nativeCount = 2
     static let callCount = 22
     static let dedicatedCount = 8
+    static let chunkedFetchCount = 3
+    static let chunkedFetchCancelCount = 1
     /// Desktop-only FE names in the table; tests pin it with the others.
     static let outCount = 47
 

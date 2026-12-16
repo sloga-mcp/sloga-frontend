@@ -654,6 +654,9 @@ internal open class UniffiForeignFutureStructVoid(
 internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
     fun callback(`callbackData`: Long,`result`: UniffiForeignFutureStructVoid.UniffiByValue,)
 }
+internal interface UniffiCallbackInterfaceAttachmentProgressSinkMethod0 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`localId`: RustBuffer.ByValue,`done`: Long,`total`: Long,`phase`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
 internal interface UniffiCallbackInterfaceKeyProtectorMethod0 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`plaintext`: RustBuffer.ByValue,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,)
 }
@@ -665,6 +668,22 @@ internal interface UniffiCallbackInterfaceTextConfirmMethod0 : com.sun.jna.Callb
 }
 internal interface UniffiCallbackInterfaceTextConfirmMethod1 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`payload`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+@Structure.FieldOrder("onProgress", "uniffiFree")
+internal open class UniffiVTableCallbackInterfaceAttachmentProgressSink(
+    @JvmField internal var `onProgress`: UniffiCallbackInterfaceAttachmentProgressSinkMethod0? = null,
+    @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+) : Structure() {
+    class UniffiByValue(
+        `onProgress`: UniffiCallbackInterfaceAttachmentProgressSinkMethod0? = null,
+        `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+    ): UniffiVTableCallbackInterfaceAttachmentProgressSink(`onProgress`,`uniffiFree`,), Structure.ByValue
+
+   internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceAttachmentProgressSink) {
+        `onProgress` = other.`onProgress`
+        `uniffiFree` = other.`uniffiFree`
+    }
+
 }
 @Structure.FieldOrder("protect", "unprotect", "uniffiFree")
 internal open class UniffiVTableCallbackInterfaceKeyProtector(
@@ -1026,6 +1045,21 @@ internal open class UniffiVTableCallbackInterfaceTextConfirm(
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -1043,15 +1077,23 @@ internal interface IntegrityCheckingUniffiLib : Library {
     // Integrity check functions only
     fun uniffi_acutest_e2ee_checksum_func_split_confirm_copy(
 ): Short
+fun uniffi_acutest_e2ee_checksum_method_attachmentprogresssink_on_progress(
+): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_accept_identity_change(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_acknowledge_group_plaintext(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_add_group_member(
 ): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_ack_flush(
+): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_attach_blob(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_ciphertext(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_fetch_cancel(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_fetch_chunked(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_mark_unavailable(
 ): Short
@@ -1074,6 +1116,8 @@ fun uniffi_acutest_e2ee_checksum_method_e2eeengine_backup_refresh_if_due(
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_backup_rotate(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_backup_status(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_channel_attachment_fetch_chunked(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_confirm_peer_downgrade(
 ): Short
@@ -1172,6 +1216,8 @@ fun uniffi_acutest_e2ee_checksum_method_e2eeengine_notify_downgrade(
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_open_attachment_for_render(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_pending_downgrades(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_pin_autumn_bases(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_pin_call_identities(
 ): Short
@@ -1335,6 +1381,7 @@ internal interface UniffiLib : Library {
             val lib = loadIndirect<UniffiLib>(componentName)
             // No need to check the contract version and checksums, since 
             // we already did that with `IntegrityCheckingUniffiLib` above.
+            uniffiCallbackInterfaceAttachmentProgressSink.register(lib)
             uniffiCallbackInterfaceKeyProtector.register(lib)
             uniffiCallbackInterfaceTextConfirm.register(lib)
             // Loading of library with integrity check done.
@@ -1348,7 +1395,15 @@ internal interface UniffiLib : Library {
     }
 
     // FFI functions
-    fun uniffi_acutest_e2ee_fn_clone_e2eeengine(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    fun uniffi_acutest_e2ee_fn_clone_attachmentprogresssink(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): Pointer
+fun uniffi_acutest_e2ee_fn_free_attachmentprogresssink(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+fun uniffi_acutest_e2ee_fn_init_callback_vtable_attachmentprogresssink(`vtable`: UniffiVTableCallbackInterfaceAttachmentProgressSink,
+): Unit
+fun uniffi_acutest_e2ee_fn_method_attachmentprogresssink_on_progress(`ptr`: Pointer,`localId`: RustBuffer.ByValue,`done`: Long,`total`: Long,`phase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+fun uniffi_acutest_e2ee_fn_clone_e2eeengine(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): Pointer
 fun uniffi_acutest_e2ee_fn_free_e2eeengine(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
@@ -1360,9 +1415,15 @@ fun uniffi_acutest_e2ee_fn_method_e2eeengine_acknowledge_group_plaintext(`ptr`: 
 ): Unit
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_add_group_member(`ptr`: Pointer,`conversationId`: RustBuffer.ByValue,`userId`: RustBuffer.ByValue,`selfUserId`: RustBuffer.ByValue,`bundlesJson`: RustBuffer.ByValue,`expectedAfter`: RustBuffer.ByValue,`prompted`: Byte,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_ack_flush(`ptr`: Pointer,`autumnBase`: RustBuffer.ByValue,`sessionToken`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_attach_blob(`ptr`: Pointer,`localId`: RustBuffer.ByValue,`blobId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_ciphertext(`ptr`: Pointer,`localId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_fetch_cancel(`ptr`: Pointer,`localId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_fetch_chunked(`ptr`: Pointer,`localId`: RustBuffer.ByValue,`autumnBase`: RustBuffer.ByValue,`sessionToken`: RustBuffer.ByValue,`allowDirect`: Byte,`progress`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_mark_unavailable(`ptr`: Pointer,`localId`: RustBuffer.ByValue,`expired`: Byte,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
@@ -1385,6 +1446,8 @@ fun uniffi_acutest_e2ee_fn_method_e2eeengine_backup_refresh_if_due(`ptr`: Pointe
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_backup_rotate(`ptr`: Pointer,`userId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_backup_status(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_channel_attachment_fetch_chunked(`ptr`: Pointer,`channelId`: RustBuffer.ByValue,`localId`: RustBuffer.ByValue,`autumnBase`: RustBuffer.ByValue,`sessionToken`: RustBuffer.ByValue,`allowDirect`: Byte,`progress`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_confirm_peer_downgrade(`ptr`: Pointer,`conversationId`: RustBuffer.ByValue,`accept`: Byte,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
@@ -1484,6 +1547,8 @@ fun uniffi_acutest_e2ee_fn_method_e2eeengine_open_attachment_for_render(`ptr`: P
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_pending_downgrades(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_pin_autumn_bases(`ptr`: Pointer,`bases`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_pin_call_identities(`ptr`: Pointer,`selfUserId`: RustBuffer.ByValue,`userId`: RustBuffer.ByValue,`targets`: RustBuffer.ByValue,`devicesJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_post_restore_rekey(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -1749,6 +1814,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_acutest_e2ee_checksum_func_split_confirm_copy() != 3728.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_acutest_e2ee_checksum_method_attachmentprogresssink_on_progress() != 5078.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_accept_identity_change() != 51466.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1758,10 +1826,19 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_add_group_member() != 26232.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_ack_flush() != 26453.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_attach_blob() != 5852.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_ciphertext() != 7129.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_fetch_cancel() != 29904.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_fetch_chunked() != 48287.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_mark_unavailable() != 49597.toShort()) {
@@ -1782,7 +1859,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_backup_create() != 28215.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_backup_forget_local() != 44110.toShort()) {
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_backup_forget_local() != 8264.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_backup_mark_uploaded() != 3563.toShort()) {
@@ -1795,6 +1872,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_backup_status() != 8434.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_channel_attachment_fetch_chunked() != 234.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_confirm_peer_downgrade() != 40636.toShort()) {
@@ -1942,6 +2022,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_pending_downgrades() != 48108.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_pin_autumn_bases() != 56767.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_pin_call_identities() != 10275.toShort()) {
@@ -2112,7 +2195,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_update() != 24751.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_wipe() != 3432.toShort()) {
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_wipe() != 10872.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_keyprotector_protect() != 64859.toShort()) {
@@ -2127,7 +2210,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_acutest_e2ee_checksum_method_textconfirm_inform() != 3640.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_acutest_e2ee_checksum_constructor_e2eeengine_new() != 45690.toShort()) {
+    if (lib.uniffi_acutest_e2ee_checksum_constructor_e2eeengine_new() != 57974.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -2572,6 +2655,327 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
 
 
 /**
+ * Kotlin-implemented progress sink of ONE chunked attachment fetch, passed
+ * per call to [`E2eeEngine::attachment_fetch_chunked`] /
+ * [`E2eeEngine::channel_attachment_fetch_chunked`] (the iOS crate's trait,
+ * same shape). Core has already throttled the events (at most one per
+ * 250 ms, plus every phase change and the last one): Kotlin emits each as
+ * the `e2ee-attachment-progress` event `{ local_id, done, total, phase }`
+ * as it is, with no throttle and no field of its own. `phase` is core's
+ * word (`rehash`, `fetch` or `verify`). No URL, token or file byte is ever
+ * passed here.
+ *
+ * Called on a thread core starts for the job (the last event on the
+ * thread that called the fetch), never the main thread. Kotlin returns at
+ * once (hand the event to the bridge, never block) and never calls the
+ * engine from here.
+ *
+ * FALLIBLE on purpose: uniffi 0.29 panics on an unexpected foreign failure
+ * of a callback that declares no error (an abort in release, mid-download).
+ * With [`ProgressSinkError`]'s `From` mapping it is a value instead, which
+ * the relay drops; the fetch goes on.
+ */
+public interface AttachmentProgressSink {
+    
+    fun `onProgress`(`localId`: kotlin.String, `done`: kotlin.ULong, `total`: kotlin.ULong, `phase`: kotlin.String)
+    
+    companion object
+}
+
+/**
+ * Kotlin-implemented progress sink of ONE chunked attachment fetch, passed
+ * per call to [`E2eeEngine::attachment_fetch_chunked`] /
+ * [`E2eeEngine::channel_attachment_fetch_chunked`] (the iOS crate's trait,
+ * same shape). Core has already throttled the events (at most one per
+ * 250 ms, plus every phase change and the last one): Kotlin emits each as
+ * the `e2ee-attachment-progress` event `{ local_id, done, total, phase }`
+ * as it is, with no throttle and no field of its own. `phase` is core's
+ * word (`rehash`, `fetch` or `verify`). No URL, token or file byte is ever
+ * passed here.
+ *
+ * Called on a thread core starts for the job (the last event on the
+ * thread that called the fetch), never the main thread. Kotlin returns at
+ * once (hand the event to the bridge, never block) and never calls the
+ * engine from here.
+ *
+ * FALLIBLE on purpose: uniffi 0.29 panics on an unexpected foreign failure
+ * of a callback that declares no error (an abort in release, mid-download).
+ * With [`ProgressSinkError`]'s `From` mapping it is a value instead, which
+ * the relay drops; the fetch goes on.
+ */
+open class AttachmentProgressSinkImpl: Disposable, AutoCloseable, AttachmentProgressSink
+{
+
+    constructor(pointer: Pointer) {
+        this.pointer = pointer
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    }
+
+    /**
+     * This constructor can be used to instantiate a fake object. Only used for tests. Any
+     * attempt to actually use an object constructed this way will fail as there is no
+     * connected Rust object.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    constructor(noPointer: NoPointer) {
+        this.pointer = null
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(pointer))
+    }
+
+    protected val pointer: Pointer?
+    protected val cleanable: UniffiCleaner.Cleanable
+
+    private val wasDestroyed = AtomicBoolean(false)
+    private val callCounter = AtomicLong(1)
+
+    override fun destroy() {
+        // Only allow a single call to this method.
+        // TODO: maybe we should log a warning if called more than once?
+        if (this.wasDestroyed.compareAndSet(false, true)) {
+            // This decrement always matches the initial count of 1 given at creation time.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable.clean()
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        this.destroy()
+    }
+
+    internal inline fun <R> callWithPointer(block: (ptr: Pointer) -> R): R {
+        // Check and increment the call counter, to keep the object alive.
+        // This needs a compare-and-set retry loop in case of concurrent updates.
+        do {
+            val c = this.callCounter.get()
+            if (c == 0L) {
+                throw IllegalStateException("${this.javaClass.simpleName} object has already been destroyed")
+            }
+            if (c == Long.MAX_VALUE) {
+                throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
+            }
+        } while (! this.callCounter.compareAndSet(c, c + 1L))
+        // Now we can safely do the method call without the pointer being freed concurrently.
+        try {
+            return block(this.uniffiClonePointer())
+        } finally {
+            // This decrement always matches the increment we performed above.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable.clean()
+            }
+        }
+    }
+
+    // Use a static inner class instead of a closure so as not to accidentally
+    // capture `this` as part of the cleanable's action.
+    private class UniffiCleanAction(private val pointer: Pointer?) : Runnable {
+        override fun run() {
+            pointer?.let { ptr ->
+                uniffiRustCall { status ->
+                    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_free_attachmentprogresssink(ptr, status)
+                }
+            }
+        }
+    }
+
+    fun uniffiClonePointer(): Pointer {
+        return uniffiRustCall() { status ->
+            UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_clone_attachmentprogresssink(pointer!!, status)
+        }
+    }
+
+    
+    @Throws(ProgressSinkException::class)override fun `onProgress`(`localId`: kotlin.String, `done`: kotlin.ULong, `total`: kotlin.ULong, `phase`: kotlin.String)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(ProgressSinkException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_attachmentprogresssink_on_progress(
+        it, FfiConverterString.lower(`localId`),FfiConverterULong.lower(`done`),FfiConverterULong.lower(`total`),FfiConverterString.lower(`phase`),_status)
+}
+    }
+    
+    
+
+    
+
+    
+    
+    companion object
+    
+}
+
+
+// Put the implementation in an object so we don't pollute the top-level namespace
+internal object uniffiCallbackInterfaceAttachmentProgressSink {
+    internal object `onProgress`: UniffiCallbackInterfaceAttachmentProgressSinkMethod0 {
+        override fun callback(`uniffiHandle`: Long,`localId`: RustBuffer.ByValue,`done`: Long,`total`: Long,`phase`: RustBuffer.ByValue,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeAttachmentProgressSink.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onProgress`(
+                    FfiConverterString.lift(`localId`),
+                    FfiConverterULong.lift(`done`),
+                    FfiConverterULong.lift(`total`),
+                    FfiConverterString.lift(`phase`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCallWithError(
+                uniffiCallStatus,
+                makeCall,
+                writeReturn,
+                { e: ProgressSinkException -> FfiConverterTypeProgressSinkError.lower(e) }
+            )
+        }
+    }
+
+    internal object uniffiFree: UniffiCallbackInterfaceFree {
+        override fun callback(handle: Long) {
+            FfiConverterTypeAttachmentProgressSink.handleMap.remove(handle)
+        }
+    }
+
+    internal var vtable = UniffiVTableCallbackInterfaceAttachmentProgressSink.UniffiByValue(
+        `onProgress`,
+        uniffiFree,
+    )
+
+    // Registers the foreign callback with the Rust side.
+    // This method is generated for each callback interface.
+    internal fun register(lib: UniffiLib) {
+        lib.uniffi_acutest_e2ee_fn_init_callback_vtable_attachmentprogresssink(vtable)
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeAttachmentProgressSink: FfiConverter<AttachmentProgressSink, Pointer> {
+    internal val handleMap = UniffiHandleMap<AttachmentProgressSink>()
+
+    override fun lower(value: AttachmentProgressSink): Pointer {
+        return Pointer(handleMap.insert(value))
+    }
+
+    override fun lift(value: Pointer): AttachmentProgressSink {
+        return AttachmentProgressSinkImpl(value)
+    }
+
+    override fun read(buf: ByteBuffer): AttachmentProgressSink {
+        // The Rust code always writes pointers as 8 bytes, and will
+        // fail to compile if they don't fit.
+        return lift(Pointer(buf.getLong()))
+    }
+
+    override fun allocationSize(value: AttachmentProgressSink) = 8UL
+
+    override fun write(value: AttachmentProgressSink, buf: ByteBuffer) {
+        // The Rust code always expects pointers written as 8 bytes,
+        // and will fail to compile if they don't fit.
+        buf.putLong(Pointer.nativeValue(lower(value)))
+    }
+}
+
+
+// This template implements a class for working with a Rust struct via a Pointer/Arc<T>
+// to the live Rust struct on the other side of the FFI.
+//
+// Each instance implements core operations for working with the Rust `Arc<T>` and the
+// Kotlin Pointer to work with the live Rust struct on the other side of the FFI.
+//
+// There's some subtlety here, because we have to be careful not to operate on a Rust
+// struct after it has been dropped, and because we must expose a public API for freeing
+// theq Kotlin wrapper object in lieu of reliable finalizers. The core requirements are:
+//
+//   * Each instance holds an opaque pointer to the underlying Rust struct.
+//     Method calls need to read this pointer from the object's state and pass it in to
+//     the Rust FFI.
+//
+//   * When an instance is no longer needed, its pointer should be passed to a
+//     special destructor function provided by the Rust FFI, which will drop the
+//     underlying Rust struct.
+//
+//   * Given an instance, calling code is expected to call the special
+//     `destroy` method in order to free it after use, either by calling it explicitly
+//     or by using a higher-level helper like the `use` method. Failing to do so risks
+//     leaking the underlying Rust struct.
+//
+//   * We can't assume that calling code will do the right thing, and must be prepared
+//     to handle Kotlin method calls executing concurrently with or even after a call to
+//     `destroy`, and to handle multiple (possibly concurrent!) calls to `destroy`.
+//
+//   * We must never allow Rust code to operate on the underlying Rust struct after
+//     the destructor has been called, and must never call the destructor more than once.
+//     Doing so may trigger memory unsafety.
+//
+//   * To mitigate many of the risks of leaking memory and use-after-free unsafety, a `Cleaner`
+//     is implemented to call the destructor when the Kotlin object becomes unreachable.
+//     This is done in a background thread. This is not a panacea, and client code should be aware that
+//      1. the thread may starve if some there are objects that have poorly performing
+//     `drop` methods or do significant work in their `drop` methods.
+//      2. the thread is shared across the whole library. This can be tuned by using `android_cleaner = true`,
+//         or `android = true` in the [`kotlin` section of the `uniffi.toml` file](https://mozilla.github.io/uniffi-rs/kotlin/configuration.html).
+//
+// If we try to implement this with mutual exclusion on access to the pointer, there is the
+// possibility of a race between a method call and a concurrent call to `destroy`:
+//
+//    * Thread A starts a method call, reads the value of the pointer, but is interrupted
+//      before it can pass the pointer over the FFI to Rust.
+//    * Thread B calls `destroy` and frees the underlying Rust struct.
+//    * Thread A resumes, passing the already-read pointer value to Rust and triggering
+//      a use-after-free.
+//
+// One possible solution would be to use a `ReadWriteLock`, with each method call taking
+// a read lock (and thus allowed to run concurrently) and the special `destroy` method
+// taking a write lock (and thus blocking on live method calls). However, we aim not to
+// generate methods with any hidden blocking semantics, and a `destroy` method that might
+// block if called incorrectly seems to meet that bar.
+//
+// So, we achieve our goals by giving each instance an associated `AtomicLong` counter to track
+// the number of in-flight method calls, and an `AtomicBoolean` flag to indicate whether `destroy`
+// has been called. These are updated according to the following rules:
+//
+//    * The initial value of the counter is 1, indicating a live object with no in-flight calls.
+//      The initial value for the flag is false.
+//
+//    * At the start of each method call, we atomically check the counter.
+//      If it is 0 then the underlying Rust struct has already been destroyed and the call is aborted.
+//      If it is nonzero them we atomically increment it by 1 and proceed with the method call.
+//
+//    * At the end of each method call, we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+//    * When `destroy` is called, we atomically flip the flag from false to true.
+//      If the flag was already true we silently fail.
+//      Otherwise we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+// Astute readers may observe that this all sounds very similar to the way that Rust's `Arc<T>` works,
+// and indeed it is, with the addition of a flag to guard against multiple calls to `destroy`.
+//
+// The overall effect is that the underlying Rust struct is destroyed only when `destroy` has been
+// called *and* all in-flight method calls have completed, avoiding violating any of the expectations
+// of the underlying Rust code.
+//
+// This makes a cleaner a better alternative to _not_ calling `destroy()` as
+// and when the object is finished with, but the abstraction is not perfect: if the Rust object's `drop`
+// method is slow, and/or there are many objects to cleanup, and it's on a low end Android device, then the cleaner
+// thread may be starved, and the app will leak memory.
+//
+// In this case, `destroy`ing manually may be a better solution.
+//
+// The cleaner can live side by side with the manual calling of `destroy`. In the order of responsiveness, uniffi objects
+// with Rust peers are reclaimed:
+//
+// 1. By calling the `destroy` method of the object, which calls `rustObject.free()`. If that doesn't happen:
+// 2. When the object becomes unreachable, AND the Cleaner thread gets to call `rustObject.free()`. If the thread is starved then:
+// 3. The memory is reclaimed when the process terminates.
+//
+// [1] https://stackoverflow.com/questions/24376768/can-java-finalize-an-object-when-it-is-still-in-scope/24380219
+//
+
+
+/**
  * The E2EE engine handle. One instance per app process (the Kotlin shell
  * holds a singleton); the store opens lazily on first use so a Keystore
  * failure cannot block app startup for users who never enabled E2EE —
@@ -2615,6 +3019,16 @@ public interface E2eeEngineInterface {
     fun `addGroupMember`(`conversationId`: kotlin.String, `userId`: kotlin.String, `selfUserId`: kotlin.String, `bundlesJson`: kotlin.String?, `expectedAfter`: List<kotlin.String>, `prompted`: kotlin.Boolean): kotlin.String
     
     /**
+     * Send every ack still owed for DM files fetched earlier (a row is
+     * cleared only when autumn took it). Kotlin calls it once after
+     * sign-in. No store is `Ok` (and none is created); `transfer_busy`
+     * while a fetch runs (that fetch sends them); `transfer_failed`
+     * `{bad_base}` when `autumn_base` is not the pinned base, before any
+     * request. Network: never on the main thread.
+     */
+    fun `attachmentAckFlush`(`autumnBase`: kotlin.String, `sessionToken`: kotlin.String)
+    
+    /**
      * Record the Autumn blob id after a successful upload.
      */
     fun `attachmentAttachBlob`(`localId`: kotlin.String, `blobId`: kotlin.String)
@@ -2624,6 +3038,34 @@ public interface E2eeEngineInterface {
      * NATIVE uploader (never returned across the JS bridge).
      */
     fun `attachmentCiphertext`(`localId`: kotlin.String): kotlin.ByteArray
+    
+    /**
+     * Cancel the running fetch of `local_id`, if any: it stops within about
+     * a second with `transfer_paused` `{cancelled}` and keeps its partial
+     * file. Anything else is a no-op. Called from another thread than the
+     * fetch's; never blocks on it.
+     */
+    fun `attachmentFetchCancel`(`localId`: kotlin.String)
+    
+    /**
+     * Fetch a chunked DM attachment (a row over the 90 MB chunked floor)
+     * into its file, verified against the ref's digest before the row turns
+     * `ready`. Returns the row's state after the job: `ready`, or the state
+     * core set (`pending` after a first digest mismatch, `failed`,
+     * `expired`). `allow_direct` lets core use the direct store transport;
+     * Kotlin passes `false` when the webview sent none or a non-boolean.
+     * `progress` receives this fetch's events.
+     *
+     * Errors (core's JSON): `transfer_busy` while another fetch or an ack
+     * flush runs, or a wipe or restore holds the store; `transfer_paused`
+     * (the partial file is kept, the next call resumes; `cancelled` after
+     * [`Self::attachment_fetch_cancel`] or a wipe); `transfer_failed`
+     * (`bad_base` when `autumn_base` is not the pinned base, or nothing is
+     * pinned); `attachment_unavailable` for a row that is not a chunked
+     * inbound `pending` row (`unprovisioned` when there is no store, which
+     * this never creates). BLOCKS for the whole download.
+     */
+    fun `attachmentFetchChunked`(`localId`: kotlin.String, `autumnBase`: kotlin.String, `sessionToken`: kotlin.String, `allowDirect`: kotlin.Boolean, `progress`: AttachmentProgressSink): kotlin.String
     
     /**
      * Mark a pending inbound attachment permanently unavailable
@@ -2665,7 +3107,9 @@ public interface E2eeEngineInterface {
     
     /**
      * Forget the LOCAL backup bookkeeping (server-side delete is the
-     * separate MFA-gated route the webview calls). Idempotent.
+     * separate MFA-gated route the webview calls). Idempotent. Deletes
+     * one bookkeeping row only, never the store, so it does not close the
+     * chunked fetcher.
      */
     fun `backupForgetLocal`()
     
@@ -2693,6 +3137,13 @@ public interface E2eeEngineInterface {
      * material — local bookkeeping only).
      */
     fun `backupStatus`(): kotlin.String
+    
+    /**
+     * [`Self::attachment_fetch_chunked`] for a protected-channel file of
+     * `channel_id`. Same answers; channel files are never acked. Progress
+     * events carry the local id only.
+     */
+    fun `channelAttachmentFetchChunked`(`channelId`: kotlin.String, `localId`: kotlin.String, `autumnBase`: kotlin.String, `sessionToken`: kotlin.String, `allowDirect`: kotlin.Boolean, `progress`: AttachmentProgressSink): kotlin.String
     
     /**
      * Resolve a peer's downgrade prompt (design §5.2 [G2: 1]) — the local
@@ -3121,6 +3572,27 @@ public interface E2eeEngineInterface {
      * JSON array of conversation ids with an unresolved pending downgrade.
      */
     fun `pendingDowngrades`(): kotlin.String
+    
+    /**
+     * Pin the autumn bases this engine may send the session token to.
+     * Kotlin calls it ONCE, from the E2EE plugin's `load()` (native setup,
+     * before any plugin method is reachable from the webview), with the
+     * BuildConfig autumn origin only (never a value from the webview). It
+     * is never a plugin method.
+     *
+     * The pin is set once per engine. The first call claims it even when it
+     * is refused (`invalid_argument` `{autumn_base}`: an empty list, a base
+     * core refuses, a store host), and the engine then fails closed: every
+     * chunked fetch and ack flush answers `transfer_failed` `{bad_base}`.
+     * Any later call is refused the same way and changes nothing (a second
+     * `load()` on the same process singleton gets that refusal; it is not
+     * an error to surface). Kotlin calls it even when the BuildConfig value
+     * is empty (with an empty list), so the pin is never left open for
+     * another caller. `bad_base` means "not equal to the pinned base, or
+     * refused by parse": there is no retry and no fallback. Touches no
+     * store and takes no lock.
+     */
+    fun `pinAutumnBases`(`bases`: List<kotlin.String>)
     
     /**
      * Pin specific media-call roster devices from a JSON
@@ -3630,6 +4102,10 @@ public interface E2eeEngineInterface {
      * A held split stage names the device being destroyed: it is dropped,
      * and `split` is held across the deletion so a `split_stage` racing
      * this wipe cannot stage against the store after it is gone.
+     *
+     * A chunked fetch is cancelled and waited for first (see the body), so
+     * it answers `transfer_paused` `{cancelled}`; a fetch started during
+     * the wipe is `transfer_busy`.
      */
     fun `wipe`()
     
@@ -3663,6 +4139,11 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
     /**
      * `dir` is the app-private E2EE store directory (Android:
      * `context.filesDir/e2ee` — inaccessible to other apps by OS sandbox).
+     *
+     * One engine per store directory per process: `E2eeNative.engine()`
+     * is the only construction site (module docs). The new engine has no
+     * autumn pin: every chunked fetch answers `bad_base` until Kotlin's
+     * native setup calls [`Self::pin_autumn_bases`].
      */
     constructor(`dir`: kotlin.String, `protector`: KeyProtector) :
         this(
@@ -3803,6 +4284,26 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
 
     
     /**
+     * Send every ack still owed for DM files fetched earlier (a row is
+     * cleared only when autumn took it). Kotlin calls it once after
+     * sign-in. No store is `Ok` (and none is created); `transfer_busy`
+     * while a fetch runs (that fetch sends them); `transfer_failed`
+     * `{bad_base}` when `autumn_base` is not the pinned base, before any
+     * request. Network: never on the main thread.
+     */
+    @Throws(E2eeException::class)override fun `attachmentAckFlush`(`autumnBase`: kotlin.String, `sessionToken`: kotlin.String)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_ack_flush(
+        it, FfiConverterString.lower(`autumnBase`),FfiConverterString.lower(`sessionToken`),_status)
+}
+    }
+    
+    
+
+    
+    /**
      * Record the Autumn blob id after a successful upload.
      */
     @Throws(E2eeException::class)override fun `attachmentAttachBlob`(`localId`: kotlin.String, `blobId`: kotlin.String)
@@ -3827,6 +4328,54 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
     uniffiRustCallWithError(E2eeException) { _status ->
     UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_ciphertext(
         it, FfiConverterString.lower(`localId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Cancel the running fetch of `local_id`, if any: it stops within about
+     * a second with `transfer_paused` `{cancelled}` and keeps its partial
+     * file. Anything else is a no-op. Called from another thread than the
+     * fetch's; never blocks on it.
+     */override fun `attachmentFetchCancel`(`localId`: kotlin.String)
+        = 
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_fetch_cancel(
+        it, FfiConverterString.lower(`localId`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Fetch a chunked DM attachment (a row over the 90 MB chunked floor)
+     * into its file, verified against the ref's digest before the row turns
+     * `ready`. Returns the row's state after the job: `ready`, or the state
+     * core set (`pending` after a first digest mismatch, `failed`,
+     * `expired`). `allow_direct` lets core use the direct store transport;
+     * Kotlin passes `false` when the webview sent none or a non-boolean.
+     * `progress` receives this fetch's events.
+     *
+     * Errors (core's JSON): `transfer_busy` while another fetch or an ack
+     * flush runs, or a wipe or restore holds the store; `transfer_paused`
+     * (the partial file is kept, the next call resumes; `cancelled` after
+     * [`Self::attachment_fetch_cancel`] or a wipe); `transfer_failed`
+     * (`bad_base` when `autumn_base` is not the pinned base, or nothing is
+     * pinned); `attachment_unavailable` for a row that is not a chunked
+     * inbound `pending` row (`unprovisioned` when there is no store, which
+     * this never creates). BLOCKS for the whole download.
+     */
+    @Throws(E2eeException::class)override fun `attachmentFetchChunked`(`localId`: kotlin.String, `autumnBase`: kotlin.String, `sessionToken`: kotlin.String, `allowDirect`: kotlin.Boolean, `progress`: AttachmentProgressSink): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_fetch_chunked(
+        it, FfiConverterString.lower(`localId`),FfiConverterString.lower(`autumnBase`),FfiConverterString.lower(`sessionToken`),FfiConverterBoolean.lower(`allowDirect`),FfiConverterTypeAttachmentProgressSink.lower(`progress`),_status)
 }
     }
     )
@@ -3938,7 +4487,9 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
     
     /**
      * Forget the LOCAL backup bookkeeping (server-side delete is the
-     * separate MFA-gated route the webview calls). Idempotent.
+     * separate MFA-gated route the webview calls). Idempotent. Deletes
+     * one bookkeeping row only, never the store, so it does not close the
+     * chunked fetcher.
      */
     @Throws(E2eeException::class)override fun `backupForgetLocal`()
         = 
@@ -4013,6 +4564,24 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
     uniffiRustCallWithError(E2eeException) { _status ->
     UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_backup_status(
         it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * [`Self::attachment_fetch_chunked`] for a protected-channel file of
+     * `channel_id`. Same answers; channel files are never acked. Progress
+     * events carry the local id only.
+     */
+    @Throws(E2eeException::class)override fun `channelAttachmentFetchChunked`(`channelId`: kotlin.String, `localId`: kotlin.String, `autumnBase`: kotlin.String, `sessionToken`: kotlin.String, `allowDirect`: kotlin.Boolean, `progress`: AttachmentProgressSink): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_channel_attachment_fetch_chunked(
+        it, FfiConverterString.lower(`channelId`),FfiConverterString.lower(`localId`),FfiConverterString.lower(`autumnBase`),FfiConverterString.lower(`sessionToken`),FfiConverterBoolean.lower(`allowDirect`),FfiConverterTypeAttachmentProgressSink.lower(`progress`),_status)
 }
     }
     )
@@ -4973,6 +5542,37 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
     }
     )
     }
+    
+
+    
+    /**
+     * Pin the autumn bases this engine may send the session token to.
+     * Kotlin calls it ONCE, from the E2EE plugin's `load()` (native setup,
+     * before any plugin method is reachable from the webview), with the
+     * BuildConfig autumn origin only (never a value from the webview). It
+     * is never a plugin method.
+     *
+     * The pin is set once per engine. The first call claims it even when it
+     * is refused (`invalid_argument` `{autumn_base}`: an empty list, a base
+     * core refuses, a store host), and the engine then fails closed: every
+     * chunked fetch and ack flush answers `transfer_failed` `{bad_base}`.
+     * Any later call is refused the same way and changes nothing (a second
+     * `load()` on the same process singleton gets that refusal; it is not
+     * an error to surface). Kotlin calls it even when the BuildConfig value
+     * is empty (with an empty list), so the pin is never left open for
+     * another caller. `bad_base` means "not equal to the pinned base, or
+     * refused by parse": there is no retry and no fallback. Touches no
+     * store and takes no lock.
+     */
+    @Throws(E2eeException::class)override fun `pinAutumnBases`(`bases`: List<kotlin.String>)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_pin_autumn_bases(
+        it, FfiConverterSequenceString.lower(`bases`),_status)
+}
+    }
+    
     
 
     
@@ -6096,6 +6696,10 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
      * A held split stage names the device being destroyed: it is dropped,
      * and `split` is held across the deletion so a `split_stage` racing
      * this wipe cannot stage against the store after it is gone.
+     *
+     * A chunked fetch is cancelled and waited for first (see the body), so
+     * it answers `transfer_paused` `{cancelled}`; a fetch started during
+     * the wipe is `transfer_busy`.
      */
     @Throws(E2eeException::class)override fun `wipe`()
         = 
@@ -7168,6 +7772,64 @@ public object FfiConverterTypeE2eeError : FfiConverterRustBuffer<E2eeException> 
     override fun write(value: E2eeException, buf: ByteBuffer) {
         when(value) {
             is E2eeException.Failure -> {
+                buf.putInt(1)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+
+}
+
+
+
+
+
+/**
+ * Error of the FOREIGN [`AttachmentProgressSink`] callback (Kotlin to
+ * Rust). Fielded, never flat (uniffi must lift it, see [`ProtectorError`]),
+ * and it carries no detail: the relay drops it.
+ */
+sealed class ProgressSinkException: kotlin.Exception() {
+    
+    class Failed(
+        ) : ProgressSinkException() {
+        override val message
+            get() = ""
+    }
+    
+
+    companion object ErrorHandler : UniffiRustCallStatusErrorHandler<ProgressSinkException> {
+        override fun lift(error_buf: RustBuffer.ByValue): ProgressSinkException = FfiConverterTypeProgressSinkError.lift(error_buf)
+    }
+
+    
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeProgressSinkError : FfiConverterRustBuffer<ProgressSinkException> {
+    override fun read(buf: ByteBuffer): ProgressSinkException {
+        
+
+        return when(buf.getInt()) {
+            1 -> ProgressSinkException.Failed()
+            else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: ProgressSinkException): ULong {
+        return when(value) {
+            is ProgressSinkException.Failed -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
+        }
+    }
+
+    override fun write(value: ProgressSinkException, buf: ByteBuffer) {
+        when(value) {
+            is ProgressSinkException.Failed -> {
                 buf.putInt(1)
                 Unit
             }

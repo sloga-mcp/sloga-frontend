@@ -37,6 +37,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import uniffi.acutest_e2ee.AttachmentProgressSink
 import uniffi.acutest_e2ee.E2eeEngine
 import uniffi.acutest_e2ee.E2eeException
 import uniffi.acutest_e2ee.GroupGrowthPrompt
@@ -110,6 +111,16 @@ private val protectedFetches: ExecutorService = Executors.newFixedThreadPool(2)
  */
 private val protectedPrepares: ExecutorService =
     ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(4))
+
+/**
+ * Chunked downloads (Phase 4 slice 4) and the ack flush run here: never on the
+ * plugin's executor and never on main, since a fetch blocks for the whole
+ * download. The core holds one transfer slot, so at most one job here is long;
+ * the other thread answers the next call at once (`transfer_busy` while a
+ * download runs) instead of queueing it behind the download. Process-wide,
+ * like the protected transfer pools.
+ */
+private val chunkedTransfers: ExecutorService = Executors.newFixedThreadPool(2)
 
 /** One thread per transfer that can run, so a slow cut delays no other. */
 private val transferWatches = ScheduledThreadPoolExecutor(4).apply { removeOnCancelPolicy = true }
@@ -440,6 +451,21 @@ internal val GENERIC_CALL_REFUSED: Set<String> = setOf("e2ee_split_begin")
  */
 internal const val MESSAGES_REMOVED_EVENT = "e2ee-messages-removed"
 
+/**
+ * The page event for a chunked download's progress, the desktop event of the
+ * same name: `{local_id, done, total, phase}`, counts and the core's phase word
+ * (`rehash`, `fetch` or `verify`) only. DM and channel downloads alike.
+ */
+internal const val ATTACHMENT_PROGRESS_EVENT = "e2ee-attachment-progress"
+
+/**
+ * `allowDirect` as the page sent it: only a JSON `true` lets the core use the
+ * direct store transport. Absent, null, the string "true", a number or
+ * anything else is `false`, never an error and never `true` (the desktop
+ * shells' rule).
+ */
+internal fun allowDirectArg(data: JSObject): Boolean = data.opt("allowDirect") == true
+
 /** Whether the generic `call()` refuses [name] outright (see [GENERIC_CALL_REFUSED]). */
 internal fun genericCallRefuses(name: String): Boolean = name in GENERIC_CALL_REFUSED
 
@@ -488,6 +514,11 @@ internal fun keyguardBlocks(locked: Boolean?): Boolean = locked != false
  *  - `protectedAttachmentUpload` / `protectedAttachmentFetch` (S3) do the same
  *    for the files of protected channels. Of the twelve file commands
  *    `call()` has only capability, prepare, budget and release.
+ *  - `attachmentFetchChunked` / `textAttachmentFetchChunked` /
+ *    `attachmentFetchCancel` / `attachmentAckFlush` (Phase 4 slice 4): the
+ *    core downloads a file over the chunked floor itself, to the autumn base
+ *    [E2eeNative.engine] pinned when it built the engine. The pin is native
+ *    setup and never a method of this plugin.
  */
 @CapacitorPlugin(name = "E2ee")
 class E2eePlugin : Plugin() {
@@ -1268,6 +1299,21 @@ class E2eePlugin : Plugin() {
         val payload = JSObject()
         payload.put("removed", removed)
         notifyListeners(MESSAGES_REMOVED_EVENT, payload)
+    }
+
+    /**
+     * Emit [ATTACHMENT_PROGRESS_EVENT] with exactly the desktop payload
+     * `{local_id, done, total, phase}`: never a URL, a token or a file byte.
+     * Called only from [AttachmentProgressRelay]; same carrier as
+     * [emitKeysChanged]. Returns at once (Capacitor posts the event).
+     */
+    private fun emitAttachmentProgress(localId: String, done: Long, total: Long, phase: String) {
+        val payload = JSObject()
+        payload.put("local_id", localId)
+        payload.put("done", done)
+        payload.put("total", total)
+        payload.put("phase", phase)
+        notifyListeners(ATTACHMENT_PROGRESS_EVENT, payload)
     }
 
     /**
@@ -3562,6 +3608,131 @@ class E2eePlugin : Plugin() {
                     ",\"body\":" + quoteOrNull(body) +
                     ",\"file\":" + (file ?: "null") + "}",
             )
+        }
+    }
+
+    // ================================================================
+    // Chunked attachment downloads (Phase 4 slice 4)
+    //
+    // Files over the chunked floor are downloaded by the core itself, never
+    // by the page or by this plugin: these methods pass ids, the autumn base
+    // and the session token VALUE, and the core builds every request. The
+    // core compares `autumnBase` with the base [E2eeNative.engine] pinned
+    // from BuildConfig when it built the engine, and answers
+    // `transfer_failed` `{bad_base}` for anything else, before any request,
+    // so there is no URL check here. Arguments are the desktop commands'
+    // (`localId`, `autumnBase`, `sessionToken`, `allowDirect`, `channelId`);
+    // `allowDirect` goes through [allowDirectArg] only. Answers are the
+    // core's: the row state, or its JSON error through [rejectScrubbed].
+    // Nothing here logs an argument, retries or formats an error.
+    // ================================================================
+
+    /**
+     * The progress sink of one chunked download: each event the core gives
+     * (already throttled there) goes out as it is, through
+     * [emitAttachmentProgress], with nothing added and no throttle here.
+     *
+     * The core calls it on a thread it started for the job (the last event on
+     * the thread that called the download), never main. It MUST return at
+     * once and MUST NEVER call the engine, `wipe` or restore: the download
+     * that called it holds the core's transfer slot while it waits for this
+     * call to return, and wipe and restore wait for that slot, so a sink that
+     * reached either would deadlock. check-android-e2ee-fetch.mjs refuses an
+     * engine call in this class.
+     */
+    private inner class AttachmentProgressRelay : AttachmentProgressSink {
+        override fun onProgress(localId: String, done: ULong, total: ULong, phase: String) {
+            emitAttachmentProgress(localId, done.toLong(), total.toLong(), phase)
+        }
+    }
+
+    /**
+     * `e2ee_attachment_fetch_chunked`: download a chunked DM file into its
+     * row, digest-verified by the core before the row turns `ready`. Resolves
+     * `{json}` with the row's state after the job (`"ready"`, `"pending"`,
+     * `"failed"`, `"expired"`); rejects with the core's error (`transfer_busy`,
+     * `transfer_paused`, `transfer_failed`, ...). Progress goes out as
+     * [ATTACHMENT_PROGRESS_EVENT]. Never provisions.
+     */
+    @PluginMethod
+    fun attachmentFetchChunked(call: PluginCall) {
+        runTransfer(call, chunkedTransfers) {
+            val localId = requireString(call, "localId")
+            val autumnBase = requireString(call, "autumnBase")
+            val sessionToken = requireString(call, "sessionToken")
+            val allowDirect = allowDirectArg(call.data)
+            val state =
+                engine().attachmentFetchChunked(
+                    localId,
+                    autumnBase,
+                    sessionToken,
+                    allowDirect,
+                    AttachmentProgressRelay(),
+                )
+            resolveJson(call, org.json.JSONObject.quote(state))
+        }
+    }
+
+    /**
+     * `e2ee_text_attachment_fetch_chunked`: [attachmentFetchChunked] for a
+     * protected channel's file (same answers, same event; channel files are
+     * never acked). Refused `unavailable` on the legacy bridge, like every
+     * protected-channel command (S7 D9).
+     */
+    @PluginMethod
+    fun textAttachmentFetchChunked(call: PluginCall) {
+        if (!MessageHandler.usingWebMessageListener) {
+            call.reject("{\"type\":\"unavailable\"}")
+            return
+        }
+        runTransfer(call, chunkedTransfers) {
+            val channelId = requireString(call, "channelId")
+            val localId = requireString(call, "localId")
+            val autumnBase = requireString(call, "autumnBase")
+            val sessionToken = requireString(call, "sessionToken")
+            val allowDirect = allowDirectArg(call.data)
+            val state =
+                engine().channelAttachmentFetchChunked(
+                    channelId,
+                    localId,
+                    autumnBase,
+                    sessionToken,
+                    allowDirect,
+                    AttachmentProgressRelay(),
+                )
+            resolveJson(call, org.json.JSONObject.quote(state))
+        }
+    }
+
+    /**
+     * `e2ee_attachment_fetch_cancel`: stop the running chunked download of
+     * `localId` (DM or channel) within about a second; that download keeps
+     * its partial file and its own call rejects `transfer_paused`
+     * `{cancelled}`. This call resolves `{json}` `null`, and is a no-op when
+     * no such download runs. On [executor], not [chunkedTransfers], so it
+     * never waits behind a download.
+     */
+    @PluginMethod
+    fun attachmentFetchCancel(call: PluginCall) {
+        run(call) {
+            engine().attachmentFetchCancel(requireString(call, "localId"))
+            resolveJson(call, "null")
+        }
+    }
+
+    /**
+     * `e2ee_attachment_ack_flush`: send every DM ack an earlier download
+     * still owes. The page runs it once after sign-in. Resolves `{json}`
+     * `null`; `transfer_busy` while a download runs (that download sends
+     * them). Never provisions.
+     */
+    @PluginMethod
+    fun attachmentAckFlush(call: PluginCall) {
+        runTransfer(call, chunkedTransfers) {
+            val autumnBase = requireString(call, "autumnBase")
+            val sessionToken = requireString(call, "sessionToken")
+            engine().attachmentAckFlush(autumnBase, sessionToken)
+            resolveJson(call, "null")
         }
     }
 }

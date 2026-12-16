@@ -32,6 +32,16 @@
 // compile-time engine references, their argument refusals (camelCase
 // fields, a required JSON boolean `resend`, pointers that are a string or
 // absent/null) and a never-provision read of each.
+//
+// Phase 4 slice 4 (chunked attachment downloads): the `.chunkedFetch` and
+// `.chunkedFetchCancel` routes, their hand-typed name sets and counts (130
+// rows), compile-time references to the four engine methods, the argument
+// refusals, `allowDirect` true only for a JSON `true`, every base but the
+// pinned one refused as bad_base, the pinned base (the host app's Info.plist
+// SlogaAutumnOrigin, pinned when the engine was built) accepted, the progress
+// relay's payload, thread and weak hold, and the autumn base pin reachable
+// under no command name, plugin method or selector. They compile only
+// against bindings regenerated from desktop feat/p4-slice4.
 //   - The surface Capacitor resolves: JS name, method list, selectors.
 //   - Behaviour through a real CAPPluginCall, invoked the way Capacitor's
 //     handleJSCall does (`perform(selector, with:)` on a serial queue):
@@ -43,7 +53,11 @@
 // never provision (is_provisioned, status, send_mode, sweep,
 // newest_message, send_receipts, confirm_receipts). Every other command
 // here carries arguments the plugin must refuse before an engine method runs.
-// wipe (no arguments to get wrong) is therefore never invoked.
+// wipe (no arguments to get wrong) is therefore never invoked. The chunked
+// fetch and the ack flush get a well-formed call only with a base the engine
+// refuses before any request, or with the pinned base while the store does
+// not exist (nothing to fetch, no ack owed, so no request either); the
+// cancel is a no-op while nothing runs.
 //
 // Known-bad control: set `t6Control` to true. Every expectation then switches
 // to a deliberately wrong twin, and every test in this class must fail.
@@ -164,6 +178,47 @@ private let contractCall: [String] = [
     "e2ee_mls_expire_key_packages",
 ]
 
+/// Phase 4 slice 4: the three names the `call` mux runs on the FETCH worker,
+/// the same commands Tauri and Electron serve. Hand-typed, NOT read from
+/// E2eeCommands.
+private let contractChunkedFetch: [String] = [
+    "e2ee_attachment_fetch_chunked",
+    "e2ee_text_attachment_fetch_chunked",
+    "e2ee_attachment_ack_flush",
+]
+
+/// Phase 4 slice 4: the one name the `call` mux runs on the fetch CANCEL
+/// worker.
+private let contractChunkedFetchCancel: [String] = [
+    "e2ee_attachment_fetch_cancel",
+]
+
+/// The production autumn base, hand-typed: SLOGA_AUTUMN_ORIGIN of both
+/// build configs, which the app's Info.plist SlogaAutumnOrigin carries and
+/// E2eeRuntime.engine() pins when it builds the engine.
+private let productionAutumnBase = "https://app.sloga.gg/media"
+
+/// Bases the engine refuses as bad_base before any request, whatever was
+/// pinned: another host, the pinned host without, with another or with a
+/// longer prefix, prefix case, another scheme, a port, userinfo, empty. (A
+/// trailing slash or an upper-case host is the same base once normalized,
+/// so neither is here.)
+private let refusedAutumnBases: [String] = [
+    "https://evil.invalid/media",
+    "https://app.sloga.gg.evil.invalid/media",
+    "https://app.sloga.gg",
+    "https://app.sloga.gg/other",
+    "https://app.sloga.gg/Media",
+    "https://app.sloga.gg/media/x",
+    "http://app.sloga.gg/media",
+    "https://app.sloga.gg:8443/media",
+    "https://user@app.sloga.gg/media",
+    "",
+]
+
+private let badBaseJSON = "{\"type\":\"transfer_failed\",\"reason\":\"bad_base\"}"
+private let unprovisionedJSON = "{\"type\":\"attachment_unavailable\",\"state\":\"unprovisioned\"}"
+
 private let contractDedicated: [String: String] = [
     "e2ee_wipe": "wipe",
     "e2ee_downgrade": "downgrade",
@@ -236,6 +291,18 @@ private let unroutableNames: [String] = [
     "e2ee_identity_change",
     "e2ee_peer_downgrade",
     "e2ee_group_plaintext_confirm",
+    // Phase 4 slice 4: the autumn base pin (only the engine's construction
+    // calls it, with the Info.plist value) under any spelling, and near-misses of the fetch
+    // names (the channel fetch's command is e2ee_text_*).
+    "pinAutumnBases",
+    "e2ee_pin_autumn_bases",
+    "e2ee_attachment_pin_autumn_bases",
+    "e2ee_autumn_base",
+    "attachmentFetchChunked",
+    "attachmentAckFlush",
+    "e2ee_channel_attachment_fetch_chunked",
+    "e2ee_attachment_fetch_chunked ",
+    "E2EE_ATTACHMENT_FETCH_CANCEL",
     "",
     "e2ee_",
     "E2EE_STATUS",
@@ -292,12 +359,16 @@ private func routeBlock(_ route: E2eeRoute) -> String {
         return "call"
     case .dedicated:
         return "dedicated"
+    case .chunkedFetch:
+        return "chunkedFetch"
+    case .chunkedFetchCancel:
+        return "chunkedFetchCancel"
     case .out:
         return "out"
     }
 }
 
-private let routeBlocks = ["generic", "native", "call", "dedicated", "out"]
+private let routeBlocks = ["generic", "native", "call", "dedicated", "chunkedFetch", "chunkedFetchCancel", "out"]
 
 /// e2ee_call_frame_keys → callFrameKeys: drop `e2ee_`, camelCase the rest
 /// (the uniffi Swift naming the `.call` route relies on).
@@ -362,6 +433,19 @@ private func sliceThreeEngineMethods() -> [(method: String, reference: Any)] {
     [
         ("sendReceipts", E2eeEngine.sendReceipts(conversation:selfUserId:deliveredTo:openedTo:resend:) as Any),
         ("confirmReceipts", E2eeEngine.confirmReceipts(conversation:deliveredTo:openedTo:) as Any),
+    ]
+}
+
+/// Phase 4 slice 4's four engine methods, same technique: the labels the
+/// fetch arms pass. The channel fetch's method is
+/// channelAttachmentFetchChunked (not derived from its command name).
+/// Compiles only against bindings that export them.
+private func chunkedFetchEngineMethods() -> [(method: String, reference: Any)] {
+    [
+        ("attachmentFetchChunked", E2eeEngine.attachmentFetchChunked(localId:autumnBase:sessionToken:allowDirect:progress:) as Any),
+        ("channelAttachmentFetchChunked", E2eeEngine.channelAttachmentFetchChunked(channelId:localId:autumnBase:sessionToken:allowDirect:progress:) as Any),
+        ("attachmentAckFlush", E2eeEngine.attachmentAckFlush(autumnBase:sessionToken:) as Any),
+        ("attachmentFetchCancel", E2eeEngine.attachmentFetchCancel(localId:) as Any),
     ]
 }
 
@@ -481,6 +565,41 @@ private func isJSONBool(_ value: Any?) -> Bool {
     return CFGetTypeID(number) == CFBooleanGetTypeID()
 }
 
+/// One event the progress relay emitted, and whether it ran on main.
+private struct ProgressEmit {
+    let event: String
+    let data: [String: Any]
+    let onMain: Bool
+}
+
+/// A CAPPlugin standing in for E2eePlugin under the progress relay: it
+/// records each notifyListeners (both variants) instead of sending it.
+private final class ProgressRecorder: CAPPlugin, @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [ProgressEmit] = []
+
+    override func notifyListeners(_ eventName: String, data: [String: Any]?) {
+        record(eventName, data)
+    }
+
+    override func notifyListeners(_ eventName: String, data: [String: Any]?, retainUntilConsumed retain: Bool) {
+        record(eventName, data)
+    }
+
+    private func record(_ eventName: String, _ data: [String: Any]?) {
+        let emit = ProgressEmit(event: eventName, data: data ?? [:], onMain: Thread.isMainThread)
+        lock.lock()
+        stored.append(emit)
+        lock.unlock()
+    }
+
+    var emitted: [ProgressEmit] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+}
+
 final class CommandTableTests: XCTestCase {
     /// Stand-in for Capacitor's serial "bridge" queue (CapacitorBridge.swift:131).
     private let bridgeQueue = DispatchQueue(label: "t6.bridge")
@@ -532,12 +651,16 @@ final class CommandTableTests: XCTestCase {
         let native = tableNames { $0 == .native }
         let call = tableNames { $0 == .call }
         let dedicated = tableNames { dedicatedTarget($0) != nil }
+        let chunkedFetch = tableNames { $0 == .chunkedFetch }
+        let chunkedFetchCancel = tableNames { $0 == .chunkedFetchCancel }
         let out = tableNames { $0 == .out }
 
         XCTAssertEqual(generic.count, pin(47, wrong: 46))
         XCTAssertEqual(native.count, 2)
         XCTAssertEqual(call.count, pin(22, wrong: 23))
         XCTAssertEqual(dedicated.count, 8)
+        XCTAssertEqual(chunkedFetch.count, pin(3, wrong: 2))
+        XCTAssertEqual(chunkedFetchCancel.count, 1)
         XCTAssertEqual(out.count, 47)
         XCTAssertEqual(out.count, E2eeCommands.outCount)
         // Protected S4 appended the two history names and S3 the twelve file
@@ -565,9 +688,50 @@ final class CommandTableTests: XCTestCase {
         XCTAssertEqual(E2eeCommands.nativeCount, 2)
         XCTAssertEqual(E2eeCommands.callCount, pin(22, wrong: 0))
         XCTAssertEqual(E2eeCommands.dedicatedCount, 8)
+        XCTAssertEqual(E2eeCommands.chunkedFetchCount, 3)
+        XCTAssertEqual(E2eeCommands.chunkedFetchCancelCount, pin(1, wrong: 0))
         XCTAssertEqual(E2eeCommands.outCount, 47)
-        XCTAssertEqual(E2eeCommands.table.count, 47 + 2 + 22 + 8 + 47)
-        XCTAssertEqual(E2eeCommands.table.count, 126)
+        // Phase 4 slice 4 added four new names (none moved out of `.out`):
+        // 126 before it.
+        XCTAssertEqual(E2eeCommands.table.count, 47 + 2 + 22 + 8 + 3 + 1 + 47)
+        XCTAssertEqual(E2eeCommands.table.count, 130)
+    }
+
+    func testChunkedFetchSetsAreExactlyTheContract() {
+        XCTAssertEqual(contractChunkedFetch.count, 3, "the hand-typed contract list itself")
+        XCTAssertEqual(contractChunkedFetchCancel.count, 1)
+        let both = contractChunkedFetch + contractChunkedFetchCancel
+        XCTAssertEqual(duplicates(both), [])
+        XCTAssertTrue(Set(both).isDisjoint(with: contractGeneric))
+        XCTAssertTrue(Set(both).isDisjoint(with: contractCall))
+        XCTAssertTrue(Set(both).isDisjoint(with: contractNative))
+        XCTAssertTrue(Set(both).isDisjoint(with: contractDedicated.keys))
+        XCTAssertTrue(Set(both).isDisjoint(with: unroutableNames))
+
+        let fetch = tableNames { $0 == .chunkedFetch }
+        XCTAssertEqual(fetch.count, E2eeCommands.chunkedFetchCount)
+        let expected = Set(pin(contractChunkedFetch, wrong: Array(contractChunkedFetch.dropLast())))
+        XCTAssertEqual(Set(fetch), expected, "extra: \(Set(fetch).subtracting(expected).sorted()), missing: \(expected.subtracting(fetch).sorted())")
+        XCTAssertEqual(tableNames { $0 == .chunkedFetchCancel }, contractChunkedFetchCancel)
+        for name in contractChunkedFetch {
+            XCTAssertEqual(E2eeCommands.route(for: name), pin(.chunkedFetch, wrong: .generic), name)
+        }
+        XCTAssertEqual(E2eeCommands.route(for: "e2ee_attachment_fetch_cancel"), .chunkedFetchCancel)
+
+        // The four engine methods exist with the labels the arms pass.
+        let references = chunkedFetchEngineMethods()
+        let methods = references.map { $0.method }
+        XCTAssertEqual(duplicates(methods), [])
+        XCTAssertEqual(
+            Set(methods),
+            Set(pin(
+                ["attachmentFetchChunked", "channelAttachmentFetchChunked", "attachmentAckFlush", "attachmentFetchCancel"],
+                wrong: ["attachmentFetchChunked", "attachmentAckFlush", "attachmentFetchCancel"]
+            ))
+        )
+        // The derivation that the `.call` route uses does NOT name the
+        // channel fetch's method: the arm names it explicitly.
+        XCTAssertNotEqual(engineMethodName("e2ee_text_attachment_fetch_chunked"), "channelAttachmentFetchChunked")
     }
 
     func testEveryNameIsAnE2eeCommandName() {
@@ -741,6 +905,13 @@ final class CommandTableTests: XCTestCase {
         XCTAssertFalse(names.contains("callFrameKeys"))
         XCTAssertFalse(names.contains("mlsCallMarkDowngradeConfirmed"))
         XCTAssertFalse(names.contains("mlsCallClearDowngradeConfirmed"))
+        // Phase 4 slice 4: the fetch commands go through `call`; the autumn
+        // base pin is no plugin method under any name.
+        XCTAssertEqual(names.contains("pinAutumnBases"), pin(false, wrong: true))
+        XCTAssertFalse(names.contains("attachmentFetchChunked"))
+        XCTAssertFalse(names.contains("channelAttachmentFetchChunked"))
+        XCTAssertFalse(names.contains("attachmentAckFlush"))
+        XCTAssertFalse(names.contains("attachmentFetchCancel"))
         for method in methods {
             XCTAssertEqual(method.returnType ?? "", "promise", method.name ?? "")
             XCTAssertEqual(method.returnType ?? "", CAPPluginReturnPromise, method.name ?? "")
@@ -765,6 +936,12 @@ final class CommandTableTests: XCTestCase {
         XCTAssertFalse(plugin.responds(to: NSSelectorFromString("callFrameKeys:")))
         XCTAssertFalse(plugin.responds(to: NSSelectorFromString("call")))
         XCTAssertFalse(plugin.responds(to: NSSelectorFromString("e2eeWipe:")))
+        // Phase 4 slice 4: no selector reaches the pin or a fetch directly.
+        XCTAssertEqual(plugin.responds(to: NSSelectorFromString("pinAutumnBases:")), pin(false, wrong: true))
+        XCTAssertFalse(plugin.responds(to: NSSelectorFromString("pinAutumnBases")))
+        XCTAssertFalse(plugin.responds(to: NSSelectorFromString("attachmentFetchChunked:")))
+        XCTAssertFalse(plugin.responds(to: NSSelectorFromString("attachmentFetchCancel:")))
+        XCTAssertFalse(plugin.responds(to: NSSelectorFromString("load:")))
     }
 
     func testRunningAppRegistersThisPluginUnderItsJsName() {
@@ -937,6 +1114,245 @@ final class CommandTableTests: XCTestCase {
         let after = resolvedJSON(invoke("call", ["__cmd": "e2ee_is_provisioned"]), "is_provisioned (after)")
         XCTAssertEqual(after, pin(before, wrong: provisioned ? "false" : "true"))
         assertNoDialog(since: baseline, "receipt commands with well-formed arguments")
+    }
+
+    /// Phase 4 slice 4: each malformed argument of the four fetch commands is
+    /// refused as invalid_argument{<Tauri argument name>} before the engine
+    /// method runs. The base is one the engine refuses anyway, so a missed
+    /// refusal still sends nothing.
+    func testChunkedFetchCommandsRefuseMalformedArguments() {
+        let base = refusedAutumnBases[0]
+        let fetch: [String: Any] = [
+            "__cmd": "e2ee_attachment_fetch_chunked",
+            "localId": "l-1",
+            "autumnBase": base,
+            "sessionToken": "t",
+        ]
+        let channel: [String: Any] = [
+            "__cmd": "e2ee_text_attachment_fetch_chunked",
+            "channelId": conversationId,
+            "localId": "l-1",
+            "autumnBase": base,
+            "sessionToken": "t",
+        ]
+        let flush: [String: Any] = [
+            "__cmd": "e2ee_attachment_ack_flush",
+            "autumnBase": base,
+            "sessionToken": "t",
+        ]
+        let cancel: [String: Any] = [
+            "__cmd": "e2ee_attachment_fetch_cancel",
+            "localId": "l-1",
+        ]
+        // One bad key per case, the rest well formed. nil removes the key.
+        let cases: [([String: Any], String, Any?)] = [
+            (fetch, "localId", nil),
+            (fetch, "localId", NSNull()),
+            (fetch, "localId", 5),
+            (fetch, "autumnBase", nil),
+            (fetch, "autumnBase", [base]),
+            (fetch, "sessionToken", nil),
+            (fetch, "sessionToken", true),
+            (channel, "channelId", nil),
+            (channel, "channelId", 5),
+            (channel, "localId", nil),
+            (channel, "autumnBase", NSNull()),
+            (channel, "sessionToken", ["t"]),
+            (flush, "autumnBase", nil),
+            (flush, "autumnBase", 1),
+            (flush, "sessionToken", nil),
+            (flush, "sessionToken", 5),
+            (cancel, "localId", nil),
+            (cancel, "localId", ["l-1"]),
+        ]
+        for (options, field, value) in cases {
+            var options = options
+            options[field] = value
+            let result = invoke("call", options)
+            assertInvalidArgument(result, field: field, inline: nil, "\(options["__cmd"] ?? "") \(field): \(String(describing: value))")
+        }
+    }
+
+    /// Phase 4 slice 4 (wave 3 audit M1): every base but the pinned one is
+    /// transfer_failed{bad_base} in the engine before any request, for both
+    /// fetches and the flush. `allowDirect` of any shape is read, never
+    /// refused: true only for a JSON `true`, so none of these is an
+    /// invalid_argument.
+    func testChunkedFetchRefusesEveryBaseButThePinnedOne() {
+        for base in refusedAutumnBases {
+            let commands: [[String: Any]] = [
+                ["__cmd": "e2ee_attachment_fetch_chunked", "localId": "l-1", "autumnBase": base, "sessionToken": "t", "allowDirect": true],
+                ["__cmd": "e2ee_text_attachment_fetch_chunked", "channelId": conversationId, "localId": "l-1", "autumnBase": base, "sessionToken": "t"],
+                ["__cmd": "e2ee_attachment_ack_flush", "autumnBase": base, "sessionToken": "t"],
+            ]
+            for options in commands {
+                assertRejected(invoke("call", options), pin(badBaseJSON, wrong: unprovisionedJSON), "\(options["__cmd"] ?? "") base \(base.debugDescription)")
+            }
+        }
+        let allowDirect: [Any?] = [nil, NSNull(), true, false, 1, 0, "true", [true], ["allowDirect": true]]
+        for value in allowDirect {
+            for name in ["e2ee_attachment_fetch_chunked", "e2ee_text_attachment_fetch_chunked"] {
+                var options: [String: Any] = [
+                    "__cmd": name,
+                    "channelId": conversationId,
+                    "localId": "l-1",
+                    "autumnBase": refusedAutumnBases[0],
+                    "sessionToken": "t",
+                ]
+                options["allowDirect"] = value
+                assertRejected(invoke("call", options), badBaseJSON, "\(name) allowDirect: \(String(describing: value))")
+            }
+        }
+    }
+
+    /// Phase 4 slice 4: the base the host app's Info.plist names is the one
+    /// the engine was pinned with when it was built (before any call could
+    /// use it, including the is_provisioned below), so the engine accepts
+    /// it. With no store the fetches answer
+    /// attachment_unavailable{unprovisioned} (past the pin check, which
+    /// comes first) and the flush resolves null, and nothing provisions. With a store, a well-formed call could reach the network
+    /// with an owed ack, so only the plist value is checked then.
+    func testChunkedFetchAcceptsThePinnedBaseAndNeverProvisions() {
+        let plist = Bundle.main.object(forInfoDictionaryKey: "SlogaAutumnOrigin") as? String
+        XCTAssertEqual(plist, pin(productionAutumnBase, wrong: refusedAutumnBases[0]), "the host app's SlogaAutumnOrigin")
+
+        let before = resolvedJSON(invoke("call", ["__cmd": "e2ee_is_provisioned"]), "is_provisioned (before)")
+        XCTAssertTrue(before == "true" || before == "false", "is_provisioned resolves a bare JSON bool, got \(String(describing: before))")
+        guard before == "false" else {
+            return
+        }
+
+        let fetch = invoke("call", [
+            "__cmd": "e2ee_attachment_fetch_chunked",
+            "localId": "l-1",
+            "autumnBase": productionAutumnBase,
+            "sessionToken": "t",
+            "allowDirect": true,
+        ])
+        assertRejected(fetch, pin(unprovisionedJSON, wrong: badBaseJSON), "fetch with the pinned base")
+        let channel = invoke("call", [
+            "__cmd": "e2ee_text_attachment_fetch_chunked",
+            "channelId": conversationId,
+            "localId": "l-1",
+            "autumnBase": productionAutumnBase,
+            "sessionToken": "t",
+        ])
+        assertRejected(channel, unprovisionedJSON, "channel fetch with the pinned base")
+        let flush = invoke("call", [
+            "__cmd": "e2ee_attachment_ack_flush",
+            "autumnBase": productionAutumnBase,
+            "sessionToken": "t",
+        ])
+        XCTAssertEqual(resolvedJSON(flush, "ack flush with the pinned base"), "null")
+
+        let after = resolvedJSON(invoke("call", ["__cmd": "e2ee_is_provisioned"]), "is_provisioned (after)")
+        XCTAssertEqual(after, pin("false", wrong: "true"))
+    }
+
+    /// Phase 4 slice 4: a cancel while nothing runs is a no-op that resolves
+    /// null, in any store state.
+    func testChunkedFetchCancelResolvesNullWhenNothingRuns() {
+        let result = invoke("call", ["__cmd": "e2ee_attachment_fetch_cancel", "localId": "l-1"])
+        XCTAssertEqual(resolvedJSON(result, "fetch cancel"), pin("null", wrong: "\"null\""))
+    }
+
+    /// Phase 4 slice 4: the one lenient reader. Only a JSON `true` is true;
+    /// the number 1, the string "true", an array or an object holding true,
+    /// null and absence are false, and none of them throws.
+    func testIsTrueIsTrueOnlyForAJsonTrue() {
+        let cases: [(Any?, Bool)] = [
+            (true, true),
+            (false, false),
+            (nil, false),
+            (NSNull(), false),
+            (1, false),
+            (0, false),
+            (1.0, false),
+            ("true", false),
+            ([true], false),
+            (["allowDirect": true], false),
+        ]
+        for (value, expected) in cases {
+            var options: [String: Any] = ["__cmd": "e2ee_attachment_fetch_chunked"]
+            options["allowDirect"] = value
+            guard let call = pluginCall(options) else {
+                XCTFail("CAPPluginCall init returned nil")
+                return
+            }
+            XCTAssertEqual(E2eeCallArgs(call).isTrue("allowDirect"), pin(expected, wrong: !expected), "allowDirect: \(String(describing: value))")
+        }
+    }
+
+    /// Phase 4 slice 4: the progress relay. Called on main (the strictest
+    /// caller), onProgress returns before its emit: the emit is one later
+    /// main-queue job, so a relay that emitted inline or waited on main shows
+    /// here (a main.sync would hang this test). The event and its four
+    /// fields are exact.
+    func testProgressRelayEmitsLaterOnMainWithTheFourFields() throws {
+        let recorder = ProgressRecorder()
+        let relay = AttachmentProgressRelay(recorder)
+        let big = UInt64(1) << 40
+        try relay.onProgress(localId: "l-1", done: big - 1, total: big, phase: "download")
+        XCTAssertEqual(recorder.emitted.count, pin(0, wrong: 1), "emitted before onProgress returned")
+        XCTAssertTrue(poll(timeout: 5) { recorder.emitted.count == 1 }, "the emit never came")
+        idle(0.1)
+        let emits = recorder.emitted
+        XCTAssertEqual(emits.count, 1)
+        guard let emit = emits.first else {
+            return
+        }
+        XCTAssertEqual(emit.event, pin("e2ee-attachment-progress", wrong: "e2ee-progress"))
+        XCTAssertEqual(emit.event, E2eePlugin.attachmentProgressEvent)
+        XCTAssertTrue(emit.onMain, "emitted off main")
+        XCTAssertEqual(emit.data.keys.sorted(), pin(["done", "local_id", "phase", "total"], wrong: ["done", "local_id", "total"]))
+        XCTAssertEqual(emit.data["local_id"] as? String, "l-1")
+        XCTAssertEqual((emit.data["done"] as? NSNumber)?.uint64Value, big - 1)
+        XCTAssertEqual((emit.data["total"] as? NSNumber)?.uint64Value, big)
+        XCTAssertEqual(emit.data["phase"] as? String, "download")
+        XCTAssertFalse(isJSONBool(emit.data["done"]), "done is a number")
+    }
+
+    /// Phase 4 slice 4: from the fetch's own thread (as core calls it), the
+    /// relay returns while main is still busy, and the emit lands on main
+    /// after. It holds the plugin weakly: a released plugin gets nothing and
+    /// the relay neither throws nor keeps it alive.
+    func testProgressRelayNeverWaitsForMainAndHoldsThePluginWeakly() {
+        let recorder = ProgressRecorder()
+        let relay = AttachmentProgressRelay(recorder)
+        let returned = Locked(false)
+        let threw = Locked(false)
+        let thread = Thread {
+            do {
+                try relay.onProgress(localId: "l-2", done: 1, total: 2, phase: "download")
+            } catch {
+                threw.set(true)
+            }
+            returned.set(true)
+        }
+        thread.stackSize = 8 << 20
+        thread.start()
+        // Main is busy (not turning its run loop) until the call returns.
+        let deadline = Date(timeIntervalSinceNow: 10)
+        while !returned.value && Date() < deadline {
+            usleep(1_000)
+        }
+        XCTAssertEqual(returned.value, pin(true, wrong: false), "onProgress waited for main")
+        XCTAssertFalse(threw.value)
+        XCTAssertEqual(recorder.emitted.count, 0, "emitted before main ran")
+        XCTAssertTrue(poll(timeout: 5) { recorder.emitted.count == 1 })
+        XCTAssertEqual(recorder.emitted.first?.onMain, true)
+
+        // As RelayTests: build inside a pool, so only the relay could keep
+        // the plugin.
+        weak var released: ProgressRecorder?
+        let orphan: AttachmentProgressRelay = autoreleasepool {
+            let held = ProgressRecorder()
+            released = held
+            return AttachmentProgressRelay(held)
+        }
+        XCTAssertEqual(released == nil, pin(true, wrong: false), "the relay kept the plugin alive")
+        XCTAssertNoThrow(try orphan.onProgress(localId: "l-3", done: 0, total: 1, phase: "download"))
+        idle(0.2)
     }
 
     func testPeerDowngradeAcceptThroughCallIsRefused() {
@@ -1231,6 +1647,35 @@ final class CommandTableTests: XCTestCase {
         if let inline = inline {
             XCTAssertEqual(result.settledInline, inline, "\(context): refused before any hand-off", file: file, line: line)
         }
+    }
+
+    /// A single reject whose message is exactly `message` (the core's JSON,
+    /// through the scrubbed path): no resolve, no code, no data.
+    private func assertRejected(
+        _ result: Invocation,
+        _ message: String,
+        _ context: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let outcome = result.outcome
+        XCTAssertEqual(outcome.resolves.count, 0, "\(context): resolved instead of rejecting", file: file, line: line)
+        XCTAssertEqual(outcome.rejects.map { $0.message }, [message], context, file: file, line: line)
+        XCTAssertNil(outcome.rejects.first?.code, context, file: file, line: line)
+        XCTAssertNil(outcome.rejects.first?.data, context, file: file, line: line)
+    }
+
+    /// A CAPPluginCall built as `invoke` builds one, for reading its
+    /// arguments directly; nothing settles it.
+    private func pluginCall(_ options: [String: Any]) -> CAPPluginCall? {
+        let jsOptions = JSTypes.coerceDictionaryToJSObject(options as NSDictionary, formattingDatesAsStrings: true) ?? [:]
+        return CAPPluginCall(
+            callbackId: "t6-\(UUID().uuidString)",
+            methodName: "call",
+            options: jsOptions,
+            success: { _, _ in },
+            error: { _ in }
+        )
     }
 
     /// The `json` string of a single `{json}` resolve, or nil (and a failure).
