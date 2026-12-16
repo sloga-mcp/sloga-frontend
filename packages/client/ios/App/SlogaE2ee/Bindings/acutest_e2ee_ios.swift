@@ -538,6 +538,231 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 /**
+ * Swift-implemented progress sink of ONE chunked attachment fetch, passed
+ * per call to [`E2eeEngine::attachment_fetch_chunked`] /
+ * [`E2eeEngine::channel_attachment_fetch_chunked`]. Core has already
+ * throttled the events (at most one per 250 ms, plus every phase change
+ * and the last one): Swift emits each as the `e2ee-attachment-progress`
+ * event `{ local_id, done, total, phase }` as it is, with no throttle and
+ * no field of its own. `phase` is core's word (`rehash`, `fetch` or
+ * `verify`). No URL, token or file byte is ever passed here.
+ *
+ * Called on a thread core starts for the job (the last event on the
+ * thread that called the fetch), never the main thread. Swift returns at
+ * once: one asynchronous hop to emit, never blocking and never calling
+ * the engine from here.
+ *
+ * FALLIBLE for the reason [`NativeKeysChanged`] is: uniffi 0.29 panics
+ * on an unexpected foreign failure of a callback that declares no error
+ * (an abort in release, mid-download). With [`ProgressSinkError`]'s
+ * `From` mapping it is a value instead, and the relay drops it; the fetch
+ * goes on.
+ */
+public protocol AttachmentProgressSink: AnyObject, Sendable {
+    
+    func onProgress(localId: String, done: UInt64, total: UInt64, phase: String) throws 
+    
+}
+/**
+ * Swift-implemented progress sink of ONE chunked attachment fetch, passed
+ * per call to [`E2eeEngine::attachment_fetch_chunked`] /
+ * [`E2eeEngine::channel_attachment_fetch_chunked`]. Core has already
+ * throttled the events (at most one per 250 ms, plus every phase change
+ * and the last one): Swift emits each as the `e2ee-attachment-progress`
+ * event `{ local_id, done, total, phase }` as it is, with no throttle and
+ * no field of its own. `phase` is core's word (`rehash`, `fetch` or
+ * `verify`). No URL, token or file byte is ever passed here.
+ *
+ * Called on a thread core starts for the job (the last event on the
+ * thread that called the fetch), never the main thread. Swift returns at
+ * once: one asynchronous hop to emit, never blocking and never calling
+ * the engine from here.
+ *
+ * FALLIBLE for the reason [`NativeKeysChanged`] is: uniffi 0.29 panics
+ * on an unexpected foreign failure of a callback that declares no error
+ * (an abort in release, mid-download). With [`ProgressSinkError`]'s
+ * `From` mapping it is a value instead, and the relay drops it; the fetch
+ * goes on.
+ */
+open class AttachmentProgressSinkImpl: AttachmentProgressSink, @unchecked Sendable {
+    fileprivate let pointer: UnsafeMutableRawPointer!
+
+    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoPointer {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
+        self.pointer = pointer
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noPointer: NoPointer) {
+        self.pointer = nil
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
+        return try! rustCall { uniffi_acutest_e2ee_ios_fn_clone_attachmentprogresssink(self.pointer, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        guard let pointer = pointer else {
+            return
+        }
+
+        try! rustCall { uniffi_acutest_e2ee_ios_fn_free_attachmentprogresssink(pointer, $0) }
+    }
+
+    
+
+    
+open func onProgress(localId: String, done: UInt64, total: UInt64, phase: String)throws   {try rustCallWithError(FfiConverterTypeProgressSinkError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_attachmentprogresssink_on_progress(self.uniffiClonePointer(),
+        FfiConverterString.lower(localId),
+        FfiConverterUInt64.lower(done),
+        FfiConverterUInt64.lower(total),
+        FfiConverterString.lower(phase),$0
+    )
+}
+}
+    
+
+}
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceAttachmentProgressSink {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // This creates 1-element array, since this seems to be the only way to construct a const
+    // pointer that we can pass to the Rust code.
+    static let vtable: [UniffiVTableCallbackInterfaceAttachmentProgressSink] = [UniffiVTableCallbackInterfaceAttachmentProgressSink(
+        onProgress: { (
+            uniffiHandle: UInt64,
+            localId: RustBuffer,
+            done: UInt64,
+            total: UInt64,
+            phase: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeAttachmentProgressSink.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return try uniffiObj.onProgress(
+                     localId: try FfiConverterString.lift(localId),
+                     done: try FfiConverterUInt64.lift(done),
+                     total: try FfiConverterUInt64.lift(total),
+                     phase: try FfiConverterString.lift(phase)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCallWithError(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn,
+                lowerError: FfiConverterTypeProgressSinkError_lower
+            )
+        },
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            let result = try? FfiConverterTypeAttachmentProgressSink.handleMap.remove(handle: uniffiHandle)
+            if result == nil {
+                print("Uniffi callback interface AttachmentProgressSink: handle missing in uniffiFree")
+            }
+        }
+    )]
+}
+
+private func uniffiCallbackInitAttachmentProgressSink() {
+    uniffi_acutest_e2ee_ios_fn_init_callback_vtable_attachmentprogresssink(UniffiCallbackInterfaceAttachmentProgressSink.vtable)
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAttachmentProgressSink: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<AttachmentProgressSink>()
+
+    typealias FfiType = UnsafeMutableRawPointer
+    typealias SwiftType = AttachmentProgressSink
+
+    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> AttachmentProgressSink {
+        return AttachmentProgressSinkImpl(unsafeFromRawPointer: pointer)
+    }
+
+    public static func lower(_ value: AttachmentProgressSink) -> UnsafeMutableRawPointer {
+        guard let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: handleMap.insert(obj: value))) else {
+            fatalError("Cast to UnsafeMutableRawPointer failed")
+        }
+        return ptr
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AttachmentProgressSink {
+        let v: UInt64 = try readInt(&buf)
+        // The Rust code won't compile if a pointer won't fit in a UInt64.
+        // We have to go via `UInt` because that's the thing that's the size of a pointer.
+        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
+        if (ptr == nil) {
+            throw UniffiInternalError.unexpectedNullPointer
+        }
+        return try lift(ptr!)
+    }
+
+    public static func write(_ value: AttachmentProgressSink, into buf: inout [UInt8]) {
+        // This fiddling is because `Int` is the thing that's the same size as a pointer.
+        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
+        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAttachmentProgressSink_lift(_ pointer: UnsafeMutableRawPointer) throws -> AttachmentProgressSink {
+    return try FfiConverterTypeAttachmentProgressSink.lift(pointer)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAttachmentProgressSink_lower(_ value: AttachmentProgressSink) -> UnsafeMutableRawPointer {
+    return FfiConverterTypeAttachmentProgressSink.lower(value)
+}
+
+
+
+
+
+
+/**
  * The E2EE engine handle. Swift holds ONE per process (a singleton), and
  * natively at most one is live per store directory (module docs);
  * construction opens nothing, the store opens lazily on first use exactly
@@ -570,6 +795,16 @@ public protocol E2eeEngineProtocol: AnyObject, Sendable {
     func addGroupMember(conversationId: String, userId: String, selfUserId: String, bundlesJson: String?, displayNames: [String: String]?) throws  -> String
     
     /**
+     * Send every ack still owed for DM files fetched earlier (a row is
+     * cleared only when autumn took it). Swift calls it once after
+     * sign-in. No store is `Ok`; `transfer_busy` while a fetch runs (that
+     * fetch sends them); `transfer_failed` `{bad_base}` when `autumn_base`
+     * is not the pinned base, before any request. Network: never on the
+     * main thread.
+     */
+    func attachmentAckFlush(autumnBase: String, sessionToken: String) throws 
+    
+    /**
      * Record the Autumn blob id after a successful upload.
      */
     func attachmentAttachBlob(localId: String, blobId: String) throws 
@@ -587,6 +822,32 @@ public protocol E2eeEngineProtocol: AnyObject, Sendable {
      * webview (G8b).
      */
     func attachmentExportName(messageId: String, idx: UInt32) throws  -> String
+    
+    /**
+     * Cancel the running fetch of `local_id`, if any: it stops within about
+     * a second with `transfer_paused` `{cancelled}` and keeps its partial
+     * file. Anything else is a no-op. Called from another queue than the
+     * fetch's; never blocks on it.
+     */
+    func attachmentFetchCancel(localId: String) 
+    
+    /**
+     * Fetch a chunked DM attachment (a row over the 90 MB chunked floor)
+     * into its file, verified against the ref's digest before the row turns
+     * `ready`. Returns the row's state after the job: `ready`, or the state
+     * core set (`pending` after a first digest mismatch, `failed`,
+     * `expired`). `allow_direct` lets core use the direct store transport;
+     * Swift passes `false` when the webview sent none or a non-boolean.
+     * `progress` receives this fetch's events.
+     *
+     * Errors (core's JSON): `transfer_busy` while another fetch or an ack
+     * flush runs; `transfer_paused` (the partial file is kept, the next
+     * call resumes; `cancelled` after [`Self::attachment_fetch_cancel`] or
+     * a wipe); `transfer_failed` (`bad_base` when `autumn_base` is not the
+     * pinned base); `attachment_unavailable` for a row that is not a
+     * chunked inbound `pending` row. BLOCKS for the whole download.
+     */
+    func attachmentFetchChunked(localId: String, autumnBase: String, sessionToken: String, allowDirect: Bool, progress: AttachmentProgressSink) throws  -> String
     
     /**
      * Decrypt one attachment for a user-initiated native copy / save:
@@ -859,6 +1120,13 @@ public protocol E2eeEngineProtocol: AnyObject, Sendable {
     func callVerifyJoinIntent(requestJson: String) throws 
     
     /**
+     * [`Self::attachment_fetch_chunked`] for a protected-channel file of
+     * `channel_id`. Same answers; channel files are never acked. Progress
+     * events carry the local id only.
+     */
+    func channelAttachmentFetchChunked(channelId: String, localId: String, autumnBase: String, sessionToken: String, allowDirect: Bool, progress: AttachmentProgressSink) throws  -> String
+    
+    /**
      * Resolve a peer's downgrade prompt. With `accept == true` this BLOCKS
      * on a native dialog (core's `PeerDowngrade` confirm), so Swift routes
      * that case to its own dedicated thread; a cancelled accept is
@@ -1047,6 +1315,26 @@ public protocol E2eeEngineProtocol: AnyObject, Sendable {
      * JSON array of conversation ids with an unresolved pending downgrade.
      */
     func pendingDowngrades() throws  -> String
+    
+    /**
+     * Pin the autumn bases this engine may send the session token to.
+     * Swift calls it ONCE, in its native plugin setup, right after building
+     * the engine and before any plugin method is reachable from the
+     * webview, with the Info.plist `SlogaAutumnOrigin` value only (never a
+     * value from the webview). It is never a plugin method.
+     *
+     * The pin is set once per engine. The first call claims it even when it
+     * is refused (`invalid_argument` `{autumn_base}`: an empty list, a base
+     * core refuses, a store host), and the engine then fails closed: every
+     * chunked fetch and ack flush answers `transfer_failed` `{bad_base}`.
+     * Any later call is refused the same way and changes nothing. Swift
+     * calls it even when the Info.plist value is missing (with an empty
+     * list), so the pin is never left open for another caller. `bad_base`
+     * means "not equal to the pinned base": there is no retry and no
+     * fallback.
+     * Swift-internal; must never be routed from the webview (G8b).
+     */
+    func pinAutumnBases(bases: [String]) throws 
     
     /**
      * Pin specific media-call roster devices of `user_id` from a signed
@@ -1391,6 +1679,22 @@ open func addGroupMember(conversationId: String, userId: String, selfUserId: Str
 }
     
     /**
+     * Send every ack still owed for DM files fetched earlier (a row is
+     * cleared only when autumn took it). Swift calls it once after
+     * sign-in. No store is `Ok`; `transfer_busy` while a fetch runs (that
+     * fetch sends them); `transfer_failed` `{bad_base}` when `autumn_base`
+     * is not the pinned base, before any request. Network: never on the
+     * main thread.
+     */
+open func attachmentAckFlush(autumnBase: String, sessionToken: String)throws   {try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_ack_flush(self.uniffiClonePointer(),
+        FfiConverterString.lower(autumnBase),
+        FfiConverterString.lower(sessionToken),$0
+    )
+}
+}
+    
+    /**
      * Record the Autumn blob id after a successful upload.
      */
 open func attachmentAttachBlob(localId: String, blobId: String)throws   {try rustCallWithError(FfiConverterTypeE2eeError_lift) {
@@ -1424,6 +1728,47 @@ open func attachmentExportName(messageId: String, idx: UInt32)throws  -> String 
     uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_export_name(self.uniffiClonePointer(),
         FfiConverterString.lower(messageId),
         FfiConverterUInt32.lower(idx),$0
+    )
+})
+}
+    
+    /**
+     * Cancel the running fetch of `local_id`, if any: it stops within about
+     * a second with `transfer_paused` `{cancelled}` and keeps its partial
+     * file. Anything else is a no-op. Called from another queue than the
+     * fetch's; never blocks on it.
+     */
+open func attachmentFetchCancel(localId: String)  {try! rustCall() {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_fetch_cancel(self.uniffiClonePointer(),
+        FfiConverterString.lower(localId),$0
+    )
+}
+}
+    
+    /**
+     * Fetch a chunked DM attachment (a row over the 90 MB chunked floor)
+     * into its file, verified against the ref's digest before the row turns
+     * `ready`. Returns the row's state after the job: `ready`, or the state
+     * core set (`pending` after a first digest mismatch, `failed`,
+     * `expired`). `allow_direct` lets core use the direct store transport;
+     * Swift passes `false` when the webview sent none or a non-boolean.
+     * `progress` receives this fetch's events.
+     *
+     * Errors (core's JSON): `transfer_busy` while another fetch or an ack
+     * flush runs; `transfer_paused` (the partial file is kept, the next
+     * call resumes; `cancelled` after [`Self::attachment_fetch_cancel`] or
+     * a wipe); `transfer_failed` (`bad_base` when `autumn_base` is not the
+     * pinned base); `attachment_unavailable` for a row that is not a
+     * chunked inbound `pending` row. BLOCKS for the whole download.
+     */
+open func attachmentFetchChunked(localId: String, autumnBase: String, sessionToken: String, allowDirect: Bool, progress: AttachmentProgressSink)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_fetch_chunked(self.uniffiClonePointer(),
+        FfiConverterString.lower(localId),
+        FfiConverterString.lower(autumnBase),
+        FfiConverterString.lower(sessionToken),
+        FfiConverterBool.lower(allowDirect),
+        FfiConverterTypeAttachmentProgressSink_lower(progress),$0
     )
 })
 }
@@ -1898,6 +2243,24 @@ open func callVerifyJoinIntent(requestJson: String)throws   {try rustCallWithErr
 }
     
     /**
+     * [`Self::attachment_fetch_chunked`] for a protected-channel file of
+     * `channel_id`. Same answers; channel files are never acked. Progress
+     * events carry the local id only.
+     */
+open func channelAttachmentFetchChunked(channelId: String, localId: String, autumnBase: String, sessionToken: String, allowDirect: Bool, progress: AttachmentProgressSink)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_channel_attachment_fetch_chunked(self.uniffiClonePointer(),
+        FfiConverterString.lower(channelId),
+        FfiConverterString.lower(localId),
+        FfiConverterString.lower(autumnBase),
+        FfiConverterString.lower(sessionToken),
+        FfiConverterBool.lower(allowDirect),
+        FfiConverterTypeAttachmentProgressSink_lower(progress),$0
+    )
+})
+}
+    
+    /**
      * Resolve a peer's downgrade prompt. With `accept == true` this BLOCKS
      * on a native dialog (core's `PeerDowngrade` confirm), so Swift routes
      * that case to its own dedicated thread; a cancelled accept is
@@ -2294,6 +2657,31 @@ open func pendingDowngrades()throws  -> String  {
     uniffi_acutest_e2ee_ios_fn_method_e2eeengine_pending_downgrades(self.uniffiClonePointer(),$0
     )
 })
+}
+    
+    /**
+     * Pin the autumn bases this engine may send the session token to.
+     * Swift calls it ONCE, in its native plugin setup, right after building
+     * the engine and before any plugin method is reachable from the
+     * webview, with the Info.plist `SlogaAutumnOrigin` value only (never a
+     * value from the webview). It is never a plugin method.
+     *
+     * The pin is set once per engine. The first call claims it even when it
+     * is refused (`invalid_argument` `{autumn_base}`: an empty list, a base
+     * core refuses, a store host), and the engine then fails closed: every
+     * chunked fetch and ack flush answers `transfer_failed` `{bad_base}`.
+     * Any later call is refused the same way and changes nothing. Swift
+     * calls it even when the Info.plist value is missing (with an empty
+     * list), so the pin is never left open for another caller. `bad_base`
+     * means "not equal to the pinned base": there is no retry and no
+     * fallback.
+     * Swift-internal; must never be routed from the webview (G8b).
+     */
+open func pinAutumnBases(bases: [String])throws   {try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_pin_autumn_bases(self.uniffiClonePointer(),
+        FfiConverterSequenceString.lower(bases),$0
+    )
+}
 }
     
     /**
@@ -3699,6 +4087,83 @@ extension KeysChangedError: Foundation.LocalizedError {
 
 
 
+
+/**
+ * Error of the FOREIGN [`AttachmentProgressSink`] callback (Swift to
+ * Rust). Fielded, never flat (uniffi lifts it from Swift), and it carries
+ * no detail: the relay drops it.
+ */
+public enum ProgressSinkError: Swift.Error {
+
+    
+    
+    case Failed
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeProgressSinkError: FfiConverterRustBuffer {
+    typealias SwiftType = ProgressSinkError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ProgressSinkError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        
+
+        
+        case 1: return .Failed
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: ProgressSinkError, into buf: inout [UInt8]) {
+        switch value {
+
+        
+
+        
+        
+        case .Failed:
+            writeInt(&buf, Int32(1))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeProgressSinkError_lift(_ buf: RustBuffer) throws -> ProgressSinkError {
+    return try FfiConverterTypeProgressSinkError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeProgressSinkError_lower(_ value: ProgressSinkError) -> RustBuffer {
+    return FfiConverterTypeProgressSinkError.lower(value)
+}
+
+
+extension ProgressSinkError: Equatable, Hashable {}
+
+
+
+
+extension ProgressSinkError: Foundation.LocalizedError {
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+}
+
+
+
+
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
@@ -3837,6 +4302,9 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
+    if (uniffi_acutest_e2ee_ios_checksum_method_attachmentprogresssink_on_progress() != 63840) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_accept_identity_change() != 17213) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3846,6 +4314,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_add_group_member() != 30770) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_ack_flush() != 60712) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_attach_blob() != 53470) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3853,6 +4324,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_export_name() != 51988) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_fetch_cancel() != 63949) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_fetch_chunked() != 244) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_for_export() != 29319) {
@@ -3951,6 +4428,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_call_verify_join_intent() != 55724) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_channel_attachment_fetch_chunked() != 58856) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_confirm_peer_downgrade() != 17608) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4038,6 +4518,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_pending_downgrades() != 44531) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_pin_autumn_bases() != 3297) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_pin_call_identities() != 13559) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4120,6 +4603,7 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
 
+    uniffiCallbackInitAttachmentProgressSink()
     uniffiCallbackInitNativeConfirm()
     uniffiCallbackInitNativeKeysChanged()
     return InitializationResult.ok

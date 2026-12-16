@@ -2024,7 +2024,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_pending_downgrades() != 48108.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_pin_autumn_bases() != 56767.toShort()) {
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_pin_autumn_bases() != 10065.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_pin_call_identities() != 10275.toShort()) {
@@ -3575,8 +3575,9 @@ public interface E2eeEngineInterface {
     
     /**
      * Pin the autumn bases this engine may send the session token to.
-     * Kotlin calls it ONCE, from the E2EE plugin's `load()` (native setup,
-     * before any plugin method is reachable from the webview), with the
+     * Kotlin calls it ONCE, in `E2eeNative.engine()` right after it builds
+     * the engine and before it stores or returns it (native setup: no
+     * caller, the webview included, ever sees an unpinned engine), with the
      * BuildConfig autumn origin only (never a value from the webview). It
      * is never a plugin method.
      *
@@ -3585,7 +3586,7 @@ public interface E2eeEngineInterface {
      * core refuses, a store host), and the engine then fails closed: every
      * chunked fetch and ack flush answers `transfer_failed` `{bad_base}`.
      * Any later call is refused the same way and changes nothing (a second
-     * `load()` on the same process singleton gets that refusal; it is not
+     * call on the same process singleton gets that refusal; it is not
      * an error to surface). Kotlin calls it even when the BuildConfig value
      * is empty (with an empty list), so the pin is never left open for
      * another caller. `bad_base` means "not equal to the pinned base, or
@@ -5547,8 +5548,9 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
     
     /**
      * Pin the autumn bases this engine may send the session token to.
-     * Kotlin calls it ONCE, from the E2EE plugin's `load()` (native setup,
-     * before any plugin method is reachable from the webview), with the
+     * Kotlin calls it ONCE, in `E2eeNative.engine()` right after it builds
+     * the engine and before it stores or returns it (native setup: no
+     * caller, the webview included, ever sees an unpinned engine), with the
      * BuildConfig autumn origin only (never a value from the webview). It
      * is never a plugin method.
      *
@@ -5557,7 +5559,7 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
      * core refuses, a store host), and the engine then fails closed: every
      * chunked fetch and ack flush answers `transfer_failed` `{bad_base}`.
      * Any later call is refused the same way and changes nothing (a second
-     * `load()` on the same process singleton gets that refusal; it is not
+     * call on the same process singleton gets that refusal; it is not
      * an error to surface). Kotlin calls it even when the BuildConfig value
      * is empty (with an empty list), so the pin is never left open for
      * another caller. `bad_base` means "not equal to the pinned base, or
