@@ -538,14 +538,17 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 /**
- * Swift-implemented progress sink of ONE chunked attachment fetch, passed
- * per call to [`E2eeEngine::attachment_fetch_chunked`] /
- * [`E2eeEngine::channel_attachment_fetch_chunked`]. Core has already
+ * Swift-implemented progress sink of ONE chunked attachment fetch or
+ * streamed save, passed per call to
+ * [`E2eeEngine::attachment_fetch_chunked`] /
+ * [`E2eeEngine::channel_attachment_fetch_chunked`] /
+ * [`E2eeEngine::attachment_save_to_dir`]. Core has already
  * throttled the events (at most one per 250 ms, plus every phase change
  * and the last one): Swift emits each as the `e2ee-attachment-progress`
  * event `{ local_id, done, total, phase }` as it is, with no throttle and
- * no field of its own. `phase` is core's word (`rehash`, `fetch` or
- * `verify`). No URL, token or file byte is ever passed here.
+ * no field of its own. `phase` is core's word (`rehash`, `fetch`,
+ * `verify` or, for a save, `save`). No URL, token, path or file byte is
+ * ever passed here.
  *
  * Called on a thread core starts for the job (the last event on the
  * thread that called the fetch), never the main thread. Swift returns at
@@ -564,14 +567,17 @@ public protocol AttachmentProgressSink: AnyObject, Sendable {
     
 }
 /**
- * Swift-implemented progress sink of ONE chunked attachment fetch, passed
- * per call to [`E2eeEngine::attachment_fetch_chunked`] /
- * [`E2eeEngine::channel_attachment_fetch_chunked`]. Core has already
+ * Swift-implemented progress sink of ONE chunked attachment fetch or
+ * streamed save, passed per call to
+ * [`E2eeEngine::attachment_fetch_chunked`] /
+ * [`E2eeEngine::channel_attachment_fetch_chunked`] /
+ * [`E2eeEngine::attachment_save_to_dir`]. Core has already
  * throttled the events (at most one per 250 ms, plus every phase change
  * and the last one): Swift emits each as the `e2ee-attachment-progress`
  * event `{ local_id, done, total, phase }` as it is, with no throttle and
- * no field of its own. `phase` is core's word (`rehash`, `fetch` or
- * `verify`). No URL, token or file byte is ever passed here.
+ * no field of its own. `phase` is core's word (`rehash`, `fetch`,
+ * `verify` or, for a save, `save`). No URL, token, path or file byte is
+ * ever passed here.
  *
  * Called on a thread core starts for the job (the last event on the
  * thread that called the fetch), never the main thread. Swift returns at
@@ -824,10 +830,11 @@ public protocol E2eeEngineProtocol: AnyObject, Sendable {
     func attachmentExportName(messageId: String, idx: UInt32) throws  -> String
     
     /**
-     * Cancel the running fetch of `local_id`, if any: it stops within about
-     * a second with `transfer_paused` `{cancelled}` and keeps its partial
-     * file. Anything else is a no-op. Called from another queue than the
-     * fetch's; never blocks on it.
+     * Cancel the running fetch or save of `local_id`, if any: it stops
+     * within about a second with `transfer_paused` `{cancelled}`; a fetch
+     * keeps its partial file, a save leaves nothing in its folder. Anything
+     * else is a no-op. Called from another queue than the job's; never
+     * blocks on it.
      */
     func attachmentFetchCancel(localId: String) 
     
@@ -837,17 +844,20 @@ public protocol E2eeEngineProtocol: AnyObject, Sendable {
      * `ready`. Returns the row's state after the job: `ready`, or the state
      * core set (`pending` after a first digest mismatch, `failed`,
      * `expired`). `allow_direct` lets core use the direct store transport;
-     * Swift passes `false` when the webview sent none or a non-boolean.
+     * `confirmed` says the user tapped to download a file above this
+     * device's confirm maximum (core's `CONFIRM_FETCH_MAX`). Swift passes
+     * `false` for either when the webview sent none or a non-boolean.
      * `progress` receives this fetch's events.
      *
-     * Errors (core's JSON): `transfer_busy` while another fetch or an ack
-     * flush runs; `transfer_paused` (the partial file is kept, the next
-     * call resumes; `cancelled` after [`Self::attachment_fetch_cancel`] or
-     * a wipe); `transfer_failed` (`bad_base` when `autumn_base` is not the
-     * pinned base); `attachment_unavailable` for a row that is not a
+     * Errors (core's JSON): `transfer_busy` while another fetch, a save or
+     * an ack flush runs; `transfer_paused` (the partial file is kept, the
+     * next call resumes; `cancelled` after [`Self::attachment_fetch_cancel`]
+     * or a wipe; `confirm` for a file above the confirm maximum without
+     * `confirmed`); `transfer_failed` (`bad_base` when `autumn_base` is not
+     * the pinned base); `attachment_unavailable` for a row that is not a
      * chunked inbound `pending` row. BLOCKS for the whole download.
      */
-    func attachmentFetchChunked(localId: String, autumnBase: String, sessionToken: String, allowDirect: Bool, progress: AttachmentProgressSink) throws  -> String
+    func attachmentFetchChunked(localId: String, autumnBase: String, sessionToken: String, allowDirect: Bool, confirmed: Bool, progress: AttachmentProgressSink) throws  -> String
     
     /**
      * Decrypt one attachment for a user-initiated native copy / save:
@@ -879,6 +889,63 @@ public protocol E2eeEngineProtocol: AnyObject, Sendable {
      * JSON array of recipient devices for a GROUP blob upload.
      */
     func attachmentRecipientsGroup(conversationId: String, selfUserId: String) throws  -> String
+    
+    /**
+     * The local id of DM attachment `idx` of `message_id`: what a streamed
+     * save of it labels its progress events with, and what
+     * [`Self::attachment_fetch_cancel`] takes to stop that save. Same
+     * refusals as [`Self::attachment_save_name`]. Never provisions.
+     * Swift-internal; must never be routed from the webview (G8b).
+     */
+    func attachmentSaveLocalId(messageId: String, idx: UInt32) throws  -> String
+    
+    /**
+     * The sanitized name a streamed save of DM attachment `idx` of
+     * `message_id` is written under (core's `sanitize_export_filename`;
+     * metadata only, nothing decrypted, no key unsealed). Swift calls it
+     * BEFORE the folder picker, so no key waits on the picker. A row that
+     * is not `ready`, or is above the streamed ceiling, is refused with the
+     * error [`Self::attachment_save_to_dir`] would give. Never provisions.
+     * Swift-internal; must never be routed from the webview (G8b).
+     */
+    func attachmentSaveName(messageId: String, idx: UInt32) throws  -> String
+    
+    /**
+     * Decrypt DM attachment `idx` of `message_id`, streaming, into a NEW
+     * file in the folder `dir` and return the file's final path. The name
+     * is core's sanitized one ([`Self::attachment_save_name`]); a taken
+     * name gets " (2)", " (3)" ... before the extension (never an
+     * overwrite). Core checks free space on the folder's volume, writes a
+     * `.sloga-save-*.part` temp there, verifies the ciphertext digest and
+     * renames the temp only after that; on any error or cancel nothing is
+     * left in the folder (a temp left by a crash is removed at the next
+     * engine open). No mark hook on iOS. The progress events (`phase`
+     * `save`) carry the row's local id as core reports it
+     * ([`Self::attachment_save_local_id`], looked up here, never taken
+     * from the caller).
+     *
+     * `dir` must be an absolute path (else `invalid_argument{dir}`) and must
+     * come from Swift's folder picker, never from the webview. Swift holds
+     * the picked folder's security scope
+     * (`startAccessingSecurityScopedResource`) for the WHOLE call, runs the
+     * call inside an `NSFileCoordinator` write coordination of the folder
+     * (covering the temp's write and its rename) and inside
+     * `beginBackgroundTask`, and stops accessing the folder only after this
+     * returns. The temp is visible to a File Provider while it is written
+     * (accepted).
+     *
+     * Errors (core's JSON): `transfer_busy` while a fetch, another save or
+     * an ack flush runs; `transfer_paused` (`disk` when the volume lacks
+     * room, `cancelled`); `attachment_unavailable` (`deleted` when the
+     * message went away during the save, `too_large`, a row not `ready`);
+     * `invalid_argument{dest}` for a path that is not a folder, a folder
+     * inside the engine's own directory, or a name taken 999 times; a
+     * missing folder is refused too. BLOCKS for the whole save: Swift calls
+     * it on a thread or queue of its own, never the main thread or the
+     * shared engine queue. Swift-internal; must never be routed from the
+     * webview (G8b).
+     */
+    func attachmentSaveToDir(messageId: String, idx: UInt32, dir: String, progress: AttachmentProgressSink) throws  -> String
     
     /**
      * Store fetched ciphertext for a pending inbound attachment; core
@@ -1124,7 +1191,7 @@ public protocol E2eeEngineProtocol: AnyObject, Sendable {
      * `channel_id`. Same answers; channel files are never acked. Progress
      * events carry the local id only.
      */
-    func channelAttachmentFetchChunked(channelId: String, localId: String, autumnBase: String, sessionToken: String, allowDirect: Bool, progress: AttachmentProgressSink) throws  -> String
+    func channelAttachmentFetchChunked(channelId: String, localId: String, autumnBase: String, sessionToken: String, allowDirect: Bool, confirmed: Bool, progress: AttachmentProgressSink) throws  -> String
     
     /**
      * Resolve a peer's downgrade prompt. With `accept == true` this BLOCKS
@@ -1733,10 +1800,11 @@ open func attachmentExportName(messageId: String, idx: UInt32)throws  -> String 
 }
     
     /**
-     * Cancel the running fetch of `local_id`, if any: it stops within about
-     * a second with `transfer_paused` `{cancelled}` and keeps its partial
-     * file. Anything else is a no-op. Called from another queue than the
-     * fetch's; never blocks on it.
+     * Cancel the running fetch or save of `local_id`, if any: it stops
+     * within about a second with `transfer_paused` `{cancelled}`; a fetch
+     * keeps its partial file, a save leaves nothing in its folder. Anything
+     * else is a no-op. Called from another queue than the job's; never
+     * blocks on it.
      */
 open func attachmentFetchCancel(localId: String)  {try! rustCall() {
     uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_fetch_cancel(self.uniffiClonePointer(),
@@ -1751,23 +1819,27 @@ open func attachmentFetchCancel(localId: String)  {try! rustCall() {
      * `ready`. Returns the row's state after the job: `ready`, or the state
      * core set (`pending` after a first digest mismatch, `failed`,
      * `expired`). `allow_direct` lets core use the direct store transport;
-     * Swift passes `false` when the webview sent none or a non-boolean.
+     * `confirmed` says the user tapped to download a file above this
+     * device's confirm maximum (core's `CONFIRM_FETCH_MAX`). Swift passes
+     * `false` for either when the webview sent none or a non-boolean.
      * `progress` receives this fetch's events.
      *
-     * Errors (core's JSON): `transfer_busy` while another fetch or an ack
-     * flush runs; `transfer_paused` (the partial file is kept, the next
-     * call resumes; `cancelled` after [`Self::attachment_fetch_cancel`] or
-     * a wipe); `transfer_failed` (`bad_base` when `autumn_base` is not the
-     * pinned base); `attachment_unavailable` for a row that is not a
+     * Errors (core's JSON): `transfer_busy` while another fetch, a save or
+     * an ack flush runs; `transfer_paused` (the partial file is kept, the
+     * next call resumes; `cancelled` after [`Self::attachment_fetch_cancel`]
+     * or a wipe; `confirm` for a file above the confirm maximum without
+     * `confirmed`); `transfer_failed` (`bad_base` when `autumn_base` is not
+     * the pinned base); `attachment_unavailable` for a row that is not a
      * chunked inbound `pending` row. BLOCKS for the whole download.
      */
-open func attachmentFetchChunked(localId: String, autumnBase: String, sessionToken: String, allowDirect: Bool, progress: AttachmentProgressSink)throws  -> String  {
+open func attachmentFetchChunked(localId: String, autumnBase: String, sessionToken: String, allowDirect: Bool, confirmed: Bool, progress: AttachmentProgressSink)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
     uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_fetch_chunked(self.uniffiClonePointer(),
         FfiConverterString.lower(localId),
         FfiConverterString.lower(autumnBase),
         FfiConverterString.lower(sessionToken),
         FfiConverterBool.lower(allowDirect),
+        FfiConverterBool.lower(confirmed),
         FfiConverterTypeAttachmentProgressSink_lower(progress),$0
     )
 })
@@ -1836,6 +1908,86 @@ open func attachmentRecipientsGroup(conversationId: String, selfUserId: String)t
     uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_recipients_group(self.uniffiClonePointer(),
         FfiConverterString.lower(conversationId),
         FfiConverterString.lower(selfUserId),$0
+    )
+})
+}
+    
+    /**
+     * The local id of DM attachment `idx` of `message_id`: what a streamed
+     * save of it labels its progress events with, and what
+     * [`Self::attachment_fetch_cancel`] takes to stop that save. Same
+     * refusals as [`Self::attachment_save_name`]. Never provisions.
+     * Swift-internal; must never be routed from the webview (G8b).
+     */
+open func attachmentSaveLocalId(messageId: String, idx: UInt32)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_save_local_id(self.uniffiClonePointer(),
+        FfiConverterString.lower(messageId),
+        FfiConverterUInt32.lower(idx),$0
+    )
+})
+}
+    
+    /**
+     * The sanitized name a streamed save of DM attachment `idx` of
+     * `message_id` is written under (core's `sanitize_export_filename`;
+     * metadata only, nothing decrypted, no key unsealed). Swift calls it
+     * BEFORE the folder picker, so no key waits on the picker. A row that
+     * is not `ready`, or is above the streamed ceiling, is refused with the
+     * error [`Self::attachment_save_to_dir`] would give. Never provisions.
+     * Swift-internal; must never be routed from the webview (G8b).
+     */
+open func attachmentSaveName(messageId: String, idx: UInt32)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_save_name(self.uniffiClonePointer(),
+        FfiConverterString.lower(messageId),
+        FfiConverterUInt32.lower(idx),$0
+    )
+})
+}
+    
+    /**
+     * Decrypt DM attachment `idx` of `message_id`, streaming, into a NEW
+     * file in the folder `dir` and return the file's final path. The name
+     * is core's sanitized one ([`Self::attachment_save_name`]); a taken
+     * name gets " (2)", " (3)" ... before the extension (never an
+     * overwrite). Core checks free space on the folder's volume, writes a
+     * `.sloga-save-*.part` temp there, verifies the ciphertext digest and
+     * renames the temp only after that; on any error or cancel nothing is
+     * left in the folder (a temp left by a crash is removed at the next
+     * engine open). No mark hook on iOS. The progress events (`phase`
+     * `save`) carry the row's local id as core reports it
+     * ([`Self::attachment_save_local_id`], looked up here, never taken
+     * from the caller).
+     *
+     * `dir` must be an absolute path (else `invalid_argument{dir}`) and must
+     * come from Swift's folder picker, never from the webview. Swift holds
+     * the picked folder's security scope
+     * (`startAccessingSecurityScopedResource`) for the WHOLE call, runs the
+     * call inside an `NSFileCoordinator` write coordination of the folder
+     * (covering the temp's write and its rename) and inside
+     * `beginBackgroundTask`, and stops accessing the folder only after this
+     * returns. The temp is visible to a File Provider while it is written
+     * (accepted).
+     *
+     * Errors (core's JSON): `transfer_busy` while a fetch, another save or
+     * an ack flush runs; `transfer_paused` (`disk` when the volume lacks
+     * room, `cancelled`); `attachment_unavailable` (`deleted` when the
+     * message went away during the save, `too_large`, a row not `ready`);
+     * `invalid_argument{dest}` for a path that is not a folder, a folder
+     * inside the engine's own directory, or a name taken 999 times; a
+     * missing folder is refused too. BLOCKS for the whole save: Swift calls
+     * it on a thread or queue of its own, never the main thread or the
+     * shared engine queue. Swift-internal; must never be routed from the
+     * webview (G8b).
+     */
+open func attachmentSaveToDir(messageId: String, idx: UInt32, dir: String, progress: AttachmentProgressSink)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_save_to_dir(self.uniffiClonePointer(),
+        FfiConverterString.lower(messageId),
+        FfiConverterUInt32.lower(idx),
+        FfiConverterString.lower(dir),
+        FfiConverterTypeAttachmentProgressSink_lower(progress),$0
     )
 })
 }
@@ -2247,7 +2399,7 @@ open func callVerifyJoinIntent(requestJson: String)throws   {try rustCallWithErr
      * `channel_id`. Same answers; channel files are never acked. Progress
      * events carry the local id only.
      */
-open func channelAttachmentFetchChunked(channelId: String, localId: String, autumnBase: String, sessionToken: String, allowDirect: Bool, progress: AttachmentProgressSink)throws  -> String  {
+open func channelAttachmentFetchChunked(channelId: String, localId: String, autumnBase: String, sessionToken: String, allowDirect: Bool, confirmed: Bool, progress: AttachmentProgressSink)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
     uniffi_acutest_e2ee_ios_fn_method_e2eeengine_channel_attachment_fetch_chunked(self.uniffiClonePointer(),
         FfiConverterString.lower(channelId),
@@ -2255,6 +2407,7 @@ open func channelAttachmentFetchChunked(channelId: String, localId: String, autu
         FfiConverterString.lower(autumnBase),
         FfiConverterString.lower(sessionToken),
         FfiConverterBool.lower(allowDirect),
+        FfiConverterBool.lower(confirmed),
         FfiConverterTypeAttachmentProgressSink_lower(progress),$0
     )
 })
@@ -4326,10 +4479,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_export_name() != 51988) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_fetch_cancel() != 63949) {
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_fetch_cancel() != 3332) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_fetch_chunked() != 244) {
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_fetch_chunked() != 8808) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_for_export() != 29319) {
@@ -4345,6 +4498,15 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_recipients_group() != 56828) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_save_local_id() != 44878) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_save_name() != 50257) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_save_to_dir() != 60968) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_store() != 4969) {
@@ -4428,7 +4590,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_call_verify_join_intent() != 55724) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_channel_attachment_fetch_chunked() != 58856) {
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_channel_attachment_fetch_chunked() != 61571) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_confirm_peer_downgrade() != 17608) {
