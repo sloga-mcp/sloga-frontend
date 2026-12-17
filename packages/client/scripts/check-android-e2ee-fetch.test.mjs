@@ -380,8 +380,9 @@ describe("5. the progress sink never reaches the engine", () => {
       replaceOnce(
         r,
         PLUGIN_REL,
-        "        notifyListeners(ATTACHMENT_PROGRESS_EVENT, payload)\n",
-        "        notifyListeners(ATTACHMENT_PROGRESS_EVENT, payload)\n        E2eeNative.engine(context).wipe()\n",
+        "        (progressPlugin ?: this).notifyListeners(ATTACHMENT_PROGRESS_EVENT, payload)\n",
+        "        (progressPlugin ?: this).notifyListeners(ATTACHMENT_PROGRESS_EVENT, payload)\n" +
+          "        E2eeNative.engine(context).wipe()\n",
       ),
     );
     red(root, "sink", "emitAttachmentProgress calls 'E2eeNative'");
@@ -412,7 +413,7 @@ describe("5. the progress sink never reaches the engine", () => {
   });
 });
 
-describe("6. the four methods: plugin methods, off main", () => {
+describe("6. the slice-4 methods: plugin methods, off main", () => {
   test("a download on the plugin executor", () => {
     const root = fixture((r) => {
       const path = join(r, PLUGIN_REL);
@@ -444,6 +445,279 @@ describe("6. the four methods: plugin methods, off main", () => {
       writeFileSync(path, src.slice(0, at) + src.slice(at + guard.length));
     });
     red(root, "threads", "does not open with the legacy-bridge refusal");
+  });
+});
+
+/** Move the one occurrence of `line` in the plugin to right after the one occurrence of `anchor`. */
+function moveAfter(root, line, anchor) {
+  replaceOnce(root, PLUGIN_REL, line, "");
+  replaceOnce(root, PLUGIN_REL, anchor, anchor + line);
+}
+
+describe("4b. confirmed is true only for a JSON true (renderer R1)", () => {
+  test("a reader that coerces the string \"true\"", () => {
+    const root = fixture((r) =>
+      replaceOnce(r, PLUGIN_REL, 'data.opt("confirmed") == true\n', 'data.optBoolean("confirmed")\n'),
+    );
+    red(root, "confirmed", "the confirmedArg reader is not exactly");
+  });
+
+  test("a download that passes true whatever the page sent", () => {
+    const root = fixture((r) => {
+      const path = join(r, PLUGIN_REL);
+      const src = readFileSync(path, "utf8");
+      const at = src.indexOf("                    confirmed,\n");
+      assert.ok(at > 0);
+      writeFileSync(path, src.slice(0, at) + "                    true,\n" + src.slice(at + "                    confirmed,\n".length));
+    });
+    red(root, "confirmed", "attachmentFetchChunked must read confirmed once");
+  });
+
+  test("a download that reads confirmed itself", () => {
+    const root = fixture((r) => {
+      const path = join(r, PLUGIN_REL);
+      const src = readFileSync(path, "utf8");
+      const read = "val confirmed = confirmedArg(call.data)";
+      const second = src.indexOf(read, src.indexOf(read) + 1);
+      assert.ok(second > 0);
+      writeFileSync(path, src.slice(0, second) + 'val confirmed = call.getBoolean("confirmed") ?: false' + src.slice(second + read.length));
+    });
+    red(root, "confirmed", "\"confirmed\" is named 2 times");
+    red(root, "confirmed", "textAttachmentFetchChunked must read confirmed once");
+  });
+});
+
+describe("5b. progress reaches the live page only through load()", () => {
+  test("a relay built somewhere else", () => {
+    const root = fixture((r) => addMember(r, "    private val spare = AttachmentProgressRelay()\n"));
+    red(root, "sink", "built somewhere other than the two downloads and the two saves");
+  });
+
+  test("progressPlugin set outside load() and handleOnDestroy()", () => {
+    const root = fixture((r) => addMember(r, "    private fun adopt() {\n        progressPlugin = this\n    }\n"));
+    red(root, "sink", "progressPlugin is set somewhere other than load() and handleOnDestroy()");
+  });
+
+  test("an emit that posts anywhere else", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "(progressPlugin ?: this).notifyListeners(ATTACHMENT_PROGRESS_EVENT, payload)",
+        "this.notifyListeners(ATTACHMENT_PROGRESS_EVENT, payload)",
+      ),
+    );
+    red(root, "sink", "emitAttachmentProgress does more than post the payload");
+  });
+});
+
+describe("6b. the R1 methods: off main, channel ones refused on the legacy bridge", () => {
+  test("the channel save without the legacy-bridge refusal", () => {
+    const root = fixture((r) => {
+      const path = join(r, PLUGIN_REL);
+      const src = readFileSync(path, "utf8");
+      const fn = src.indexOf("fun textAttachmentSaveChunked(call: PluginCall) {");
+      const guard =
+        "        if (!MessageHandler.usingWebMessageListener) {\n" +
+        "            call.reject(\"{\\\"type\\\":\\\"unavailable\\\"}\")\n            return\n        }\n";
+      const at = src.indexOf(guard, fn);
+      assert.ok(at > fn && at < fn + 200, "guard not found");
+      writeFileSync(path, src.slice(0, at) + src.slice(at + guard.length));
+    });
+    red(root, "threads", "textAttachmentSaveChunked does not open with the legacy-bridge refusal");
+  });
+
+  test("the channel local id without the legacy-bridge refusal", () => {
+    const root = fixture((r) => {
+      const path = join(r, PLUGIN_REL);
+      const src = readFileSync(path, "utf8");
+      const fn = src.indexOf("fun textAttachmentLocalId(call: PluginCall) {");
+      const guard =
+        "        if (!MessageHandler.usingWebMessageListener) {\n" +
+        "            call.reject(\"{\\\"type\\\":\\\"unavailable\\\"}\")\n            return\n        }\n";
+      const at = src.indexOf(guard, fn);
+      assert.ok(at > fn && at < fn + 200, "guard not found");
+      writeFileSync(path, src.slice(0, at) + src.slice(at + guard.length));
+    });
+    red(root, "threads", "textAttachmentLocalId does not open with the legacy-bridge refusal");
+  });
+
+  test("the save itself on the plugin executor", () => {
+    const root = fixture((r) => replaceOnce(r, PLUGIN_REL, "runTransfer(call, chunkedSaves) {", "run(call) {"));
+    red(root, "threads", "the save does not run on chunkedSaves");
+  });
+
+  test("a save lookup that reads its arguments before it leaves the plugin thread", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "    fun attachmentSaveChunked(call: PluginCall) {\n        run(call) {\n            val messageId = requireString(call, \"messageId\")\n",
+        "    fun attachmentSaveChunked(call: PluginCall) {\n        val early = requireString(call, \"messageId\")\n        run(call) {\n            val messageId = early\n",
+      ),
+    );
+    red(root, "threads", "attachmentSaveChunked does work before it leaves the plugin thread");
+  });
+});
+
+describe("8. streamed saves: ids only, picker after the lookups, record first, delete on any error", () => {
+  test("deleteDocument skipped on an error", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "            } catch (error: Throwable) {\n                discardDocument(resolver, picked)\n",
+        "            } catch (error: Throwable) {\n",
+      ),
+    );
+    red(root, "saves", "a failed save does not delete the document");
+  });
+
+  test("a discard that never calls deleteDocument", () => {
+    const root = fixture((r) =>
+      replaceOnce(r, PLUGIN_REL, "DocumentsContract.deleteDocument(resolver, uri)", "false"),
+    );
+    red(root, "saves", "discardDocument does not delete the document");
+  });
+
+  test("the record dropped before the document is deleted", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "                discardDocument(resolver, picked)\n                dropPendingSave(app, uri)\n",
+        "                dropPendingSave(app, uri)\n                discardDocument(resolver, picked)\n",
+      ),
+    );
+    red(root, "saves", "a failed save does not delete the document, then drop the record");
+  });
+
+  test("an error swallowed instead of rejected", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "                releaseDocument(resolver, picked)\n                throw error\n",
+        "                releaseDocument(resolver, picked)\n",
+      ),
+    );
+    red(root, "saves", "then rethrow the error as it is");
+  });
+
+  test("the record written after the document is opened", () => {
+    const root = fixture((r) =>
+      moveAfter(r, "                recordPendingSave(app, uri)\n", "                val fd = openDetachedFd(resolver, picked)\n"),
+    );
+    red(root, "saves", "does not record the URI, then open the document");
+  });
+
+  test("the record written asynchronously", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "if (!prefs.edit().putStringSet(PENDING_SAVES_KEY, next).commit()) {",
+        "if (!prefs.edit().putStringSet(PENDING_SAVES_KEY, next).let { it.apply(); true }) {",
+      ),
+    );
+    red(root, "saves", "the record is not written synchronously");
+  });
+
+  test("a URI from the page", () => {
+    const root = fixture((r) =>
+      replaceOnce(r, PLUGIN_REL, "            val uri = picked.toString()\n", "            val uri = requireString(call, \"uri\")\n"),
+    );
+    red(root, "saves", "saveToDocument reads \"uri\" from the page");
+  });
+
+  test("a descriptor from the page", () => {
+    const root = fixture((r) =>
+      replaceOnce(r, PLUGIN_REL, "val fd = openDetachedFd(resolver, picked)", "val fd = call.getInt(\"fd\") ?: -1"),
+    );
+    red(root, "saves", "saveToDocument reads the call itself");
+    red(root, "saves", "does not record the URI, then open the document");
+  });
+
+  test("a type from the page", () => {
+    const root = fixture((r) =>
+      replaceOnce(r, PLUGIN_REL, ".setType(SAVE_DOCUMENT_MIME)", ".setType(call.getString(\"mime\"))"),
+    );
+    red(root, "saves", "pickSaveDocument lacks .setType(SAVE_DOCUMENT_MIME)");
+  });
+
+  test("the picker before the core's local id", () => {
+    const root = fixture((r) =>
+      moveAfter(
+        r,
+        "            engine.attachmentSaveLocalId(messageId, idx)\n",
+        "            pickSaveDocument(call, name, \"onDmSaveDocument\")\n",
+      ),
+    );
+    red(root, "saves", "attachmentSaveChunked does not ask the core for the name and the local id before the picker");
+  });
+
+  test("a channel save without the core's name", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "            val name = engine.channelAttachmentSaveName(channelId, messageId, idx)\n",
+        "            val name = messageId\n",
+      ),
+    );
+    red(root, "saves", "textAttachmentSaveChunked does not ask the core for the name");
+  });
+
+  test("a sweep that deletes a save in flight", () => {
+    const root = fixture((r) => replaceOnce(r, PLUGIN_REL, "if (entry !in savesInFlight) {", "if (entry.isNotEmpty()) {"));
+    red(root, "saves", "the sweep does not skip, under the lock, the saves this process is writing");
+  });
+
+  test("a sweep on main", () => {
+    const root = fixture((r) =>
+      replaceOnce(r, PLUGIN_REL, "chunkedSaves.execute { sweepPendingSaves(app) }", "sweepPendingSaves(app)"),
+    );
+    red(root, "saves", "load() does not sweep the record once, off main");
+  });
+
+  test("a callback that does more than hand the answer on", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "        saveToDocument(call, result, channel = true)\n",
+        "        saveToDocument(call, result, channel = call?.getBoolean(\"channel\") ?: true)\n",
+      ),
+    );
+    red(root, "saves", "onChannelSaveDocument does more than hand the answer to saveToDocument");
+  });
+});
+
+describe("9. networkMetered: unknown is metered", () => {
+  test("no connectivity service answers unmetered", () => {
+    const root = fixture((r) =>
+      replaceOnce(r, PLUGIN_REL, "manager?.isActiveNetworkMetered ?: true", "manager?.isActiveNetworkMetered ?: false"),
+    );
+    red(root, "metered", "networkMeteredNow does not answer metered");
+  });
+
+  test("a failed query answers unmetered", () => {
+    const root = fixture((r) =>
+      replaceOnce(r, PLUGIN_REL, "    } catch (error: Throwable) {\n        true\n    }\n", "    } catch (error: Throwable) {\n        false\n    }\n"),
+    );
+    red(root, "metered", "networkMeteredNow does not answer metered");
+  });
+
+  test("the method answers something of its own", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "resolveJson(call, if (networkMeteredNow(context)) \"true\" else \"false\")",
+        "resolveJson(call, \"false\")",
+      ),
+    );
+    red(root, "metered", "networkMetered does more than answer networkMeteredNow");
   });
 });
 

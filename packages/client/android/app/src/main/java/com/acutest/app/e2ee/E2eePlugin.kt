@@ -1,14 +1,20 @@
 package com.acutest.app.e2ee
 
+import android.app.Activity
 import android.app.AlertDialog
 import android.app.KeyguardManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentResolver
 import android.content.Context
+import android.content.Intent
 import android.graphics.Typeface
+import android.net.ConnectivityManager
+import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
 import android.os.SystemClock
+import android.provider.DocumentsContract
 import android.text.InputType
 import android.util.Base64
 import android.view.View
@@ -16,12 +22,14 @@ import android.view.WindowManager
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.activity.result.ActivityResult
 import com.acutest.app.AppLockState
 import com.getcapacitor.JSObject
 import com.getcapacitor.MessageHandler
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
+import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
 import java.io.DataOutputStream
 import java.io.IOException
@@ -121,6 +129,160 @@ private val protectedPrepares: ExecutorService =
  * like the protected transfer pools.
  */
 private val chunkedTransfers: ExecutorService = Executors.newFixedThreadPool(2)
+
+/**
+ * Streamed saves (Phase 4 renderer R1) run here: never main, never the
+ * plugin's executor, and not [chunkedTransfers], so a save never waits
+ * behind a download's thread. The core's one transfer slot serialises them
+ * with the downloads (`transfer_busy` for the second). Also sweeps the
+ * documents a killed process left. Process-wide, so a save outlives a
+ * recreated activity.
+ */
+private val chunkedSaves: ExecutorService = Executors.newFixedThreadPool(2)
+
+/**
+ * The plugin whose page gets [ATTACHMENT_PROGRESS_EVENT]: the last one
+ * loaded, so a download or save started by a plugin whose activity has gone
+ * reports to the page that replaced it. Cleared when that plugin is
+ * destroyed.
+ */
+@Volatile private var progressPlugin: E2eePlugin? = null
+
+/**
+ * The record of saves whose document may hold a partial file: one content
+ * URI per entry, written (synchronously) before the document is opened and
+ * removed once the save has answered. A URI still listed when the process
+ * starts was being written when the process died; [sweepPendingSaves]
+ * deletes it. Never sent to the page.
+ */
+private const val PENDING_SAVES_PREFS = "e2ee_pending_saves"
+private const val PENDING_SAVES_KEY = "documents"
+
+/** The documents a save of this process is writing; the sweep leaves them alone. */
+private val savesInFlight = HashSet<String>()
+
+/** Guards [savesInFlight] and every read-modify-write of the record. */
+private val pendingSavesLock = Any()
+
+/** The sweep runs once per process, at the first plugin load. */
+private val pendingSavesSwept = AtomicBoolean(false)
+
+/** What the document picker is told the file is; the name comes from the core. */
+private const val SAVE_DOCUMENT_MIME = "application/octet-stream"
+
+private fun pendingSaves(context: Context) =
+    context.getSharedPreferences(PENDING_SAVES_PREFS, Context.MODE_PRIVATE)
+
+/**
+ * List [uri] in the record before its document is opened. Refuses (throws)
+ * when the record cannot be written: a save that a crash could leave
+ * behind unswept does not start.
+ */
+private fun recordPendingSave(context: Context, uri: String) {
+    synchronized(pendingSavesLock) {
+        val prefs = pendingSaves(context)
+        val next = HashSet(prefs.getStringSet(PENDING_SAVES_KEY, null) ?: emptySet())
+        next.add(uri)
+        if (!prefs.edit().putStringSet(PENDING_SAVES_KEY, next).commit()) {
+            throw IOException("pending save not recorded")
+        }
+        savesInFlight.add(uri)
+    }
+}
+
+/** Take a finished save's [uri] off the record and out of [savesInFlight]. Never throws. */
+private fun dropPendingSave(context: Context, uri: String) {
+    try {
+        synchronized(pendingSavesLock) {
+            savesInFlight.remove(uri)
+            val prefs = pendingSaves(context)
+            val next = HashSet(prefs.getStringSet(PENDING_SAVES_KEY, null) ?: emptySet())
+            if (next.remove(uri)) prefs.edit().putStringSet(PENDING_SAVES_KEY, next).commit()
+        }
+    } catch (error: Exception) {
+        // The next start sweeps what is still listed.
+    }
+}
+
+/**
+ * Remove a document a save did not finish. Best effort: a provider without
+ * delete support refuses, and then the document is cut to zero bytes so no
+ * part of the plaintext stays in it. Never throws.
+ */
+private fun discardDocument(resolver: ContentResolver, uri: Uri) {
+    val deleted =
+        try {
+            DocumentsContract.deleteDocument(resolver, uri)
+        } catch (error: Exception) {
+            false
+        }
+    if (deleted) return
+    try {
+        resolver.openFileDescriptor(uri, "wt")?.close()
+    } catch (error: Exception) {
+        // Nothing more can be done here.
+    }
+}
+
+/** Give back the persisted grant a save took on [uri]. Never throws. */
+private fun releaseDocument(resolver: ContentResolver, uri: Uri) {
+    try {
+        resolver.releasePersistableUriPermission(
+            uri,
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+        )
+    } catch (error: Exception) {
+        // No grant was held.
+    }
+}
+
+/**
+ * Delete every document a save of an earlier process left listed, then drop
+ * it from the record. Each entry is handled under [pendingSavesLock] and
+ * skipped when a save of this process is writing it: a provider whose URIs
+ * are paths can hand a new save the URI of a document swept here. Runs on
+ * [chunkedSaves]; never throws.
+ */
+private fun sweepPendingSaves(context: Context) {
+    try {
+        val listed =
+            synchronized(pendingSavesLock) {
+                (pendingSaves(context).getStringSet(PENDING_SAVES_KEY, null) ?: emptySet()).toList()
+            }
+        val resolver = context.contentResolver
+        for (entry in listed) {
+            synchronized(pendingSavesLock) {
+                if (entry !in savesInFlight) {
+                    try {
+                        val uri = Uri.parse(entry)
+                        discardDocument(resolver, uri)
+                        releaseDocument(resolver, uri)
+                    } catch (error: Exception) {
+                        // Dropped all the same: a URI that cannot be read now never can.
+                    }
+                    val prefs = pendingSaves(context)
+                    val next = HashSet(prefs.getStringSet(PENDING_SAVES_KEY, null) ?: emptySet())
+                    if (next.remove(entry)) prefs.edit().putStringSet(PENDING_SAVES_KEY, next).commit()
+                }
+            }
+        }
+    } catch (error: Throwable) {
+        // Tried again at the next start.
+    }
+}
+
+/**
+ * Whether the active network is metered. Unknown is metered: no
+ * connectivity service, no active network or a failed query all answer
+ * `true`.
+ */
+internal fun networkMeteredNow(context: Context): Boolean =
+    try {
+        val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        manager?.isActiveNetworkMetered ?: true
+    } catch (error: Throwable) {
+        true
+    }
 
 /** One thread per transfer that can run, so a slow cut delays no other. */
 private val transferWatches = ScheduledThreadPoolExecutor(4).apply { removeOnCancelPolicy = true }
@@ -454,7 +616,8 @@ internal const val MESSAGES_REMOVED_EVENT = "e2ee-messages-removed"
 /**
  * The page event for a chunked download's progress, the desktop event of the
  * same name: `{local_id, done, total, phase}`, counts and the core's phase word
- * (`rehash`, `fetch` or `verify`) only. DM and channel downloads alike.
+ * (`rehash`, `fetch` or `verify`; `save` for a streamed save) only. DM and
+ * channel files alike.
  */
 internal const val ATTACHMENT_PROGRESS_EVENT = "e2ee-attachment-progress"
 
@@ -465,6 +628,13 @@ internal const val ATTACHMENT_PROGRESS_EVENT = "e2ee-attachment-progress"
  * shells' rule).
  */
 internal fun allowDirectArg(data: JSObject): Boolean = data.opt("allowDirect") == true
+
+/**
+ * `confirmed` as the page sent it (the user tapped to download a file above
+ * the core's confirm maximum): the same rule as [allowDirectArg], only a JSON
+ * `true` is `true`.
+ */
+internal fun confirmedArg(data: JSObject): Boolean = data.opt("confirmed") == true
 
 /** Whether the generic `call()` refuses [name] outright (see [GENERIC_CALL_REFUSED]). */
 internal fun genericCallRefuses(name: String): Boolean = name in GENERIC_CALL_REFUSED
@@ -534,6 +704,24 @@ class E2eePlugin : Plugin() {
     private val executor: ExecutorService = Executors.newCachedThreadPool()
 
     private fun engine() = E2eeNative.engine(context)
+
+    /**
+     * Takes over [ATTACHMENT_PROGRESS_EVENT] for this page, and once per
+     * process sweeps the documents of saves a killed process left half
+     * written ([sweepPendingSaves], off main).
+     */
+    override fun load() {
+        super.load()
+        progressPlugin = this
+        if (pendingSavesSwept.compareAndSet(false, true)) {
+            val app = context.applicationContext
+            try {
+                chunkedSaves.execute { sweepPendingSaves(app) }
+            } catch (error: RejectedExecutionException) {
+                pendingSavesSwept.set(false)
+            }
+        }
+    }
 
     /** Resolve with the engine's JSON payload under a single `json` key. */
     private fun resolveJson(call: PluginCall, json: String) {
@@ -1303,9 +1491,11 @@ class E2eePlugin : Plugin() {
 
     /**
      * Emit [ATTACHMENT_PROGRESS_EVENT] with exactly the desktop payload
-     * `{local_id, done, total, phase}`: never a URL, a token or a file byte.
-     * Called only from [AttachmentProgressRelay]; same carrier as
-     * [emitKeysChanged]. Returns at once (Capacitor posts the event).
+     * `{local_id, done, total, phase}`: never a URL, a token, a path or a
+     * file byte. Called only from [AttachmentProgressRelay]; same carrier as
+     * [emitKeysChanged], posted through [progressPlugin] so a recreated
+     * activity's page keeps getting the events of a transfer the old one
+     * started. Returns at once (Capacitor posts the event).
      */
     private fun emitAttachmentProgress(localId: String, done: Long, total: Long, phase: String) {
         val payload = JSObject()
@@ -1313,7 +1503,7 @@ class E2eePlugin : Plugin() {
         payload.put("done", done)
         payload.put("total", total)
         payload.put("phase", phase)
-        notifyListeners(ATTACHMENT_PROGRESS_EVENT, payload)
+        (progressPlugin ?: this).notifyListeners(ATTACHMENT_PROGRESS_EVENT, payload)
     }
 
     /**
@@ -2621,6 +2811,9 @@ class E2eePlugin : Plugin() {
         // one, whose dismiss answers Declined to the worker waiting on it.
         textDialogs.destroyed = true
         textDialogs.dismissAll()
+        // A running download or save goes on; its events go to the next
+        // plugin to load, or nowhere.
+        if (progressPlugin === this) progressPlugin = null
         super.handleOnDestroy()
     }
 
@@ -3621,8 +3814,9 @@ class E2eePlugin : Plugin() {
     // from BuildConfig when it built the engine, and answers
     // `transfer_failed` `{bad_base}` for anything else, before any request,
     // so there is no URL check here. Arguments are the desktop commands'
-    // (`localId`, `autumnBase`, `sessionToken`, `allowDirect`, `channelId`);
-    // `allowDirect` goes through [allowDirectArg] only. Answers are the
+    // (`localId`, `autumnBase`, `sessionToken`, `allowDirect`, `confirmed`,
+    // `channelId`); `allowDirect` goes through [allowDirectArg] only and
+    // `confirmed` through [confirmedArg] only. Answers are the
     // core's: the row state, or its JSON error through [rejectScrubbed].
     // Nothing here logs an argument, retries or formats an error.
     // ================================================================
@@ -3651,7 +3845,9 @@ class E2eePlugin : Plugin() {
      * row, digest-verified by the core before the row turns `ready`. Resolves
      * `{json}` with the row's state after the job (`"ready"`, `"pending"`,
      * `"failed"`, `"expired"`); rejects with the core's error (`transfer_busy`,
-     * `transfer_paused`, `transfer_failed`, ...). Progress goes out as
+     * `transfer_paused`, `transfer_failed`, ...); `transfer_paused`
+     * `{confirm}` for a file above the core's confirm maximum unless the
+     * page sent `confirmed: true`. Progress goes out as
      * [ATTACHMENT_PROGRESS_EVENT]. Never provisions.
      */
     @PluginMethod
@@ -3661,12 +3857,14 @@ class E2eePlugin : Plugin() {
             val autumnBase = requireString(call, "autumnBase")
             val sessionToken = requireString(call, "sessionToken")
             val allowDirect = allowDirectArg(call.data)
+            val confirmed = confirmedArg(call.data)
             val state =
                 engine().attachmentFetchChunked(
                     localId,
                     autumnBase,
                     sessionToken,
                     allowDirect,
+                    confirmed,
                     AttachmentProgressRelay(),
                 )
             resolveJson(call, org.json.JSONObject.quote(state))
@@ -3691,6 +3889,7 @@ class E2eePlugin : Plugin() {
             val autumnBase = requireString(call, "autumnBase")
             val sessionToken = requireString(call, "sessionToken")
             val allowDirect = allowDirectArg(call.data)
+            val confirmed = confirmedArg(call.data)
             val state =
                 engine().channelAttachmentFetchChunked(
                     channelId,
@@ -3698,6 +3897,7 @@ class E2eePlugin : Plugin() {
                     autumnBase,
                     sessionToken,
                     allowDirect,
+                    confirmed,
                     AttachmentProgressRelay(),
                 )
             resolveJson(call, org.json.JSONObject.quote(state))
@@ -3734,5 +3934,203 @@ class E2eePlugin : Plugin() {
             engine().attachmentAckFlush(autumnBase, sessionToken)
             resolveJson(call, "null")
         }
+    }
+
+    /**
+     * `e2ee_network_metered`: whether the active network is metered, so the
+     * page holds automatic downloads. Resolves `{json}` `true` or `false`;
+     * unknown is `true` ([networkMeteredNow]). Never rejects.
+     */
+    @PluginMethod
+    fun networkMetered(call: PluginCall) {
+        resolveJson(call, if (networkMeteredNow(context)) "true" else "false")
+    }
+
+    // ================================================================
+    // Streamed saves (Phase 4 renderer R1)
+    //
+    // The page names a file by ids only (`messageId`, `idx`, and `channelId`
+    // for a protected channel); it never gives a descriptor, a URI, a path
+    // or a type. The order is fixed: the core's save name and local id (a
+    // refusal rejects before any picker, and no key is unsealed while the
+    // picker is up), then the system document picker with that name, then
+    // the save into the picked document. Its URI is recorded before the
+    // document is opened, and a document a save did not finish is deleted,
+    // at once or at the next start. Answers `{json}` `"saved"` or
+    // `"dismissed"`, or rejects with the core's JSON error as it is.
+    // Progress is [ATTACHMENT_PROGRESS_EVENT] with phase `save`, under the
+    // row's local id; [attachmentFetchCancel] of that id stops a save too.
+    // A recreated activity does not stop a save: the core owns the
+    // descriptor and the thread is process-wide. Nothing here logs.
+    // ================================================================
+
+    /** The `idx` argument: a JSON integer, 0 or above. */
+    private fun requireIdx(call: PluginCall): UInt {
+        val idx = call.data.opt("idx")
+        if (idx !is Int || idx < 0) {
+            throw E2eeException.Failure("{\"type\":\"invalid_argument\",\"field\":\"idx\"}")
+        }
+        return idx.toUInt()
+    }
+
+    /**
+     * `e2ee_text_attachment_local_id`: the local id of file `idx` of message
+     * `messageId` in the protected channel `channelId`, for
+     * [textAttachmentFetchChunked] and [attachmentFetchCancel]. Resolves
+     * `{json}` with it as a JSON string; rejects with the core's error.
+     * Takes no transfer slot. Refused `unavailable` on the legacy bridge.
+     */
+    @PluginMethod
+    fun textAttachmentLocalId(call: PluginCall) {
+        if (!MessageHandler.usingWebMessageListener) {
+            call.reject("{\"type\":\"unavailable\"}")
+            return
+        }
+        run(call) {
+            val channelId = requireString(call, "channelId")
+            val messageId = requireString(call, "messageId")
+            val idx = requireIdx(call)
+            val localId = engine().channelAttachmentLocalId(channelId, messageId, idx)
+            resolveJson(call, org.json.JSONObject.quote(localId))
+        }
+    }
+
+    /** `e2ee_attachment_save_chunked`: save file `idx` of the DM message `messageId`. */
+    @PluginMethod
+    fun attachmentSaveChunked(call: PluginCall) {
+        run(call) {
+            val messageId = requireString(call, "messageId")
+            val idx = requireIdx(call)
+            val engine = engine()
+            val name = engine.attachmentSaveName(messageId, idx)
+            engine.attachmentSaveLocalId(messageId, idx)
+            pickSaveDocument(call, name, "onDmSaveDocument")
+        }
+    }
+
+    /**
+     * `e2ee_text_attachment_save_chunked`: [attachmentSaveChunked] for file
+     * `idx` of message `messageId` in the protected channel `channelId`.
+     * Refused `unavailable` on the legacy bridge.
+     */
+    @PluginMethod
+    fun textAttachmentSaveChunked(call: PluginCall) {
+        if (!MessageHandler.usingWebMessageListener) {
+            call.reject("{\"type\":\"unavailable\"}")
+            return
+        }
+        run(call) {
+            val channelId = requireString(call, "channelId")
+            val messageId = requireString(call, "messageId")
+            val idx = requireIdx(call)
+            val engine = engine()
+            val name = engine.channelAttachmentSaveName(channelId, messageId, idx)
+            engine.channelAttachmentSaveLocalId(channelId, messageId, idx)
+            pickSaveDocument(call, name, "onChannelSaveDocument")
+        }
+    }
+
+    /** Ask the system document picker for a new document named [name]; the answer goes to [callback]. */
+    private fun pickSaveDocument(call: PluginCall, name: String, callback: String) {
+        val intent =
+            Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType(SAVE_DOCUMENT_MIME)
+                .putExtra(Intent.EXTRA_TITLE, name)
+        bridge.executeOnMainThread {
+            try {
+                startActivityForResult(call, intent, callback)
+            } catch (error: Exception) {
+                call.reject("{\"type\":\"unavailable\"}")
+            }
+        }
+    }
+
+    @ActivityCallback
+    private fun onDmSaveDocument(call: PluginCall?, result: ActivityResult) {
+        saveToDocument(call, result, channel = false)
+    }
+
+    @ActivityCallback
+    private fun onChannelSaveDocument(call: PluginCall?, result: ActivityResult) {
+        saveToDocument(call, result, channel = true)
+    }
+
+    /**
+     * The picker's answer, on main, which only hands it on. No document:
+     * `"dismissed"`. A document, on [chunkedSaves]: keep the grant, record
+     * the URI, open the document truncated and detach its descriptor, hand
+     * that to the core (which owns and closes it from then on), then drop
+     * the record and give the grant back. Any failure first deletes the
+     * document, then drops the record and rejects with the error as it is.
+     * With no call to answer, the empty document the picker made is deleted
+     * and nothing is written.
+     */
+    private fun saveToDocument(call: PluginCall?, result: ActivityResult, channel: Boolean) {
+        val picked = if (result.resultCode == Activity.RESULT_OK) result.data?.data else null
+        val app = context.applicationContext
+        if (call == null) {
+            if (picked != null) {
+                try {
+                    chunkedSaves.execute { discardDocument(app.contentResolver, picked) }
+                } catch (error: RejectedExecutionException) {
+                    // Left empty: nothing was written to it.
+                }
+            }
+            return
+        }
+        if (picked == null) {
+            resolveJson(call, org.json.JSONObject.quote("dismissed"))
+            return
+        }
+        val granted = result.data?.flags ?: 0
+        runTransfer(call, chunkedSaves) {
+            val resolver = app.contentResolver
+            val uri = picked.toString()
+            keepGrant(resolver, picked, granted)
+            try {
+                recordPendingSave(app, uri)
+                val messageId = requireString(call, "messageId")
+                val idx = requireIdx(call)
+                val channelId = if (channel) requireString(call, "channelId") else null
+                val engine = engine()
+                val fd = openDetachedFd(resolver, picked)
+                if (channelId == null) {
+                    engine.attachmentSaveToFd(messageId, idx, fd, AttachmentProgressRelay())
+                } else {
+                    engine.channelAttachmentSaveToFd(channelId, messageId, idx, fd, AttachmentProgressRelay())
+                }
+            } catch (error: Throwable) {
+                discardDocument(resolver, picked)
+                dropPendingSave(app, uri)
+                releaseDocument(resolver, picked)
+                throw error
+            }
+            dropPendingSave(app, uri)
+            releaseDocument(resolver, picked)
+            resolveJson(call, org.json.JSONObject.quote("saved"))
+        }
+    }
+
+    /** Persist the picker's grant on [uri] when it offers one, so a sweep at the next start can delete it. */
+    private fun keepGrant(resolver: ContentResolver, uri: Uri, flags: Int) {
+        if ((flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) == 0) return
+        val modes = flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        if (modes == 0) return
+        try {
+            resolver.takePersistableUriPermission(uri, modes)
+        } catch (error: Exception) {
+            // The save goes on; only a crash sweep could then fail to delete.
+        }
+    }
+
+    /**
+     * Open [uri] for writing, truncated, and detach its descriptor: the int
+     * is the caller's to hand to the core, which closes it. The
+     * ParcelFileDescriptor is closed (a no-op once detached).
+     */
+    private fun openDetachedFd(resolver: ContentResolver, uri: Uri): Int {
+        val document = resolver.openFileDescriptor(uri, "wt") ?: throw IOException("document not opened")
+        return document.use { it.detachFd() }
     }
 }

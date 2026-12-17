@@ -405,6 +405,43 @@ class E2eeGenericCallTest {
         }
     }
 
+    // ---- Renderer R1: the confirm tap ----
+
+    /**
+     * By calling the reader on Capacitor's own call object: only a JSON `true` is the user's tap
+     * to download a file above the core's confirm maximum. The string "true", 1, an object, an
+     * array, JSON null, `false` and an absent key are all `false`.
+     */
+    @Test
+    fun confirmedIsTrueOnlyForAJsonTrue() {
+        val data =
+            JSObject(
+                "{\"yes\":true,\"no\":false,\"word\":\"true\",\"one\":1,\"nil\":null," +
+                    "\"list\":[true],\"object\":{\"confirmed\":true}}",
+            )
+        val keys = listOf("yes", "no", "word", "one", "nil", "list", "object", "absent")
+        for (key in keys) {
+            val one = JSObject()
+            if (data.has(key)) one.put("confirmed", data.get(key))
+            val call = PluginCall(null, "E2ee", "1", "attachmentFetchChunked", one)
+            assertEquals("confirmed from '$key'", key == "yes", confirmedArg(call.data))
+        }
+    }
+
+    @Test
+    fun chunkedFetchesReadConfirmedOnlyThroughItsReader() {
+        assertEquals("the literal appears only in the reader", 1, count(code, "\"confirmed\""))
+        assertFalse(code.contains("getBoolean(\"confirmed\""))
+        for (signature in listOf(
+            "fun attachmentFetchChunked(call: PluginCall)",
+            "fun textAttachmentFetchChunked(call: PluginCall)",
+        )) {
+            val method = code.substring(body(signature))
+            assertEquals("$signature reads confirmed once", 1, count(method, "confirmedArg(call.data)"))
+            assertEquals("$signature passes what it read", 1, count(method, "confirmed,"))
+        }
+    }
+
     /**
      * The autumn pin is native setup: one call, in [E2eeNative.engine]'s synchronized creation,
      * with the BuildConfig value, after the engine is constructed and before it is stored or

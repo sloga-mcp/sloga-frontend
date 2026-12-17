@@ -22,15 +22,34 @@
  *     defaultConfig (so no flavor overrides it), as EXPECTED_AUTUMN_BASE.
  *  4. `allowDirect` is true only for a JSON `true`: the reader is
  *     `data.opt("allowDirect") == true`, the only place the key is named, and
- *     each chunked download reads it once through that reader.
+ *     each chunked download reads it once through that reader. `confirmed`
+ *     (renderer R1, the tap above the core's confirm maximum) has the same
+ *     rule through `confirmedArg`.
  *  5. The progress sink returns at once and never reaches the engine: the
  *     relay class does nothing but hand the event to emitAttachmentProgress,
- *     which only builds the payload and posts it. A sink that called the
- *     engine, wipe or restore would deadlock: the download that called the
- *     sink holds the core's transfer slot, and wipe and restore wait for it.
- *  6. The four methods are `@PluginMethod`s off main: the two downloads and
- *     the ack flush on their own pool, the cancel on the plugin executor, and
- *     the channel download refused on the legacy bridge.
+ *     which only builds the payload and posts it (to the last plugin loaded,
+ *     `progressPlugin`, set only by load() and cleared only by
+ *     handleOnDestroy). A sink that called the engine, wipe or restore would
+ *     deadlock: the download or save that called the sink holds the core's
+ *     transfer slot, and wipe and restore wait for it. A relay is built only
+ *     by the two downloads and the two saves.
+ *  6. The methods are `@PluginMethod`s off main: the two downloads and the
+ *     ack flush on their own pool, the cancel, the channel local id and the
+ *     two saves' lookups on the plugin executor, and every channel method
+ *     refused on the legacy bridge.
+ *  8. Streamed saves (renderer R1, plan F6): the page gives ids only
+ *     (`messageId`, `idx`, `channelId`), never a descriptor, URI, path or
+ *     type. Each save asks the core for the name and the local id before
+ *     the picker; the picker is ACTION_CREATE_DOCUMENT with the core's name
+ *     and the generic type. On the picker's answer, on the save pool: the
+ *     URI is recorded (synchronously, a failed write refuses) before the
+ *     document is opened truncated and its descriptor detached; the
+ *     descriptor goes only to the core's `*SaveToFd`; any failure deletes
+ *     the document (DocumentsContract.deleteDocument) before the record is
+ *     dropped and the error is rethrown as it is. load() sweeps the record
+ *     once per process, off main, skipping the saves in flight.
+ *  9. `networkMetered` answers the platform's reading, and unknown (no
+ *     service, a failed query) is metered.
  *  7. Every AndroidManifest.xml and network security config under
  *     android/app/src, and the one-shot `attachmentFetch` with the helpers it
  *     runs on (MAX_ATTACHMENT_CIPHERTEXT, openAutumn, readBounded), are
@@ -315,12 +334,19 @@ export function checkAndroidE2eeFetch(root, { repo = null, useGit = true } = {})
       fail("allow-direct", `${name} must read allowDirect once, through allowDirectArg, and pass that value`);
     }
   }
+  checkConfirmed(plugin, fail);
 
   // ---- 5. the progress sink returns at once and never reaches the engine ----
   checkSink(plugin, fail);
 
-  // ---- 6. the four methods: plugin methods, off main ----
+  // ---- 6. the methods: plugin methods, off main ----
   checkMethods(plugin, fail);
+
+  // ---- 8. streamed saves ----
+  checkSaves(plugin, fail);
+
+  // ---- 9. metered: unknown is metered ----
+  checkMetered(plugin, fail);
 
   // ---- 7. byte-identical to the baseline ----
   checkBaseline(root, plugin.source, { repo, useGit }, fail, notes);
@@ -417,8 +443,29 @@ function checkSink(plugin, fail) {
   if (count(code, "AttachmentProgressSink") !== 2) {
     fail("sink", "AttachmentProgressSink is implemented somewhere other than AttachmentProgressRelay");
   }
-  if (count(code, "AttachmentProgressRelay()") !== 2) {
-    fail("sink", "AttachmentProgressRelay is built somewhere other than the two downloads");
+  // Built only as the sink of the two downloads and the two saves.
+  const builders = [
+    "fun attachmentFetchChunked(call: PluginCall)",
+    "fun textAttachmentFetchChunked(call: PluginCall)",
+    "private fun saveToDocument(",
+  ].map((s) => plugin.body(s));
+  const inBuilders = builders.reduce((n, b) => n + (b.error ? 0 : count(b.text, "AttachmentProgressRelay()")), 0);
+  if (count(code, "AttachmentProgressRelay()") !== 4 || inBuilders !== 4) {
+    fail("sink", "AttachmentProgressRelay is built somewhere other than the two downloads and the two saves");
+  }
+  // The page that gets the events: set by load(), cleared by handleOnDestroy.
+  const assigned = [...code.matchAll(/\bprogressPlugin\s*=[^=]/g)].length;
+  const load = plugin.body("override fun load()");
+  const destroy = plugin.body("override fun handleOnDestroy()");
+  if (
+    assigned !== 2 ||
+    count(code, "@Volatile private var progressPlugin: E2eePlugin? = null\n") !== 1 ||
+    load.error ||
+    count(load.text, "progressPlugin = this\n") !== 1 ||
+    destroy.error ||
+    count(destroy.text, "if (progressPlugin === this) progressPlugin = null\n") !== 1
+  ) {
+    fail("sink", "progressPlugin is set somewhere other than load() and handleOnDestroy()");
   }
   const relay = plugin.body("private inner class AttachmentProgressRelay");
   const emit = plugin.body("private fun emitAttachmentProgress(");
@@ -453,7 +500,7 @@ function checkSink(plugin, fail) {
       'payload.put("done", done)',
       'payload.put("total", total)',
       'payload.put("phase", phase)',
-      "notifyListeners(ATTACHMENT_PROGRESS_EVENT, payload)",
+      "(progressPlugin ?: this).notifyListeners(ATTACHMENT_PROGRESS_EVENT, payload)",
     ]);
     const extra = emit.text
       .split("\n")
@@ -478,6 +525,9 @@ function checkMethods(plugin, fail) {
     textAttachmentFetchChunked: "runTransfer(call, chunkedTransfers) {",
     attachmentAckFlush: "runTransfer(call, chunkedTransfers) {",
     attachmentFetchCancel: "run(call) {",
+    textAttachmentLocalId: "run(call) {",
+    attachmentSaveChunked: "run(call) {",
+    textAttachmentSaveChunked: "run(call) {",
   };
   for (const [name, runner] of Object.entries(methods)) {
     const signature = `fun ${name}(call: PluginCall)`;
@@ -494,13 +544,247 @@ function checkMethods(plugin, fail) {
       fail("threads", `${name} uses the plugin executor`);
     }
   }
-  const channel = plugin.body("fun textAttachmentFetchChunked(call: PluginCall)");
-  if (!channel.error) {
+  for (const name of ["textAttachmentFetchChunked", "textAttachmentLocalId", "textAttachmentSaveChunked"]) {
+    const channel = plugin.body(`fun ${name}(call: PluginCall)`);
+    if (channel.error) continue;
     const guard = "if (!MessageHandler.usingWebMessageListener) {";
     const g = channel.text.indexOf(guard);
     if (g < 0 || channel.text.slice(1, g).trim() !== "") {
-      fail("threads", "textAttachmentFetchChunked does not open with the legacy-bridge refusal");
+      fail("threads", `${name} does not open with the legacy-bridge refusal`);
     }
+  }
+  // The save pool: one fixed pool of 2, used by the save itself, the
+  // no-call discard and the load() sweep, and nothing else.
+  const saves = "private val chunkedSaves: ExecutorService = Executors.newFixedThreadPool(2)";
+  if (count(code, saves) !== 1) fail("threads", "chunkedSaves is not one fixed pool of 2");
+  if (count(code, "chunkedSaves") !== 4 || count(code, "runTransfer(call, chunkedSaves) {") !== 1) {
+    fail("threads", "chunkedSaves serves something other than the save, its discard and the sweep");
+  }
+  const save = plugin.body("private fun saveToDocument(");
+  if (!save.error && count(save.text, "runTransfer(call, chunkedSaves) {") !== 1) {
+    fail("threads", "the save does not run on chunkedSaves");
+  }
+}
+
+/** 4b. `confirmed`: a JSON true only, read once per download through its reader. */
+function checkConfirmed(plugin, fail) {
+  const { code } = plugin;
+  const reader = 'internal fun confirmedArg(data: JSObject): Boolean = data.opt("confirmed") == true\n';
+  if (count(code, reader) !== 1) fail("confirmed", "the confirmedArg reader is not exactly `data.opt(\"confirmed\") == true`");
+  if (count(code, '"confirmed"') !== 1) {
+    fail("confirmed", `"confirmed" is named ${count(code, '"confirmed"')} times (must be 1, in the reader)`);
+  }
+  for (const name of ["attachmentFetchChunked", "textAttachmentFetchChunked"]) {
+    const m = plugin.body(`fun ${name}(call: PluginCall)`);
+    if (m.error) {
+      fail("confirmed", m.error);
+      continue;
+    }
+    const uses = (m.text.match(/\bconfirmed\b/g) ?? []).length;
+    // Right after allowDirect, the order of the core's arguments.
+    const order = /\n\s*allowDirect,\n\s*confirmed,\n\s*AttachmentProgressRelay\(\),\n/.test(m.text);
+    if (count(m.text, "val confirmed = confirmedArg(call.data)") !== 1 || uses !== 2 || count(m.text, "confirmed,") !== 1 || !order) {
+      fail("confirmed", `${name} must read confirmed once, through confirmedArg, and pass that value after allowDirect`);
+    }
+  }
+}
+
+/** The text of an expression-bodied declaration: from `signature` to the next blank line. */
+function declText(code, signature) {
+  const at = code.indexOf(signature);
+  if (at < 0 || code.indexOf(signature, at + 1) >= 0) return null;
+  const end = code.indexOf("\n\n", at);
+  return code.slice(at, end < 0 ? code.length : end);
+}
+
+/** Indexes of `needles` in `text`, in order; -1 for a missing one. */
+const positions = (text, needles) => needles.map((n) => text.indexOf(n));
+const ascending = (list) => list.every((v, i) => v >= 0 && (i === 0 || v > list[i - 1]));
+
+function checkSaves(plugin, fail) {
+  const { code } = plugin;
+  const part = (signature) => {
+    const b = plugin.body(signature);
+    if (b.error) fail("saves", b.error);
+    return b.error ? null : b.text;
+  };
+  const dm = part("fun attachmentSaveChunked(call: PluginCall)");
+  const channel = part("fun textAttachmentSaveChunked(call: PluginCall)");
+  const save = part("private fun saveToDocument(");
+  const pick = part("private fun pickSaveDocument(");
+  const idx = part("private fun requireIdx(call: PluginCall): UInt");
+  const open = part("private fun openDetachedFd(");
+  const discard = part("private fun discardDocument(");
+  const record = part("private fun recordPendingSave(");
+  const load = part("override fun load()");
+  const sweep = part("private fun sweepPendingSaves(");
+
+  // The page gives ids only: these bodies read nothing else from the call.
+  for (const [label, text] of [
+    ["attachmentSaveChunked", dm],
+    ["textAttachmentSaveChunked", channel],
+    ["saveToDocument", save],
+  ]) {
+    if (text === null) continue;
+    for (const m of text.matchAll(/requireString\(call, "([^"]*)"\)/g)) {
+      if (m[1] !== "messageId" && m[1] !== "channelId") fail("saves", `${label} reads "${m[1]}" from the page`);
+    }
+    const other = text.match(/\bcall\s*\.\s*(data|get[A-Za-z]*|opt[A-Za-z]*)\b/);
+    if (other) fail("saves", `${label} reads the call itself ('${other[0]}'): ids only, through the readers`);
+  }
+  if (
+    idx !== null &&
+    (count(idx, 'val idx = call.data.opt("idx")\n') !== 1 ||
+      count(idx, "call.") !== 1 ||
+      !idx.includes("if (idx !is Int || idx < 0) {"))
+  ) {
+    fail("saves", "requireIdx does not read exactly `idx` as a non-negative Int");
+  }
+
+  // Name and local id from the core before the picker, for each save.
+  const lookups = [
+    [dm, "attachmentSaveChunked", "engine.attachmentSaveName(messageId, idx)", "engine.attachmentSaveLocalId(messageId, idx)", '"onDmSaveDocument"'],
+    [
+      channel,
+      "textAttachmentSaveChunked",
+      "engine.channelAttachmentSaveName(channelId, messageId, idx)",
+      "engine.channelAttachmentSaveLocalId(channelId, messageId, idx)",
+      '"onChannelSaveDocument"',
+    ],
+  ];
+  for (const [text, label, name, localId, callback] of lookups) {
+    if (text === null) continue;
+    const at = positions(text, [`val name = ${name}`, localId, `pickSaveDocument(call, name, ${callback})`]);
+    if (!ascending(at) || count(text, "pickSaveDocument(") !== 1) {
+      fail("saves", `${label} does not ask the core for the name and the local id before the picker`);
+    }
+  }
+  if (count(code, "pickSaveDocument(") !== 3) fail("saves", "the picker is opened from somewhere other than the two saves");
+  if (count(code, "@ActivityCallback") !== 2) fail("saves", "the plugin has activity callbacks other than the two saves'");
+  for (const [cb, channelFlag] of [
+    ["onDmSaveDocument", "false"],
+    ["onChannelSaveDocument", "true"],
+  ]) {
+    const b = plugin.body(`private fun ${cb}(call: PluginCall?, result: ActivityResult)`);
+    if (b.error) fail("saves", b.error);
+    else if (b.text.replace(/\s+/g, "") !== `{saveToDocument(call,result,channel=${channelFlag})}`) {
+      fail("saves", `${cb} does more than hand the answer to saveToDocument`);
+    }
+  }
+
+  // The picker: a new document, the core's name, the generic type.
+  if (pick !== null) {
+    for (const need of [
+      "Intent(Intent.ACTION_CREATE_DOCUMENT)",
+      ".addCategory(Intent.CATEGORY_OPENABLE)",
+      ".setType(SAVE_DOCUMENT_MIME)",
+      ".putExtra(Intent.EXTRA_TITLE, name)",
+      "startActivityForResult(call, intent, callback)",
+    ]) {
+      if (count(pick, need) !== 1) fail("saves", `pickSaveDocument lacks ${need}`);
+    }
+  }
+  if (count(code, 'private const val SAVE_DOCUMENT_MIME = "application/octet-stream"\n') !== 1 || count(code, "SAVE_DOCUMENT_MIME") !== 2) {
+    fail("saves", "the picker's type is not the generic application/octet-stream constant");
+  }
+
+  // The save: dismissed answers, the record before the open, the descriptor
+  // only to the core, any failure deletes the document first.
+  if (save !== null) {
+    if (count(save, 'resolveJson(call, org.json.JSONObject.quote("dismissed"))') !== 1) {
+      fail("saves", "a dismissed picker does not answer \"dismissed\"");
+    }
+    // The try of the Throwable catch (the nearest try before it; none is nested in it).
+    const catchAt = save.indexOf("} catch (error: Throwable) {");
+    const tryAt = catchAt >= 0 ? save.lastIndexOf("try {\n", catchAt) : -1;
+    const body = tryAt >= 0 && catchAt > tryAt ? save.slice(tryAt, catchAt) : "";
+    const steps = positions(body, [
+      "recordPendingSave(app, uri)",
+      "val fd = openDetachedFd(resolver, picked)",
+      "engine.attachmentSaveToFd(messageId, idx, fd, AttachmentProgressRelay())",
+      "engine.channelAttachmentSaveToFd(channelId, messageId, idx, fd, AttachmentProgressRelay())",
+    ]);
+    if (!ascending(steps)) {
+      fail("saves", "the save does not record the URI, then open the document, then hand the descriptor to the core, all in its try");
+    }
+    if (save.indexOf("keepGrant(resolver, picked, granted)") < 0 || save.indexOf("keepGrant(") > tryAt) {
+      fail("saves", "the grant is not kept before the save's try");
+    }
+    const handler = catchAt >= 0 ? save.slice(catchAt) : "";
+    // The catch block, up to its closing brace (no string in it holds a brace).
+    let depth = 0;
+    let end = -1;
+    for (let i = handler.indexOf("{"); i >= 0 && i < handler.length; i++) {
+      if (handler[i] === "{") depth++;
+      else if (handler[i] === "}" && --depth === 0) {
+        end = i;
+        break;
+      }
+    }
+    const caught = end > 0 ? handler.slice(0, end) : "";
+    const cleanup = positions(caught, ["discardDocument(resolver, picked)", "dropPendingSave(app, uri)", "throw error"]);
+    if (!ascending(cleanup)) {
+      fail("saves", "a failed save does not delete the document, then drop the record, then rethrow the error as it is");
+    }
+    const after = end > 0 ? handler.slice(end) : "";
+    if (!ascending(positions(after, ["dropPendingSave(app, uri)", 'resolveJson(call, org.json.JSONObject.quote("saved"))']))) {
+      fail("saves", "a finished save does not drop the record before it answers \"saved\"");
+    }
+  }
+  for (const fn of ["attachmentSaveToFd(", "channelAttachmentSaveToFd(", "detachFd()", "openDetachedFd(", "recordPendingSave("]) {
+    const want = fn === "openDetachedFd(" || fn === "recordPendingSave(" ? 2 : 1;
+    if (count(code, fn) !== want) fail("saves", `${fn} appears ${count(code, fn)} times (must be ${want})`);
+  }
+  if (open !== null && (count(open, 'resolver.openFileDescriptor(uri, "wt")') !== 1 || count(open, "document.use { it.detachFd() }") !== 1)) {
+    fail("saves", "openDetachedFd does not open the document truncated and detach its descriptor");
+  }
+  if (discard !== null && count(discard, "DocumentsContract.deleteDocument(resolver, uri)") !== 1) {
+    fail("saves", "discardDocument does not delete the document");
+  }
+  if (record !== null) {
+    if (record.includes(".apply()") || count(record, ".commit()") !== 1 || !/if \(!prefs\.edit\(\)[^\n]*\.commit\(\)\) \{\n\s*throw /.test(record)) {
+      fail("saves", "the record is not written synchronously, refusing when the write fails");
+    }
+    if (record.indexOf("savesInFlight.add(uri)") < record.indexOf(".commit()")) {
+      fail("saves", "a save is marked in flight before it is recorded");
+    }
+  }
+  if (load !== null && (count(load, "if (pendingSavesSwept.compareAndSet(false, true)) {") !== 1 || count(load, "chunkedSaves.execute { sweepPendingSaves(app) }") !== 1)) {
+    fail("saves", "load() does not sweep the record once, off main");
+  }
+  if (sweep !== null) {
+    const skip = sweep.indexOf("if (entry !in savesInFlight) {");
+    const del = sweep.indexOf("discardDocument(resolver, uri)");
+    if (skip < 0 || del < skip || count(sweep, "synchronized(pendingSavesLock) {") !== 2) {
+      fail("saves", "the sweep does not skip, under the lock, the saves this process is writing");
+    }
+  }
+  if (count(code, "sweepPendingSaves(") !== 2) fail("saves", "the sweep runs from somewhere other than load()");
+}
+
+function checkMetered(plugin, fail) {
+  const { code } = plugin;
+  const method = plugin.body("fun networkMetered(call: PluginCall)");
+  if (method.error) {
+    fail("metered", method.error);
+    return;
+  }
+  if (!plugin.annotated(method.at)) fail("metered", "networkMetered is not a @PluginMethod");
+  const flat = method.text.replace(/\s+/g, " ").trim();
+  if (flat !== '{ resolveJson(call, if (networkMeteredNow(context)) "true" else "false") }') {
+    fail("metered", "networkMetered does more than answer networkMeteredNow");
+  }
+  const reader = declText(code, "internal fun networkMeteredNow(context: Context): Boolean =");
+  if (reader === null) {
+    fail("metered", "networkMeteredNow is not declared once");
+    return;
+  }
+  const want =
+    "internal fun networkMeteredNow(context: Context): Boolean = try { " +
+    "val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager " +
+    "manager?.isActiveNetworkMetered ?: true } catch (error: Throwable) { true }";
+  if (reader.replace(/\s+/g, " ").trim() !== want) {
+    fail("metered", "networkMeteredNow does not answer metered for no service and for a failed query");
   }
 }
 
@@ -596,7 +880,7 @@ function main(argv) {
     console.error(`${TAG} FAILED: ${failures.length} check(s)`);
     process.exit(1);
   }
-  console.log(`${TAG} OK: pin, allowDirect, progress sink, threads and baseline files`);
+  console.log(`${TAG} OK: pin, allowDirect, confirmed, progress sink, threads, saves, metered and baseline files`);
 }
 
 // Run only as a CLI; the test imports the checks.
