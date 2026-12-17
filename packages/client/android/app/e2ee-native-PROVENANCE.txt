@@ -1,10 +1,10 @@
 # libacutest_e2ee.so + acutest_e2ee.kt provenance. Written by regen-android.sh; do not edit.
 format: regen-android/1
 generator: acutest-desktop/src-tauri/e2ee-android/scripts/regen-android.sh
-generated_utc: 2026-12-16T15:14:07Z
-desktop_commit: 9b32c02f0ef9115e14912a44f1d2169617e14f2f
+generated_utc: 2026-12-17T10:53:14Z
+desktop_commit: 4275b043e85b527130c6dc274f9e4c1d3296afe3
 desktop_branch: wsl/p4-slice4
-tree.e2ee-core: c83dcc8d4cbae07a5128051cb8089f5cb40cbcd3
+tree.e2ee-core: 8efe09479a379869323a25f36d1e6826eaf9ee05
 tree.e2ee-android: b645c8ed5932292ea9b8109ca83ef5f5418bc314
 dirty: false
 rustc: rustc 1.97.1 (8bab26f4f 2026-07-14)
@@ -20,10 +20,10 @@ bindgen: uniffi-bindgen generate --library <unstripped arm64-v8a .so> --language
 kt_cross_abi: byte-identical from arm64-v8a, armeabi-v7a, x86_64
 kt_checksums: 134
 regen_rule: Regenerate whenever acutest-desktop/src-tauri/e2ee-core or e2ee-android changes, from a clean committed desktop tree: cargo-ndk release builds for arm64-v8a, armeabi-v7a and x86_64 with CARGO_PROFILE_RELEASE_STRIP=false; acutest_e2ee.kt from uniffi-bindgen --library on the unstripped arm64-v8a .so, byte-identical from the other two ABIs; shipped .so = llvm-strip --strip-all of the unstripped one; commit the 3 .so, the .kt and this file together.
-sha256.unstripped.arm64-v8a: 7fac190c1a61cac17fe3d5290a61adfef6bdc8350b2814d9627b2421c53b1bd0
-sha256.unstripped.armeabi-v7a: 274cacea6270f17aaa5e94c77b06635067517b9c8a00c4508175c8a626320c07
-sha256.unstripped.x86_64: 8e28537457ed328967e1fe513ed538044f1876cacda665a924d8bd75814b3d3e
-sha256.shipped.arm64-v8a: 591d9a85ca8665d1ad739920c6dcd0d149343d108d66d42eb7a36ff60ef32f1b
-sha256.shipped.armeabi-v7a: df6f2879374dcc9d508948bec6742952234749ff36f05d012fa56a0dba7def62
-sha256.shipped.x86_64: 0867e711ca9acf974635c13cf2a6180dace567512e98e5b080f1e3f8706b9f08
+sha256.unstripped.arm64-v8a: 03722d3fa7c537e62b00b74ea0ba4063a6f42bf2916bdafc74b6e5535ee631d2
+sha256.unstripped.armeabi-v7a: f66580ca92a4442b132e3fb1e0bcf60c1d54db375eed53fc8782215959c6aee7
+sha256.unstripped.x86_64: adbc68823076f9745a00e4531a57db6611684039e47086d9784256e4d0db5d6b
+sha256.shipped.arm64-v8a: cd8cebec02816dee0fc7311b2e89e7ef0437c99bb9f8016b79aa7d173c0e4128
+sha256.shipped.armeabi-v7a: fe2bfb70f1916010e9949cc00b2bfc64136efdd0ad7fdd9e96cdf00c67010ab4
+sha256.shipped.x86_64: 3fb902132144e89b7019b290bbd4cdd5c610e5e9377c57bbcee9bf180f0ab86c
 sha256.kt: ea421766f9601e403810b54ffebe4067e9d601a3945b5bd694864f2c320a374b
