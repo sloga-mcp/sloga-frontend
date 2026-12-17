@@ -1060,6 +1060,20 @@ internal open class UniffiVTableCallbackInterfaceTextConfirm(
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -1103,6 +1117,12 @@ fun uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_recipients(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_recipients_group(
 ): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_save_local_id(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_save_name(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_save_to_fd(
+): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_store(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_backup_create(
@@ -1118,6 +1138,14 @@ fun uniffi_acutest_e2ee_checksum_method_e2eeengine_backup_rotate(
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_backup_status(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_channel_attachment_fetch_chunked(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_channel_attachment_local_id(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_channel_attachment_save_local_id(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_channel_attachment_save_name(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_channel_attachment_save_to_fd(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_confirm_peer_downgrade(
 ): Short
@@ -1423,7 +1451,7 @@ fun uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_ciphertext(`ptr`: Pointe
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_fetch_cancel(`ptr`: Pointer,`localId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
-fun uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_fetch_chunked(`ptr`: Pointer,`localId`: RustBuffer.ByValue,`autumnBase`: RustBuffer.ByValue,`sessionToken`: RustBuffer.ByValue,`allowDirect`: Byte,`progress`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_fetch_chunked(`ptr`: Pointer,`localId`: RustBuffer.ByValue,`autumnBase`: RustBuffer.ByValue,`sessionToken`: RustBuffer.ByValue,`allowDirect`: Byte,`confirmed`: Byte,`progress`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_mark_unavailable(`ptr`: Pointer,`localId`: RustBuffer.ByValue,`expired`: Byte,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
@@ -1433,6 +1461,12 @@ fun uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_recipients(`ptr`: Pointe
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_recipients_group(`ptr`: Pointer,`conversationId`: RustBuffer.ByValue,`selfUserId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_save_local_id(`ptr`: Pointer,`messageId`: RustBuffer.ByValue,`idx`: Int,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_save_name(`ptr`: Pointer,`messageId`: RustBuffer.ByValue,`idx`: Int,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_save_to_fd(`ptr`: Pointer,`messageId`: RustBuffer.ByValue,`idx`: Int,`fd`: Int,`progress`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_store(`ptr`: Pointer,`localId`: RustBuffer.ByValue,`bytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_backup_create(`ptr`: Pointer,`userId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1447,8 +1481,16 @@ fun uniffi_acutest_e2ee_fn_method_e2eeengine_backup_rotate(`ptr`: Pointer,`userI
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_backup_status(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
-fun uniffi_acutest_e2ee_fn_method_e2eeengine_channel_attachment_fetch_chunked(`ptr`: Pointer,`channelId`: RustBuffer.ByValue,`localId`: RustBuffer.ByValue,`autumnBase`: RustBuffer.ByValue,`sessionToken`: RustBuffer.ByValue,`allowDirect`: Byte,`progress`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_channel_attachment_fetch_chunked(`ptr`: Pointer,`channelId`: RustBuffer.ByValue,`localId`: RustBuffer.ByValue,`autumnBase`: RustBuffer.ByValue,`sessionToken`: RustBuffer.ByValue,`allowDirect`: Byte,`confirmed`: Byte,`progress`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_channel_attachment_local_id(`ptr`: Pointer,`channelId`: RustBuffer.ByValue,`messageId`: RustBuffer.ByValue,`idx`: Int,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_channel_attachment_save_local_id(`ptr`: Pointer,`channelId`: RustBuffer.ByValue,`messageId`: RustBuffer.ByValue,`idx`: Int,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_channel_attachment_save_name(`ptr`: Pointer,`channelId`: RustBuffer.ByValue,`messageId`: RustBuffer.ByValue,`idx`: Int,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_channel_attachment_save_to_fd(`ptr`: Pointer,`channelId`: RustBuffer.ByValue,`messageId`: RustBuffer.ByValue,`idx`: Int,`fd`: Int,`progress`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_confirm_peer_downgrade(`ptr`: Pointer,`conversationId`: RustBuffer.ByValue,`accept`: Byte,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_confirm_receipts(`ptr`: Pointer,`conversation`: RustBuffer.ByValue,`deliveredTo`: RustBuffer.ByValue,`openedTo`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1835,10 +1877,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_ciphertext() != 7129.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_fetch_cancel() != 29904.toShort()) {
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_fetch_cancel() != 39706.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_fetch_chunked() != 48287.toShort()) {
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_fetch_chunked() != 4786.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_mark_unavailable() != 49597.toShort()) {
@@ -1851,6 +1893,15 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_recipients_group() != 30177.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_save_local_id() != 46627.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_save_name() != 23199.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_save_to_fd() != 28145.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_attachment_store() != 26517.toShort()) {
@@ -1874,7 +1925,19 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_backup_status() != 8434.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_channel_attachment_fetch_chunked() != 234.toShort()) {
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_channel_attachment_fetch_chunked() != 52604.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_channel_attachment_local_id() != 31230.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_channel_attachment_save_local_id() != 56740.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_channel_attachment_save_name() != 26996.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_channel_attachment_save_to_fd() != 3207.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_confirm_peer_downgrade() != 40636.toShort()) {
@@ -2195,7 +2258,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_update() != 24751.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_wipe() != 10872.toShort()) {
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_wipe() != 58212.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_keyprotector_protect() != 64859.toShort()) {
@@ -2407,6 +2470,29 @@ public object FfiConverterUInt: FfiConverter<UInt, Int> {
 
     override fun write(value: UInt, buf: ByteBuffer) {
         buf.putInt(value.toInt())
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterInt: FfiConverter<Int, Int> {
+    override fun lift(value: Int): Int {
+        return value
+    }
+
+    override fun read(buf: ByteBuffer): Int {
+        return buf.getInt()
+    }
+
+    override fun lower(value: Int): Int {
+        return value
+    }
+
+    override fun allocationSize(value: Int) = 4UL
+
+    override fun write(value: Int, buf: ByteBuffer) {
+        buf.putInt(value)
     }
 }
 
@@ -2655,18 +2741,21 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
 
 
 /**
- * Kotlin-implemented progress sink of ONE chunked attachment fetch, passed
- * per call to [`E2eeEngine::attachment_fetch_chunked`] /
+ * Kotlin-implemented progress sink of ONE chunked attachment fetch or
+ * streamed save, passed per call to
+ * [`E2eeEngine::attachment_fetch_chunked`] /
  * [`E2eeEngine::channel_attachment_fetch_chunked`] (the iOS crate's trait,
- * same shape). Core has already throttled the events (at most one per
- * 250 ms, plus every phase change and the last one): Kotlin emits each as
- * the `e2ee-attachment-progress` event `{ local_id, done, total, phase }`
- * as it is, with no throttle and no field of its own. `phase` is core's
- * word (`rehash`, `fetch` or `verify`). No URL, token or file byte is ever
- * passed here.
+ * same shape) and to the `*_save_to_fd` calls. Core has already throttled
+ * the events (at most one per 250 ms, plus every phase change and the last
+ * one): Kotlin emits each as the `e2ee-attachment-progress` event
+ * `{ local_id, done, total, phase }` as it is, with no throttle and no
+ * field of its own. `phase` is core's
+ * word (`rehash`, `fetch` or `verify`; `save` for a save). No URL, token,
+ * path or file byte is ever passed here.
  *
- * Called on a thread core starts for the job (the last event on the
- * thread that called the fetch), never the main thread. Kotlin returns at
+ * Called on a thread core starts for a fetch's job (the last event on the
+ * thread that called the fetch), or on the thread that called a save,
+ * never the main thread. Kotlin returns at
  * once (hand the event to the bridge, never block) and never calls the
  * engine from here.
  *
@@ -2683,18 +2772,21 @@ public interface AttachmentProgressSink {
 }
 
 /**
- * Kotlin-implemented progress sink of ONE chunked attachment fetch, passed
- * per call to [`E2eeEngine::attachment_fetch_chunked`] /
+ * Kotlin-implemented progress sink of ONE chunked attachment fetch or
+ * streamed save, passed per call to
+ * [`E2eeEngine::attachment_fetch_chunked`] /
  * [`E2eeEngine::channel_attachment_fetch_chunked`] (the iOS crate's trait,
- * same shape). Core has already throttled the events (at most one per
- * 250 ms, plus every phase change and the last one): Kotlin emits each as
- * the `e2ee-attachment-progress` event `{ local_id, done, total, phase }`
- * as it is, with no throttle and no field of its own. `phase` is core's
- * word (`rehash`, `fetch` or `verify`). No URL, token or file byte is ever
- * passed here.
+ * same shape) and to the `*_save_to_fd` calls. Core has already throttled
+ * the events (at most one per 250 ms, plus every phase change and the last
+ * one): Kotlin emits each as the `e2ee-attachment-progress` event
+ * `{ local_id, done, total, phase }` as it is, with no throttle and no
+ * field of its own. `phase` is core's
+ * word (`rehash`, `fetch` or `verify`; `save` for a save). No URL, token,
+ * path or file byte is ever passed here.
  *
- * Called on a thread core starts for the job (the last event on the
- * thread that called the fetch), never the main thread. Kotlin returns at
+ * Called on a thread core starts for a fetch's job (the last event on the
+ * thread that called the fetch), or on the thread that called a save,
+ * never the main thread. Kotlin returns at
  * once (hand the event to the bridge, never block) and never calls the
  * engine from here.
  *
@@ -3040,10 +3132,11 @@ public interface E2eeEngineInterface {
     fun `attachmentCiphertext`(`localId`: kotlin.String): kotlin.ByteArray
     
     /**
-     * Cancel the running fetch of `local_id`, if any: it stops within about
-     * a second with `transfer_paused` `{cancelled}` and keeps its partial
-     * file. Anything else is a no-op. Called from another thread than the
-     * fetch's; never blocks on it.
+     * Cancel the running fetch or save of `local_id`, if any: it stops
+     * within about a second with `transfer_paused` `{cancelled}` (a fetch
+     * keeps its partial file; a save's document is for Kotlin to delete).
+     * Anything else is a no-op. Called from another thread than the
+     * transfer's; never blocks on it.
      */
     fun `attachmentFetchCancel`(`localId`: kotlin.String)
     
@@ -3054,18 +3147,22 @@ public interface E2eeEngineInterface {
      * core set (`pending` after a first digest mismatch, `failed`,
      * `expired`). `allow_direct` lets core use the direct store transport;
      * Kotlin passes `false` when the webview sent none or a non-boolean.
+     * `confirmed` is the user's tap: without it a row above core's
+     * `CONFIRM_FETCH_MAX` answers `transfer_paused` `{confirm}` before its
+     * part file is touched. Kotlin passes `true` only for a JSON `true`.
      * `progress` receives this fetch's events.
      *
-     * Errors (core's JSON): `transfer_busy` while another fetch or an ack
-     * flush runs, or a wipe or restore holds the store; `transfer_paused`
-     * (the partial file is kept, the next call resumes; `cancelled` after
-     * [`Self::attachment_fetch_cancel`] or a wipe); `transfer_failed`
+     * Errors (core's JSON): `transfer_busy` while another fetch, a save or
+     * an ack flush runs, or a wipe or restore holds the store;
+     * `transfer_paused` (the partial file is kept, the next call resumes;
+     * `cancelled` after [`Self::attachment_fetch_cancel`] or a wipe,
+     * `confirm` above); `transfer_failed`
      * (`bad_base` when `autumn_base` is not the pinned base, or nothing is
      * pinned); `attachment_unavailable` for a row that is not a chunked
      * inbound `pending` row (`unprovisioned` when there is no store, which
      * this never creates). BLOCKS for the whole download.
      */
-    fun `attachmentFetchChunked`(`localId`: kotlin.String, `autumnBase`: kotlin.String, `sessionToken`: kotlin.String, `allowDirect`: kotlin.Boolean, `progress`: AttachmentProgressSink): kotlin.String
+    fun `attachmentFetchChunked`(`localId`: kotlin.String, `autumnBase`: kotlin.String, `sessionToken`: kotlin.String, `allowDirect`: kotlin.Boolean, `confirmed`: kotlin.Boolean, `progress`: AttachmentProgressSink): kotlin.String
     
     /**
      * Mark a pending inbound attachment permanently unavailable
@@ -3089,6 +3186,52 @@ public interface E2eeEngineInterface {
      * JSON array of recipient devices for a GROUP blob upload.
      */
     fun `attachmentRecipientsGroup`(`conversationId`: kotlin.String, `selfUserId`: kotlin.String): kotlin.String
+    
+    /**
+     * The local id the save of file `idx` of the DM message `message_id`
+     * reports its progress under (and that
+     * [`Self::attachment_fetch_cancel`] stops it by). Same refusals as
+     * [`Self::attachment_save_name`]; takes no transfer slot.
+     */
+    fun `attachmentSaveLocalId`(`messageId`: kotlin.String, `idx`: kotlin.UInt): kotlin.String
+    
+    /**
+     * The sanitized name the document picker suggests for file `idx` of
+     * the DM message `message_id`: any `ready` row up to the DM streamed
+     * ceiling, with the save's own refusals (`invalid_argument`
+     * `{message_id}` for an unknown slot or a bad id, the deleted / expired
+     * / view-once answers, `attachment_unavailable` for a row that is not
+     * `ready` or is `too_large`; `unprovisioned` with no store). Reads
+     * metadata only; takes no transfer slot and unseals no key.
+     */
+    fun `attachmentSaveName`(`messageId`: kotlin.String, `idx`: kotlin.UInt): kotlin.String
+    
+    /**
+     * Decrypt file `idx` of the DM message `message_id` into the document
+     * whose descriptor `fd` Kotlin detached (`ParcelFileDescriptor
+     * .detachFd()`). This call owns `fd` from its first line and closes it
+     * exactly once on every answer, the early refusals included; Kotlin
+     * never touches it again. A negative `fd` is `invalid_argument`
+     * `{fd}`, and nothing is closed.
+     *
+     * Core verifies the whole file against the row's digest before the
+     * first plaintext byte is written, then decrypts into the document
+     * segment by segment and checks the digest again before the final
+     * sync. On ANY error Kotlin deletes the document. `progress` gets
+     * `phase` `save` events (plaintext bytes written) under the local id
+     * [`Self::attachment_save_local_id`] answers.
+     *
+     * Errors (core's JSON): `transfer_busy` while a fetch, another save or
+     * an ack flush runs, or a wipe or restore holds the store;
+     * `transfer_paused` `{cancelled}` after
+     * [`Self::attachment_fetch_cancel`] of the row's local id, a wipe, or
+     * the message going away mid-save; `attachment_unavailable`
+     * (`deleted` when the message went away before the end,
+     * `unprovisioned` with no store, which this never creates); the
+     * refusals of [`Self::attachment_save_name`]. BLOCKS for the whole
+     * save.
+     */
+    fun `attachmentSaveToFd`(`messageId`: kotlin.String, `idx`: kotlin.UInt, `fd`: kotlin.Int, `progress`: AttachmentProgressSink)
     
     /**
      * Store fetched ciphertext for a pending inbound attachment. Digest
@@ -3143,7 +3286,37 @@ public interface E2eeEngineInterface {
      * `channel_id`. Same answers; channel files are never acked. Progress
      * events carry the local id only.
      */
-    fun `channelAttachmentFetchChunked`(`channelId`: kotlin.String, `localId`: kotlin.String, `autumnBase`: kotlin.String, `sessionToken`: kotlin.String, `allowDirect`: kotlin.Boolean, `progress`: AttachmentProgressSink): kotlin.String
+    fun `channelAttachmentFetchChunked`(`channelId`: kotlin.String, `localId`: kotlin.String, `autumnBase`: kotlin.String, `sessionToken`: kotlin.String, `allowDirect`: kotlin.Boolean, `confirmed`: kotlin.Boolean, `progress`: AttachmentProgressSink): kotlin.String
+    
+    /**
+     * The local id of file `idx` of message `message_id` in the protected
+     * channel `channel_id`, for [`Self::channel_attachment_fetch_chunked`]
+     * and [`Self::attachment_fetch_cancel`]. Another channel's slot and an
+     * unknown one are both `invalid_argument` `{message_id}`; no store is
+     * `attachment_unavailable` `{unprovisioned}`. Takes no transfer slot.
+     */
+    fun `channelAttachmentLocalId`(`channelId`: kotlin.String, `messageId`: kotlin.String, `idx`: kotlin.UInt): kotlin.String
+    
+    /**
+     * [`Self::attachment_save_local_id`] for file `idx` of message
+     * `message_id` in the protected channel `channel_id`.
+     */
+    fun `channelAttachmentSaveLocalId`(`channelId`: kotlin.String, `messageId`: kotlin.String, `idx`: kotlin.UInt): kotlin.String
+    
+    /**
+     * [`Self::attachment_save_name`] for file `idx` of message
+     * `message_id` in the protected channel `channel_id`. Another
+     * channel's slot answers as an unknown one.
+     */
+    fun `channelAttachmentSaveName`(`channelId`: kotlin.String, `messageId`: kotlin.String, `idx`: kotlin.UInt): kotlin.String
+    
+    /**
+     * [`Self::attachment_save_to_fd`] for file `idx` of message
+     * `message_id` in the protected channel `channel_id`; core also checks
+     * the plaintext hash of the signed ref before the first byte is
+     * written. Same ownership of `fd`, same answers.
+     */
+    fun `channelAttachmentSaveToFd`(`channelId`: kotlin.String, `messageId`: kotlin.String, `idx`: kotlin.UInt, `fd`: kotlin.Int, `progress`: AttachmentProgressSink)
     
     /**
      * Resolve a peer's downgrade prompt (design §5.2 [G2: 1]) — the local
@@ -4104,9 +4277,9 @@ public interface E2eeEngineInterface {
      * and `split` is held across the deletion so a `split_stage` racing
      * this wipe cannot stage against the store after it is gone.
      *
-     * A chunked fetch is cancelled and waited for first (see the body), so
-     * it answers `transfer_paused` `{cancelled}`; a fetch started during
-     * the wipe is `transfer_busy`.
+     * A chunked fetch or streamed save is cancelled and waited for first
+     * (see the body), so it answers `transfer_paused` `{cancelled}`; one
+     * started during the wipe is `transfer_busy`.
      */
     fun `wipe`()
     
@@ -4337,10 +4510,11 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
 
     
     /**
-     * Cancel the running fetch of `local_id`, if any: it stops within about
-     * a second with `transfer_paused` `{cancelled}` and keeps its partial
-     * file. Anything else is a no-op. Called from another thread than the
-     * fetch's; never blocks on it.
+     * Cancel the running fetch or save of `local_id`, if any: it stops
+     * within about a second with `transfer_paused` `{cancelled}` (a fetch
+     * keeps its partial file; a save's document is for Kotlin to delete).
+     * Anything else is a no-op. Called from another thread than the
+     * transfer's; never blocks on it.
      */override fun `attachmentFetchCancel`(`localId`: kotlin.String)
         = 
     callWithPointer {
@@ -4360,23 +4534,27 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
      * core set (`pending` after a first digest mismatch, `failed`,
      * `expired`). `allow_direct` lets core use the direct store transport;
      * Kotlin passes `false` when the webview sent none or a non-boolean.
+     * `confirmed` is the user's tap: without it a row above core's
+     * `CONFIRM_FETCH_MAX` answers `transfer_paused` `{confirm}` before its
+     * part file is touched. Kotlin passes `true` only for a JSON `true`.
      * `progress` receives this fetch's events.
      *
-     * Errors (core's JSON): `transfer_busy` while another fetch or an ack
-     * flush runs, or a wipe or restore holds the store; `transfer_paused`
-     * (the partial file is kept, the next call resumes; `cancelled` after
-     * [`Self::attachment_fetch_cancel`] or a wipe); `transfer_failed`
+     * Errors (core's JSON): `transfer_busy` while another fetch, a save or
+     * an ack flush runs, or a wipe or restore holds the store;
+     * `transfer_paused` (the partial file is kept, the next call resumes;
+     * `cancelled` after [`Self::attachment_fetch_cancel`] or a wipe,
+     * `confirm` above); `transfer_failed`
      * (`bad_base` when `autumn_base` is not the pinned base, or nothing is
      * pinned); `attachment_unavailable` for a row that is not a chunked
      * inbound `pending` row (`unprovisioned` when there is no store, which
      * this never creates). BLOCKS for the whole download.
      */
-    @Throws(E2eeException::class)override fun `attachmentFetchChunked`(`localId`: kotlin.String, `autumnBase`: kotlin.String, `sessionToken`: kotlin.String, `allowDirect`: kotlin.Boolean, `progress`: AttachmentProgressSink): kotlin.String {
+    @Throws(E2eeException::class)override fun `attachmentFetchChunked`(`localId`: kotlin.String, `autumnBase`: kotlin.String, `sessionToken`: kotlin.String, `allowDirect`: kotlin.Boolean, `confirmed`: kotlin.Boolean, `progress`: AttachmentProgressSink): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
     uniffiRustCallWithError(E2eeException) { _status ->
     UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_fetch_chunked(
-        it, FfiConverterString.lower(`localId`),FfiConverterString.lower(`autumnBase`),FfiConverterString.lower(`sessionToken`),FfiConverterBoolean.lower(`allowDirect`),FfiConverterTypeAttachmentProgressSink.lower(`progress`),_status)
+        it, FfiConverterString.lower(`localId`),FfiConverterString.lower(`autumnBase`),FfiConverterString.lower(`sessionToken`),FfiConverterBoolean.lower(`allowDirect`),FfiConverterBoolean.lower(`confirmed`),FfiConverterTypeAttachmentProgressSink.lower(`progress`),_status)
 }
     }
     )
@@ -4447,6 +4625,84 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
     }
     )
     }
+    
+
+    
+    /**
+     * The local id the save of file `idx` of the DM message `message_id`
+     * reports its progress under (and that
+     * [`Self::attachment_fetch_cancel`] stops it by). Same refusals as
+     * [`Self::attachment_save_name`]; takes no transfer slot.
+     */
+    @Throws(E2eeException::class)override fun `attachmentSaveLocalId`(`messageId`: kotlin.String, `idx`: kotlin.UInt): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_save_local_id(
+        it, FfiConverterString.lower(`messageId`),FfiConverterUInt.lower(`idx`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * The sanitized name the document picker suggests for file `idx` of
+     * the DM message `message_id`: any `ready` row up to the DM streamed
+     * ceiling, with the save's own refusals (`invalid_argument`
+     * `{message_id}` for an unknown slot or a bad id, the deleted / expired
+     * / view-once answers, `attachment_unavailable` for a row that is not
+     * `ready` or is `too_large`; `unprovisioned` with no store). Reads
+     * metadata only; takes no transfer slot and unseals no key.
+     */
+    @Throws(E2eeException::class)override fun `attachmentSaveName`(`messageId`: kotlin.String, `idx`: kotlin.UInt): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_save_name(
+        it, FfiConverterString.lower(`messageId`),FfiConverterUInt.lower(`idx`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Decrypt file `idx` of the DM message `message_id` into the document
+     * whose descriptor `fd` Kotlin detached (`ParcelFileDescriptor
+     * .detachFd()`). This call owns `fd` from its first line and closes it
+     * exactly once on every answer, the early refusals included; Kotlin
+     * never touches it again. A negative `fd` is `invalid_argument`
+     * `{fd}`, and nothing is closed.
+     *
+     * Core verifies the whole file against the row's digest before the
+     * first plaintext byte is written, then decrypts into the document
+     * segment by segment and checks the digest again before the final
+     * sync. On ANY error Kotlin deletes the document. `progress` gets
+     * `phase` `save` events (plaintext bytes written) under the local id
+     * [`Self::attachment_save_local_id`] answers.
+     *
+     * Errors (core's JSON): `transfer_busy` while a fetch, another save or
+     * an ack flush runs, or a wipe or restore holds the store;
+     * `transfer_paused` `{cancelled}` after
+     * [`Self::attachment_fetch_cancel`] of the row's local id, a wipe, or
+     * the message going away mid-save; `attachment_unavailable`
+     * (`deleted` when the message went away before the end,
+     * `unprovisioned` with no store, which this never creates); the
+     * refusals of [`Self::attachment_save_name`]. BLOCKS for the whole
+     * save.
+     */
+    @Throws(E2eeException::class)override fun `attachmentSaveToFd`(`messageId`: kotlin.String, `idx`: kotlin.UInt, `fd`: kotlin.Int, `progress`: AttachmentProgressSink)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_attachment_save_to_fd(
+        it, FfiConverterString.lower(`messageId`),FfiConverterUInt.lower(`idx`),FfiConverterInt.lower(`fd`),FfiConverterTypeAttachmentProgressSink.lower(`progress`),_status)
+}
+    }
+    
     
 
     
@@ -4577,16 +4833,89 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
      * `channel_id`. Same answers; channel files are never acked. Progress
      * events carry the local id only.
      */
-    @Throws(E2eeException::class)override fun `channelAttachmentFetchChunked`(`channelId`: kotlin.String, `localId`: kotlin.String, `autumnBase`: kotlin.String, `sessionToken`: kotlin.String, `allowDirect`: kotlin.Boolean, `progress`: AttachmentProgressSink): kotlin.String {
+    @Throws(E2eeException::class)override fun `channelAttachmentFetchChunked`(`channelId`: kotlin.String, `localId`: kotlin.String, `autumnBase`: kotlin.String, `sessionToken`: kotlin.String, `allowDirect`: kotlin.Boolean, `confirmed`: kotlin.Boolean, `progress`: AttachmentProgressSink): kotlin.String {
             return FfiConverterString.lift(
     callWithPointer {
     uniffiRustCallWithError(E2eeException) { _status ->
     UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_channel_attachment_fetch_chunked(
-        it, FfiConverterString.lower(`channelId`),FfiConverterString.lower(`localId`),FfiConverterString.lower(`autumnBase`),FfiConverterString.lower(`sessionToken`),FfiConverterBoolean.lower(`allowDirect`),FfiConverterTypeAttachmentProgressSink.lower(`progress`),_status)
+        it, FfiConverterString.lower(`channelId`),FfiConverterString.lower(`localId`),FfiConverterString.lower(`autumnBase`),FfiConverterString.lower(`sessionToken`),FfiConverterBoolean.lower(`allowDirect`),FfiConverterBoolean.lower(`confirmed`),FfiConverterTypeAttachmentProgressSink.lower(`progress`),_status)
 }
     }
     )
     }
+    
+
+    
+    /**
+     * The local id of file `idx` of message `message_id` in the protected
+     * channel `channel_id`, for [`Self::channel_attachment_fetch_chunked`]
+     * and [`Self::attachment_fetch_cancel`]. Another channel's slot and an
+     * unknown one are both `invalid_argument` `{message_id}`; no store is
+     * `attachment_unavailable` `{unprovisioned}`. Takes no transfer slot.
+     */
+    @Throws(E2eeException::class)override fun `channelAttachmentLocalId`(`channelId`: kotlin.String, `messageId`: kotlin.String, `idx`: kotlin.UInt): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_channel_attachment_local_id(
+        it, FfiConverterString.lower(`channelId`),FfiConverterString.lower(`messageId`),FfiConverterUInt.lower(`idx`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * [`Self::attachment_save_local_id`] for file `idx` of message
+     * `message_id` in the protected channel `channel_id`.
+     */
+    @Throws(E2eeException::class)override fun `channelAttachmentSaveLocalId`(`channelId`: kotlin.String, `messageId`: kotlin.String, `idx`: kotlin.UInt): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_channel_attachment_save_local_id(
+        it, FfiConverterString.lower(`channelId`),FfiConverterString.lower(`messageId`),FfiConverterUInt.lower(`idx`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * [`Self::attachment_save_name`] for file `idx` of message
+     * `message_id` in the protected channel `channel_id`. Another
+     * channel's slot answers as an unknown one.
+     */
+    @Throws(E2eeException::class)override fun `channelAttachmentSaveName`(`channelId`: kotlin.String, `messageId`: kotlin.String, `idx`: kotlin.UInt): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_channel_attachment_save_name(
+        it, FfiConverterString.lower(`channelId`),FfiConverterString.lower(`messageId`),FfiConverterUInt.lower(`idx`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * [`Self::attachment_save_to_fd`] for file `idx` of message
+     * `message_id` in the protected channel `channel_id`; core also checks
+     * the plaintext hash of the signed ref before the first byte is
+     * written. Same ownership of `fd`, same answers.
+     */
+    @Throws(E2eeException::class)override fun `channelAttachmentSaveToFd`(`channelId`: kotlin.String, `messageId`: kotlin.String, `idx`: kotlin.UInt, `fd`: kotlin.Int, `progress`: AttachmentProgressSink)
+        = 
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_channel_attachment_save_to_fd(
+        it, FfiConverterString.lower(`channelId`),FfiConverterString.lower(`messageId`),FfiConverterUInt.lower(`idx`),FfiConverterInt.lower(`fd`),FfiConverterTypeAttachmentProgressSink.lower(`progress`),_status)
+}
+    }
+    
     
 
     
@@ -6699,9 +7028,9 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
      * and `split` is held across the deletion so a `split_stage` racing
      * this wipe cannot stage against the store after it is gone.
      *
-     * A chunked fetch is cancelled and waited for first (see the body), so
-     * it answers `transfer_paused` `{cancelled}`; a fetch started during
-     * the wipe is `transfer_busy`.
+     * A chunked fetch or streamed save is cancelled and waited for first
+     * (see the body), so it answers `transfer_paused` `{cancelled}`; one
+     * started during the wipe is `transfer_busy`.
      */
     @Throws(E2eeException::class)override fun `wipe`()
         = 
