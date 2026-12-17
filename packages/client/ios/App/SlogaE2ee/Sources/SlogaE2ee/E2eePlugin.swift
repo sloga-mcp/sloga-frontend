@@ -24,6 +24,14 @@
 //     page as `e2ee-attachment-progress` through an AttachmentProgressRelay;
 //   - chunkedFetchCancel: `call` runs the cancel on `fetchCancelWorker`, so
 //     it never waits behind the download it stops;
+//   - chunkedSave: `call` runs a streamed save of a chunked DM attachment
+//     on `fetchWorker` too (the engine runs one transfer at a time):
+//     AttachmentTransfer asks the engine for the file's name, shows the
+//     folder picker, then streams the file into the picked folder. Its
+//     progress goes out like a download's, phase "save"; the answer is
+//     "saved" or "dismissed", never a path;
+//   - networkMetered: `call` answers from the current network path
+//     (NetworkMeter, Support.swift) without the engine; unknown is metered;
 //   - out: refused as an unknown command.
 // The autumn base the engine may send the session token to is pinned once,
 // where the engine is built (E2eeRuntime.engine(), Support.swift), from
@@ -117,6 +125,11 @@ public final class E2eePlugin: CAPPlugin, CAPBridgedPlugin {
         // handleJSCall), and an attach in load() would let that instance take
         // the push from the registered one. SlogaBridgeViewController attaches
         // the one instance it registers (W2 Stage 5 MINOR 3).
+        // The metered answer needs a path observed before the first ask.
+        NetworkMeter.shared.beginMonitoring()
+        // Temps a streamed save left when the app died mid-save, removed
+        // off main, once per process, best effort.
+        AttachmentTransfer.sweepLeftoverSaves()
     }
 
     /// The hook RecoverySheet runs once per kept bundle, on its flow
@@ -210,6 +223,19 @@ public final class E2eePlugin: CAPPlugin, CAPBridgedPlugin {
                     return .json(try Self.runFetchCancel(name, E2eeCallArgs(call)))
                 }
             }
+        case .chunkedSave:
+            // On the fetch worker, after any download already queued; the
+            // save's progress goes to this plugin instance's listeners.
+            let progress = AttachmentProgressRelay(self)
+            Self.fetchWorker.submit {
+                dispatchPrecondition(condition: .notOnQueue(.main))
+                Self.settle(call) {
+                    return .json(try Self.runSave(name, E2eeCallArgs(call), progress))
+                }
+            }
+        case .networkMetered:
+            // No engine call and nothing that blocks: answered here.
+            call.resolve(["json": NetworkMeter.shared.isMetered() ? "true" : "false"])
         case .dedicated, .out:
             // A dedicated command sent through `call` would skip its own
             // method and thread: refuse it exactly like an unknown one.
@@ -994,8 +1020,10 @@ private extension E2eePlugin {
     /// commands take; the engine builds every request and refuses any base
     /// but the pinned one before sending anything, so nothing here looks at
     /// a URL.
-    /// `allowDirect` is true only for a JSON `true` (absent, null or any
-    /// other value is false, never an error). A fetch resolves the row's
+    /// `allowDirect` and `confirmed` are each true only for a JSON `true`
+    /// (absent, null or any other value is false, never an error);
+    /// `confirmed` is the user's tap on a file above this device's confirm
+    /// maximum, which the engine refuses without it. A fetch resolves the row's
     /// state as a JSON string, the flush `null`; errors are the core's
     /// JSON. Neither the token nor any other argument or result is logged.
     static func runFetch(_ name: String, _ args: E2eeCallArgs, _ progress: AttachmentProgressRelay) throws -> String {
@@ -1008,6 +1036,7 @@ private extension E2eePlugin {
                 autumnBase: args.string("autumnBase"),
                 sessionToken: args.string("sessionToken"),
                 allowDirect: args.isTrue("allowDirect"),
+                confirmed: args.isTrue("confirmed"),
                 progress: progress
             ))
         case "e2ee_text_attachment_fetch_chunked":
@@ -1017,6 +1046,7 @@ private extension E2eePlugin {
                 autumnBase: args.string("autumnBase"),
                 sessionToken: args.string("sessionToken"),
                 allowDirect: args.isTrue("allowDirect"),
+                confirmed: args.isTrue("confirmed"),
                 progress: progress
             ))
         case "e2ee_attachment_ack_flush":
@@ -1041,6 +1071,28 @@ private extension E2eePlugin {
         case "e2ee_attachment_fetch_cancel":
             try engine.attachmentFetchCancel(localId: args.string("localId"))
             return "null"
+        default:
+            throw E2eeReject.invalidArgument("name")
+        }
+    }
+
+    /// The streamed save of a chunked DM attachment (Phase 4 renderer R1),
+    /// on the fetch worker. The case labels are exactly the `.chunkedSave`
+    /// names of E2eeCommands. The arguments are the ids only: the file's
+    /// name comes from the engine and the folder from the native picker
+    /// (AttachmentTransfer.saveChunked). Resolves "saved" or "dismissed" as
+    /// a JSON string, never the written file's path; errors are the core's
+    /// JSON or the transfer's fixed rejections. The engine cancel of the
+    /// file's local id (e2ee_attachment_fetch_cancel) stops a save too.
+    static func runSave(_ name: String, _ args: E2eeCallArgs, _ progress: AttachmentProgressRelay) throws -> String {
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        switch name {
+        case "e2ee_attachment_save_chunked":
+            return try jsonQuote(AttachmentTransfer.saveChunked(
+                messageId: args.string("messageId"),
+                idx: args.uint32("idx"),
+                progress: progress
+            ))
         default:
             throw E2eeReject.invalidArgument("name")
         }
@@ -1256,7 +1308,8 @@ struct E2eeCallArgs {
 
     /// True only for a JSON `true`. Absent, null, `false`, the number 1, the
     /// string "true" or anything else is false, never an error: the one
-    /// lenient reader, for a flag whose safe value is off (`allowDirect`).
+    /// lenient reader, for a flag whose safe value is off (`allowDirect`,
+    /// `confirmed`).
     func isTrue(_ key: String) -> Bool {
         guard let number = value(key) as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
             return false

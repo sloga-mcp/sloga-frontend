@@ -17,6 +17,7 @@
 //     stack overflow).
 import AcutestE2eeBindings
 import Foundation
+import Network
 import UIKit
 
 /// A plugin rejection. `json` is exactly the string the webview's
@@ -215,6 +216,75 @@ final class E2eeRuntime: @unchecked Sendable {
         let task = BackgroundTask(name: name)
         defer { task.end() }
         return try body()
+    }
+}
+
+/// Whether the current network is metered (`e2ee_network_metered`, Phase 4
+/// renderer R1 D5), for the page's large-download policy: expensive
+/// (cellular, a personal hotspot) or constrained (Low Data Mode). Unknown
+/// counts as metered: before the first path update, or with no usable path,
+/// the answer is true, so a doubt never starts a large download by itself.
+/// No engine call; any thread.
+final class NetworkMeter: @unchecked Sendable {
+    static let shared = NetworkMeter()
+
+    /// What one path update said.
+    struct Observed: Equatable {
+        let satisfied: Bool
+        let expensive: Bool
+        let constrained: Bool
+    }
+
+    private let lock = NSLock()
+    private var monitor: NWPathMonitor?
+    private var latest: Observed?
+
+    /// Starts observing the network, once; later calls do nothing.
+    func beginMonitoring() {
+        lock.lock()
+        defer { lock.unlock() }
+        if monitor != nil {
+            return
+        }
+        let started = NWPathMonitor()
+        started.pathUpdateHandler = { [weak self] path in
+            self?.observe(Observed(
+                satisfied: path.status == .satisfied,
+                expensive: path.isExpensive,
+                constrained: path.isConstrained
+            ))
+        }
+        started.start(queue: DispatchQueue(label: "gg.sloga.e2ee.network-meter"))
+        monitor = started
+    }
+
+    /// Whether the network is metered now; true while unknown.
+    func isMetered() -> Bool {
+        beginMonitoring()
+        return meteredNow()
+    }
+
+    /// The answer from the last path seen, without starting to observe.
+    func meteredNow() -> Bool {
+        lock.lock()
+        let observed = latest
+        lock.unlock()
+        return Self.metered(observed)
+    }
+
+    /// Metered unless a usable path was seen that is neither expensive nor
+    /// constrained.
+    static func metered(_ observed: Observed?) -> Bool {
+        guard let observed = observed, observed.satisfied else {
+            return true
+        }
+        return observed.expensive || observed.constrained
+    }
+
+    private func observe(_ observed: Observed) {
+        lock.lock()
+        latest = observed
+        lock.unlock()
     }
 }
 

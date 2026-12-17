@@ -1,11 +1,13 @@
 // AttachmentTransfer.swift: native ciphertext upload/fetch to Autumn, and the
 // two sanctioned plaintext egresses of a decrypted attachment (copy image,
-// save to a user-chosen folder) (IE plan D6).
+// save to a user-chosen folder) (IE plan D6), plus the streamed save of a
+// large DM attachment into a user-chosen folder (Phase 4 renderer R1).
 //
 // Ciphertext and plaintext never cross the JS bridge here: the webview only
 // names a local id or a (messageId, idx) and gets back a short JSON answer.
-// Every function runs on a dedicated non-main thread and blocks on URLSession
-// or on main-thread UI through a semaphore (never a synchronous main hop).
+// Every function runs on a non-main thread (a dedicated one, or the plugin's
+// fetch worker for the streamed save) and blocks on URLSession, the engine
+// or main-thread UI through a semaphore (never a synchronous main hop).
 // Nothing in this file logs.
 import AcutestE2eeBindings
 import Foundation
@@ -137,21 +139,10 @@ enum AttachmentTransfer {
             return try engine.attachmentExportName(messageId: messageId, idx: idx)
         }
 
-        // The consent names the file. The webview picks the (messageId, idx),
-        // and the folder picker shows no name, so without this a compromised
-        // webview could save a different attachment than the one tapped.
-        let consent = ConfirmPayload(
-            title: "Save attachment?",
-            message: "\u{201C}\(name)\u{201D} will be decrypted and saved to the folder you choose.",
-            confirmLabel: "Choose folder",
-            cancelLabel: "Cancel",
-            kind: "info",
-            defaultButton: "cancel"
-        )
         // A navigation teardown settles the session; checked on both sides
         // of the consent so a torn-down save shows nothing further.
         guard !session.outcome.isSettled,
-              try NativeConfirmPresenter.shared.confirm(req: consent),
+              try NativeConfirmPresenter.shared.confirm(req: saveConsent(named: name)),
               !session.outcome.isSettled
         else {
             return "false"
@@ -168,6 +159,119 @@ enum AttachmentTransfer {
             try writeExclusively(exported.data, named: name, into: folder)
         }
         return "true"
+    }
+
+    /// e2ee_attachment_save_chunked (Phase 4 renderer R1): a streamed save
+    /// of a DM attachment of any size up to the core's streamed ceiling. On
+    /// the fetch worker; blocks while the consent and the folder picker are
+    /// up and for the whole write. Resolves "saved" (written) or "dismissed"
+    /// (cancelled or torn down); the written file's path never leaves this
+    /// function.
+    ///
+    /// Order: the engine gives the file's name (core's sanitized one) and
+    /// local id first, so a row that cannot be saved is refused with the
+    /// core's own error before any dialog, and no key is unsealed while a
+    /// dialog is up. Then the consent naming the file, then the folder
+    /// picker, then the engine streams the file into the folder: a temp
+    /// there, verified, renamed, never an overwrite. The folder's security
+    /// scope is held for the whole write; the write (the temp and its
+    /// rename) runs inside an NSFileCoordinator write coordination of the
+    /// folder; the whole save runs inside a background task, and a save
+    /// still running when background time ends is cancelled through the
+    /// engine (it then removes its temp). Before the write a bookmark of the
+    /// folder is recorded, so a temp a crash left there is removed at the
+    /// next launch (sweepLeftoverSaves); the record goes when the save does.
+    static func saveChunked(messageId: String, idx: UInt32, progress: AttachmentProgressRelay) throws -> String {
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        let task = SaveTask()
+        defer { task.end() }
+        // One save at a time, this one or the one-shot save.
+        guard let session = saveGate.enter() else {
+            throw busy
+        }
+        defer { saveGate.leave(session) }
+        if NativeConfirmPresenter.shared.isBusy || RecoverySheet.hasActiveFlow {
+            throw busy
+        }
+
+        let engine = try E2eeRuntime.shared.engine()
+        // Metadata only: nothing is decrypted and no key unsealed here.
+        let name = try engine.attachmentSaveName(messageId: messageId, idx: idx)
+        let localId = try engine.attachmentSaveLocalId(messageId: messageId, idx: idx)
+        task.cancelOnExpiry(localId)
+
+        guard !session.outcome.isSettled,
+              try NativeConfirmPresenter.shared.confirm(req: saveConsent(named: name)),
+              !session.outcome.isSettled
+        else {
+            return "dismissed"
+        }
+        guard let folder = try pickFolder(session) else {
+            return "dismissed"
+        }
+
+        // Held until the engine call below has returned, on every path.
+        let scoped = folder.startAccessingSecurityScopedResource()
+        defer {
+            if scoped {
+                folder.stopAccessingSecurityScopedResource()
+            }
+        }
+        let record = PendingSaves.add(folder)
+        defer { PendingSaves.remove(record) }
+
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        var failure: Error?
+        var written = false
+        coordinator.coordinate(writingItemAt: folder, options: .forMerging, error: &coordinationError) { directory in
+            dispatchPrecondition(condition: .notOnQueue(.main))
+            do {
+                // The engine answers the final path; it stays here.
+                _ = try engine.attachmentSaveToDir(messageId: messageId, idx: idx, dir: directory.path, progress: progress)
+                written = true
+            } catch {
+                failure = error
+            }
+        }
+        if let failure = failure {
+            throw failure
+        }
+        guard coordinationError == nil, written else {
+            throw saveWriteFailed
+        }
+        return "saved"
+    }
+
+    /// The consent before a save's folder picker. It names the file: the
+    /// webview picks the (messageId, idx), and the folder picker shows no
+    /// name, so without this a compromised webview could save a different
+    /// attachment than the one tapped.
+    private static func saveConsent(named name: String) -> ConfirmPayload {
+        ConfirmPayload(
+            title: "Save attachment?",
+            message: "\u{201C}\(name)\u{201D} will be decrypted and saved to the folder you choose.",
+            confirmLabel: "Choose folder",
+            cancelLabel: "Cancel",
+            kind: "info",
+            defaultButton: "cancel"
+        )
+    }
+
+    /// Removes the `.sloga-save-<id>.part` temps a streamed save left in its
+    /// folder when the app died mid-save: each folder recorded by an earlier
+    /// launch is resolved from its bookmark, its leftover temps are removed
+    /// and its record dropped. Once per process, on a thread of its own,
+    /// best effort. This launch's own records are never swept, and the
+    /// removal is a coordinated write of the folder, so it waits for a save
+    /// writing there.
+    static func sweepLeftoverSaves() {
+        guard PendingSaves.claimSweep() else {
+            return
+        }
+        runOnDedicatedThread(name: "gg.sloga.e2ee.attachment-save-sweep") {
+            PendingSaves.sweep()
+        }
     }
 
     /// `SlogaAutumnOrigin` from Info.plist (e.g. https://app.sloga.gg/media), validated; nil
@@ -660,6 +764,164 @@ private final class TransferDelegate: NSObject, URLSessionDataDelegate, @uncheck
 }
 
 // MARK: - Save helpers
+
+/// The UIKit background task of one streamed save, begun first and ended
+/// exactly once (by the save on every path, or when background time runs
+/// out). Out of time, a save that already knows its local id is cancelled
+/// through the engine, which stops it within about a second with nothing
+/// left in the folder, instead of leaving it frozen mid-write with the
+/// folder's scope and coordination held.
+private final class SaveTask: @unchecked Sendable {
+    private let lock = NSLock()
+    private var identifier: UIBackgroundTaskIdentifier = .invalid
+    private var localId: String?
+
+    init() {
+        let id = UIApplication.shared.beginBackgroundTask(withName: "gg.sloga.e2ee.attachment-save-chunked") { [weak self] in
+            self?.expire()
+        }
+        lock.lock()
+        identifier = id
+        lock.unlock()
+    }
+
+    /// The id the engine's cancel stops this save by.
+    func cancelOnExpiry(_ id: String) {
+        lock.lock()
+        localId = id
+        lock.unlock()
+    }
+
+    /// The expiration handler, on main: the cancel goes to a thread of its
+    /// own (no engine call on main), and the task ends at once.
+    private func expire() {
+        lock.lock()
+        let id = localId
+        lock.unlock()
+        if let id = id {
+            runOnDedicatedThread(name: "gg.sloga.e2ee.attachment-save-cancel") {
+                dispatchPrecondition(condition: .notOnQueue(.main))
+                try? E2eeRuntime.shared.engine().attachmentFetchCancel(localId: id)
+            }
+        }
+        end()
+    }
+
+    func end() {
+        lock.lock()
+        let id = identifier
+        identifier = .invalid
+        lock.unlock()
+        if id != .invalid {
+            UIApplication.shared.endBackgroundTask(id)
+        }
+    }
+}
+
+/// The record of the streamed saves under way: a bookmark of each one's
+/// picked folder, in UserDefaults, written before the engine creates its
+/// temp there and removed when the save returns. A record still present at
+/// a later launch belongs to a save the app did not live to finish, whose
+/// temp may still be in that folder.
+enum PendingSaves {
+    private static let key = "gg.sloga.e2ee.pendingChunkedSaves"
+    /// Prefixes this launch's records, so a sweep never takes a live save's.
+    private static let launch = UUID().uuidString + "/"
+    private static let lock = NSLock()
+    private static var swept = false
+
+    /// Records `folder`; the record's key, or nil when no bookmark could be
+    /// made (the save goes on: only a crash leaves a temp behind).
+    static func add(_ folder: URL) -> String? {
+        guard let bookmark = try? folder.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil) else {
+            return nil
+        }
+        let record = launch + UUID().uuidString
+        lock.lock()
+        defer { lock.unlock() }
+        var records = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        records[record] = bookmark
+        UserDefaults.standard.set(records, forKey: key)
+        return record
+    }
+
+    static func remove(_ record: String?) {
+        guard let record = record else {
+            return
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        var records = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        records.removeValue(forKey: record)
+        UserDefaults.standard.set(records, forKey: key)
+    }
+
+    /// True the first time in this process.
+    static func claimSweep() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if swept {
+            return false
+        }
+        swept = true
+        return true
+    }
+
+    /// Every record of an earlier launch: its folder's leftover temps
+    /// removed, then the record dropped. Off main.
+    static func sweep() {
+        lock.lock()
+        let records = UserDefaults.standard.dictionary(forKey: key) ?? [:]
+        lock.unlock()
+        for (record, value) in records where !record.hasPrefix(launch) {
+            if let bookmark = value as? Data {
+                removeLeftovers(bookmark)
+            }
+            remove(record)
+        }
+    }
+
+    private static func removeLeftovers(_ bookmark: Data) {
+        var stale = false
+        guard let folder = try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
+            return
+        }
+        let scoped = folder.startAccessingSecurityScopedResource()
+        defer {
+            if scoped {
+                folder.stopAccessingSecurityScopedResource()
+            }
+        }
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordinationError: NSError?
+        coordinator.coordinate(writingItemAt: folder, options: .forMerging, error: &coordinationError) { directory in
+            let fileManager = FileManager.default
+            guard let names = try? fileManager.contentsOfDirectory(atPath: directory.path) else {
+                return
+            }
+            for name in names where isSaveTemp(name) {
+                let item = directory.appendingPathComponent(name, isDirectory: false)
+                if (try? item.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true {
+                    try? fileManager.removeItem(at: item)
+                }
+            }
+        }
+    }
+
+    /// A temp name the engine's save writes, exactly: `.sloga-save-`, 26
+    /// ASCII letters or digits, `.part`. Nothing else in the folder matches.
+    static func isSaveTemp(_ name: String) -> Bool {
+        let prefix = ".sloga-save-"
+        let suffix = ".part"
+        guard name.hasPrefix(prefix), name.hasSuffix(suffix) else {
+            return false
+        }
+        let id = name.utf8.dropFirst(prefix.utf8.count).dropLast(suffix.utf8.count)
+        return name.utf8.count == prefix.utf8.count + 26 + suffix.utf8.count
+            && id.count == 26
+            && id.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x61 && $0 <= 0x7A) }
+    }
+}
 
 /// One save in flight: its picker answer and the picker itself, reachable
 /// by `teardownForNavigation`.

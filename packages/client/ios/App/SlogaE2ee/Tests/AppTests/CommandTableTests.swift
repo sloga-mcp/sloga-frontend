@@ -42,6 +42,17 @@
 // relay's payload, thread and weak hold, and the autumn base pin reachable
 // under no command name, plugin method or selector. They compile only
 // against bindings regenerated from desktop feat/p4-slice4.
+//
+// Phase 4 renderer R1 (receiving large files): the `.chunkedSave` and
+// `.networkMetered` routes with their hand-typed one-name sets (134 rows,
+// out 49 with the two channel text save names), `confirmed` true only for
+// a JSON `true` and read, never refused, by both fetches, the three save
+// methods referenced at compile time and reachable under no command name,
+// plugin method or selector, the save's argument refusals and its refusal
+// of a well-formed id with no dialog and no resolve, and the metered query
+// resolving a bare JSON bool. They compile only against bindings
+// regenerated from desktop 1f90d4f or later. The save's "saved" and
+// "dismissed" answers need the folder picker, so they are not driven here.
 //   - The surface Capacitor resolves: JS name, method list, selectors.
 //   - Behaviour through a real CAPPluginCall, invoked the way Capacitor's
 //     handleJSCall does (`perform(selector, with:)` on a serial queue):
@@ -193,6 +204,17 @@ private let contractChunkedFetchCancel: [String] = [
     "e2ee_attachment_fetch_cancel",
 ]
 
+/// Phase 4 renderer R1: the streamed save, on the fetch worker; Tauri's
+/// name. It resolves only "saved" or "dismissed".
+private let contractChunkedSave: [String] = [
+    "e2ee_attachment_save_chunked",
+]
+
+/// Phase 4 renderer R1: the metered query, answered natively.
+private let contractNetworkMetered: [String] = [
+    "e2ee_network_metered",
+]
+
 /// The production autumn base, hand-typed: SLOGA_AUTUMN_ORIGIN of both
 /// build configs, which the app's Info.plist SlogaAutumnOrigin carries and
 /// E2eeRuntime.engine() pins when it builds the engine.
@@ -303,6 +325,18 @@ private let unroutableNames: [String] = [
     "e2ee_channel_attachment_fetch_chunked",
     "e2ee_attachment_fetch_chunked ",
     "E2EE_ATTACHMENT_FETCH_CANCEL",
+    // Phase 4 renderer R1: the three save methods (only the save mux calls
+    // them, after the picker) under any spelling, and near-misses of the
+    // save's name.
+    "attachmentSaveName",
+    "attachmentSaveLocalId",
+    "attachmentSaveToDir",
+    "e2ee_attachment_save_name",
+    "e2ee_attachment_save_local_id",
+    "e2ee_attachment_save_to_dir",
+    "e2ee_attachment_save_chunked ",
+    "E2EE_ATTACHMENT_SAVE_CHUNKED",
+    "e2ee_save_chunked",
     "",
     "e2ee_",
     "E2EE_STATUS",
@@ -363,12 +397,16 @@ private func routeBlock(_ route: E2eeRoute) -> String {
         return "chunkedFetch"
     case .chunkedFetchCancel:
         return "chunkedFetchCancel"
+    case .chunkedSave:
+        return "chunkedSave"
+    case .networkMetered:
+        return "networkMetered"
     case .out:
         return "out"
     }
 }
 
-private let routeBlocks = ["generic", "native", "call", "dedicated", "chunkedFetch", "chunkedFetchCancel", "out"]
+private let routeBlocks = ["generic", "native", "call", "dedicated", "chunkedFetch", "chunkedFetchCancel", "chunkedSave", "networkMetered", "out"]
 
 /// e2ee_call_frame_keys → callFrameKeys: drop `e2ee_`, camelCase the rest
 /// (the uniffi Swift naming the `.call` route relies on).
@@ -442,10 +480,21 @@ private func sliceThreeEngineMethods() -> [(method: String, reference: Any)] {
 /// Compiles only against bindings that export them.
 private func chunkedFetchEngineMethods() -> [(method: String, reference: Any)] {
     [
-        ("attachmentFetchChunked", E2eeEngine.attachmentFetchChunked(localId:autumnBase:sessionToken:allowDirect:progress:) as Any),
-        ("channelAttachmentFetchChunked", E2eeEngine.channelAttachmentFetchChunked(channelId:localId:autumnBase:sessionToken:allowDirect:progress:) as Any),
+        ("attachmentFetchChunked", E2eeEngine.attachmentFetchChunked(localId:autumnBase:sessionToken:allowDirect:confirmed:progress:) as Any),
+        ("channelAttachmentFetchChunked", E2eeEngine.channelAttachmentFetchChunked(channelId:localId:autumnBase:sessionToken:allowDirect:confirmed:progress:) as Any),
         ("attachmentAckFlush", E2eeEngine.attachmentAckFlush(autumnBase:sessionToken:) as Any),
         ("attachmentFetchCancel", E2eeEngine.attachmentFetchCancel(localId:) as Any),
+    ]
+}
+
+/// Phase 4 renderer R1's three save methods, same technique: the labels
+/// AttachmentTransfer.saveChunked passes. Compiles only against bindings
+/// that export them.
+private func saveEngineMethods() -> [(method: String, reference: Any)] {
+    [
+        ("attachmentSaveName", E2eeEngine.attachmentSaveName(messageId:idx:) as Any),
+        ("attachmentSaveLocalId", E2eeEngine.attachmentSaveLocalId(messageId:idx:) as Any),
+        ("attachmentSaveToDir", E2eeEngine.attachmentSaveToDir(messageId:idx:dir:progress:) as Any),
     ]
 }
 
@@ -653,6 +702,8 @@ final class CommandTableTests: XCTestCase {
         let dedicated = tableNames { dedicatedTarget($0) != nil }
         let chunkedFetch = tableNames { $0 == .chunkedFetch }
         let chunkedFetchCancel = tableNames { $0 == .chunkedFetchCancel }
+        let chunkedSave = tableNames { $0 == .chunkedSave }
+        let networkMetered = tableNames { $0 == .networkMetered }
         let out = tableNames { $0 == .out }
 
         XCTAssertEqual(generic.count, pin(47, wrong: 46))
@@ -661,13 +712,16 @@ final class CommandTableTests: XCTestCase {
         XCTAssertEqual(dedicated.count, 8)
         XCTAssertEqual(chunkedFetch.count, pin(3, wrong: 2))
         XCTAssertEqual(chunkedFetchCancel.count, 1)
-        XCTAssertEqual(out.count, 47)
+        XCTAssertEqual(chunkedSave.count, pin(1, wrong: 0))
+        XCTAssertEqual(networkMetered.count, 1)
+        XCTAssertEqual(out.count, 49)
         XCTAssertEqual(out.count, E2eeCommands.outCount)
-        // Protected S4 appended the two history names and S3 the twelve file
-        // commands; iOS never builds the text manager, so all stay `.out`.
+        // Protected S4 appended the two history names, S3 the twelve file
+        // commands and Phase 4 renderer R1 the two streamed channel file
+        // names; iOS never builds the text manager, so all stay `.out`.
         // The `.out` block ends with them again now that Slice 3's receipt
         // rows are generic.
-        XCTAssertEqual(Array(out.suffix(14)), [
+        XCTAssertEqual(Array(out.suffix(16)), [
             "e2ee_text_history_link_build",
             "e2ee_text_history_import",
             "e2ee_text_attachment_prepare",
@@ -682,6 +736,8 @@ final class CommandTableTests: XCTestCase {
             "e2ee_text_attachment_meta",
             "e2ee_text_attachment_export",
             "e2ee_text_attachment_capability",
+            "e2ee_text_attachment_local_id",
+            "e2ee_text_attachment_save_chunked",
         ])
         XCTAssertTrue(Set(out).isDisjoint(with: contractSliceThree), "the receipt commands are no longer .out")
         XCTAssertEqual(E2eeCommands.genericCount, 47)
@@ -690,11 +746,13 @@ final class CommandTableTests: XCTestCase {
         XCTAssertEqual(E2eeCommands.dedicatedCount, 8)
         XCTAssertEqual(E2eeCommands.chunkedFetchCount, 3)
         XCTAssertEqual(E2eeCommands.chunkedFetchCancelCount, pin(1, wrong: 0))
-        XCTAssertEqual(E2eeCommands.outCount, 47)
+        XCTAssertEqual(E2eeCommands.chunkedSaveCount, 1)
+        XCTAssertEqual(E2eeCommands.networkMeteredCount, 1)
+        XCTAssertEqual(E2eeCommands.outCount, 49)
         // Phase 4 slice 4 added four new names (none moved out of `.out`):
-        // 126 before it.
-        XCTAssertEqual(E2eeCommands.table.count, 47 + 2 + 22 + 8 + 3 + 1 + 47)
-        XCTAssertEqual(E2eeCommands.table.count, 130)
+        // 126 before it. Phase 4 renderer R1 added four more: 130 before it.
+        XCTAssertEqual(E2eeCommands.table.count, 47 + 2 + 22 + 8 + 3 + 1 + 1 + 1 + 49)
+        XCTAssertEqual(E2eeCommands.table.count, 134)
     }
 
     func testChunkedFetchSetsAreExactlyTheContract() {
@@ -732,6 +790,38 @@ final class CommandTableTests: XCTestCase {
         // The derivation that the `.call` route uses does NOT name the
         // channel fetch's method: the arm names it explicitly.
         XCTAssertNotEqual(engineMethodName("e2ee_text_attachment_fetch_chunked"), "channelAttachmentFetchChunked")
+    }
+
+    func testChunkedSaveAndMeteredSetsAreExactlyTheContract() {
+        XCTAssertEqual(contractChunkedSave.count, 1, "the hand-typed contract list itself")
+        XCTAssertEqual(contractNetworkMetered.count, 1)
+        let both = contractChunkedSave + contractNetworkMetered
+        XCTAssertEqual(duplicates(both), [])
+        for others in [contractGeneric, contractCall, contractNative, contractChunkedFetch, contractChunkedFetchCancel, unroutableNames] {
+            XCTAssertTrue(Set(both).isDisjoint(with: others))
+        }
+        XCTAssertTrue(Set(both).isDisjoint(with: contractDedicated.keys))
+
+        XCTAssertEqual(tableNames { $0 == .chunkedSave }, pin(contractChunkedSave, wrong: []))
+        XCTAssertEqual(tableNames { $0 == .networkMetered }, contractNetworkMetered)
+        XCTAssertEqual(E2eeCommands.route(for: "e2ee_attachment_save_chunked"), pin(.chunkedSave, wrong: .native))
+        XCTAssertEqual(E2eeCommands.route(for: "e2ee_network_metered"), .networkMetered)
+        // The one-shot save keeps its own route.
+        XCTAssertEqual(E2eeCommands.route(for: "e2ee_attachment_save"), .native)
+        // The channel text save and its local id lookup are desktop and
+        // Android only.
+        XCTAssertEqual(E2eeCommands.route(for: "e2ee_text_attachment_save_chunked"), .out)
+        XCTAssertEqual(E2eeCommands.route(for: "e2ee_text_attachment_local_id"), .out)
+
+        // The three save methods exist with the labels the save passes.
+        let methods = saveEngineMethods().map { $0.method }
+        XCTAssertEqual(methods, pin(
+            ["attachmentSaveName", "attachmentSaveLocalId", "attachmentSaveToDir"],
+            wrong: ["attachmentSaveName", "attachmentSaveToDir"]
+        ))
+        for method in methods {
+            XCTAssertTrue(unroutableNames.contains(method), method)
+        }
     }
 
     func testEveryNameIsAnE2eeCommandName() {
@@ -912,6 +1002,13 @@ final class CommandTableTests: XCTestCase {
         XCTAssertFalse(names.contains("channelAttachmentFetchChunked"))
         XCTAssertFalse(names.contains("attachmentAckFlush"))
         XCTAssertFalse(names.contains("attachmentFetchCancel"))
+        // Phase 4 renderer R1: the save and the metered query go through
+        // `call`; the save methods are no plugin method under any name.
+        XCTAssertEqual(names.contains("attachmentSaveToDir"), pin(false, wrong: true))
+        XCTAssertFalse(names.contains("attachmentSaveName"))
+        XCTAssertFalse(names.contains("attachmentSaveLocalId"))
+        XCTAssertFalse(names.contains("saveChunked"))
+        XCTAssertFalse(names.contains("networkMetered"))
         for method in methods {
             XCTAssertEqual(method.returnType ?? "", "promise", method.name ?? "")
             XCTAssertEqual(method.returnType ?? "", CAPPluginReturnPromise, method.name ?? "")
@@ -942,6 +1039,12 @@ final class CommandTableTests: XCTestCase {
         XCTAssertFalse(plugin.responds(to: NSSelectorFromString("attachmentFetchChunked:")))
         XCTAssertFalse(plugin.responds(to: NSSelectorFromString("attachmentFetchCancel:")))
         XCTAssertFalse(plugin.responds(to: NSSelectorFromString("load:")))
+        // Phase 4 renderer R1: no selector reaches a save method or the save.
+        XCTAssertEqual(plugin.responds(to: NSSelectorFromString("attachmentSaveToDir:")), pin(false, wrong: true))
+        XCTAssertFalse(plugin.responds(to: NSSelectorFromString("attachmentSaveName:")))
+        XCTAssertFalse(plugin.responds(to: NSSelectorFromString("attachmentSaveLocalId:")))
+        XCTAssertFalse(plugin.responds(to: NSSelectorFromString("saveChunked:")))
+        XCTAssertFalse(plugin.responds(to: NSSelectorFromString("runSave:")))
     }
 
     func testRunningAppRegistersThisPluginUnderItsJsName() {
@@ -1280,6 +1383,125 @@ final class CommandTableTests: XCTestCase {
                 return
             }
             XCTAssertEqual(E2eeCallArgs(call).isTrue("allowDirect"), pin(expected, wrong: !expected), "allowDirect: \(String(describing: value))")
+        }
+    }
+
+    /// Phase 4 renderer R1: `confirmed` (the user's tap on a file above the
+    /// confirm size) is read by the same strict reader: only a JSON `true`
+    /// is true, so no other shape can stand in for the tap.
+    func testConfirmedIsTrueOnlyForAJsonTrue() {
+        let cases: [(Any?, Bool)] = [
+            (true, true),
+            (false, false),
+            (nil, false),
+            (NSNull(), false),
+            (1, false),
+            (0, false),
+            (1.0, false),
+            ("true", false),
+            ("yes", false),
+            ([true], false),
+            (["confirmed": true], false),
+        ]
+        for (value, expected) in cases {
+            var options: [String: Any] = ["__cmd": "e2ee_attachment_fetch_chunked", "allowDirect": true]
+            options["confirmed"] = value
+            guard let call = pluginCall(options) else {
+                XCTFail("CAPPluginCall init returned nil")
+                return
+            }
+            XCTAssertEqual(E2eeCallArgs(call).isTrue("confirmed"), pin(expected, wrong: !expected), "confirmed: \(String(describing: value))")
+        }
+    }
+
+    /// Phase 4 renderer R1: `confirmed` of any shape is read, never
+    /// refused, by both fetches: with a base the engine refuses first, every
+    /// one answers bad_base, none an invalid_argument.
+    func testChunkedFetchReadsConfirmedOfAnyShape() {
+        let values: [Any?] = [nil, NSNull(), true, false, 1, "true", [true], ["confirmed": true]]
+        for value in values {
+            for name in ["e2ee_attachment_fetch_chunked", "e2ee_text_attachment_fetch_chunked"] {
+                var options: [String: Any] = [
+                    "__cmd": name,
+                    "channelId": conversationId,
+                    "localId": "l-1",
+                    "autumnBase": refusedAutumnBases[0],
+                    "sessionToken": "t",
+                ]
+                options["confirmed"] = value
+                assertRejected(invoke("call", options), pin(badBaseJSON, wrong: unprovisionedJSON), "\(name) confirmed: \(String(describing: value))")
+            }
+        }
+    }
+
+    /// Phase 4 renderer R1: the save's ids are the Tauri names, a string
+    /// `messageId` and a u32 `idx`; a malformed one is
+    /// invalid_argument{<name>}, with no dialog. A save takes no name, folder
+    /// or path: extra keys are ignored, never used.
+    func testChunkedSaveRefusesMalformedArguments() {
+        let baseline = topIdentity()
+        let cases: [([String: Any], String)] = [
+            (["__cmd": "e2ee_attachment_save_chunked"], "messageId"),
+            (["__cmd": "e2ee_attachment_save_chunked", "messageId": NSNull(), "idx": 0], "messageId"),
+            (["__cmd": "e2ee_attachment_save_chunked", "messageId": 5, "idx": 0], "messageId"),
+            (["__cmd": "e2ee_attachment_save_chunked", "messageId": [peerId], "idx": 0], "messageId"),
+            (["__cmd": "e2ee_attachment_save_chunked", "messageId": peerId], "idx"),
+            (["__cmd": "e2ee_attachment_save_chunked", "messageId": peerId, "idx": -1], "idx"),
+            (["__cmd": "e2ee_attachment_save_chunked", "messageId": peerId, "idx": 1.5], "idx"),
+            (["__cmd": "e2ee_attachment_save_chunked", "messageId": peerId, "idx": true], "idx"),
+            (["__cmd": "e2ee_attachment_save_chunked", "messageId": peerId, "idx": 4_294_967_296], "idx"),
+            (["__cmd": "e2ee_attachment_save_chunked", "messageId": peerId, "idx": "0", "dir": "/tmp"], "idx"),
+        ]
+        for (options, field) in cases {
+            let result = invoke("call", options)
+            assertInvalidArgument(result, field: field, inline: false, "\(options)")
+        }
+        assertNoDialog(since: baseline, "streamed save with bad arguments")
+    }
+
+    /// Phase 4 renderer R1: a well-formed save of a message this device does
+    /// not hold is refused by the engine's name lookup, before the consent
+    /// or the picker: one reject (the core's JSON), never a resolve (so never
+    /// "saved", "dismissed" or a path), no dialog, and nothing provisioned.
+    /// Extra keys naming a folder or a file name are ignored.
+    func testChunkedSaveOfAnUnknownMessageIsRefusedBeforeAnyDialog() {
+        let baseline = topIdentity()
+        let before = resolvedJSON(invoke("call", ["__cmd": "e2ee_is_provisioned"]), "is_provisioned (before)")
+        let result = invoke("call", [
+            "__cmd": "e2ee_attachment_save_chunked",
+            "messageId": peerId,
+            "idx": 0,
+            "dir": "/tmp",
+            "name": "x.txt",
+        ])
+        XCTAssertEqual(result.outcome.resolves.count, pin(0, wrong: 1), "a save of an unknown message resolved")
+        XCTAssertEqual(result.outcome.rejects.count, 1, "settles exactly once")
+        XCTAssertEqual(result.settledInline, false, "the save runs on the fetch worker")
+        if let message = result.outcome.rejects.first?.message {
+            let parsed = jsonValue(message) as? [String: Any]
+            XCTAssertNotNil(parsed?["type"] as? String, "the core's JSON: \(message)")
+            XCTAssertFalse(message.contains("/"), "no path in the reject: \(message)")
+        }
+        if before == "false" {
+            assertRejected(result, unprovisionedJSON, "save with no store")
+        }
+        let after = resolvedJSON(invoke("call", ["__cmd": "e2ee_is_provisioned"]), "is_provisioned (after)")
+        XCTAssertEqual(after, before)
+        assertNoDialog(since: baseline, "streamed save of an unknown message")
+    }
+
+    /// Phase 4 renderer R1: the metered query resolves a bare JSON bool and
+    /// takes no arguments (extra keys are ignored). Unknown is metered, so
+    /// either answer is possible on a test device.
+    func testNetworkMeteredResolvesABareJsonBool() {
+        let cases: [[String: Any]] = [
+            ["__cmd": "e2ee_network_metered"],
+            ["__cmd": "e2ee_network_metered", "metered": false],
+        ]
+        for options in cases {
+            let json = resolvedJSON(invoke("call", options), "network metered")
+            XCTAssertTrue(json == "true" || json == "false", "a bare JSON bool, got \(String(describing: json))")
+            XCTAssertEqual(json == "true" || json == "false", pin(true, wrong: false))
         }
     }
 

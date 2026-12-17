@@ -99,6 +99,19 @@
 // 130 = 47 generic + 2 native + 22 call + 8 dedicated + 3 chunkedFetch +
 // 1 chunkedFetchCancel + 47 out.
 //
+// Receiving large encrypted files (Phase 4 renderer R1) adds four names, the
+// names Tauri and Electron serve. e2ee_attachment_save_chunked is
+// `.chunkedSave`: the plugin asks the engine for the file's name first, then
+// shows the folder picker, then streams the file into the picked folder on
+// the FETCH worker (one transfer at a time), and answers "saved" or
+// "dismissed", never a path. e2ee_network_metered is `.networkMetered`,
+// answered natively from the current network path (no engine call; unknown
+// is metered). The channel variants e2ee_text_attachment_local_id and
+// e2ee_text_attachment_save_chunked are `.out`: iOS never builds the text
+// manager. The fetches also read `confirmed` (only a JSON `true` counts).
+// 134 = 47 generic + 2 native + 22 call + 8 dedicated + 3 chunkedFetch +
+// 1 chunkedFetchCancel + 1 chunkedSave + 1 networkMetered + 49 out.
+//
 // e2ee_recovery_* (context/create/rotate/restore/finish) are NOT here: no FE
 // file sends them (only the desktop recovery window does). They are unknown
 // names, so `route(for:)` answers `.out` for them anyway.
@@ -119,6 +132,12 @@ enum E2eeRoute: Equatable {
     case chunkedFetch
     /// `call` mux on the fetch CANCEL worker, never behind a running fetch.
     case chunkedFetchCancel
+    /// `call` mux on the FETCH worker: a streamed save of a chunked DM
+    /// attachment into a folder the native picker chose. Ids only.
+    case chunkedSave
+    /// `call` mux, answered natively without the engine: whether the
+    /// current network is metered.
+    case networkMetered
     /// Not on iOS: `call` rejects `invalid_argument{field:"name"}`.
     case out
 }
@@ -251,7 +270,14 @@ enum E2eeCommands {
         // Fetch cancel (1): `call` mux on the cancel worker.
         ("e2ee_attachment_fetch_cancel", .chunkedFetchCancel),
 
-        // Out (47): desktop-only. `call` rejects invalid_argument{field:"name"}.
+        // Save (1): `call` mux on the fetch worker. The name comes from the
+        // engine, the folder from the native picker, never from the webview.
+        ("e2ee_attachment_save_chunked", .chunkedSave),
+
+        // Metered (1): `call` mux, answered natively.
+        ("e2ee_network_metered", .networkMetered),
+
+        // Out (49): desktop-only. `call` rejects invalid_argument{field:"name"}.
         // Desktop binary attachment path (iOS moves ciphertext natively)
         ("e2ee_attachment_ciphertext", .out),
         ("e2ee_attachment_store", .out),
@@ -306,6 +332,9 @@ enum E2eeCommands {
         ("e2ee_text_attachment_meta", .out),
         ("e2ee_text_attachment_export", .out),
         ("e2ee_text_attachment_capability", .out),
+        // Protected channel streamed files (R1): desktop and Android only
+        ("e2ee_text_attachment_local_id", .out),
+        ("e2ee_text_attachment_save_chunked", .out),
     ]
 
     /// The dedicated plugin methods (D5), in this order, `call` excluded.
@@ -333,8 +362,10 @@ enum E2eeCommands {
     static let dedicatedCount = 8
     static let chunkedFetchCount = 3
     static let chunkedFetchCancelCount = 1
+    static let chunkedSaveCount = 1
+    static let networkMeteredCount = 1
     /// Desktop-only FE names in the table; tests pin it with the others.
-    static let outCount = 47
+    static let outCount = 49
 
     // Built once. A duplicate name keeps its FIRST entry rather than
     // trapping: a crash here would be reachable from any webview message,

@@ -195,7 +195,7 @@ describe("the real tree", () => {
       // 112; S3's 12 e2ee_text_attachment_* (.out) make it 124; Slice 3's
       // two receipt commands make it 126, generic since the cf28c8c
       // xcframework (they were .out before it).
-      /^ok: table generic 47, native 2, call 22, dedicated 8, out 47;/,
+      /^ok: table generic 47, native 2, call 22, dedicated 8, out 49;/,
     );
   });
 
@@ -240,7 +240,7 @@ describe("G6 command table", () => {
         "G6-fe-unlisted",
         [`e2ee_text_attachment_${suffix} is not in E2eeCommands.table`],
         [COMMANDS, `        ("e2ee_text_attachment_${suffix}", .out),\n`, ""],
-        [COMMANDS, "static let outCount = 47", "static let outCount = 46"],
+        [COMMANDS, "static let outCount = 49", "static let outCount = 48"],
       );
     });
   }
@@ -284,7 +284,7 @@ describe("G6 command table", () => {
           "static let genericCount = 47",
           "static let genericCount = 46",
         ],
-        [COMMANDS, "static let outCount = 47", "static let outCount = 48"],
+        [COMMANDS, "static let outCount = 49", "static let outCount = 50"],
       );
     });
   }
@@ -1675,6 +1675,8 @@ const W_OUT = [
   "e2ee_text_attachment_meta",
   "e2ee_text_attachment_export",
   "e2ee_text_attachment_capability",
+  "e2ee_text_attachment_local_id",
+  "e2ee_text_attachment_save_chunked",
 ];
 /** Gated engine method (snake) → its dedicated plugin method. */
 const W_GATED = {
@@ -1737,7 +1739,7 @@ const W_COMMANDS_SWIFT = [
   "    static let nativeCount = 2",
   "    static let callCount = 22",
   "    static let dedicatedCount = 8",
-  "    static let outCount = 47",
+  "    static let outCount = 49",
   "",
   "    static func route(for name: String) -> E2eeRoute {",
   "        .out",
@@ -2544,8 +2546,8 @@ const WORLD_NOISE = [
   /^G8b-return - pinned native export \S+ not found; update FIXED_RESOLVES$/,
   /^G8b-stash - listed stored closure \S+ not found; update STORED_CLOSURES$/,
 ];
-/** 26 native-only callers + 2 fixed resolves + 5 stored closures it lacks. */
-const WORLD_NOISE_COUNT = 33;
+/** 28 native-only callers + 3 fixed resolves + 5 stored closures it lacks. */
+const WORLD_NOISE_COUNT = 36;
 
 function world() {
   const root = join(tmp, `world-${counter++}`);
@@ -2738,16 +2740,16 @@ describe("phase 2: the command table (C-W2-3)", () => {
     );
   });
 
-  test("a 48th .out name, its static count kept in step", () => {
+  test("a 50th .out name, its static count kept in step", () => {
     worldExpect(
       "G6-count",
-      ["the table has 48 .out lines; the contract pins 47"],
+      ["the table has 50 .out lines; the contract pins 49"],
       [
         COMMANDS,
         '        ("e2ee_rc_start", .out),\n',
         '        ("e2ee_rc_start", .out),\n        ("e2ee_rc_extra", .out),\n',
       ],
-      [COMMANDS, "static let outCount = 47", "static let outCount = 48"],
+      [COMMANDS, "static let outCount = 49", "static let outCount = 50"],
     );
   });
 
@@ -6760,6 +6762,167 @@ describe("app lock rules on the real tree's own shapes", () => {
         "    @MainActor private func startImpl() {\n",
         "    @MainActor private func startImpl(_ completion: (@Sendable (Bool) -> Void)? = nil) {\n",
       ],
+    );
+  });
+});
+
+// Phase 4 renderer R1: the streamed save, the metered query and the strict
+// `confirmed` of the fetch, on the real tree (fetch on).
+describe("renderer slice R1: streamed save, metered query, confirmed", () => {
+  const FIRST_CONFIRMED =
+    '                confirmed: args.isTrue("confirmed"),\n                progress: progress\n            ))\n        case "e2ee_text_attachment_fetch_chunked":';
+  const SECOND_CONFIRMED =
+    '                confirmed: args.isTrue("confirmed"),\n                progress: progress\n            ))\n        case "e2ee_attachment_ack_flush":';
+  const SAVE_SUBMIT =
+    "            Self.fetchWorker.submit {\n                dispatchPrecondition(condition: .notOnQueue(.main))\n                Self.settle(call) {\n                    return .json(try Self.runSave(";
+  const METERED =
+    '            call.resolve(["json": NetworkMeter.shared.isMetered() ? "true" : "false"])\n';
+  const LOCAL_ID =
+    "        let localId = try engine.attachmentSaveLocalId(messageId: messageId, idx: idx)\n";
+
+  test("confirmed read leniently in the DM fetch arm", () => {
+    expectViolationWith(
+      "G6-fetch-args",
+      ['case "e2ee_attachment_fetch_chunked" must be exactly'],
+      [
+        PLUGIN,
+        FIRST_CONFIRMED,
+        FIRST_CONFIRMED.replace(
+          'args.isTrue("confirmed")',
+          '((try? args.bool("confirmed")) ?? false)',
+        ),
+      ],
+    );
+  });
+
+  test("confirmed forced true in the channel fetch arm", () => {
+    expectViolationWith(
+      "G6-fetch-args",
+      ['case "e2ee_text_attachment_fetch_chunked" must be exactly'],
+      [
+        PLUGIN,
+        SECOND_CONFIRMED,
+        SECOND_CONFIRMED.replace('args.isTrue("confirmed")', "true"),
+      ],
+    );
+  });
+
+  test("confirmed dropped from the channel fetch arm", () => {
+    expectViolationWith(
+      "G6-fetch-args",
+      ['case "e2ee_text_attachment_fetch_chunked" must be exactly'],
+      [
+        PLUGIN,
+        SECOND_CONFIRMED,
+        SECOND_CONFIRMED.replace('confirmed: args.isTrue("confirmed"),\n', ""),
+      ],
+    );
+  });
+
+  test('"confirmed" read outside the fetch arms', () => {
+    expectViolationWith(
+      "G6-fetch-args",
+      ['"confirmed" outside the fetch arms'],
+      [TRANSFER, LOCAL_ID, `${LOCAL_ID}        _ = "confirmed"\n`],
+    );
+  });
+
+  test("a save method named in the plugin", () => {
+    expectViolationWith(
+      "G8b-native-only",
+      ["attachmentSaveToDir"],
+      [
+        PLUGIN,
+        "        case \"e2ee_status\":\n            return try engine.status()\n",
+        '        case "e2ee_status":\n            return try engine.attachmentSaveToDir(messageId: "m", idx: 0, dir: "/", progress: nil)\n',
+      ],
+    );
+  });
+
+  test("a save method reached from the one-shot save", () => {
+    expectViolationWith(
+      "G8b-reach",
+      ["attachmentSaveName"],
+      [
+        TRANSFER,
+        "            var exported = try engine.attachmentForExport(messageId: messageId, idx: idx)\n",
+        "            _ = try engine.attachmentSaveName(messageId: messageId, idx: idx)\n            var exported = try engine.attachmentForExport(messageId: messageId, idx: idx)\n",
+      ],
+    );
+  });
+
+  test("the streamed save answering the folder's path", () => {
+    expectViolationWith(
+      "G8b-return",
+      ["saveChunked"],
+      [TRANSFER, '        return "saved"\n', "        return folder.path\n"],
+    );
+  });
+
+  test("the save arm taking a folder from the webview", () => {
+    expectViolationWith(
+      "G6-save-args",
+      ['case "e2ee_attachment_save_chunked" must be exactly'],
+      [
+        PLUGIN,
+        '                idx: args.uint32("idx"),\n                progress: progress\n',
+        '                idx: args.uint32("idx"),\n                dir: args.string("dir"),\n                progress: progress\n',
+      ],
+    );
+  });
+
+  test("runSave off the fetch worker", () => {
+    expectViolationWith(
+      "G7-save-worker",
+      ["runSave must be called once, from a fetchWorker.submit closure"],
+      [
+        PLUGIN,
+        SAVE_SUBMIT,
+        SAVE_SUBMIT.replace("Self.fetchWorker.submit", "Self.fetchCancelWorker.submit"),
+      ],
+    );
+  });
+
+  test("the save row routed generic, its counts moved with it", () => {
+    expectViolationWith(
+      "G6-save-route",
+      ["e2ee_attachment_save_chunked must be .chunkedSave", "is .generic"],
+      [
+        COMMANDS,
+        '("e2ee_attachment_save_chunked", .chunkedSave),',
+        '("e2ee_attachment_save_chunked", .generic),',
+      ],
+      [COMMANDS, "static let genericCount = 47", "static let genericCount = 48"],
+      [COMMANDS, "static let chunkedSaveCount = 1", "static let chunkedSaveCount = 0"],
+    );
+  });
+
+  test("the metered arm answering a constant", () => {
+    expectViolationWith(
+      "G6-save-args",
+      ["case .networkMetered:"],
+      [PLUGIN, METERED, '            call.resolve(["json": "false"])\n'],
+    );
+  });
+
+  test("a third progress relay", () => {
+    expectViolationWith(
+      "G8b-progress-sink",
+      ["(found 3)"],
+      [
+        PLUGIN,
+        "        case .chunkedFetchCancel:\n",
+        "        case .chunkedFetchCancel:\n            let progress = AttachmentProgressRelay(self)\n",
+      ],
+    );
+  });
+
+  test("the channel text save row missing, the out count lowered with it", () => {
+    expectViolationWith(
+      "G6-count",
+      ["the table has 48 .out lines; the contract pins 49"],
+      [COMMANDS, '        ("e2ee_text_attachment_save_chunked", .out),\n', ""],
+      [COMMANDS, "static let outCount = 49", "static let outCount = 48"],
     );
   });
 });

@@ -658,3 +658,57 @@ final class TransferTests: XCTestCase {
         }
     }
 }
+
+// MARK: - Phase 4 renderer R1: metered network and leftover save temps
+
+/// The metered answer and the leftover-temp match are pure; nothing here
+/// touches the network, the engine or a folder.
+final class ReceiveLargeFileTests: XCTestCase {
+    private typealias Observed = NetworkMeter.Observed
+
+    func testMeteredIsTrueWhileTheNetworkIsUnknown() {
+        XCTAssertTrue(NetworkMeter.metered(nil), "no path seen yet")
+        // A fresh meter that never started answers from no path.
+        XCTAssertTrue(NetworkMeter().meteredNow())
+    }
+
+    func testMeteredIsTrueWithoutAUsablePath() {
+        XCTAssertTrue(NetworkMeter.metered(Observed(satisfied: false, expensive: false, constrained: false)))
+        XCTAssertTrue(NetworkMeter.metered(Observed(satisfied: false, expensive: true, constrained: true)))
+    }
+
+    func testMeteredFollowsExpensiveOrConstrained() {
+        let cases: [(Observed, Bool)] = [
+            (Observed(satisfied: true, expensive: false, constrained: false), false),
+            (Observed(satisfied: true, expensive: true, constrained: false), true),
+            (Observed(satisfied: true, expensive: false, constrained: true), true),
+            (Observed(satisfied: true, expensive: true, constrained: true), true),
+        ]
+        for (observed, expected) in cases {
+            XCTAssertEqual(NetworkMeter.metered(observed), expected, "\(observed)")
+        }
+    }
+
+    func testLeftoverTempNameIsExactlyTheEnginesPattern() {
+        let id = "01J9Z3K4M5N6P7Q8R9S0T1V2W3"
+        XCTAssertTrue(PendingSaves.isSaveTemp(".sloga-save-\(id).part"))
+        XCTAssertTrue(PendingSaves.isSaveTemp(".sloga-save-\(id.lowercased()).part"))
+        let others = [
+            "",
+            ".sloga-save-.part",
+            ".sloga-save-\(id)",
+            "sloga-save-\(id).part",
+            ".sloga-save-\(id).part.txt",
+            ".sloga-save-\(id)X.part",
+            ".sloga-save-\(id.dropLast()).part",
+            ".sloga-save-01J9Z3K4M5N6P7Q8R9S0T1V2W/.part",
+            ".sloga-save-01J9Z3K4M5N6P7Q8R9S0T1V2-3.part",
+            ".sloga-save-01J9Z3K4M5N6P7Q8R9S0T1V2\u{00E9}.part",
+            "report.part",
+            "\(id).part",
+        ]
+        for name in others {
+            XCTAssertFalse(PendingSaves.isSaveTemp(name), name.debugDescription)
+        }
+    }
+}

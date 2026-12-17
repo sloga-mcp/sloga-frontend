@@ -34,7 +34,7 @@
  *                      `.native`, `.call`, `.out` or `.dedicated("m")`, one
  *                      per line; `dedicatedMethods` is one `"m",` per line
  *   G6-table-duplicate a name listed twice (any route)
- *   G6-count           generic 47 / native 2 / call 22 / dedicated 8 / out 47,
+ *   G6-count           generic 47 / native 2 / call 22 / dedicated 8 / out 49,
  *                      each equal to its static <route>Count (all five must
  *                      exist); so outCount also equals the number of `.out`
  *                      lines
@@ -559,7 +559,8 @@
  *                      wait appears in it (the core calls onProgress inside
  *                      the fetch, which holds the fetch slot a wipe or
  *                      restore waits for: one would deadlock); on, it exists
- *                      and is built exactly once, as
+ *                      and is built exactly twice (R1: one per progress
+ *                      route, .chunkedFetch and .chunkedSave), each as
  *                      `AttachmentProgressRelay(self)` in E2eePlugin.call;
  *                      its onProgress is a call-graph root
  *   G8b-event (4)      on: "e2ee-attachment-progress" is
@@ -569,6 +570,36 @@
  *                      (pinned above) with exactly local_id, done, total and
  *                      phase. Off: the relay's notifyListeners is refused
  *                      like any other
+ * Phase 4 renderer R1, receiving large files. The rules below are "on" with
+ * the chunked fetch (the same bindings carry the save; the fixture worlds
+ * of the tests have neither). Each fetch arm also reads `confirmed`, only
+ * through `args.isTrue("confirmed")` (FETCH_ARMS; the literal "confirmed",
+ * like "allowDirect", appears nowhere else).
+ *   G6-save-route      on: e2ee_attachment_save_chunked is the one
+ *                      `.chunkedSave` line and e2ee_network_metered the one
+ *                      `.networkMetered` line, `static let chunkedSaveCount
+ *                      = 1` / `networkMeteredCount = 1` match; off: neither
+ *                      route has a line
+ *   G6-save-case       on: runSave's `switch name` is exactly the
+ *                      `.chunkedSave` name (as G6-generic-case)
+ *   G6-save-args       on: runSave is declared `static func runSave(_ name:
+ *                      String, _ args: E2eeCallArgs, _ progress:
+ *                      AttachmentProgressRelay) throws -> String` and its arm
+ *                      is exactly SAVE_ARM (the ids only, through
+ *                      AttachmentTransfer.saveChunked, the answer
+ *                      JSON-quoted); the `.networkMetered` arm of `call` is
+ *                      exactly METERED_ARM (NetworkMeter's bool as bare
+ *                      JSON, no engine)
+ *   G7-save-worker     on: runSave is called once, from a fetchWorker.submit
+ *                      closure (the engine runs one transfer at a time; never
+ *                      the engine or call worker, never main)
+ *   The three save methods (attachmentSaveName, attachmentSaveLocalId,
+ *   attachmentSaveToDir) are NATIVE_ONLY, named only in
+ *   AttachmentTransfer.swift, and reachable only from runSave's arm (G8b-reach,
+ *   ROOT_MAY_REACH); AttachmentTransfer.saveChunked may return only "saved"
+ *   or "dismissed" (G8b-return, FIXED_RESOLVES), never the path the engine
+ *   answers. The progress relay is built twice in E2eePlugin.call: once for
+ *   the `.chunkedFetch` route and once for `.chunkedSave`.
  *
  * The G8b call graph (conservative: it may report a path that cannot run,
  * it must not miss one that can):
@@ -764,7 +795,7 @@ const DEDICATED_METHODS = [
   "attachmentUpload",
   "attachmentFetch",
 ];
-const COUNTS = { generic: 47, native: 2, call: 22, dedicated: 8, out: 47 };
+const COUNTS = { generic: 47, native: 2, call: 22, dedicated: 8, out: 49 };
 /** Every route of the table, in the order the counts are reported. */
 const ROUTES = ["generic", "native", "call", "dedicated", "out"];
 
@@ -811,21 +842,49 @@ const FETCH_ROUTES = {
  */
 const FETCH_ARMS = {
   e2ee_attachment_fetch_chunked:
-    'returntryjsonQuote(engine.attachmentFetchChunked(localId:args.string("localId"),autumnBase:args.string("autumnBase"),sessionToken:args.string("sessionToken"),allowDirect:args.isTrue("allowDirect"),progress:progress))',
+    'returntryjsonQuote(engine.attachmentFetchChunked(localId:args.string("localId"),autumnBase:args.string("autumnBase"),sessionToken:args.string("sessionToken"),allowDirect:args.isTrue("allowDirect"),confirmed:args.isTrue("confirmed"),progress:progress))',
   e2ee_text_attachment_fetch_chunked:
-    'returntryjsonQuote(engine.channelAttachmentFetchChunked(channelId:args.string("channelId"),localId:args.string("localId"),autumnBase:args.string("autumnBase"),sessionToken:args.string("sessionToken"),allowDirect:args.isTrue("allowDirect"),progress:progress))',
+    'returntryjsonQuote(engine.channelAttachmentFetchChunked(channelId:args.string("channelId"),localId:args.string("localId"),autumnBase:args.string("autumnBase"),sessionToken:args.string("sessionToken"),allowDirect:args.isTrue("allowDirect"),confirmed:args.isTrue("confirmed"),progress:progress))',
   e2ee_attachment_ack_flush:
     'tryengine.attachmentAckFlush(autumnBase:args.string("autumnBase"),sessionToken:args.string("sessionToken"))return"null"',
   e2ee_attachment_fetch_cancel:
     'tryengine.attachmentFetchCancel(localId:args.string("localId"))return"null"',
 };
-/** The one lenient reader (mutation 19: `allowDirect` absent → false). */
+/**
+ * The one lenient reader (mutation 19: `allowDirect` absent → false; R1:
+ * `confirmed` the same, so only a JSON `true` is the user's tap).
+ */
 const IS_TRUE = {
   name: "isTrue",
-  key: "allowDirect",
+  keys: ["allowDirect", "confirmed"],
   head: "funcisTrue(_key:String)->Bool",
   body: "{guardletnumber=value(key)as?NSNumber,CFGetTypeID(number)==CFBooleanGetTypeID()else{returnfalse}returnnumber.boolValue}",
 };
+/**
+ * Phase 4 renderer R1: the streamed save and the metered query, each a
+ * table route of its own, on while the chunked fetch is.
+ */
+const SAVE_ROUTES = {
+  chunkedSave: { names: ["e2ee_attachment_save_chunked"], count: 1 },
+  networkMetered: { names: ["e2ee_network_metered"], count: 1 },
+};
+/** The save mux: on the fetch worker, its head pinned. */
+const SAVE = {
+  fn: "runSave",
+  worker: "fetchWorker",
+  head: "funcrunSave(_name:String,_args:E2eeCallArgs,_progress:AttachmentProgressRelay)throws->String",
+};
+/**
+ * runSave's one arm, whitespace and comments dropped (G6-save-args): the
+ * Tauri argument names, ids only, the relay, the answer JSON-quoted.
+ */
+const SAVE_ARM = {
+  e2ee_attachment_save_chunked:
+    'returntryjsonQuote(AttachmentTransfer.saveChunked(messageId:args.string("messageId"),idx:args.uint32("idx"),progress:progress))',
+};
+/** The `.networkMetered` arm of E2eePlugin.call (G6-save-args). */
+const METERED_ARM =
+  'call.resolve(["json":NetworkMeter.shared.isMetered()?"true":"false"])';
 /** G8b-pin: the autumn base pin, set once where the engine is built. */
 const PIN = {
   method: "pinAutumnBases",
@@ -865,8 +924,9 @@ const PROGRESS = {
     "funconProgress(localId:String,done:UInt64,total:UInt64,phase:String)throws{" +
     "DispatchQueue.main.async{self.plugin?.notifyListeners(E2eePlugin.attachmentProgressEvent," +
     'data:["local_id":localId,"done":NSNumber(value:done),"total":NSNumber(value:total),"phase":phase])}}}',
-  /** The one construction, in E2eePlugin.call. */
+  /** Its construction, in E2eePlugin.call, once per progress route. */
   build: "AttachmentProgressRelay(self)",
+  builds: 2,
   /**
    * Names a sink may not mention: it runs inside the fetch, which holds the
    * fetch slot a wipe or restore waits for, so it never reaches the engine,
@@ -1320,6 +1380,11 @@ const NATIVE_ONLY = {
   attachmentStore: ["AttachmentTransfer.swift"],
   attachmentForExport: ["AttachmentTransfer.swift"],
   attachmentExportName: ["AttachmentTransfer.swift"],
+  // Phase 4 renderer R1: the streamed save (it writes plaintext into a
+  // folder and answers its path) and its two lookups.
+  attachmentSaveName: ["AttachmentTransfer.swift"],
+  attachmentSaveLocalId: ["AttachmentTransfer.swift"],
+  attachmentSaveToDir: ["AttachmentTransfer.swift"],
 };
 /**
  * Generic engine methods the transfer path calls as well (W3 rule 3's
@@ -1352,6 +1417,10 @@ const PLUGIN_CROSS_FILE = {
   "AttachmentTransfer.fetch": ["@attachmentFetch"],
   "AttachmentTransfer.copyImage": ["nativeJob"],
   "AttachmentTransfer.save": ["nativeJob"],
+  // Phase 4 renderer R1: the streamed save from its one mux, and the
+  // leftover-temp sweep from load (it reaches no engine method).
+  "AttachmentTransfer.saveChunked": ["runSave"],
+  "AttachmentTransfer.sweepLeftoverSaves": ["load"],
 };
 
 /** e2ee.ts string literals shaped like commands that are not commands. */
@@ -2150,7 +2219,7 @@ function arrayLines(file, { open, close }) {
 function parseCommands(file, add) {
   const entries = [];
   const shape =
-    /^\s*\(\s*"\s*"\s*,\s*\.(generic|native|call|out|chunkedFetchCancel|chunkedFetch|dedicated\s*\(\s*"\s*"\s*\))\s*\)\s*,\s*$/;
+    /^\s*\(\s*"\s*"\s*,\s*\.(generic|native|call|out|chunkedFetchCancel|chunkedFetch|chunkedSave|networkMetered|dedicated\s*\(\s*"\s*"\s*\))\s*\)\s*,\s*$/;
   const table = arrayLiteral(
     file,
     /\bstatic\s+let\s+table\s*:[^=]*=\s*\[/,
@@ -2163,7 +2232,7 @@ function parseCommands(file, add) {
     const bad = (why) => add("G6-table-shape", file, p, `${why}: ${raw}`);
     if (!m) {
       bad(
-        'table line is not `("e2ee_x", .generic|.native|.call|.out|.chunkedFetch|.chunkedFetchCancel|.dedicated("m")),`',
+        'table line is not `("e2ee_x", .generic|.native|.call|.out|.chunkedFetch|.chunkedFetchCancel|.chunkedSave|.networkMetered|.dedicated("m")),`',
       );
       continue;
     }
@@ -2217,7 +2286,8 @@ function parseCommands(file, add) {
   }
   // The fetch routes (Phase 4 slice 4) pin their counts apart from ROUTES:
   // neither exists while the bindings predate the fetch methods.
-  for (const k of Object.keys(FETCH_ROUTES)) {
+  // So do the R1 routes (the save and the metered query).
+  for (const k of [...Object.keys(FETCH_ROUTES), ...Object.keys(SAVE_ROUTES)]) {
     const m = new RegExp(
       `\\bstatic\\s+let\\s+${k}Count\\s*=\\s*(\\d+)\\b`,
     ).exec(file.code);
@@ -3083,6 +3153,11 @@ const ROOT_MAY_REACH = {
     "attachmentExportName",
     "attachmentForExport",
   ],
+  "E2eePlugin.runSave[e2ee_attachment_save_chunked]": [
+    "attachmentSaveName",
+    "attachmentSaveLocalId",
+    "attachmentSaveToDir",
+  ],
   "AttachmentSchemeHandler.webView(_:start:)": ["serveAttachmentForRender"],
   "SlogaBridgeViewController.webViewConfiguration(for:)": [
     "serveAttachmentForRender",
@@ -3101,6 +3176,7 @@ const NATIVE_ONLY_CALLERS = [
   "AttachmentTransfer.fetch(localId:url:authHeader:authValue:)",
   "AttachmentTransfer.copyImage(messageId:idx:)",
   "AttachmentTransfer.save(messageId:idx:)",
+  "AttachmentTransfer.saveChunked(messageId:idx:progress:)",
   "E2eePlugin.attachmentUpload(_:)",
   "E2eePlugin.attachmentFetch(_:)",
   "E2eePlugin.backupCreate(_:)",
@@ -3108,6 +3184,7 @@ const NATIVE_ONLY_CALLERS = [
   "E2eePlugin.backupRestore(_:)",
   "E2eePlugin.nativeJob[e2ee_attachment_copy_image]",
   "E2eePlugin.nativeJob[e2ee_attachment_save]",
+  "E2eePlugin.runSave[e2ee_attachment_save_chunked]",
   "RecoverySheet.runCreateOrRotate(rotate:userId:)",
   "RecoverySheet.runRestore(userId:blobsJson:)",
   "RecoverySheet.createLoop(_:flow:mode:generation:)",
@@ -3125,6 +3202,11 @@ const NATIVE_ONLY_CALLERS = [
 const FIXED_RESOLVES = {
   "AttachmentTransfer.copyImage(messageId:idx:)": ["null"],
   "AttachmentTransfer.save(messageId:idx:)": ["true", "false"],
+  // Never the path attachmentSaveToDir answers.
+  "AttachmentTransfer.saveChunked(messageId:idx:progress:)": [
+    "saved",
+    "dismissed",
+  ],
 };
 /**
  * Extra names a generic arm may return besides its own engine call, each
@@ -3234,6 +3316,8 @@ function buildGraph(ctx) {
     nativeArms,
     runCallPlane,
     callArmNames,
+    runSave,
+    saveArmNames,
   } = ctx;
   const nodes = [];
   const typeAt = (f, p) =>
@@ -3331,11 +3415,17 @@ function buildGraph(ctx) {
     [...callArmNames.values()],
     "runCallPlane",
   );
+  // Phase 4 renderer R1: the streamed save's mux, like nativeJob (its arm
+  // is the one root that may reach the save methods).
+  const saveArmNodes = runSave
+    ? armNodes(runSave, [...saveArmNames.values()], "runSave")
+    : [];
   const dispatchers = new Map([
     [byFrame.get(runGeneric), genericArmNodes],
     [byFrame.get(nativeJob), nativeArmNodes],
     [byFrame.get(runCallPlane), callArmNodes],
   ]);
+  if (runSave) dispatchers.set(byFrame.get(runSave), saveArmNodes);
   const callNode = byFrame.get(ctx.objc.get("call")?.frame);
 
   const byName = new Map();
@@ -3430,6 +3520,8 @@ function buildGraph(ctx) {
   genericArmNodes.forEach(addRoot);
   nativeArmNodes.forEach(addRoot);
   callArmNodes.forEach(addRoot);
+  if (runSave) addRoot(byFrame.get(runSave));
+  saveArmNodes.forEach(addRoot);
   for (const [name, o] of ctx.objc)
     if (name !== "call") addRoot(byFrame.get(o.frame));
   // Any Capacitor-callable method of ANY file (the SlogaCallAudio plugin's
@@ -4211,7 +4303,8 @@ function checkProgressSink(swift, plugin, calls, fetchOn, add) {
       `exactly one ${P.type} (the pinned progress sink) must exist in ${P.file} (found ${pinned})`,
     );
   }
-  // Built once: `AttachmentProgressRelay(self)` in E2eePlugin.call.
+  // Built twice, both in E2eePlugin.call as `AttachmentProgressRelay(self)`:
+  // once for the `.chunkedFetch` route, once for `.chunkedSave` (R1).
   const builds = swift.flatMap((f) =>
     [...f.code.matchAll(new RegExp(`\\b${P.type}\\s*(?:\\.\\s*init\\s*)?\\(`, "g"))].map(
       (m) => ({ f, p: m.index, open: m.index + m[0].length - 1 }),
@@ -4231,12 +4324,12 @@ function checkProgressSink(swift, plugin, calls, fetchOn, add) {
       );
     }
   }
-  if (fetchOn && builds.length !== 1) {
+  if (fetchOn && builds.length !== P.builds) {
     add(
       "G8b-progress-sink",
       plugin,
       null,
-      `${P.type} must be built exactly once, in E2eePlugin.call (found ${builds.length})`,
+      `${P.type} must be built exactly ${P.builds} times, in E2eePlugin.call: one per progress route, .chunkedFetch and .chunkedSave (found ${builds.length})`,
     );
   }
 }
@@ -6815,6 +6908,53 @@ function check(opts) {
       );
     }
   }
+  // G6-save-route (Phase 4 renderer R1): the save and the metered query,
+  // each its own route, on with the chunked fetch.
+  for (const [route, spec] of Object.entries(SAVE_ROUTES)) {
+    for (const name of spec.names) {
+      const e = table.get(name);
+      const ok = fetchOn ? e?.route === route : !e || e.route === "out";
+      if (!ok) {
+        add(
+          "G6-save-route",
+          commands,
+          e ? e.p : null,
+          `${name} must be ${fetchOn ? `.${route}` : "absent or .out"} (the chunked fetch is ${fetchOn ? "on" : "off"}), is ${e ? `.${e.route}` : "missing"}`,
+        );
+      }
+    }
+    const rows = parsed.entries.filter((e) => e.route === route);
+    for (const e of rows) {
+      if (fetchOn && spec.names.includes(e.name)) continue;
+      add(
+        "G6-save-route",
+        commands,
+        e.p,
+        fetchOn
+          ? `${e.name} is .${route}; only [${spec.names.join(", ")}] is`
+          : `${e.name} is .${route}, but the chunked fetch is off`,
+      );
+    }
+    const stat = parsed.counts[route];
+    if (fetchOn && !stat) {
+      add("G6-count", commands, null, `static let ${route}Count not found`);
+    } else if (stat && stat.value !== rows.length) {
+      add(
+        "G6-count",
+        commands,
+        stat.p,
+        `${route}Count = ${stat.value} but the table has ${rows.length} .${route} lines`,
+      );
+    }
+    if (fetchOn && rows.length !== spec.count) {
+      add(
+        "G6-count",
+        commands,
+        null,
+        `the table has ${rows.length} .${route} lines; the contract pins ${spec.count}`,
+      );
+    }
+  }
 
   // Plugin surface.
   const objc = new Map();
@@ -6966,6 +7106,29 @@ function check(opts) {
       fetchSwitches.set(
         route,
         dispatcherSwitch(spec.fn, route, entries, spec.caseRule),
+      );
+    }
+  }
+  // G6-save-case (Phase 4 renderer R1): runSave's own switch, the one
+  // `.chunkedSave` name, while the chunked fetch is on.
+  let saveSwitch = null;
+  if (fetchOn) {
+    const found = plugin.frames.filter(
+      (f) => f.kind === "func" && f.name === SAVE.fn,
+    );
+    if (found.length !== 1) {
+      add(
+        "G6-save-case",
+        plugin,
+        null,
+        `expected one func ${SAVE.fn} (the .chunkedSave mux), found ${found.length}`,
+      );
+    } else {
+      saveSwitch = dispatcherSwitch(
+        SAVE.fn,
+        "chunkedSave",
+        parsed.entries.filter((e) => e.route === "chunkedSave"),
+        "G6-save-case",
       );
     }
   }
@@ -7323,16 +7486,73 @@ function check(opts) {
       );
     }
   }
-  // The allowDirect key is read nowhere but in the pinned fetch arms.
+  // The allowDirect and confirmed keys are read nowhere but in the pinned
+  // fetch arms.
   for (const f of swift) {
     for (const s of f.strings.values()) {
-      if (s.value !== IS_TRUE.key) continue;
+      if (!IS_TRUE.keys.includes(s.value)) continue;
       if (f === plugin && fetchArmOf(s.start)) continue;
       add(
         "G6-fetch-args",
         f,
         s.start,
-        `"${IS_TRUE.key}" outside the fetch arms (only args.${IS_TRUE.name}("${IS_TRUE.key}") there reads it)`,
+        `"${s.value}" outside the fetch arms (only args.${IS_TRUE.name}("${s.value}") there reads it)`,
+      );
+    }
+  }
+  // G6-save-args (Phase 4 renderer R1): runSave's head and its one arm,
+  // and the metered arm of `call`, each its pinned text.
+  if (saveSwitch) {
+    const { fn, named } = saveSwitch;
+    if (
+      !/\bstatic\s+$/.test(plugin.code.slice(Math.max(0, fn.declPos - 12), fn.declPos)) ||
+      normalized(plugin, fn.declPos, fn.open) !== SAVE.head
+    ) {
+      add(
+        "G6-save-args",
+        plugin,
+        fn.declPos,
+        `${SAVE.fn} must be declared static ${SAVE.head.replace(/^func/, "func ")}`,
+      );
+    }
+    for (const [name, a] of named) {
+      if (!has(SAVE_ARM, name)) continue;
+      if (normalized(plugin, a.body, a.end) !== SAVE_ARM[name]) {
+        add(
+          "G6-save-args",
+          plugin,
+          a.p,
+          `case "${name}" must be exactly \`${SAVE_ARM[name]}\` (whitespace and comments aside): the ids only, through AttachmentTransfer.saveChunked, its answer JSON-quoted`,
+        );
+      }
+    }
+  }
+  if (fetchOn) {
+    const callFrame = objc.get("call")?.frame;
+    const sw = callFrame
+      ? switchOn(
+          plugin,
+          callFrame,
+          "E2eeCommands\\s*\\.\\s*route\\s*\\(\\s*for\\s*:\\s*name\\s*\\)",
+        )
+      : null;
+    const arms = sw
+      ? caseArms(plugin, sw).filter(
+          (a) =>
+            a.kind === "case" &&
+            plugin.code.slice(a.p + "case".length, a.body - 1).trim() ===
+              ".networkMetered",
+        )
+      : [];
+    if (
+      arms.length !== 1 ||
+      normalized(plugin, arms[0].body, arms[0].end) !== METERED_ARM
+    ) {
+      add(
+        "G6-save-args",
+        plugin,
+        arms[0]?.p ?? callFrame?.declPos ?? null,
+        `E2eePlugin.call must have one \`case .networkMetered:\`, exactly \`${METERED_ARM}\` (NetworkMeter's answer as a bare JSON bool, no engine call)`,
       );
     }
   }
@@ -7458,6 +7678,16 @@ function check(opts) {
       "G7-fetch-worker",
       `${spec.fn} must be called once, from a ${spec.worker}.submit closure`,
     );
+    if (spec.fn === "runFetch") {
+      // G7-save-worker (Phase 4 renderer R1): the save on the same serial
+      // worker as the downloads.
+      workerSite(
+        SAVE.fn,
+        SAVE.worker,
+        "G7-save-worker",
+        `${SAVE.fn} must be called once, from a ${SAVE.worker}.submit closure`,
+      );
+    }
     const decls = swift.flatMap((f) =>
       [...f.code.matchAll(new RegExp(`\\b(?:let|var)\\s+${spec.worker}\\b`, "g"))].map(
         (m) => ({ f, p: m.index }),
@@ -7771,6 +8001,8 @@ function check(opts) {
       targetOf,
       engineMethods: [...methods.values()].map((m) => m.name),
       pinOn,
+      runSave: saveSwitch?.fn ?? null,
+      saveArmNames: saveSwitch?.named ?? new Map(),
     },
     add,
   );
@@ -7985,6 +8217,12 @@ function check(opts) {
     chunkedFetchCancel: parsed.entries
       .filter((e) => e.route === "chunkedFetchCancel")
       .map((e) => e.name),
+    chunkedSave: parsed.entries
+      .filter((e) => e.route === "chunkedSave")
+      .map((e) => e.name),
+    networkMetered: parsed.entries
+      .filter((e) => e.route === "networkMetered")
+      .map((e) => e.name),
     fetchOn,
     pinOn,
     exports: methods.size,
@@ -8022,7 +8260,7 @@ function main() {
   console.log(
     `ok: table generic ${summary.generic.length}, native ${summary.native.length}, call ${summary.call.length}, dedicated ${summary.dedicated.length}, out ${summary.out.length}; ` +
       (summary.fetchOn
-        ? `chunked fetch ${summary.chunkedFetch.length} + cancel ${summary.chunkedFetchCancel.length}, autumn base ${summary.pinOn ? "pinned once at engine construction" : "pin not exported"}; `
+        ? `chunked fetch ${summary.chunkedFetch.length} + cancel ${summary.chunkedFetchCancel.length} + save ${summary.chunkedSave.length}, metered ${summary.networkMetered.length}, autumn base ${summary.pinOn ? "pinned once at engine construction" : "pin not exported"}; `
         : "chunked fetch off (the bindings predate it); ") +
       `bindings export ${summary.exports} E2eeEngine methods; e2ee.ts ${summary.feNames} e2ee_ names, ${summary.invokeSites} #invoke sites; ` +
       `${summary.engineCalls} engine calls in ${summary.bodies} preconditioned bodies across ${summary.files} Swift files; ` +
@@ -8030,7 +8268,11 @@ function main() {
       `passkey rules over ${summary.scanned} native files of the app`,
   );
   if (opts.list) {
-    for (const k of [...ROUTES, ...Object.keys(FETCH_ROUTES)]) {
+    for (const k of [
+      ...ROUTES,
+      ...Object.keys(FETCH_ROUTES),
+      ...Object.keys(SAVE_ROUTES),
+    ]) {
       console.log(`${k} (${summary[k].length}): ${summary[k].join(" ")}`);
     }
     console.log(
