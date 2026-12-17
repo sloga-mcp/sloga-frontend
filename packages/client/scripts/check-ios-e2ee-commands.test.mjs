@@ -6777,6 +6777,7 @@ describe("renderer slice R1: streamed save, metered query, confirmed", () => {
     "            Self.fetchWorker.submit {\n                dispatchPrecondition(condition: .notOnQueue(.main))\n                Self.settle(call) {\n                    return .json(try Self.runSave(";
   const METERED =
     '            call.resolve(["json": NetworkMeter.shared.isMetered() ? "true" : "false"])\n';
+  const CHUNKED = `${SOURCES}/ChunkedSave.swift`;
   const LOCAL_ID =
     "        let localId = try engine.attachmentSaveLocalId(messageId: messageId, idx: idx)\n";
 
@@ -6823,7 +6824,7 @@ describe("renderer slice R1: streamed save, metered query, confirmed", () => {
     expectViolationWith(
       "G6-fetch-args",
       ['"confirmed" outside the fetch arms'],
-      [TRANSFER, LOCAL_ID, `${LOCAL_ID}        _ = "confirmed"\n`],
+      [CHUNKED, LOCAL_ID, `${LOCAL_ID}        _ = "confirmed"\n`],
     );
   });
 
@@ -6851,11 +6852,25 @@ describe("renderer slice R1: streamed save, metered query, confirmed", () => {
     );
   });
 
+  test("a save method named in AttachmentTransfer.swift", () => {
+    // The save lives in ChunkedSave.swift; the one-shot transfer's file
+    // (byte-identical to its base) may not name the save methods at all.
+    expectViolationWith(
+      "G8b-native-only",
+      ["attachmentSaveToDir named in", "allowed only in ChunkedSave.swift"],
+      [
+        TRANSFER,
+        "            var exported = try engine.attachmentForExport(messageId: messageId, idx: idx)\n",
+        '            _ = try engine.attachmentSaveToDir(messageId: messageId, idx: idx, dir: folder.path, progress: nil)\n            var exported = try engine.attachmentForExport(messageId: messageId, idx: idx)\n',
+      ],
+    );
+  });
+
   test("the streamed save answering the folder's path", () => {
     expectViolationWith(
       "G8b-return",
       ["saveChunked"],
-      [TRANSFER, '        return "saved"\n', "        return folder.path\n"],
+      [CHUNKED, '        return "saved"\n', "        return folder.path\n"],
     );
   });
 

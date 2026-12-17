@@ -488,7 +488,7 @@ private func chunkedFetchEngineMethods() -> [(method: String, reference: Any)] {
 }
 
 /// Phase 4 renderer R1's three save methods, same technique: the labels
-/// AttachmentTransfer.saveChunked passes. Compiles only against bindings
+/// ChunkedSave.saveChunked passes. Compiles only against bindings
 /// that export them.
 private func saveEngineMethods() -> [(method: String, reference: Any)] {
     [

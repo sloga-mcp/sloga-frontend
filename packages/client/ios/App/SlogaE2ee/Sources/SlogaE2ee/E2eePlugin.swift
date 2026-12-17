@@ -26,7 +26,7 @@
 //     it never waits behind the download it stops;
 //   - chunkedSave: `call` runs a streamed save of a chunked DM attachment
 //     on `fetchWorker` too (the engine runs one transfer at a time):
-//     AttachmentTransfer asks the engine for the file's name, shows the
+//     ChunkedSave asks the engine for the file's name, shows the
 //     folder picker, then streams the file into the picked folder. Its
 //     progress goes out like a download's, phase "save"; the answer is
 //     "saved" or "dismissed", never a path;
@@ -129,7 +129,7 @@ public final class E2eePlugin: CAPPlugin, CAPBridgedPlugin {
         NetworkMeter.shared.beginMonitoring()
         // Temps a streamed save left when the app died mid-save, removed
         // off main, once per process, best effort.
-        AttachmentTransfer.sweepLeftoverSaves()
+        ChunkedSave.sweepLeftoverSaves()
     }
 
     /// The hook RecoverySheet runs once per kept bundle, on its flow
@@ -1080,7 +1080,7 @@ private extension E2eePlugin {
     /// on the fetch worker. The case labels are exactly the `.chunkedSave`
     /// names of E2eeCommands. The arguments are the ids only: the file's
     /// name comes from the engine and the folder from the native picker
-    /// (AttachmentTransfer.saveChunked). Resolves "saved" or "dismissed" as
+    /// (ChunkedSave.saveChunked). Resolves "saved" or "dismissed" as
     /// a JSON string, never the written file's path; errors are the core's
     /// JSON or the transfer's fixed rejections. The engine cancel of the
     /// file's local id (e2ee_attachment_fetch_cancel) stops a save too.
@@ -1088,7 +1088,7 @@ private extension E2eePlugin {
         dispatchPrecondition(condition: .notOnQueue(.main))
         switch name {
         case "e2ee_attachment_save_chunked":
-            return try jsonQuote(AttachmentTransfer.saveChunked(
+            return try jsonQuote(ChunkedSave.saveChunked(
                 messageId: args.string("messageId"),
                 idx: args.uint32("idx"),
                 progress: progress

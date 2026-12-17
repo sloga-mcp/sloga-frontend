@@ -164,8 +164,9 @@
  *                      attachmentMarkUnavailable only in AttachmentTransfer.swift
  *                      and, in E2eePlugin.swift, their own generic arm; no
  *                      table name that maps to a native-only method is routed
- *   G8b-plugin-crossfile E2eePlugin.swift reaches RecoverySheet and
- *                      AttachmentTransfer only through the listed members,
+ *   G8b-plugin-crossfile E2eePlugin.swift reaches RecoverySheet,
+ *                      AttachmentTransfer and ChunkedSave only through the
+ *                      listed members,
  *                      each from its listed method or arm
  *                      (RecoverySheet.takeOrphanedBundle only from the
  *                      e2ee_backup_refresh_if_due arm: it returns a ciphertext
@@ -586,7 +587,7 @@
  *                      String, _ args: E2eeCallArgs, _ progress:
  *                      AttachmentProgressRelay) throws -> String` and its arm
  *                      is exactly SAVE_ARM (the ids only, through
- *                      AttachmentTransfer.saveChunked, the answer
+ *                      ChunkedSave.saveChunked, the answer
  *                      JSON-quoted); the `.networkMetered` arm of `call` is
  *                      exactly METERED_ARM (NetworkMeter's bool as bare
  *                      JSON, no engine)
@@ -595,8 +596,8 @@
  *                      the engine or call worker, never main)
  *   The three save methods (attachmentSaveName, attachmentSaveLocalId,
  *   attachmentSaveToDir) are NATIVE_ONLY, named only in
- *   AttachmentTransfer.swift, and reachable only from runSave's arm (G8b-reach,
- *   ROOT_MAY_REACH); AttachmentTransfer.saveChunked may return only "saved"
+ *   ChunkedSave.swift, and reachable only from runSave's arm (G8b-reach,
+ *   ROOT_MAY_REACH); ChunkedSave.saveChunked may return only "saved"
  *   or "dismissed" (G8b-return, FIXED_RESOLVES), never the path the engine
  *   answers. The progress relay is built twice in E2eePlugin.call: once for
  *   the `.chunkedFetch` route and once for `.chunkedSave`.
@@ -880,7 +881,7 @@ const SAVE = {
  */
 const SAVE_ARM = {
   e2ee_attachment_save_chunked:
-    'returntryjsonQuote(AttachmentTransfer.saveChunked(messageId:args.string("messageId"),idx:args.uint32("idx"),progress:progress))',
+    'returntryjsonQuote(ChunkedSave.saveChunked(messageId:args.string("messageId"),idx:args.uint32("idx"),progress:progress))',
 };
 /** The `.networkMetered` arm of E2eePlugin.call (G6-save-args). */
 const METERED_ARM =
@@ -933,7 +934,7 @@ const PROGRESS = {
    * a wipe, a restore or anything that waits.
    */
   forbidden:
-    /\b(?:E2eeEngine|E2eeEngineProtocol|E2eeRuntime|engine|wipe\w*|restore\w*|recovery\w*|RecoverySheet|AttachmentTransfer|NativeConfirmPresenter|KeysChangedRelay|settle|submit|sync|asyncAndWait|wait|DispatchSemaphore|DispatchGroup|NSCondition|NSLock|Thread|sleep|usleep)\b/g,
+    /\b(?:E2eeEngine|E2eeEngineProtocol|E2eeRuntime|engine|wipe\w*|restore\w*|recovery\w*|RecoverySheet|AttachmentTransfer|ChunkedSave|NativeConfirmPresenter|KeysChangedRelay|settle|submit|sync|asyncAndWait|wait|DispatchSemaphore|DispatchGroup|NSCondition|NSLock|Thread|sleep|usleep)\b/g,
 };
 
 /**
@@ -1346,7 +1347,7 @@ const PLUGIN_HOME = {
 const PLUGIN_CLASSES = Object.keys(PLUGIN_HOME);
 /** Names CallAudioSession.swift may not mention: it never reaches the core. */
 const AUDIO_FORBIDDEN =
-  /\b(?:E2eeEngine|E2eeEngineProtocol|E2eeRuntime|E2eePlugin|KeysChangedRelay|RecoverySheet|AttachmentTransfer|NativeConfirmPresenter)\b/g;
+  /\b(?:E2eeEngine|E2eeEngineProtocol|E2eeRuntime|E2eePlugin|KeysChangedRelay|RecoverySheet|AttachmentTransfer|ChunkedSave|NativeConfirmPresenter)\b/g;
 
 /** G8c-ios-caps: the one page global (phase 2 C-W2-6). */
 const CAPS = {
@@ -1382,9 +1383,9 @@ const NATIVE_ONLY = {
   attachmentExportName: ["AttachmentTransfer.swift"],
   // Phase 4 renderer R1: the streamed save (it writes plaintext into a
   // folder and answers its path) and its two lookups.
-  attachmentSaveName: ["AttachmentTransfer.swift"],
-  attachmentSaveLocalId: ["AttachmentTransfer.swift"],
-  attachmentSaveToDir: ["AttachmentTransfer.swift"],
+  attachmentSaveName: ["ChunkedSave.swift"],
+  attachmentSaveLocalId: ["ChunkedSave.swift"],
+  attachmentSaveToDir: ["ChunkedSave.swift"],
 };
 /**
  * Generic engine methods the transfer path calls as well (W3 rule 3's
@@ -1419,8 +1420,8 @@ const PLUGIN_CROSS_FILE = {
   "AttachmentTransfer.save": ["nativeJob"],
   // Phase 4 renderer R1: the streamed save from its one mux, and the
   // leftover-temp sweep from load (it reaches no engine method).
-  "AttachmentTransfer.saveChunked": ["runSave"],
-  "AttachmentTransfer.sweepLeftoverSaves": ["load"],
+  "ChunkedSave.saveChunked": ["runSave"],
+  "ChunkedSave.sweepLeftoverSaves": ["load"],
 };
 
 /** e2ee.ts string literals shaped like commands that are not commands. */
@@ -3176,7 +3177,7 @@ const NATIVE_ONLY_CALLERS = [
   "AttachmentTransfer.fetch(localId:url:authHeader:authValue:)",
   "AttachmentTransfer.copyImage(messageId:idx:)",
   "AttachmentTransfer.save(messageId:idx:)",
-  "AttachmentTransfer.saveChunked(messageId:idx:progress:)",
+  "ChunkedSave.saveChunked(messageId:idx:progress:)",
   "E2eePlugin.attachmentUpload(_:)",
   "E2eePlugin.attachmentFetch(_:)",
   "E2eePlugin.backupCreate(_:)",
@@ -3203,7 +3204,7 @@ const FIXED_RESOLVES = {
   "AttachmentTransfer.copyImage(messageId:idx:)": ["null"],
   "AttachmentTransfer.save(messageId:idx:)": ["true", "false"],
   // Never the path attachmentSaveToDir answers.
-  "AttachmentTransfer.saveChunked(messageId:idx:progress:)": [
+  "ChunkedSave.saveChunked(messageId:idx:progress:)": [
     "saved",
     "dismissed",
   ],
@@ -6725,7 +6726,8 @@ function check(opts) {
   const commands = need("E2eeCommands.swift");
   const plugin = need("E2eePlugin.swift");
   const support = need("Support.swift");
-  const relTo = (p) => relative(opts.root, p) || p;
+  // Forward slashes on every OS, like the sources names above.
+  const relTo = (p) => relative(opts.root, p).split(sep).join("/") || p;
   const bindings = loadSwift(opts.bindings, relTo(opts.bindings));
   const fe = loadTs(opts.fe, relTo(opts.fe));
   // The wide scan of the passkey rules: every other native source of the
@@ -7522,7 +7524,7 @@ function check(opts) {
           "G6-save-args",
           plugin,
           a.p,
-          `case "${name}" must be exactly \`${SAVE_ARM[name]}\` (whitespace and comments aside): the ids only, through AttachmentTransfer.saveChunked, its answer JSON-quoted`,
+          `case "${name}" must be exactly \`${SAVE_ARM[name]}\` (whitespace and comments aside): the ids only, through ChunkedSave.saveChunked, its answer JSON-quoted`,
         );
       }
     }
@@ -7778,7 +7780,7 @@ function check(opts) {
   }
   // G8b plugin cross-file reach.
   for (const m of plugin.code.matchAll(
-    /\b(RecoverySheet|AttachmentTransfer)\s*\.\s*(\w+)/g,
+    /\b(RecoverySheet|AttachmentTransfer|ChunkedSave)\s*\.\s*(\w+)/g,
   )) {
     const key = `${m[1]}.${m[2]}`;
     const arm = armOf(m.index);

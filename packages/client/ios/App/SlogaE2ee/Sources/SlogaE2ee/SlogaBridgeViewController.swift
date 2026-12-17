@@ -171,7 +171,7 @@ open class SlogaBridgeViewController: CAPBridgeViewController {
         // false-to-true change) errs toward declining and releasing, which is
         // the safe side. An open passkey sheet is closed for the same
         // reason: its answer would go to a page that no longer exists. All
-        // five calls are safe from any thread and never wait on main.
+        // six calls are safe from any thread and never wait on main.
         loadingObservation = webView?.observe(\.isLoading, options: [.new]) { _, change in
             guard change.newValue == true else {
                 return
@@ -179,6 +179,7 @@ open class SlogaBridgeViewController: CAPBridgeViewController {
             NativeConfirmPresenter.shared.declineAll()
             RecoverySheet.teardownForNavigation()
             AttachmentTransfer.teardownForNavigation()
+            ChunkedSave.teardownForNavigation()
             SlogaCallAudioPlugin.releaseAfterPageLoss()
             PasskeyPlugin.cancelAfterPageLoss()
             // App lock state is main-thread only, unlike the calls
