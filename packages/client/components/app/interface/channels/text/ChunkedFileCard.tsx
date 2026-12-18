@@ -1,4 +1,4 @@
-import { Show, createMemo, createSignal } from "solid-js";
+import { Show, createMemo } from "solid-js";
 
 import { useLingui } from "@lingui-solid/solid/macro";
 import { css } from "styled-system/css";
@@ -8,14 +8,13 @@ import type { ChunkedTarget, E2EEBridge } from "@revolt/client/e2ee";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 import { humanFileSize } from "@revolt/ui/components/utils/files/humanFileSize";
 
+import { useChunkedClock } from "./chunkedClock";
 import {
   type ChunkedCardAction,
   type ChunkedCardTone,
-  type ChunkedSaveNote,
   chunkedCardModel,
   chunkedCardTaps,
   chunkedLineCopy,
-  chunkedSaveNoteCopy,
   runChunkedSave,
 } from "./chunkedFileCardView";
 
@@ -29,6 +28,10 @@ import {
  * bridge's state for the file, and the buttons that state allows. What it
  * shows is decided in `chunkedFileCardView.ts`; the buttons call its
  * handlers on a press and at no other time.
+ *
+ * It keeps no state of its own: a save that waits or runs, why one did not
+ * happen, and whether the user pressed anything are the bridge's, by file,
+ * so a card mounted again (a message list re-render) shows the same.
  */
 export function ChunkedFileCard(props: {
   e2ee: E2EEBridge;
@@ -38,52 +41,40 @@ export function ChunkedFileCard(props: {
   arrivedTooEarly?: boolean;
 }) {
   const { t } = useLingui();
+  /** The shared clock a pause's wait is counted from. */
+  const now = useChunkedClock();
 
   const view = createMemo(() => props.e2ee.chunkedView(props.target));
   const model = createMemo(() =>
     chunkedCardModel({
       view: view(),
       arrivedTooEarly: props.arrivedTooEarly,
+      now: now(),
     }),
   );
   const offers = (action: ChunkedCardAction) =>
     model().actions.includes(action);
 
-  /** A save is waiting on the picker or the shell. */
-  const [saving, setSaving] = createSignal(false);
-  const [saveNote, setSaveNote] = createSignal<ChunkedSaveNote | null>(null);
-  /** The user pressed something here, so the state line is read out. */
-  const [asked, setAsked] = createSignal(false);
+  /** The user pressed something for this file, so the state line is read out. */
+  const asked = () => props.e2ee.chunkedAsked(props.target);
 
   /** Read at the press, so a changed row is never pressed for the old one. */
   const taps = () => chunkedCardTaps(props.e2ee, props.target);
 
   function download() {
-    setAsked(true);
-    setSaveNote(null);
     taps().download();
   }
 
   function cancel() {
-    setAsked(true);
     taps().cancel();
   }
 
-  async function save() {
-    if (saving()) return;
-    setAsked(true);
-    setSaving(true);
-    setSaveNote(null);
-    const note = await runChunkedSave(taps().save);
-    setSaving(false);
-    setSaveNote(note);
+  /** The bridge shows the save and why one did not happen. */
+  function save() {
+    void runChunkedSave(taps().save);
   }
 
-  const line = () => chunkedLineCopy(model().line, Date.now());
-  const note = () => {
-    const n = saveNote();
-    return n !== null && offers("save") ? chunkedSaveNoteCopy(n) : null;
-  };
+  const line = () => chunkedLineCopy(model().line, now());
 
   const downloadText = () => {
     const size = humanFileSize(props.size);
@@ -96,11 +87,13 @@ export function ChunkedFileCard(props: {
   };
   const retryLabel = () => {
     const file = props.name;
-    return t`Try to download ${file} again`;
+    return t`Retry downloading ${file}`;
   };
   const cancelLabel = () => {
     const file = props.name;
-    return t`Stop downloading ${file}`;
+    return model().cancels === "save"
+      ? t`Cancel saving ${file}`
+      : t`Cancel downloading ${file}`;
   };
   const saveLabel = () => {
     const file = props.name;
@@ -142,9 +135,6 @@ export function ChunkedFileCard(props: {
           {(text) => (
             <Hint role={asked() ? "status" : undefined}>{text()}</Hint>
           )}
-        </Show>
-        <Show when={note()}>
-          {(text) => <Hint role="status">{text()}</Hint>}
         </Show>
       </Details>
       <Show when={offers("download")}>
@@ -189,8 +179,7 @@ export function ChunkedFileCard(props: {
           class={action}
           aria-label={saveLabel()}
           title={saveLabel()}
-          disabled={saving()}
-          onClick={() => void save()}
+          onClick={save}
         >
           <Symbol>download</Symbol>
           <span>{t`Save`}</span>

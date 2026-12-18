@@ -29,6 +29,7 @@ const {
   afterFetch,
   afterFetchError,
   autoFetchWanted,
+  chunkedActive,
   chunkedShow,
   fetchHeldMs,
   fetchIsRetry,
@@ -416,6 +417,61 @@ test("chunked: size alone sends a file to the card, never its type", () => {
     at(meta({ size: 10 }), { chunked: undefined as unknown as boolean }),
     "card",
   );
+});
+
+test("chunked: a card whose download or save waits or runs stays a card", () => {
+  const big = 90_000_001;
+  const at = (
+    file: FileMeta,
+    over: Partial<Parameters<typeof chunkedShow>[0]> = {},
+  ) =>
+    chunkedShow({
+      ...sizeInputs(file.size),
+      file,
+      available: true,
+      hold: null,
+      ...over,
+    });
+  const pending = meta({ size: big, state: "pending" });
+  // A hold starts, or the file plane goes, mid-download: Cancel stays
+  for (const hold of ["not_ready", "downloads_frozen", "deleted"] as const) {
+    assert.equal(at(pending, { hold }), "row", `idle ${hold}`);
+    assert.equal(at(pending, { hold, active: true }), "card", hold);
+  }
+  for (const available of [null, false]) {
+    assert.equal(at(pending, { available }), "row");
+    assert.equal(at(pending, { available, active: true }), "card");
+  }
+  // Only a literal true, and never past what decides first
+  for (const active of [false, undefined, 1, "true"]) {
+    assert.equal(
+      at(pending, { hold: "not_ready", active: active as boolean }),
+      "row",
+      String(active),
+    );
+  }
+  assert.equal(at(meta({ size: 10 }), { active: true }), null);
+  const huge = meta({ size: E2EE_STREAMED_CEILING + 1, state: "pending" });
+  assert.equal(at(huge, { active: true }), "row");
+  const early = meta({ size: big, state: "failed", fail_reason: "too_large" });
+  assert.equal(at(early, { active: true }), "arrived_too_early");
+});
+
+test("chunkedActive: queued, running, a waiting save and saving", () => {
+  for (const status of ["queued", "running", "save_queued", "saving"]) {
+    assert.equal(chunkedActive(status), true, status);
+  }
+  for (const status of [
+    "idle",
+    "paused",
+    "ready",
+    "failed",
+    "unavailable",
+    undefined,
+    "",
+  ]) {
+    assert.equal(chunkedActive(status), false, String(status));
+  }
 });
 
 test("chunked: the row of a large file reads no type, on any shell", () => {

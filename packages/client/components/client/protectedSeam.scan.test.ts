@@ -179,12 +179,15 @@ const SRC = readFileSync(FILE, "utf8");
  *   `E2eeCapacitorPlugin`;
  * - `CapacitorTransport`'s 8 wrappers, each refused off Android before the
  *   plugin is named (pinned whole by `e2eeChunked.scan.test.ts` and by the
- *   iOS gate's ANDROID_ONLY_PLUGIN_METHODS).
+ *   iOS gate's ANDROID_ONLY_PLUGIN_METHODS);
+ * - R1 W4F: the Capacitor progress unsubscribe swallows a failed
+ *   `handle.remove()` (`.catch(() => {})`), the region's only change since
+ *   a8bdc5bd.
  * The 3 channel ones are reached only through `#protectedChunkedInvoke`
  * (S14). Any other change to the region is still a defect.
  */
 const TRANSPORT_REGION_SHA256 =
-  "a8bdc5bdc6f0eb21ae44aee5383281c919c772d4c95b857645487c5e533754ed";
+  "530dc0667b124aa5c2d387c4a497b2e69698663516b8ddce0f4ec7542ad9006a";
 
 /**
  * S7 D9 / PA-7: the text commands Android signs only after a tap on a native
@@ -1684,6 +1687,8 @@ type OwnerHarness = {
   reads: number;
   boots: number;
   disposes: number;
+  /** Kinds `#chunked.forgetKind` was called with (R1 W4F). */
+  forgot: string[];
   structural: boolean;
   status: Map<string, { enabled: boolean; device_id: string | null }>;
   timers: { fn: () => void; delay: number; live: boolean }[];
@@ -1750,6 +1755,9 @@ function ownerHarness(): OwnerHarness {
   #protectedTransportKind() { return "tauri"; }
   #protectedBootManager() { this.boots++; }
   #protectedDispose() { this.disposes++; }
+  // R1 W4F: the latch also stops the chunked channel jobs
+  forgot = [];
+  #chunked = { forgetKind: (kind) => { this.forgot.push(kind); } };
   #invoke(command) {
     if (command !== "e2ee_store_owner") throw new Error("unexpected " + command);
     this.reads++;
@@ -1913,6 +1921,7 @@ test("S13 (A-1): a retry that reads another owner raises the latch", async () =>
   assert.equal(h.latched(), true);
   assert.equal(h.capable(), false);
   assert.equal(h.disposes, 1, "the manager is torn down");
+  assert.deepEqual(h.forgot, ["channel"], "chunked channel jobs stop too");
 });
 
 test("S13 (A-1): a text command refused as another account's store escalates", async () => {
@@ -2301,9 +2310,10 @@ test("S14: a dispose stops the transfers and forgets the prepared files, through
   const reset = stripComments(
     member(SRC, /\n {2}#protectedFilesReset\(\): void /),
   );
+  // R1 W4F: the reset also stops the chunked channel downloads and saves
   assert.match(
     reset,
-    /^\{\s*this\.#ptFetches\.clear\(\);\s*this\.#ptUploads\.clear\(\);\s*this\.#ptFiles\.clear\(\);\s*\}$/,
+    /^\{\s*this\.#ptFetches\.clear\(\);\s*this\.#ptUploads\.clear\(\);\s*this\.#ptFiles\.clear\(\);\s*this\.#chunked\.forgetKind\("channel"\);\s*\}$/,
   );
   // Hooked before the manager is built; S8 pins that a dispose aborts it.
   assert.match(
@@ -2316,7 +2326,8 @@ test("S14: a dispose stops the transfers and forgets the prepared files, through
     member(SRC, /\n {2}async #protectedRequireFiles\(\): Promise<void> /),
   );
   assert.match(require, /if \(!available \|\| !this\.#ptManager\) \{\s*throw /);
-  assert.equal(count(SRC, "await this.#protectedRequireFiles();"), 6);
+  // 6, and R1 W4F's chunked channel fetch and save
+  assert.equal(count(SRC, "await this.#protectedRequireFiles();"), 8);
 });
 
 // The members below are lifted out of the source and RUN.
@@ -2449,6 +2460,7 @@ function fileHarness(
   #ptFilesAsked = null;
   #ptFilesOk = false;
   #ptFiles = new B.ProtectedFileTracker();
+  #chunked = { forgetKind() {} };
   #ptFetches = new B.TransferLimiter(B.PROTECTED_FETCHES_IN_FLIGHT);
   #ptUploads = new B.TransferLimiter(B.PROTECTED_UPLOADS_IN_FLIGHT);
   #ptAttaches = new B.SerialCalls();

@@ -11,6 +11,10 @@
 // card calls its handlers from button presses and nowhere else.
 import { t } from "@lingui/core/macro";
 
+import {
+  type ChunkedSaveNote,
+  chunkedSaveNote,
+} from "../../../../client/chunkedQueue.ts";
 import type {
   ChunkedTarget,
   ChunkedView,
@@ -18,9 +22,12 @@ import type {
 } from "../../../../client/e2ee.ts";
 import {
   arrivedTooEarlyCopy,
+  transferBusyCopy,
   transferFailCopy,
   transferPauseCopy,
 } from "../../../../client/protectedCopy.ts";
+
+export { type ChunkedSaveNote, chunkedSaveNote };
 
 type PauseReason = Extract<ChunkedView, { status: "paused" }>["reason"];
 type FailReason = Extract<ChunkedView, { status: "failed" }>["reason"];
@@ -33,9 +40,14 @@ export type ChunkedCardAction = "download" | "retry" | "cancel" | "save";
 /** The card's state line. */
 export type ChunkedCardLine =
   | { kind: "too_early" }
-  | { kind: "queued" }
+  /** A download gave up on native's busy slot. */
+  | { kind: "busy_gave_up" }
+  /** `busy`: waiting on native's busy slot. */
+  | { kind: "queued"; busy: boolean }
   | { kind: "running"; phase: RunningPhase }
+  | { kind: "save_queued" }
   | { kind: "saving" }
+  | { kind: "save_note"; note: ChunkedSaveNote }
   | { kind: "paused"; reason: PauseReason; retryAfterSecs: number }
   | { kind: "failed"; reason: FailReason }
   | { kind: "unavailable"; why: UnavailableWhy };
@@ -51,6 +63,8 @@ export interface ChunkedCardModel {
   /** Whole percent 0-100, null while it can't be measured; no bar if absent. */
   progress: { percent: number | null } | null;
   actions: ChunkedCardAction[];
+  /** What Cancel stops: a download or a save; null without Cancel. */
+  cancels: "download" | "save" | null;
 }
 
 /** Whole percent of `done` in `total`, clamped; 0 without a usable total. */
@@ -62,12 +76,18 @@ export function chunkedPercent(done: unknown, total: unknown): number {
   return Math.min(100, Math.max(0, Math.floor((done / total) * 100)));
 }
 
-/** Pauses a press can end: the cause may have gone away by then. */
+/**
+ * Pauses a press can end: the cause may have gone away by then. `frozen`
+ * and `feature_off` too: native refuses again if they still hold. A spent
+ * `budget` only once its wait is over.
+ */
 const RETRYABLE_PAUSES: ReadonlySet<string> = new Set([
   "rate",
   "network",
   "disk",
   "cancelled",
+  "frozen",
+  "feature_off",
 ]);
 
 /**
@@ -85,31 +105,46 @@ const still = (
   tone: ChunkedCardTone,
   line: ChunkedCardLine | null,
   actions: ChunkedCardAction[],
-): ChunkedCardModel => ({ tone, busy: false, line, progress: null, actions });
+): ChunkedCardModel => ({
+  tone,
+  busy: false,
+  line,
+  progress: null,
+  actions,
+  cancels: null,
+});
 
 /**
  * What the card shows for a view. `arrivedTooEarly` (a row this build
  * refused before it could open large files) wins over any view and offers
- * nothing to press: the file has to be sent again.
+ * nothing to press: the file has to be sent again. `now` is the card's
+ * clock, which a pause's wait is counted from.
  */
 export function chunkedCardModel(input: {
   view: ChunkedView;
   arrivedTooEarly?: boolean;
+  now?: number;
 }): ChunkedCardModel {
   if (input.arrivedTooEarly === true) {
     return still("problem", { kind: "too_early" }, []);
   }
+  const now = input.now ?? Date.now();
   const view = input.view;
   switch (view.status) {
     case "idle":
-      return still("card", null, ["download"]);
+      return still(
+        "card",
+        view.note === "busy" ? { kind: "busy_gave_up" } : null,
+        ["download"],
+      );
     case "queued":
       return {
         tone: "card",
         busy: true,
-        line: { kind: "queued" },
+        line: { kind: "queued", busy: view.note === "busy" },
         progress: { percent: null },
         actions: ["cancel"],
+        cancels: "download",
       };
     case "running":
       return {
@@ -118,31 +153,55 @@ export function chunkedCardModel(input: {
         line: { kind: "running", phase: view.phase },
         progress: { percent: chunkedPercent(view.done, view.total) },
         actions: ["cancel"],
+        cancels: "download",
       };
     case "paused": {
+      const retryAt =
+        typeof view.retryAt === "number" && Number.isFinite(view.retryAt)
+          ? view.retryAt
+          : null;
+      const left = retryAt === null ? null : Math.ceil((retryAt - now) / 1000);
       const line: ChunkedCardLine = {
         kind: "paused",
         reason: view.reason,
-        retryAfterSecs: view.retryAfterSecs,
+        retryAfterSecs: left === null ? view.retryAfterSecs : Math.max(1, left),
       };
       // Native refused a download above the confirm maximum without a
       // press: it says why, and offers the press.
       if (view.reason === "confirm") return still("card", line, ["download"]);
-      return still(
-        "quiet",
-        line,
-        RETRYABLE_PAUSES.has(view.reason) ? ["retry"] : [],
-      );
+      const retry =
+        view.reason === "budget"
+          ? left !== null && left <= 0
+          : RETRYABLE_PAUSES.has(view.reason);
+      return still("quiet", line, retry ? ["retry"] : []);
     }
     case "ready":
-      return still("card", null, ["save"]);
+      return still(
+        "card",
+        view.saveNote ? { kind: "save_note", note: view.saveNote } : null,
+        ["save"],
+      );
+    case "save_queued":
+      return {
+        tone: "card",
+        busy: true,
+        line: { kind: "save_queued" },
+        progress: { percent: null },
+        actions: ["cancel"],
+        cancels: "save",
+      };
     case "saving":
       return {
         tone: "card",
         busy: true,
         line: { kind: "saving" },
-        progress: { percent: chunkedPercent(view.done, view.total) },
-        actions: [],
+        // No total yet: the picker is open
+        progress: {
+          percent:
+            view.total > 0 ? chunkedPercent(view.done, view.total) : null,
+        },
+        actions: ["cancel"],
+        cancels: "save",
       };
     case "failed":
       return still(
@@ -176,33 +235,9 @@ export function chunkedCardTaps(
   };
 }
 
-/** Why a save did not happen, for the short note on the card. */
-export type ChunkedSaveNote = "busy" | "disk" | "failed";
-
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
-
-/** Reads the rejection's tag only; its text is never shown. */
-export function chunkedSaveNote(error: unknown): ChunkedSaveNote {
-  let value: unknown = error;
-  if (typeof value === "string") {
-    try {
-      value = JSON.parse(value);
-    } catch {
-      return "failed";
-    }
-  }
-  if (!isRecord(value)) return "failed";
-  if (value.type === "busy" || value.type === "transfer_busy") return "busy";
-  if (value.type === "transfer_paused" && value.reason === "disk") {
-    return "disk";
-  }
-  return "failed";
-}
-
 /**
  * Runs a save: null when it saved or the picker was dismissed (no note),
- * else the note to show. Never throws, so the caller always re-enables Save.
+ * else the note the bridge now shows. Never throws.
  */
 export async function runChunkedSave(
   save: () => Promise<"saved" | "dismissed">,
@@ -217,8 +252,9 @@ export async function runChunkedSave(
 
 // ---- Copy -------------------------------------------------------------------
 // Call when rendering, never at module scope: the macro reads the active
-// locale at call time. Pause, failure and too-early lines are the shared
-// transfer copy in `protectedCopy.ts`; only the card's own lines are here.
+// locale at call time. Pause, failure, busy and too-early lines are the
+// shared transfer copy in `protectedCopy.ts`; only the card's own lines are
+// here.
 
 function fallbackCopy(): string {
   return t`This file couldn't be loaded.`;
@@ -232,6 +268,8 @@ function unavailableCopy(why: UnavailableWhy): string {
       return transferFailCopy("bad_base");
     case "no_shell":
       return t`Download this file in the Sloga app.`;
+    case "not_on_device":
+      return t`This file can't be downloaded on this device yet.`;
     default: {
       const _exhaustive: never = why;
       return fallbackCopy();
@@ -263,12 +301,18 @@ export function chunkedLineCopy(
   switch (line.kind) {
     case "too_early":
       return arrivedTooEarlyCopy();
+    case "busy_gave_up":
+      return t`Another file is still downloading. Try again when it's done.`;
     case "queued":
-      return t`Waiting to download…`;
+      return line.busy ? transferBusyCopy() : t`Waiting to download…`;
     case "running":
       return runningCopy(line.phase);
+    case "save_queued":
+      return t`Waiting to save…`;
     case "saving":
       return t`Saving…`;
+    case "save_note":
+      return chunkedSaveNoteCopy(line.note);
     case "paused":
       return transferPauseCopy(line.reason, line.retryAfterSecs, now);
     case "failed":

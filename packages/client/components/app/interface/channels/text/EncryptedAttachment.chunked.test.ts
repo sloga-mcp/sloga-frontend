@@ -241,7 +241,7 @@ Object.assign(globalThis, {
   floating: () => {},
 });
 
-const { createComponent, createSignal } = await import("solid-js");
+const { createComponent, createSignal, For } = await import("solid-js");
 const { render } = await import("solid-js/web");
 const { EncryptedAttachment } = (await import(UNDER_TEST_URL)) as {
   EncryptedAttachment: Component<Record<string, unknown>>;
@@ -391,29 +391,39 @@ describe("a chunked row is the file card, and nothing of the one-shot path", () 
     view.remove();
   });
 
-  it("a fresh meta for the same row keeps the same card and target", () => {
+  it("fresh metas through a <For> (as Message.tsx renders them) remount the card for the same file", () => {
+    // Message.tsx renders `<For each={e2ee.attachmentsFor(id)}>`, and every
+    // re-inject sets fresh meta objects, so <For> mounts a new card each
+    // time. The card keeps no state of its own (ChunkedFileCard.test.ts
+    // R7): each mount names the same file, by value.
     recorder.cards = [];
     const host = document.createElement("div");
     const bridge = fakeBridge();
     const first = meta({ size: THRESHOLD + 1, state: "pending" });
-    const [current, setCurrent] = createSignal<Meta>(first);
+    const [metas, setMetas] = createSignal<Meta[]>([first]);
     const dispose = render(
       () =>
-        createComponent(EncryptedAttachment, {
-          get meta() {
-            return current();
+        createComponent(For, {
+          get each() {
+            return metas();
           },
-          messageId: "M1",
-          e2ee: bridge.e2ee,
+          children: (m: Meta) =>
+            createComponent(EncryptedAttachment, {
+              meta: m,
+              messageId: "M1",
+              e2ee: bridge.e2ee,
+            }),
         }),
       host,
     );
-    const card = recorder.cards[0];
-    const target = card.target;
-    setCurrent({ ...first });
-    setCurrent({ ...first, state: "ready" });
-    assert.equal(recorder.cards.length, 1, "not remounted");
-    assert.equal(card.target, target, "same target object");
+    setMetas([{ ...first }]);
+    setMetas([{ ...first, state: "ready" }]);
+    assert.equal(recorder.cards.length, 3, "a new card per fresh meta");
+    for (const card of recorder.cards) {
+      assert.deepEqual(card.target, { kind: "dm", messageId: "M1", idx: 0 });
+      assert.equal(card.e2ee, bridge.e2ee);
+      assert.equal(card.name, "file.bin");
+    }
     assert.equal(host.querySelectorAll("[data-chunked-card]").length, 1);
     dispose();
     assert.deepEqual(bridge.urlCalls, []);

@@ -462,11 +462,21 @@ test("A10: a large file is the chunked card, ahead of every type, and nothing of
     "const card = createMemo(() => { const bridge = props.e2ee; " +
       "const how = chunkedShow({ chunked: chunked(), " +
       "overCeiling: !(props.meta.size <= E2EE_STREAMED_CEILING), " +
-      "file: file(), available: props.available, hold: props.hold, }); " +
+      "file: file(), available: props.available, hold: props.hold, " +
+      "active: active(), }); " +
       'return bridge && (how === "card" || how === "arrived_too_early") ' +
       '? { bridge, arrivedTooEarly: how === "arrived_too_early" } ' +
       ": undefined; });",
   );
+  // a download or save that waits or runs keeps the card (and its Cancel)
+  // through a hold or a lost file plane; read from the bridge's view
+  assert.ok(
+    squash(CODE).includes(
+      "const active = createMemo( () => chunked() && " +
+        "chunkedActive(props.e2ee?.chunkedView(target()).status), );",
+    ),
+  );
+  assert.equal(count("chunkedView("), 1);
   assert.ok(
     squash(CODE).includes(
       "const target = createMemo(() => ({ " +
@@ -505,5 +515,9 @@ test("A10: a large file is the chunked card, ahead of every type, and nothing of
   ]) {
     assert.ok(squash(CODE).includes(pin), pin);
   }
-  assert.equal(count("chunked()"), 9, "the pins above and the card's");
+  assert.equal(
+    count("chunked()"),
+    10,
+    "the pins above, the card's and the active one's",
+  );
 });

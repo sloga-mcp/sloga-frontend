@@ -193,8 +193,74 @@ test("I11: deleted channel messages, a wipe and a dispose stop the jobs", () => 
     member("#protectedForget"),
     /this\.#chunked\.forget\(\[\], ids\);/,
   );
-  assert.match(member("#forgetEphemeral"), /this\.#chunked\.clear\(\);/);
+  // A wipe also ends the account's daily budget; nothing else does
+  assert.match(member("#forgetEphemeral"), /this\.#chunked\.wipe\(userId\);/);
+  assert.equal(count(code, "this.#chunked.wipe("), 1);
+  assert.equal(count(code, "this.#chunked.clear("), 0);
   assert.match(member("#stopEphemeral"), /this\.#chunked\.stop\(\);/);
+});
+
+test("a reset of the channel file plane, or a foreign store, stops channel jobs", () => {
+  assert.match(
+    member("#protectedFilesReset"),
+    /this\.#ptFiles\.clear\(\);\s*this\.#chunked\.forgetKind\("channel"\);\s*\}/,
+  );
+  assert.match(
+    member("#raiseStoreOwnedByAnotherAccount"),
+    /this\.#protectedDispose\(\);\s*this\.#chunked\.forgetKind\("channel"\);/,
+  );
+  assert.equal(count(code, 'this.#chunked.forgetKind("channel")'), 2);
+  assert.equal(count(code, ".forgetKind("), 2);
+});
+
+test("channel downloads and saves need the file plane, like the one-shot calls", () => {
+  for (const name of ["#chunkedFetchChannel", "#chunkedSaveChannel"]) {
+    assert.match(
+      member(name),
+      new RegExp(
+        String.raw`^\s*async ${name}\([^)]*\): Promise<unknown> \{\s*await this\.#protectedRequireFiles\(\);`,
+      ),
+      name,
+    );
+  }
+});
+
+test("a channel file's base view is read through the tracked file state", () => {
+  const body = member("#chunkedRow");
+  assert.match(
+    body,
+    /const file = trackedFileState\(\s*protectedFileStates,\s*target\.channelId,\s*target\.messageId,\s*target\.idx,\s*\);/,
+  );
+  assert.doesNotMatch(body, /protectedFileStates\.get\(/);
+  assert.match(
+    code,
+    /import \{ trackedFileState \} from "\.\/chunkedTracked\.ts";/,
+  );
+});
+
+test("the queue keeps card state by target, and the budget by account", () => {
+  const deps = code.slice(
+    code.indexOf("readonly #chunked = new ChunkedQueue({"),
+    code.indexOf(
+      "\n  });\n",
+      code.indexOf("readonly #chunked = new ChunkedQueue({"),
+    ),
+  );
+  assert.match(deps, /targetViews: new ReactiveMap<string, ChunkedView>\(\),/);
+  assert.match(deps, /asked: new ReactiveMap<string, true>\(\),/);
+  assert.match(deps, /account: \(\) => this\.#client\.user\?\.id \?\? null,/);
+  assert.match(
+    member("chunkedAsked"),
+    /chunkedAsked\(target: ChunkedTarget\): boolean \{\s*return this\.#chunked\.asked\(target\);\s*\}/,
+  );
+});
+
+test("the progress unsubscribe on Capacitor swallows a failed remove", () => {
+  const capacitor = members("subscribeAttachmentProgress").filter((b) =>
+    b.includes("this.#plugin.addListener("),
+  );
+  assert.equal(capacitor.length, 1);
+  assert.match(capacitor[0], /void handle\.remove\(\)\.catch\(\(\) => \{\}\);/);
 });
 
 test("a scroll-off is not a cancel: only a press cancels, and nothing takes a signal", () => {
@@ -225,6 +291,7 @@ test("the four bridge methods have the pinned signatures", () => {
     /\n {2}chunkedDownload\(target: ChunkedTarget, opts: \{ confirmed: boolean \}\): void \{/,
   );
   assert.match(code, /\n {2}chunkedCancel\(target: ChunkedTarget\): void \{/);
+  assert.match(code, /\n {2}chunkedAsked\(target: ChunkedTarget\): boolean \{/);
   assert.match(
     code,
     /\n {2}chunkedSave\(target: ChunkedTarget\): Promise<"saved" \| "dismissed"> \{/,
@@ -274,13 +341,17 @@ test("the ack flush: once after an accepted claim, main window with a shell", ()
   );
 });
 
-test("availability: other windows, the web, and iOS channel files", () => {
+test("availability: the web (every window), other windows, and iOS channel files", () => {
   const body = member("#chunkedUnavailable");
-  assert.match(body, /if \(!IS_MAIN_WINDOW\) return "main_window_only";/);
-  assert.match(body, /if \(!nativeE2EEAvailable\(\)\) return "no_shell";/);
+  // The web build first: a web popout is no_shell too, never main_window_only
   assert.match(
     body,
-    /if \(target\.kind === "channel" && Capacitor\.getPlatform\(\) === "ios"\) \{\s*return "no_shell";/,
+    /if \(!nativeE2EEAvailable\(\)\) return "no_shell";\s*if \(!IS_MAIN_WINDOW\) return "main_window_only";/,
+  );
+  // In the app, on a device that cannot: not "use the app"
+  assert.match(
+    body,
+    /if \(target\.kind === "channel" && Capacitor\.getPlatform\(\) === "ios"\) \{\s*return "not_on_device";/,
   );
 });
 

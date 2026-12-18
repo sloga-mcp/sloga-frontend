@@ -2201,6 +2201,10 @@ msgstr "Enter to send, Esc to cancel"
 msgid "Cancel (can't attend)"
 msgstr "Cancel (can't attend)"
 
+#: components/app/interface/channels/text/ChunkedFileCard.tsx
+msgid "Cancel downloading {file}"
+msgstr "Cancel downloading {file}"
+
 #: src/interface/ServerEvents.tsx
 msgid "Cancel event"
 msgstr "Cancel event"
@@ -2212,6 +2216,10 @@ msgstr "Cancel friend request"
 #: components/app/menus/DraftMessageContextMenu.tsx
 msgid "Cancel message"
 msgstr "Cancel message"
+
+#: components/app/interface/channels/text/ChunkedFileCard.tsx
+msgid "Cancel saving {file}"
+msgstr "Cancel saving {file}"
 
 #: components/app/interface/channels/text/ScheduledMessagesBar.tsx
 msgid "Cancel scheduled message"
@@ -10078,6 +10086,10 @@ msgstr "Resume unencrypted"
 msgid "Retry"
 msgstr "Retry"
 
+#: components/app/interface/channels/text/ChunkedFileCard.tsx
+msgid "Retry downloading {file}"
+msgstr "Retry downloading {file}"
+
 #: components/app/interface/channels/text/TranslationPackHint.tsx
 msgid "Messages here can be translated on this device after you download a language pack."
 msgstr "Messages here can be translated on this device after you download a language pack."
@@ -16211,6 +16223,10 @@ msgid "Another file is being saved. Try again when it's done."
 msgstr "Another file is being saved. Try again when it's done."
 
 #: components/app/interface/channels/text/chunkedFileCardView.ts
+msgid "Another file is still downloading. Try again when it's done."
+msgstr "Another file is still downloading. Try again when it's done."
+
+#: components/app/interface/channels/text/chunkedFileCardView.ts
 msgid "Checking what was already downloaded…"
 msgstr "Checking what was already downloaded…"
 
@@ -16267,6 +16283,10 @@ msgstr "There isn't enough free space on this device to save this file."
 msgid "This file arrived before this app could open files this large. Ask the sender to send it again."
 msgstr "This file arrived before this app could open files this large. Ask the sender to send it again."
 
+#: components/app/interface/channels/text/chunkedFileCardView.ts
+msgid "This file can't be downloaded on this device yet."
+msgstr "This file can't be downloaded on this device yet."
+
 #: components/client/protectedCopy.ts
 msgid "This file couldn't be stored on this device."
 msgstr "This file couldn't be stored on this device."
@@ -16306,6 +16326,10 @@ msgstr "Verifying…"
 #: components/app/interface/channels/text/chunkedFileCardView.ts
 msgid "Waiting to download…"
 msgstr "Waiting to download…"
+
+#: components/app/interface/channels/text/chunkedFileCardView.ts
+msgid "Waiting to save…"
+msgstr "Waiting to save…"
 
 #: components/client/protectedCopy.ts
 msgid "Your session has ended. Sign in again to download this file."

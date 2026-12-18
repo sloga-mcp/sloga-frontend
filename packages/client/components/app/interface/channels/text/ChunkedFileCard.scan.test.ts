@@ -1,6 +1,6 @@
-// Source-scan spec for `ChunkedFileCard.tsx`. The component imports Solid,
-// Panda and the bridge, so Node cannot load it; its decisions are in
-// `chunkedFileCardView.ts`, which has its own spec. This pins the wiring:
+// Source-scan spec for `ChunkedFileCard.tsx`. Its decisions are in
+// `chunkedFileCardView.ts` (own spec), and `ChunkedFileCard.test.ts` renders
+// it for real; this pins the wiring a render cannot show:
 //
 //  C1  only a press downloads: the card never names `chunkedDownload` or
 //      `confirmed` itself; the view module says `confirmed: true` once, in
@@ -13,7 +13,10 @@
 //      `progressbar` with its min, max and value;
 //  C4  no path, URL or token: the card renders the name, the size and the
 //      module's copy, never an error's text, and fetches nothing;
-//  C5  Panda landmines: string-tag `styled` only, no `use:floating`.
+//  C5  Panda landmines: string-tag `styled` only, no `use:floating`;
+//  C6  no state of its own: what a save shows and whether the user pressed
+//      are the bridge's, so a remounted card shows the same; the time a
+//      wait is counted from is the shared minute clock, never `Date.now`.
 //
 // Run: node --conditions=browser --test \
 //   components/app/interface/channels/text/ChunkedFileCard.scan.test.ts
@@ -104,7 +107,7 @@ test("C1: Cancel and Save call their own handlers, from their own buttons", () =
   assert.equal(count("taps().cancel()"), 1);
   assert.equal(count("runChunkedSave(taps().save)"), 1);
   assert.equal(count("onClick={cancel}"), 1);
-  assert.equal(count("onClick={() => void save()}"), 1);
+  assert.equal(count("onClick={save}"), 1);
 });
 
 test("C2: every button sits behind offers(), and arrivedTooEarly reaches the model", () => {
@@ -151,8 +154,22 @@ test("C4: no error text, path, URL or fetch reaches the card", () => {
     assert.equal(count(needle), 0, needle);
   }
   // the save's outcome is a note kind, never the rejection itself
-  assert.match(CODE, /const note = await runChunkedSave\(taps\(\)\.save\);/);
+  assert.match(CODE, /void runChunkedSave\(taps\(\)\.save\);/);
   assert.equal(count("catch"), 0);
+});
+
+test("C6: no state of its own; the bridge keeps it, the shared clock dates it", () => {
+  for (const local of ["createSignal", "createStore", "let ", "Date.now"]) {
+    assert.equal(count(local), 0, local);
+  }
+  assert.match(
+    CODE,
+    /const asked = \(\) => props\.e2ee\.chunkedAsked\(props\.target\);/,
+  );
+  assert.match(CODE, /<Hint role=\{asked\(\) \? "status" : undefined\}>/);
+  assert.match(CODE, /const now = useChunkedClock\(\);/);
+  assert.match(CODE, /now: now\(\),/);
+  assert.match(CODE, /chunkedLineCopy\(model\(\)\.line, now\(\)\)/);
 });
 
 test("C5: string-tag styled only, no use:floating", () => {

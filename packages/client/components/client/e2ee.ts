@@ -73,6 +73,7 @@ import {
   type ChunkedView,
   ChunkedQueue,
 } from "./chunkedQueue.ts";
+import { trackedFileState } from "./chunkedTracked.ts";
 import { classifyDeviceDelete } from "./deviceDeleteClassifier.ts";
 import { dmMarks } from "./dmMarks.ts";
 import { nativeRejectError } from "./e2eeCallPlaneIos";
@@ -2742,7 +2743,7 @@ class CapacitorTransport implements NativeTransport {
       callback,
     );
     return () => {
-      void handle.remove();
+      void handle.remove().catch(() => {});
     };
   }
 
@@ -2987,6 +2988,10 @@ export class E2EEBridge implements E2EEAdapter {
       target.kind !== "channel" || this.protectedFetchAllowed(target.channelId),
     views: new ReactiveMap<string, ChunkedView>(),
     localIds: new ReactiveMap<string, string>(),
+    targetViews: new ReactiveMap<string, ChunkedView>(),
+    asked: new ReactiveMap<string, true>(),
+    // The daily budget is kept per account
+    account: () => this.#client.user?.id ?? null,
     storage: () => {
       try {
         return globalThis.localStorage ?? null;
@@ -3691,6 +3696,8 @@ export class E2EEBridge implements E2EEAdapter {
     this.#mlsBuffer.clear();
     this.#ptPreIndex.clear();
     this.#protectedDispose();
+    // Nor its channel files: their chunked jobs stop, and their views go
+    this.#chunked.forgetKind("channel");
     // The same goes for any group kept for a resume, and for the records
     // naming one. Not sticky: an owner check that later matches keeps again.
     void this.#kept.discardAll();
@@ -8655,7 +8662,10 @@ export class E2EEBridge implements E2EEAdapter {
     this.#chunked.download(target, opts);
   }
 
-  /** Stop a chunked file's download or save (a press); the card goes idle. */
+  /**
+   * Stop a chunked file's download (the card goes idle) or its save (the
+   * save ends as dismissed). A press.
+   */
   chunkedCancel(target: ChunkedTarget): void {
     this.#chunked.cancel(target);
   }
@@ -8663,10 +8673,19 @@ export class E2EEBridge implements E2EEAdapter {
   /**
    * Save a downloaded chunked file through the native picker. `"saved"` or
    * `"dismissed"`; rejects with the scrubbed native error, or `busy` while
-   * another save of this page runs.
+   * another save of this page runs. `chunkedView` shows the save waiting
+   * and running, and why one did not happen.
    */
   chunkedSave(target: ChunkedTarget): Promise<"saved" | "dismissed"> {
     return this.#chunked.save(target);
+  }
+
+  /**
+   * Whether the user pressed anything on this file's card this session, so
+   * its state line is read out. Reactive; outlives the card.
+   */
+  chunkedAsked(target: ChunkedTarget): boolean {
+    return this.#chunked.asked(target);
   }
 
   /**
@@ -8675,10 +8694,11 @@ export class E2EEBridge implements E2EEAdapter {
    * iOS has no protected channels.
    */
   #chunkedUnavailable(target: ChunkedTarget): ChunkedUnavailable | null {
-    if (!IS_MAIN_WINDOW) return "main_window_only";
+    // The web build has no shell in any window, a chat window included
     if (!nativeE2EEAvailable()) return "no_shell";
+    if (!IS_MAIN_WINDOW) return "main_window_only";
     if (target.kind === "channel" && Capacitor.getPlatform() === "ios") {
-      return "no_shell";
+      return "not_on_device";
     }
     return null;
   }
@@ -8696,7 +8716,10 @@ export class E2EEBridge implements E2EEAdapter {
           }
         : undefined;
     }
-    const file = protectedFileStates.get(
+    // Read as `ProtectedAttachment` reads it, so a card re-reads when the
+    // file's state changes (pending to ready offers Save)
+    const file = trackedFileState(
+      protectedFileStates,
       target.channelId,
       target.messageId,
       target.idx,
@@ -9236,8 +9259,9 @@ export class E2EEBridge implements E2EEAdapter {
 
   /** A wipe destroyed the store: nothing of it may be shown, or owed. */
   #forgetEphemeral(userId?: string, deviceId?: string | null): void {
-    // The wiped store held every chunked row: queue and progress go
-    this.#chunked.clear();
+    // The wiped store held every chunked row: queue, progress and the
+    // account's daily budget go
+    this.#chunked.wipe(userId);
     this.#expiry.reset();
     this.#ownBlobs.clear();
     this.messageMeta.clear();
@@ -14254,6 +14278,8 @@ export class E2EEBridge implements E2EEAdapter {
     this.#ptFetches.clear();
     this.#ptUploads.clear();
     this.#ptFiles.clear();
+    // Chunked channel downloads and saves too (DM files are not its)
+    this.#chunked.forgetKind("channel");
   }
 
   /** Design 9.1 as the bridge holds it; null without a shield. Tracked. */
@@ -15629,6 +15655,8 @@ export class E2EEBridge implements E2EEAdapter {
     localId: string,
     confirmed: boolean,
   ): Promise<unknown> {
+    // The file plane, as for every other channel file call
+    await this.#protectedRequireFiles();
     const args = {
       channelId,
       localId,
@@ -15658,6 +15686,7 @@ export class E2EEBridge implements E2EEAdapter {
     messageId: string,
     idx: number,
   ): Promise<unknown> {
+    await this.#protectedRequireFiles();
     const args = { channelId, messageId, idx };
     return this.#protectedChunkedInvoke(
       "e2ee_text_attachment_save_chunked",

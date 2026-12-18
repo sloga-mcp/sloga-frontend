@@ -43,6 +43,7 @@ import {
   type FileTone,
   afterFetch,
   autoFetchWanted,
+  chunkedActive,
   chunkedShow,
   fetchHeldMs,
   fetchIsRetry,
@@ -262,6 +263,16 @@ function ProtectedAttachment(props: {
     }),
   );
 
+  const target = createMemo(() => ({
+    kind: "channel" as const,
+    channelId: props.channelId,
+    messageId: props.messageId,
+    idx: props.meta.idx,
+  }));
+  /** The chunked card's download or save waits or runs. */
+  const active = createMemo(
+    () => chunked() && chunkedActive(props.e2ee?.chunkedView(target()).status),
+  );
   /** The chunked card and the bridge it needs; undefined for the row. */
   const card = createMemo(() => {
     const bridge = props.e2ee;
@@ -271,17 +282,12 @@ function ProtectedAttachment(props: {
       file: file(),
       available: props.available,
       hold: props.hold,
+      active: active(),
     });
     return bridge && (how === "card" || how === "arrived_too_early")
       ? { bridge, arrivedTooEarly: how === "arrived_too_early" }
       : undefined;
   });
-  const target = createMemo(() => ({
-    kind: "channel" as const,
-    channelId: props.channelId,
-    messageId: props.messageId,
-    idx: props.meta.idx,
-  }));
   const refusal = createMemo(() => shownRefusal(state(), attempt().work));
   /** What is left of a 429's wait; 0 without one. */
   const heldMs = createMemo(() => fetchHeldMs(refusal(), now()));

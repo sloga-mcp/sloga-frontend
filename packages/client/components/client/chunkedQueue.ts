@@ -8,17 +8,27 @@
 //
 // Rules held here:
 // - One job runs at a time (saves first, then the ack flush, then presses,
-//   then automatic downloads). `transfer_busy` puts the job back at the
-//   front and waits, doubling up to 30 s, at most `BUSY_TRIES_MAX` times.
+//   then automatic downloads). Native has one slot for downloads and saves,
+//   so a save waits behind a running download, and its file shows that.
+//   `transfer_busy` puts the job back at the front and waits, doubling up to
+//   30 s, at most `BUSY_TRIES_MAX` times.
 // - Progress is kept by local id, apart from the row metadata. An event is
 //   taken only for a local id with a job of this page that has not answered.
+//   What a card shows about a save (waiting, saving, why it did not happen)
+//   and whether the user pressed anything are kept here too, so a card that
+//   is mounted again shows the same.
 // - Automatic downloads: direct messages and groups only, never above the
 //   confirm maximum, never on a metered or unknown network, and at most the
-//   confirm maximum per sender per UTC day. They never say `confirmed`.
+//   confirm maximum per sender per UTC day, each file charged once a day.
+//   They never say `confirmed`.
 // - A press is remembered per local id, so a paused download resumes
-//   without a second press.
+//   without a second press: one timer queues it again when its wait is over
+//   (at most `RESUMES_MAX` times per press). A spent server budget goes back
+//   to idle at the next UTC day.
 // - A direct message answered `pending` (the first digest mismatch) is
 //   tried once more by itself. Channel files never are.
+// - No refusal ends in a bare idle: a busy give-up, an unknown answer and
+//   any other rejection each leave a view that says so.
 // - Nothing here logs, and nothing it rejects with carries more than closed
 //   words and a number.
 import {
@@ -32,28 +42,51 @@ export type ChunkedTarget =
   | { kind: "dm"; messageId: string; idx: number }
   | { kind: "channel"; channelId: string; messageId: string; idx: number };
 
+/** Why a save did not happen, for the short note on the card. */
+export type ChunkedSaveNote = "busy" | "disk" | "failed";
+
 export type ChunkedView =
   | {
       status: "idle";
       autoSkipped: null | "metered" | "over_confirm" | "budget" | "channel";
+      /** `busy`: the download gave up after `BUSY_TRIES_MAX` busy answers. */
+      note?: "busy";
     }
-  | { status: "queued" }
+  | {
+      status: "queued";
+      /** `busy`: native's one slot is taken; this one runs after it. */
+      note?: "busy";
+    }
   | {
       status: "running";
       phase: "rehash" | "fetch" | "verify";
       done: number;
       total: number;
     }
-  | { status: "paused"; reason: TransferPauseReason; retryAfterSecs: number }
-  | { status: "ready" }
+  | {
+      status: "paused";
+      reason: TransferPauseReason;
+      retryAfterSecs: number;
+      /**
+       * When (ms since the epoch) a retry may help; null or absent: no known
+       * time. The queue always sets it.
+       */
+      retryAt?: number | null;
+    }
+  | { status: "ready"; saveNote?: ChunkedSaveNote }
+  /** A save waits for native's one slot (a download is running). */
+  | { status: "save_queued" }
   | { status: "saving"; done: number; total: number }
   | { status: "failed"; reason: TransferFailReason }
   | {
       status: "unavailable";
-      why: "no_shell" | "main_window_only" | "bad_base";
+      why: "no_shell" | "main_window_only" | "bad_base" | "not_on_device";
     };
 
-export type ChunkedUnavailable = "no_shell" | "main_window_only";
+export type ChunkedUnavailable =
+  | "no_shell"
+  | "main_window_only"
+  | "not_on_device";
 
 type AutoSkip = Extract<ChunkedView, { status: "idle" }>["autoSkipped"];
 
@@ -119,6 +152,16 @@ export interface ChunkedDeps {
   views: Map<string, ChunkedView>;
   /** Channel target key to local id. A Solid `ReactiveMap` in the app. */
   localIds: Map<string, string>;
+  /**
+   * Views by target key, for a file whose local id is not known (a channel
+   * file whose id is being looked up, or whose lookup was refused). A Solid
+   * `ReactiveMap` in the app.
+   */
+  targetViews?: Map<string, ChunkedView>;
+  /** Target keys the user pressed something for. A `ReactiveMap` in the app. */
+  asked?: Map<string, true>;
+  /** The signed-in account, which keys the daily budget; null: none. */
+  account?: () => string | null;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -133,10 +176,20 @@ export const BUSY_BACKOFF_MAX_MS = 30_000;
 export const BUSY_TRIES_MAX = 8;
 /** How long one metered answer is used. */
 export const METERED_TTL_MS = 30_000;
-/** The daily budget's storage key. */
+/** The daily budget's storage key, followed by `:` and the account id. */
 export const BUDGET_KEY = "sloga.chunkedAutoBudget";
 /** Senders one day's budget keeps; a new one past it gets no download. */
 export const BUDGET_PEERS_MAX = 500;
+/** Files one day's budget remembers as charged. */
+export const BUDGET_IDS_MAX = 2_000;
+/** Automatic resumes of a pressed download before it waits for a press. */
+export const RESUMES_MAX = 10;
+/** The wait before a resume when native names none (a network pause). */
+export const RESUME_DEFAULT_SECS = 60;
+/** Longest wait native's `retry_after_secs` is taken for. */
+const RETRY_AFTER_MAX_SECS = 86_400;
+/** Longest the resume timer is armed for at once; it re-arms after. */
+const RESUME_TIMER_MAX_MS = 6 * 3_600_000;
 /** Local ids remembered as gone. */
 const GONE_MAX = 5_000;
 
@@ -154,6 +207,17 @@ export function chunkedTargetKey(target: ChunkedTarget): string {
   return target.kind === "dm"
     ? `dm/${target.messageId}/${target.idx}`
     : `ch/${target.channelId}/${target.messageId}/${target.idx}`;
+}
+
+/** The message id inside a `chunkedTargetKey`. */
+function messageOfKey(key: string): string {
+  const parts = key.split("/");
+  return (parts[0] === "dm" ? parts[1] : parts[2]) ?? "";
+}
+
+/** The target kind of a `chunkedTargetKey`. */
+function kindOfKey(key: string): ChunkedTarget["kind"] {
+  return key.startsWith("dm/") ? "dm" : "channel";
 }
 
 /** A target with the shape the native commands take. */
@@ -212,6 +276,42 @@ export function baseView(
   }
 }
 
+/** The next 00:00 UTC after `nowMs`, in ms. */
+export function nextUtcDayMs(nowMs: number): number {
+  const now = new Date(nowMs);
+  return Date.UTC(
+    now.getUTCFullYear(),
+    now.getUTCMonth(),
+    now.getUTCDate() + 1,
+  );
+}
+
+/**
+ * When a pause may end, or null when no time is known: a spent budget at
+ * native's wait (up to a day) or else the next UTC day; a rate or network
+ * pause after native's wait, or `RESUME_DEFAULT_SECS` without one. The
+ * other pauses wait for a press.
+ */
+export function pauseRetryAt(
+  reason: TransferPauseReason,
+  retryAfterSecs: number,
+  nowMs: number,
+): number | null {
+  const known =
+    Number.isSafeInteger(retryAfterSecs) &&
+    retryAfterSecs > 0 &&
+    retryAfterSecs <= RETRY_AFTER_MAX_SECS;
+  switch (reason) {
+    case "budget":
+      return known ? nowMs + retryAfterSecs * 1000 : nextUtcDayMs(nowMs);
+    case "rate":
+    case "network":
+      return nowMs + (known ? retryAfterSecs : RESUME_DEFAULT_SECS) * 1000;
+    default:
+      return null;
+  }
+}
+
 const WORD = /^[a-z][a-z0-9_]{0,47}$/;
 
 /**
@@ -245,6 +345,24 @@ export function scrubError(error: unknown): Record<string, string | number> {
   return out;
 }
 
+/** Reads a save rejection's tag only; its text is never shown. */
+export function chunkedSaveNote(error: unknown): ChunkedSaveNote {
+  let value: unknown = error;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return "failed";
+    }
+  }
+  if (!isRecord(value)) return "failed";
+  if (value.type === "busy" || value.type === "transfer_busy") return "busy";
+  if (value.type === "transfer_paused" && value.reason === "disk") {
+    return "disk";
+  }
+  return "failed";
+}
+
 type Stop = null | "user" | "drop";
 
 type FetchJob = {
@@ -263,6 +381,8 @@ type SaveJob = {
   localId: string | null;
   /** The channel file's local id is still being looked up. */
   resolving: boolean;
+  /** The file showed `ready` when the save was asked. */
+  wasReady: boolean;
   stop: Stop;
   resolve: (answer: "saved" | "dismissed") => void;
   reject: (error: unknown) => void;
@@ -280,25 +400,48 @@ function priority(job: Job): number {
 
 const DELETED = { type: "attachment_unavailable", state: "deleted" };
 
-type BudgetRecord = { day: string; spent: Record<string, number> };
+type BudgetRecord = {
+  day: string;
+  spent: Record<string, number>;
+  /** Local ids charged this day: each file is charged once. */
+  ids: string[];
+};
 
 function utcDay(now: number): string {
   return new Date(now).toISOString().slice(0, 10);
 }
+
+/** A paused download the resume timer looks at. */
+type Paused = {
+  target: ChunkedTarget;
+  at: number;
+  /** `budget`: back to idle; `resume`: queued again. */
+  then: "budget" | "resume";
+};
 
 export class ChunkedQueue {
   readonly #deps: ChunkedDeps;
   readonly #now: () => number;
   readonly #setTimer: (fn: () => void, ms: number) => unknown;
   readonly #clearTimer: (handle: unknown) => void;
+  readonly #targetViews: Map<string, ChunkedView>;
+  readonly #asked: Map<string, true>;
 
   #queue: Job[] = [];
   #running: Job | null = null;
   /** The backoff after `transfer_busy`: nothing starts while it is set. */
   #hold: unknown = null;
   #holding = false;
+  /** The timer that ends pauses (`#paused`). */
+  #resumeTimer: unknown = null;
+  #resumeArmed = false;
   /** Bumped by `clear`: an answer of an older generation writes nothing. */
   #generation = 0;
+  /** Bumped per kind by `forgetKind`, like `#generation` for one kind. */
+  readonly #epochs: Record<ChunkedTarget["kind"], number> = {
+    dm: 0,
+    channel: 0,
+  };
   #stopped = false;
   #ackQueued = false;
   #unlisten: Promise<(() => void) | null> | null = null;
@@ -306,12 +449,16 @@ export class ChunkedQueue {
   readonly #autoOffered = new Set<string>();
   /** Local ids a press confirmed. */
   readonly #tapped = new Set<string>();
+  /** Automatic resumes since the last press, by local id. */
+  readonly #resumes = new Map<string, number>();
+  /** Paused downloads with a known end, by local id. */
+  readonly #paused = new Map<string, Paused>();
   /** Local ids whose row left: nothing is started for them again. */
   readonly #gone = new Set<string>();
   readonly #resolving = new Map<string, Promise<string>>();
   #metered: { at: number; value: boolean } | null = null;
   #meteredAsk: Promise<boolean> | null = null;
-  #memBudget: BudgetRecord | null = null;
+  #memBudget: { key: string; record: BudgetRecord } | null = null;
 
   constructor(deps: ChunkedDeps) {
     this.#deps = deps;
@@ -322,6 +469,8 @@ export class ChunkedQueue {
       deps.clearTimer ??
       ((handle: unknown) =>
         clearTimeout(handle as ReturnType<typeof setTimeout>));
+    this.#targetViews = deps.targetViews ?? new Map();
+    this.#asked = deps.asked ?? new Map();
   }
 
   // ---- Reads ---------------------------------------------------------------
@@ -335,7 +484,16 @@ export class ChunkedQueue {
     const localId = this.#knownLocalId(target, row);
     const held =
       localId === undefined ? undefined : this.#deps.views.get(localId);
-    return held ?? baseView(target.kind, row);
+    return (
+      held ??
+      this.#targetViews.get(chunkedTargetKey(target)) ??
+      baseView(target.kind, row)
+    );
+  }
+
+  /** Whether the user pressed anything for `target`. Reactive. */
+  asked(target: ChunkedTarget): boolean {
+    return validTarget(target) && this.#asked.has(chunkedTargetKey(target));
   }
 
   // ---- What the page asks --------------------------------------------------
@@ -349,15 +507,27 @@ export class ChunkedQueue {
     if (this.#deps.unavailable(target)) return;
     // A held channel: no native call at all, not even the id lookup
     if (!this.#fetchAllowed(target)) return;
+    this.#markAsked(target);
+    // A new press replaces what an earlier lookup refusal showed
+    const key = chunkedTargetKey(target);
+    if (this.#targetViews.get(key)?.status !== "save_queued") {
+      this.#targetViews.delete(key);
+    }
     const confirmed = opts?.confirmed === true;
     const generation = this.#generation;
+    const epoch = this.#epochs[target.kind];
     const start = (localId: string) => {
-      if (this.#stopped || generation !== this.#generation) return;
+      if (!this.#current(generation, target.kind, epoch)) return;
       if (this.#gone.has(localId)) return;
       if (!this.#fetchAllowed(target)) return;
       const now = this.#deps.views.get(localId)?.status;
-      if (now === "ready" || now === "saving") return;
-      if (confirmed) this.#tapped.add(localId);
+      if (now === "ready" || now === "saving" || now === "save_queued") {
+        return;
+      }
+      if (confirmed) {
+        this.#tapped.add(localId);
+        this.#resumes.delete(localId);
+      }
       this.#enqueueFetch(target, localId, false);
     };
     if (target.kind === "dm") {
@@ -365,38 +535,62 @@ export class ChunkedQueue {
       if (localId) start(localId);
       return;
     }
-    this.#resolveLocalId(target).then(start, () => {});
+    this.#resolveLocalId(target).then(start, (error) =>
+      this.#lookupRefused(target, generation, epoch, error),
+    );
   }
 
-  /** A press on Cancel: the file goes back to idle. */
+  /**
+   * A press on Cancel: a download goes back to idle; a save that waits or
+   * runs ends as `"dismissed"` and the file shows ready again.
+   */
   cancel(target: ChunkedTarget): void {
     if (this.#stopped || !validTarget(target)) return;
+    this.#markAsked(target);
+    const key = chunkedTargetKey(target);
     const localId = this.#knownLocalId(target, this.#deps.row(target));
-    if (localId === undefined) return;
-    this.#tapped.delete(localId);
-    let queued = false;
+    if (localId !== undefined) {
+      this.#tapped.delete(localId);
+      this.#resumes.delete(localId);
+      this.#paused.delete(localId);
+    }
+    const mine = (job: FetchJob | SaveJob) =>
+      chunkedTargetKey(job.target) === key ||
+      (localId !== undefined && job.localId === localId);
+    let fetchQueued = false;
+    const saves: SaveJob[] = [];
     this.#queue = this.#queue.filter((job) => {
-      if (job.kind === "ack" || job.localId !== localId) return true;
-      queued = true;
-      if (job.kind === "save") job.resolve("dismissed");
+      if (job.kind === "ack" || !mine(job)) return true;
+      if (job.kind === "save") saves.push(job);
+      else fetchQueued = true;
       return false;
     });
+    for (const job of saves) {
+      job.resolve("dismissed");
+      this.#saveEnded(job, null);
+    }
     const running = this.#running;
-    if (running && running.kind !== "ack" && running.localId === localId) {
+    if (running && running.kind !== "ack" && mine(running)) {
       running.stop = "user";
-      this.#cancelNative(localId);
+      if (running.localId !== null) this.#cancelNative(running.localId);
       return;
     }
-    const view = this.#deps.views.get(localId);
-    if (queued || view?.status === "paused") {
-      this.#deps.views.set(localId, { status: "idle", autoSkipped: null });
+    if (localId !== undefined) {
+      const view = this.#deps.views.get(localId);
+      if (fetchQueued || view?.status === "paused") {
+        this.#deps.views.set(localId, { status: "idle", autoSkipped: null });
+      }
     }
+    this.#armResume();
+    // A save that held the line while its id was looked up may be gone
+    this.#pump();
   }
 
   /**
    * Save a fetched file where the user picks. Resolves `"saved"` or
    * `"dismissed"`; rejects with the scrubbed native error, or `busy` while
-   * another save of this page waits or runs. Never retried by itself.
+   * another save of this page waits or runs. Never retried by itself. The
+   * file shows the save waiting and running, and why it did not happen.
    */
   save(target: ChunkedTarget): Promise<"saved" | "dismissed"> {
     if (this.#stopped || !validTarget(target)) {
@@ -405,32 +599,54 @@ export class ChunkedQueue {
     if (this.#deps.unavailable(target)) {
       return Promise.reject({ type: "unavailable" });
     }
+    this.#markAsked(target);
+    const key = chunkedTargetKey(target);
     const busy =
       this.#running?.kind === "save" ||
       this.#queue.some((job) => job.kind === "save");
-    if (busy) return Promise.reject({ type: "busy" });
+    if (busy) {
+      const mine = (job: Job | null) =>
+        job?.kind === "save" && chunkedTargetKey(job.target) === key;
+      if (!mine(this.#running) && !this.#queue.some(mine)) {
+        this.#noteSave(target, "busy");
+      }
+      return Promise.reject({ type: "busy" });
+    }
     const generation = this.#generation;
+    const epoch = this.#epochs[target.kind];
+    const wasReady = this.view(target).status === "ready";
     return new Promise((resolve, reject) => {
       const job: SaveJob = {
         kind: "save",
         target,
         localId: null,
         resolving: true,
+        wasReady,
         stop: null,
         resolve,
         reject,
       };
       // Queued from here, so a second save while the id resolves is busy
       this.#insert(job);
+      const known = this.#knownLocalId(target, this.#deps.row(target));
+      if (known === undefined) {
+        this.#targetViews.set(key, { status: "save_queued" });
+      } else {
+        this.#deps.views.set(known, { status: "save_queued" });
+      }
       const go = (localId: string | null) => {
         if (!this.#queue.includes(job)) return; // cancelled or dropped
-        if (this.#stopped || generation !== this.#generation) {
+        if (!this.#current(generation, target.kind, epoch)) {
           this.#queue = this.#queue.filter((j) => j !== job);
           reject(DELETED);
           return;
         }
         job.localId = localId;
         job.resolving = false;
+        if (localId !== null) {
+          this.#targetViews.delete(key);
+          this.#deps.views.set(localId, { status: "save_queued" });
+        }
         this.#listen();
         this.#pump();
       };
@@ -441,7 +657,11 @@ export class ChunkedQueue {
       this.#resolveLocalId(target).then(go, (error) => {
         if (!this.#queue.includes(job)) return;
         this.#queue = this.#queue.filter((j) => j !== job);
-        reject(scrubError(error));
+        const scrubbed = scrubError(error);
+        reject(scrubbed);
+        if (this.#current(generation, target.kind, epoch)) {
+          this.#saveEnded(job, chunkedSaveNote(scrubbed));
+        }
         this.#pump();
       });
     });
@@ -468,8 +688,9 @@ export class ChunkedQueue {
       return;
     }
     const generation = this.#generation;
+    const epoch = this.#epochs.dm;
     void this.#isMetered().then((metered) => {
-      if (this.#stopped || generation !== this.#generation) return;
+      if (!this.#current(generation, "dm", epoch)) return;
       if (this.#gone.has(localId)) return;
       if (this.#deps.row(target)?.state !== "pending") return;
       const now = this.#deps.views.get(localId);
@@ -478,7 +699,7 @@ export class ChunkedQueue {
         this.#skip(localId, "metered");
         return;
       }
-      if (!this.#charge(peer, size)) {
+      if (!this.#charge(peer, size, localId)) {
         this.#skip(localId, "budget");
         return;
       }
@@ -507,33 +728,22 @@ export class ChunkedQueue {
     const ids = new Set(localIds.filter((id) => typeof id === "string"));
     const messages = new Set(messageIds);
     for (const [key, localId] of [...this.#deps.localIds]) {
-      if (messages.has(key.split("/")[2] ?? "")) {
+      if (messages.has(messageOfKey(key))) {
         ids.add(localId);
         this.#deps.localIds.delete(key);
+      }
+    }
+    for (const map of [this.#targetViews, this.#asked]) {
+      for (const key of [...map.keys()]) {
+        if (messages.has(messageOfKey(key))) map.delete(key);
       }
     }
     const hit = (job: Job): boolean =>
       job.kind !== "ack" &&
       ((job.localId !== null && ids.has(job.localId)) ||
         messages.has(job.target.messageId));
-    this.#queue = this.#queue.filter((job) => {
-      if (job.kind === "ack" || !hit(job)) return true;
-      if (job.kind === "save") job.reject(DELETED);
-      else ids.add(job.localId);
-      return false;
-    });
-    const running = this.#running;
-    if (running && running.kind !== "ack" && hit(running)) {
-      running.stop = "drop";
-      if (running.localId !== null) {
-        ids.add(running.localId);
-        this.#cancelNative(running.localId);
-      }
-    }
+    this.#drop(hit, ids);
     for (const id of ids) {
-      this.#deps.views.delete(id);
-      this.#tapped.delete(id);
-      this.#autoOffered.delete(id);
       if (this.#gone.size >= GONE_MAX) {
         const oldest = this.#gone.values().next().value;
         if (oldest !== undefined) this.#gone.delete(oldest);
@@ -542,7 +752,32 @@ export class ChunkedQueue {
     }
   }
 
-  /** The store was wiped: everything of it goes, and the running job stops. */
+  /**
+   * Every file of one kind leaves the page (the channel file plane was
+   * reset): their jobs stop as in `forget`, their views and looked-up ids
+   * go, and an answer already on its way writes nothing. Not remembered as
+   * gone: the files may come back with the next file plane.
+   */
+  forgetKind(kind: ChunkedTarget["kind"]): void {
+    this.#epochs[kind]++;
+    const ids = new Set<string>();
+    if (kind === "channel") {
+      for (const localId of this.#deps.localIds.values()) ids.add(localId);
+      this.#deps.localIds.clear();
+      this.#resolving.clear();
+    }
+    for (const map of [this.#targetViews, this.#asked]) {
+      for (const key of [...map.keys()]) {
+        if (kindOfKey(key) === kind) map.delete(key);
+      }
+    }
+    for (const [id, paused] of this.#paused) {
+      if (paused.target.kind === kind) ids.add(id);
+    }
+    this.#drop((job) => job.kind !== "ack" && job.target.kind === kind, ids);
+  }
+
+  /** The page's jobs and views are reset; the daily budget is kept. */
   clear(): void {
     this.#generation++;
     for (const job of this.#queue) {
@@ -557,17 +792,37 @@ export class ChunkedQueue {
     if (this.#holding) this.#clearTimer(this.#hold);
     this.#hold = null;
     this.#holding = false;
+    if (this.#resumeArmed) this.#clearTimer(this.#resumeTimer);
+    this.#resumeTimer = null;
+    this.#resumeArmed = false;
     this.#deps.views.clear();
     this.#deps.localIds.clear();
+    this.#targetViews.clear();
+    this.#asked.clear();
     this.#resolving.clear();
     this.#autoOffered.clear();
     this.#tapped.clear();
+    this.#resumes.clear();
+    this.#paused.clear();
     this.#gone.clear();
     this.#metered = null;
     this.#meteredAsk = null;
+  }
+
+  /**
+   * The store was wiped: `clear`, and the daily budget of `account` (else
+   * the signed-in one) goes too.
+   */
+  wipe(account?: string | null): void {
+    this.clear();
     this.#memBudget = null;
+    const key =
+      typeof account === "string" && account !== ""
+        ? `${BUDGET_KEY}:${account}`
+        : this.#budgetKey();
+    if (key === null) return;
     try {
-      this.#deps.storage?.()?.removeItem(BUDGET_KEY);
+      this.#deps.storage?.()?.removeItem(key);
     } catch {
       // storage refused: the record ends with the day
     }
@@ -579,7 +834,7 @@ export class ChunkedQueue {
     this.#stopped = true;
     const unlisten = this.#unlisten;
     this.#unlisten = null;
-    void unlisten?.then((stop) => stop?.());
+    void unlisten?.then((stop) => stop?.()).catch(() => {});
   }
 
   /** One `e2ee-attachment-progress` payload. */
@@ -605,6 +860,18 @@ export class ChunkedQueue {
 
   // ---- Inside ---------------------------------------------------------------
 
+  #current(
+    generation: number,
+    kind: ChunkedTarget["kind"],
+    epoch: number,
+  ): boolean {
+    return (
+      !this.#stopped &&
+      generation === this.#generation &&
+      epoch === this.#epochs[kind]
+    );
+  }
+
   #knownLocalId(
     target: ChunkedTarget,
     row: ChunkedRow | undefined,
@@ -612,6 +879,11 @@ export class ChunkedQueue {
     return target.kind === "dm"
       ? row?.localId
       : this.#deps.localIds.get(chunkedTargetKey(target));
+  }
+
+  #markAsked(target: ChunkedTarget): void {
+    const key = chunkedTargetKey(target);
+    if (!this.#asked.has(key)) this.#asked.set(key, true);
   }
 
   /**
@@ -645,6 +917,41 @@ export class ChunkedQueue {
     this.#deps.views.set(localId, { status: "idle", autoSkipped: why });
   }
 
+  /**
+   * Stops every job `hit` names and forgets the views of `ids` (to which
+   * the stopped jobs' ids are added): queued saves reject as deleted, a
+   * running job is cancelled natively and its answer writes nothing.
+   */
+  #drop(hit: (job: Job) => boolean, ids: Set<string>): void {
+    this.#queue = this.#queue.filter((job) => {
+      if (job.kind === "ack" || !hit(job)) return true;
+      if (job.kind === "save") {
+        job.reject(DELETED);
+        if (job.localId !== null) ids.add(job.localId);
+      } else {
+        ids.add(job.localId);
+      }
+      return false;
+    });
+    const running = this.#running;
+    if (running && running.kind !== "ack" && hit(running)) {
+      running.stop = "drop";
+      if (running.localId !== null) {
+        ids.add(running.localId);
+        this.#cancelNative(running.localId);
+      }
+    }
+    for (const id of ids) {
+      this.#deps.views.delete(id);
+      this.#tapped.delete(id);
+      this.#resumes.delete(id);
+      this.#paused.delete(id);
+      this.#autoOffered.delete(id);
+    }
+    this.#armResume();
+    this.#pump();
+  }
+
   #resolveLocalId(target: ChunkedTarget): Promise<string> {
     if (target.kind !== "channel") return Promise.reject(DELETED);
     const key = chunkedTargetKey(target);
@@ -653,6 +960,7 @@ export class ChunkedQueue {
     const asked = this.#resolving.get(key);
     if (asked) return asked;
     const generation = this.#generation;
+    const epoch = this.#epochs.channel;
     let call: Promise<unknown>;
     try {
       call = this.#deps.port.channelLocalId(
@@ -668,7 +976,10 @@ export class ChunkedQueue {
         if (typeof value !== "string" || value.length === 0) {
           throw { type: "invalid_argument", field: "local_id" };
         }
-        if (generation !== this.#generation || this.#gone.has(value)) {
+        if (
+          !this.#current(generation, "channel", epoch) ||
+          this.#gone.has(value)
+        ) {
           throw DELETED;
         }
         this.#deps.localIds.set(key, value);
@@ -681,7 +992,33 @@ export class ChunkedQueue {
     return ask;
   }
 
+  /**
+   * A press's channel id lookup was refused. The file says why: a shell
+   * without the channel commands (Android's legacy bridge answers
+   * `unavailable`) cannot download it here; anything else is an error a
+   * press may try again. A row that left, or a reset, shows nothing.
+   */
+  #lookupRefused(
+    target: ChunkedTarget,
+    generation: number,
+    epoch: number,
+    error: unknown,
+  ): void {
+    if (error === DELETED) return;
+    if (!this.#current(generation, target.kind, epoch)) return;
+    const key = chunkedTargetKey(target);
+    if (this.#targetViews.get(key)?.status === "save_queued") return;
+    const shell = isRecord(error) && error.type === "unavailable";
+    this.#targetViews.set(
+      key,
+      shell
+        ? { status: "unavailable", why: "not_on_device" }
+        : { status: "failed", reason: "protocol" },
+    );
+  }
+
   #enqueueFetch(target: ChunkedTarget, localId: string, auto: boolean): void {
+    this.#paused.delete(localId);
     const running = this.#running;
     if (running && running.kind !== "ack" && running.localId === localId) {
       return;
@@ -766,6 +1103,10 @@ export class ChunkedQueue {
       return;
     }
     this.#running = head;
+    if (head.kind === "save") {
+      // The picker opens now; save progress follows it
+      this.#saveView(head, { status: "saving", done: 0, total: 0 });
+    }
     const generation = this.#generation;
     let call: Promise<unknown>;
     try {
@@ -804,6 +1145,48 @@ export class ChunkedQueue {
     this.#pump();
   }
 
+  /** Where a save's view is kept: its local id, else its target. */
+  #saveView(job: SaveJob, view: ChunkedView | null): void {
+    const key = chunkedTargetKey(job.target);
+    if (job.localId !== null) {
+      this.#targetViews.delete(key);
+      if (view) this.#deps.views.set(job.localId, view);
+      else this.#deps.views.delete(job.localId);
+    } else if (view) {
+      this.#targetViews.set(key, view);
+    } else {
+      this.#targetViews.delete(key);
+    }
+  }
+
+  /**
+   * A save ended: a file that was ready shows ready again, with `note`
+   * when the save did not happen (none when it saved or was dismissed);
+   * any other file shows what its row says.
+   */
+  #saveEnded(job: SaveJob, note: ChunkedSaveNote | null): void {
+    this.#saveView(
+      job,
+      job.wasReady
+        ? note === null
+          ? { status: "ready" }
+          : { status: "ready", saveNote: note }
+        : null,
+    );
+  }
+
+  /** `note` on a ready file that has no save of its own going. */
+  #noteSave(target: ChunkedTarget, note: ChunkedSaveNote): void {
+    if (this.view(target).status !== "ready") return;
+    const localId = this.#knownLocalId(target, this.#deps.row(target));
+    const view: ChunkedView = { status: "ready", saveNote: note };
+    if (localId === undefined) {
+      this.#targetViews.set(chunkedTargetKey(target), view);
+    } else {
+      this.#deps.views.set(localId, view);
+    }
+  }
+
   #settleSave(
     job: SaveJob,
     current: boolean,
@@ -812,22 +1195,29 @@ export class ChunkedQueue {
   ): void {
     if (job.stop === "drop") {
       job.reject(DELETED);
-    } else if (ok) {
-      if (value === "saved" || value === "dismissed") job.resolve(value);
-      else job.reject({ type: "unavailable" });
+      return;
+    }
+    let note: ChunkedSaveNote | null = null;
+    if (ok) {
+      if (value === "saved" || value === "dismissed") {
+        job.resolve(value);
+      } else {
+        job.reject({ type: "unavailable" });
+        note = "failed";
+      }
     } else {
       const parsed = parseTransferError(value);
       const cancelled =
         parsed?.tag === "transfer_paused" && parsed.reason === "cancelled";
-      if (cancelled && job.stop === "user") job.resolve("dismissed");
-      else job.reject(scrubError(value));
-    }
-    const id = job.localId;
-    if (current && id !== null && job.stop !== "drop") {
-      if (this.#deps.views.get(id)?.status === "saving") {
-        this.#deps.views.set(id, { status: "ready" });
+      if (cancelled && job.stop === "user") {
+        job.resolve("dismissed");
+      } else {
+        const scrubbed = scrubError(value);
+        job.reject(scrubbed);
+        note = chunkedSaveNote(scrubbed);
       }
     }
+    if (current) this.#saveEnded(job, note);
   }
 
   #settleFetch(job: FetchJob, ok: boolean, value: unknown): void {
@@ -836,9 +1226,12 @@ export class ChunkedQueue {
     const dm = job.target.kind === "dm";
     const set = (view: ChunkedView) => this.#deps.views.set(id, view);
     const idle = () => set({ status: "idle", autoSkipped: null });
+    // An answer or error this build does not know: a press may try again
+    const error = () => set({ status: "failed", reason: "protocol" });
     if (ok) {
       switch (value) {
         case "ready":
+          this.#resumes.delete(id);
           set({ status: "ready" });
           return;
         case "pending":
@@ -861,19 +1254,23 @@ export class ChunkedQueue {
           set({ status: "failed", reason: "gone" });
           return;
         default:
-          idle();
+          error();
           return;
       }
     }
     const parsed = parseTransferError(value);
     if (parsed?.tag === "transfer_busy") {
-      if (job.stop !== null || job.busyTries >= BUSY_TRIES_MAX) {
+      if (job.stop !== null) {
         idle();
+        return;
+      }
+      if (job.busyTries >= BUSY_TRIES_MAX) {
+        set({ status: "idle", autoSkipped: null, note: "busy" });
         return;
       }
       job.busyTries++;
       this.#insert(job, true);
-      set({ status: "queued" });
+      set({ status: "queued", note: "busy" });
       this.#holdFor(busyBackoffMs(job.busyTries));
       return;
     }
@@ -882,11 +1279,7 @@ export class ChunkedQueue {
         idle();
         return;
       }
-      set({
-        status: "paused",
-        reason: parsed.reason,
-        retryAfterSecs: parsed.retryAfterSecs,
-      });
+      this.#pause(job, parsed.reason, parsed.retryAfterSecs);
       return;
     }
     if (parsed?.tag === "transfer_failed") {
@@ -905,15 +1298,90 @@ export class ChunkedQueue {
       if (state === "ready" || state === "expired" || state === "failed") {
         set(baseView(job.target.kind, { state }));
       } else {
-        idle();
+        error();
       }
       return;
     }
     if (type === "unavailable") {
-      set({ status: "unavailable", why: "no_shell" });
+      set({ status: "unavailable", why: "not_on_device" });
       return;
     }
-    idle();
+    error();
+  }
+
+  /**
+   * A paused download. With a known end, a spent budget goes back to idle
+   * then, and a pressed download is queued again (`RESUMES_MAX` times).
+   */
+  #pause(job: FetchJob, reason: TransferPauseReason, secs: number): void {
+    const id = job.localId;
+    const retryAt = pauseRetryAt(reason, secs, this.#now());
+    this.#deps.views.set(id, {
+      status: "paused",
+      reason,
+      retryAfterSecs: secs,
+      retryAt,
+    });
+    this.#paused.delete(id);
+    if (retryAt !== null) {
+      if (reason === "budget") {
+        this.#paused.set(id, {
+          target: job.target,
+          at: retryAt,
+          then: "budget",
+        });
+      } else if (
+        this.#tapped.has(id) &&
+        (this.#resumes.get(id) ?? 0) < RESUMES_MAX
+      ) {
+        this.#paused.set(id, {
+          target: job.target,
+          at: retryAt,
+          then: "resume",
+        });
+      }
+    }
+    this.#armResume();
+  }
+
+  /** One timer, at the earliest end in `#paused`. */
+  #armResume(): void {
+    if (this.#resumeArmed) this.#clearTimer(this.#resumeTimer);
+    this.#resumeTimer = null;
+    this.#resumeArmed = false;
+    if (this.#stopped || this.#paused.size === 0) return;
+    let at = Infinity;
+    for (const paused of this.#paused.values()) at = Math.min(at, paused.at);
+    const wait = Math.min(RESUME_TIMER_MAX_MS, Math.max(0, at - this.#now()));
+    const generation = this.#generation;
+    this.#resumeArmed = true;
+    this.#resumeTimer = this.#setTimer(() => {
+      if (generation !== this.#generation) return;
+      this.#resumeArmed = false;
+      this.#resumeTimer = null;
+      this.#resumeDue();
+    }, wait);
+  }
+
+  #resumeDue(): void {
+    if (this.#stopped) return;
+    const now = this.#now();
+    for (const [id, paused] of [...this.#paused]) {
+      if (paused.at > now) continue;
+      this.#paused.delete(id);
+      // Something else (a press, a cancel) moved it on already
+      if (this.#deps.views.get(id)?.status !== "paused") continue;
+      if (paused.then === "budget") {
+        this.#deps.views.set(id, { status: "idle", autoSkipped: null });
+        continue;
+      }
+      const target = paused.target;
+      if (this.#gone.has(id) || this.#deps.unavailable(target)) continue;
+      if (!this.#fetchAllowed(target)) continue;
+      this.#resumes.set(id, (this.#resumes.get(id) ?? 0) + 1);
+      this.#enqueueFetch(target, id, false);
+    }
+    this.#armResume();
   }
 
   #settleAck(job: AckJob, ok: boolean, value: unknown): void {
@@ -966,10 +1434,30 @@ export class ChunkedQueue {
     return answer;
   }
 
-  /** Take `size` from today's budget of `peer`; false when it does not fit. */
-  #charge(peer: string, size: number): boolean {
+  /** The signed-in account's budget key; null without an account. */
+  #budgetKey(): string | null {
+    let account: unknown = null;
+    try {
+      account = this.#deps.account?.() ?? null;
+    } catch {
+      account = null;
+    }
+    return typeof account === "string" && account !== ""
+      ? `${BUDGET_KEY}:${account}`
+      : null;
+  }
+
+  /**
+   * Take `size` from today's budget of `peer`; false when it does not fit.
+   * A file already charged today is not charged again (a reload offers it
+   * once more). Without an account there is no budget to take from.
+   */
+  #charge(peer: string, size: number, localId: string): boolean {
+    const key = this.#budgetKey();
+    if (key === null) return false;
     const day = utcDay(this.#now());
-    const record = this.#readBudget(day);
+    const record = this.#readBudget(key, day);
+    if (record.ids.includes(localId)) return true;
     const spent = record.spent[peer] ?? 0;
     if (!(spent + size <= this.#deps.confirmMax)) return false;
     if (
@@ -979,14 +1467,18 @@ export class ChunkedQueue {
       return false;
     }
     record.spent[peer] = spent + size;
-    this.#writeBudget(record);
+    record.ids.push(localId);
+    if (record.ids.length > BUDGET_IDS_MAX) {
+      record.ids.splice(0, record.ids.length - BUDGET_IDS_MAX);
+    }
+    this.#writeBudget(key, record);
     return true;
   }
 
-  #readBudget(day: string): BudgetRecord {
+  #readBudget(key: string, day: string): BudgetRecord {
     let stored: unknown = null;
     try {
-      const raw = this.#deps.storage?.()?.getItem(BUDGET_KEY);
+      const raw = this.#deps.storage?.()?.getItem(key);
       if (typeof raw === "string") stored = JSON.parse(raw);
     } catch {
       stored = null;
@@ -997,23 +1489,30 @@ export class ChunkedQueue {
       for (const [peer, n] of Object.entries(v.spent)) {
         if (count(n)) spent[peer] = n;
       }
-      return { day, spent };
+      const ids = Array.isArray(v.ids)
+        ? v.ids.filter((id): id is string => typeof id === "string")
+        : [];
+      return { day, spent, ids };
     };
-    const memory = pick(this.#memBudget);
+    const mem = this.#memBudget;
+    const memory = mem && mem.key === key ? pick(mem.record) : null;
     const disk = pick(stored);
-    if (!memory) return disk ?? { day, spent: {} };
+    if (!memory) return disk ?? { day, spent: {}, ids: [] };
     if (!disk) return memory;
     // The larger count of either wins, so neither copy undoes a charge
     for (const [peer, n] of Object.entries(disk.spent)) {
       memory.spent[peer] = Math.max(memory.spent[peer] ?? 0, n);
     }
+    for (const id of disk.ids) {
+      if (!memory.ids.includes(id)) memory.ids.push(id);
+    }
     return memory;
   }
 
-  #writeBudget(record: BudgetRecord): void {
-    this.#memBudget = record;
+  #writeBudget(key: string, record: BudgetRecord): void {
+    this.#memBudget = { key, record };
     try {
-      this.#deps.storage?.()?.setItem(BUDGET_KEY, JSON.stringify(record));
+      this.#deps.storage?.()?.setItem(key, JSON.stringify(record));
     } catch {
       // storage refused: the copy in memory still counts
     }

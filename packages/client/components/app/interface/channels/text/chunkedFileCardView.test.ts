@@ -7,13 +7,17 @@
  * Covers what `chunkedFileCardView.ts` decides for `ChunkedFileCard.tsx`:
  *
  *  V1  every `ChunkedView` status maps to its line, progress and buttons:
- *      idle offers Download; queued and running show progress and Cancel;
+ *      idle offers Download (a busy give-up says so); queued and running
+ *      show progress and Cancel (a busy wait is the shared busy line);
  *      paused names its reason and offers Retry only where a press can help
- *      (`confirm` says why and offers Download); ready offers Save; saving
- *      shows progress and nothing to press; failed names its reason (digest
- *      = the tamper line, never a retry); unavailable names why and offers
- *      nothing. Pause, failure and too-early lines are `protectedCopy.ts`'s
- *      shared transfer copy, called with the view's values;
+ *      (`confirm` says why and offers Download; `budget` only once its
+ *      `retryAt` has passed, counted from the card's clock); ready offers
+ *      Save, with the note of a save that did not happen; a waiting save
+ *      and saving show progress and a Cancel that names the save; failed
+ *      names its reason (digest = the tamper line, never a retry);
+ *      unavailable names why and offers nothing. Pause, failure, busy and
+ *      too-early lines are `protectedCopy.ts`'s shared transfer copy,
+ *      called with the view's values;
  *  V2  `arrivedTooEarly` shows the D8 line only, with no button, whatever
  *      the view says;
  *  V3  the press handlers: Download says `confirmed: true` and nothing
@@ -79,7 +83,7 @@ const {
   runChunkedSave,
 } = (await import(VIEW_MODULE)) as typeof import("./chunkedFileCardView.ts");
 
-const { transferFailCopy, transferPauseCopy } = (await import(
+const { transferBusyCopy, transferFailCopy, transferPauseCopy } = (await import(
   new URL("../../../../client/protectedCopy.ts", import.meta.url).href
 )) as typeof import("../../../../client/protectedCopy.ts");
 
@@ -105,7 +109,14 @@ const FAILS = [
   "store_io",
   "protocol",
 ] as const;
-const UNAVAILABLE = ["no_shell", "main_window_only", "bad_base"] as const;
+const UNAVAILABLE = [
+  "no_shell",
+  "main_window_only",
+  "bad_base",
+  "not_on_device",
+] as const;
+
+const NOW = Date.UTC(2026, 11, 17, 18, 0, 0);
 
 /** One view of every status and every reason. */
 const EVERY_VIEW: ChunkedView[] = [
@@ -114,21 +125,35 @@ const EVERY_VIEW: ChunkedView[] = [
   { status: "idle", autoSkipped: "over_confirm" },
   { status: "idle", autoSkipped: "budget" },
   { status: "idle", autoSkipped: "channel" },
+  { status: "idle", autoSkipped: null, note: "busy" },
   { status: "queued" },
+  { status: "queued", note: "busy" },
   { status: "running", phase: "rehash", done: 0, total: 200_000_000 },
   { status: "running", phase: "fetch", done: 50_000_000, total: 200_000_000 },
   { status: "running", phase: "verify", done: 200_000_000, total: 200_000_000 },
   ...PAUSES.map(
     (reason): ChunkedView => ({ status: "paused", reason, retryAfterSecs: 0 }),
   ),
+  ...PAUSES.map(
+    (reason): ChunkedView => ({
+      status: "paused",
+      reason,
+      retryAfterSecs: 0,
+      retryAt: NOW + 300_000,
+    }),
+  ),
   { status: "ready" },
+  { status: "ready", saveNote: "busy" },
+  { status: "ready", saveNote: "disk" },
+  { status: "ready", saveNote: "failed" },
+  { status: "save_queued" },
+  { status: "saving", done: 0, total: 0 },
   { status: "saving", done: 1, total: 3 },
   ...FAILS.map((reason): ChunkedView => ({ status: "failed", reason })),
   ...UNAVAILABLE.map((why): ChunkedView => ({ status: "unavailable", why })),
 ];
 
-const NOW = Date.UTC(2026, 11, 17, 18, 0, 0);
-const model = (view: ChunkedView) => chunkedCardModel({ view });
+const model = (view: ChunkedView) => chunkedCardModel({ view, now: NOW });
 const lineOf = (view: ChunkedView) => chunkedLineCopy(model(view).line, NOW);
 
 test("V1: idle offers Download (size) and nothing else, whatever skipped it", () => {
@@ -144,15 +169,31 @@ test("V1: idle offers Download (size) and nothing else, whatever skipped it", ()
     assert.equal(m.progress, null);
     assert.equal(m.busy, false);
     assert.equal(m.line, null);
+    assert.equal(m.cancels, null);
   }
+});
+
+test("V1: a download that gave up on a busy slot says so and offers Download", () => {
+  const view: ChunkedView = { status: "idle", autoSkipped: null, note: "busy" };
+  const m = model(view);
+  assert.deepEqual(m.actions, ["download"]);
+  assert.deepEqual(m.line, { kind: "busy_gave_up" });
+  assert.equal(
+    lineOf(view),
+    "Another file is still downloading. Try again when it's done.",
+  );
 });
 
 test("V1: queued and running show progress and Cancel", () => {
   const queued = model({ status: "queued" });
   assert.deepEqual(queued.actions, ["cancel"]);
+  assert.equal(queued.cancels, "download");
   assert.deepEqual(queued.progress, { percent: null });
   assert.equal(queued.busy, true);
   assert.equal(lineOf({ status: "queued" }), "Waiting to download…");
+  // Waiting on a busy slot: the shared busy line
+  assert.equal(lineOf({ status: "queued", note: "busy" }), transferBusyCopy());
+  assert.notEqual(transferBusyCopy(), "Waiting to download…");
 
   const phases = {
     rehash: "Checking what was already downloaded…",
@@ -185,7 +226,15 @@ test("V1: percent is whole, clamped, and 0 without a usable total", () => {
 });
 
 test("V1: paused names its reason; Retry only where a press can help", () => {
-  const retry = new Set(["rate", "network", "disk", "cancelled"]);
+  // frozen and feature_off too: native refuses again if they still hold
+  const retry = new Set([
+    "rate",
+    "network",
+    "disk",
+    "cancelled",
+    "frozen",
+    "feature_off",
+  ]);
   for (const reason of PAUSES) {
     const view: ChunkedView = { status: "paused", reason, retryAfterSecs: 0 };
     const m = model(view);
@@ -208,17 +257,83 @@ test("V1: paused names its reason; Retry only where a press can help", () => {
   );
 });
 
-test("V1: ready offers Save only; saving shows progress and nothing to press", () => {
+test("V1: a spent budget offers Retry only once its retryAt has passed", () => {
+  const at = NOW + 2 * 3_600_000;
+  const budget: ChunkedView = {
+    status: "paused",
+    reason: "budget",
+    retryAfterSecs: 0,
+    retryAt: at,
+  };
+  const before = chunkedCardModel({ view: budget, now: at - 1 });
+  assert.deepEqual(before.actions, []);
+  const after = chunkedCardModel({ view: budget, now: at });
+  assert.deepEqual(after.actions, ["retry"]);
+  assert.deepEqual(
+    chunkedCardModel({ view: budget, now: at + 60_000 }).actions,
+    ["retry"],
+  );
+  // No retryAt: never a Retry for a budget
+  assert.deepEqual(
+    chunkedCardModel({
+      view: { status: "paused", reason: "budget", retryAfterSecs: 0 },
+      now: at + 86_400_000,
+    }).actions,
+    [],
+  );
+});
+
+test("V1: the wait counts down from retryAt on the card's clock", () => {
+  const at = NOW + 2 * 3_600_000;
+  const view: ChunkedView = {
+    status: "paused",
+    reason: "budget",
+    retryAfterSecs: 7200,
+    retryAt: at,
+  };
+  const lineAt = (now: number) =>
+    chunkedLineCopy(chunkedCardModel({ view, now }).line, now);
+  assert.equal(lineAt(NOW), transferPauseCopy("budget", 7200, NOW));
+  // An hour later the copy says an hour less, without a new view
+  assert.equal(
+    lineAt(NOW + 3_600_000),
+    transferPauseCopy("budget", 3600, NOW + 3_600_000),
+  );
+  assert.notEqual(lineAt(NOW), lineAt(NOW + 3_600_000));
+  // Past it: the shortest wait, never a negative one
+  assert.equal(lineAt(at + 5_000), transferPauseCopy("budget", 1, at + 5_000));
+});
+
+test("V1: ready offers Save, with the note of a save that did not happen", () => {
   const ready = model({ status: "ready" });
   assert.deepEqual(ready.actions, ["save"]);
   assert.equal(ready.progress, null);
   assert.equal(ready.line, null);
+  for (const note of ["busy", "disk", "failed"] as const) {
+    const view: ChunkedView = { status: "ready", saveNote: note };
+    assert.deepEqual(model(view).actions, ["save"], note);
+    assert.equal(lineOf(view), chunkedSaveNoteCopy(note), note);
+  }
+});
+
+test("V1: a waiting save and saving show progress and a Cancel for the save", () => {
+  const waiting = model({ status: "save_queued" });
+  assert.deepEqual(waiting.actions, ["cancel"]);
+  assert.equal(waiting.cancels, "save");
+  assert.deepEqual(waiting.progress, { percent: null });
+  assert.equal(waiting.busy, true);
+  assert.equal(lineOf({ status: "save_queued" }), "Waiting to save…");
 
   const saving = model({ status: "saving", done: 1, total: 4 });
-  assert.deepEqual(saving.actions, []);
+  assert.deepEqual(saving.actions, ["cancel"]);
+  assert.equal(saving.cancels, "save");
   assert.deepEqual(saving.progress, { percent: 25 });
   assert.equal(saving.busy, true);
   assert.equal(lineOf({ status: "saving", done: 1, total: 4 }), "Saving…");
+  // The picker is open: no total yet, an unmeasured bar
+  assert.deepEqual(model({ status: "saving", done: 0, total: 0 }).progress, {
+    percent: null,
+  });
 });
 
 test("V1: failed names its reason; digest is the tamper line and never retried", () => {
@@ -238,6 +353,8 @@ test("V1: unavailable names why and offers nothing", () => {
     main_window_only: "Open in the main window to download this file.",
     bad_base: transferFailCopy("bad_base"),
     no_shell: "Download this file in the Sloga app.",
+    // in the app, on a device that cannot (iOS channel files, an old bridge)
+    not_on_device: "This file can't be downloaded on this device yet.",
   };
   for (const why of UNAVAILABLE) {
     const view: ChunkedView = { status: "unavailable", why };
@@ -250,7 +367,7 @@ test("V1: unavailable names why and offers nothing", () => {
 
 test("V2: arrivedTooEarly shows the D8 line only, never a button or a bar", () => {
   for (const view of EVERY_VIEW) {
-    const m = chunkedCardModel({ view, arrivedTooEarly: true });
+    const m = chunkedCardModel({ view, arrivedTooEarly: true, now: NOW });
     assert.deepEqual(m.actions, [], JSON.stringify(view));
     assert.equal(m.progress, null, JSON.stringify(view));
     assert.equal(chunkedLineCopy(m.line, NOW), D8, JSON.stringify(view));

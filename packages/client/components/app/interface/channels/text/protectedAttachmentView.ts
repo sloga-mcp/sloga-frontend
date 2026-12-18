@@ -353,7 +353,9 @@ export function autoFetchWanted(i: {
  * it (`arrived_too_early`, a `too_large` verdict up to the streamed
  * ceiling), or the plain row with its state line and no button (`row`). The
  * card's buttons only with the file plane, for a file that is on the device
- * or that may be fetched now. Size decides, never the type.
+ * or that may be fetched now. A card whose download or save waits or runs
+ * stays a card whatever else changes, so its Cancel stays reachable. Size
+ * decides, never the type.
  */
 export type ChunkedShow = "card" | "arrived_too_early" | "row";
 
@@ -365,14 +367,30 @@ export function chunkedShow(i: {
   file: FileMeta;
   available: boolean | null;
   hold: FileHold | null;
+  /**
+   * The card's download or save is queued, running or saving
+   * (`chunkedActive`). Only `true` counts.
+   */
+  active?: boolean;
 }): ChunkedShow | null {
   if (i.chunked === false) return null;
   if (i.overCeiling !== false) return "row";
   const state = protectedFileState(i.file);
   if (state === "too_large") return "arrived_too_early";
+  if (i.active === true) return "card";
   if (i.available !== true) return "row";
   if (state === "ready") return "card";
   return state === "pending" && i.hold === null ? "card" : "row";
+}
+
+/** Whether a chunked card's view has a download or save waiting or running. */
+export function chunkedActive(status: string | undefined): boolean {
+  return (
+    status === "queued" ||
+    status === "running" ||
+    status === "save_queued" ||
+    status === "saving"
+  );
 }
 
 /**

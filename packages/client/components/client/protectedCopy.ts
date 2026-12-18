@@ -25,12 +25,12 @@
  */
 import { t } from "@lingui/core/macro";
 
-import { humanFileSize } from "../ui/components/utils/files/humanFileSize.ts";
-
-import type {
+import {
   E2EE_CHUNKED_THRESHOLD,
   E2EE_STREAMED_CEILING,
-} from "../common/lib/env";
+} from "../common/lib/e2eeSizes.ts";
+import { humanFileSize } from "../ui/components/utils/files/humanFileSize.ts";
+
 import type {
   CanAttachResult,
   ProtectedAttachRefusal,
@@ -1411,20 +1411,15 @@ export function fileStateCopy(
 // ---------------------------------------------------------------------------
 
 /**
- * The engine's chunked floor and streamed ceiling. `env.ts` holds them but
- * cannot load outside the build, so they are repeated here; the `typeof`
- * types make tsc refuse any other value.
+ * Above the engine's chunked floor (as `isChunkedSize`) and at most its
+ * streamed ceiling, both from the pure `e2eeSizes.ts`.
  */
-const CHUNKED_FLOOR: typeof E2EE_CHUNKED_THRESHOLD = 90_000_000;
-const STREAMED_CEILING: typeof E2EE_STREAMED_CEILING = 256_000_000_000;
-
-/** Above the chunked floor (as `isChunkedSize`) and at most the ceiling. */
 function arrivedTooEarlySize(size: unknown): boolean {
   return (
     typeof size === "number" &&
     Number.isFinite(size) &&
-    size > CHUNKED_FLOOR &&
-    size <= STREAMED_CEILING
+    size > E2EE_CHUNKED_THRESHOLD &&
+    size <= E2EE_STREAMED_CEILING
   );
 }
 
