@@ -601,6 +601,20 @@
  *   or "dismissed" (G8b-return, FIXED_RESOLVES), never the path the engine
  *   answers. The progress relay is built twice in E2eePlugin.call: once for
  *   the `.chunkedFetch` route and once for `.chunkedSave`.
+ *   G8b-save-order     on: ChunkedSave.saveChunked runs SAVE_ORDER, each
+ *                      step exactly once (its key call named once in the
+ *                      body) and in that order: the consent guard, the
+ *                      folder picker, the background task, the folder's
+ *                      security scope, the pending-save record, the
+ *                      coordinated write and the engine write inside it.
+ *                      The background task is built nowhere else, and
+ *                      begins only in ChunkedSaveTask's init (wave 3 audit
+ *                      MINOR-5/6: no write before the consent and the
+ *                      picker, no background time spent on a dialog)
+ *   G8b-save-sweep     on: PendingSaves.removeLeftovers removes only
+ *                      regular files named like a save temp (SAVE_SWEEP_LOOP,
+ *                      the name filter and the regular-file guard), and
+ *                      ChunkedSave.swift removes a file nowhere else
  *
  * The G8b call graph (conservative: it may report a path that cannot run,
  * it must not miss one that can):
@@ -883,6 +897,55 @@ const SAVE_ARM = {
   e2ee_attachment_save_chunked:
     'returntryjsonQuote(ChunkedSave.saveChunked(messageId:args.string("messageId"),idx:args.uint32("idx"),progress:progress))',
 };
+/**
+ * G8b-save-order: saveChunked's steps, whitespace and comments dropped.
+ * Each `key` is named exactly once in the body, each `text` found exactly
+ * once, and the texts appear in this order.
+ */
+const SAVE_ORDER = [
+  {
+    step: "the consent guard",
+    key: "NativeConfirmPresenter.shared.confirm(",
+    text: 'guard!session.outcome.isSettled,tryNativeConfirmPresenter.shared.confirm(req:consent(named:name)),!session.outcome.isSettledelse{return"dismissed"}',
+  },
+  {
+    step: "the folder picker",
+    key: "pickSaveFolder(",
+    text: 'guardletfolder=trypickSaveFolder(session)else{return"dismissed"}',
+  },
+  {
+    step: "the background task",
+    key: "ChunkedSaveTask(",
+    text: "lettask=ChunkedSaveTask(cancelling:localId)defer{task.end()}",
+  },
+  {
+    step: "the folder's security scope",
+    key: "startAccessingSecurityScopedResource(",
+    text: "letscoped=folder.startAccessingSecurityScopedResource()defer{ifscoped{folder.stopAccessingSecurityScopedResource()}}",
+  },
+  {
+    step: "the pending-save record",
+    key: "PendingSaves.add(",
+    text: "letrecord=PendingSaves.add(folder)defer{PendingSaves.remove(record)}",
+  },
+  {
+    step: "the coordinated write",
+    key: ".coordinate(",
+    text: "coordinator.coordinate(writingItemAt:folder,options:.forMerging,error:&coordinationError){directoryin",
+  },
+  {
+    step: "the engine write",
+    key: "attachmentSaveToDir(",
+    text: "_=tryengine.attachmentSaveToDir(messageId:messageId,idx:idx,dir:directory.path,progress:progress)",
+  },
+];
+/**
+ * G8b-save-sweep: removeLeftovers' loop, whitespace and comments dropped:
+ * a save temp's name, then a regular file (not a directory, not a symlink),
+ * and only then a removal.
+ */
+const SAVE_SWEEP_LOOP =
+  "fornameinnameswhereisSaveTemp(name){letitem=directory.appendingPathComponent(name,isDirectory:false)if(try?item.resourceValues(forKeys:[.isRegularFileKey]))?.isRegularFile==true{try?fileManager.removeItem(at:item)}}";
 /** The `.networkMetered` arm of E2eePlugin.call (G6-save-args). */
 const METERED_ARM =
   'call.resolve(["json":NetworkMeter.shared.isMetered()?"true":"false"])';
@@ -6695,6 +6758,113 @@ function checkIosCaps(swift, add) {
   }
 }
 
+/** Occurrences of `needle` in `text`. */
+function countOf(text, needle) {
+  return text.split(needle).length - 1;
+}
+
+/**
+ * G8b-save-order and G8b-save-sweep (Phase 4 renderer R1, wave 3 audit
+ * MINOR-6), on while the chunked fetch is.
+ */
+function checkSaveSequence(f, add) {
+  if (!f) {
+    add("G8b-save-order", null, null, "ChunkedSave.swift is missing from the sources");
+    return;
+  }
+  const funcs = (name) =>
+    f.frames.filter((fr) => fr.kind === "func" && fr.name === name);
+
+  const saves = funcs("saveChunked");
+  const save = saves.length === 1 ? saves[0] : null;
+  const body = save ? normalized(f, save.open + 1, save.close) : null;
+  if (body == null) {
+    add(
+      "G8b-save-order",
+      f,
+      save?.open ?? null,
+      `expected one func saveChunked with no interpolated string in its body, found ${saves.length}`,
+    );
+  } else {
+    let last = -1;
+    let lastStep = "the start of the body";
+    for (const { step, key, text } of SAVE_ORDER) {
+      const keys = countOf(body, key);
+      const texts = countOf(body, text);
+      if (keys !== 1 || texts !== 1) {
+        add(
+          "G8b-save-order",
+          f,
+          save.open,
+          `saveChunked: ${step} must be \`${text}\` (whitespace and comments aside), exactly once, and ${key} named once (found ${texts} and ${keys})`,
+        );
+        continue;
+      }
+      const at = body.indexOf(text);
+      if (at < last) {
+        add(
+          "G8b-save-order",
+          f,
+          save.open,
+          `saveChunked: ${step} must come after ${lastStep}`,
+        );
+      }
+      last = at;
+      lastStep = step;
+    }
+  }
+  // The background task: built only by the save, begun only in its init.
+  const whole = f.code.replace(/\s+/g, "");
+  if (countOf(whole, "ChunkedSaveTask(") !== 1) {
+    add(
+      "G8b-save-order",
+      f,
+      null,
+      `ChunkedSaveTask( must appear once in the file, in saveChunked (found ${countOf(whole, "ChunkedSaveTask(")})`,
+    );
+  }
+  const begins = [...f.code.matchAll(/\bbeginBackgroundTask\b/g)];
+  const beginHome = begins.length === 1 ? funcAt(f, begins[0].index) : null;
+  if (
+    !beginHome ||
+    beginHome.name !== "init" ||
+    beginHome.parent?.kind !== "type" ||
+    beginHome.parent.name !== "ChunkedSaveTask"
+  ) {
+    add(
+      "G8b-save-order",
+      f,
+      begins[0]?.index ?? null,
+      `beginBackgroundTask must be called once, in ChunkedSaveTask's init (found ${begins.length})`,
+    );
+  }
+
+  const sweeps = funcs("removeLeftovers");
+  const sweep = sweeps.length === 1 ? sweeps[0] : null;
+  const loop = sweep ? normalized(f, sweep.open + 1, sweep.close) : null;
+  if (loop == null || countOf(loop, SAVE_SWEEP_LOOP) !== 1) {
+    add(
+      "G8b-save-sweep",
+      f,
+      sweep?.open ?? null,
+      `removeLeftovers must hold exactly one \`${SAVE_SWEEP_LOOP}\` (whitespace and comments aside): a save temp's name, a regular file, then the removal (found ${sweeps.length} removeLeftovers)`,
+    );
+  }
+  const removals = [...f.code.matchAll(/\bremoveItem\b/g)];
+  if (
+    removals.length !== 1 ||
+    !sweep ||
+    !(sweep.open < removals[0].index && removals[0].index < sweep.close)
+  ) {
+    add(
+      "G8b-save-sweep",
+      f,
+      removals[0]?.index ?? null,
+      `removeItem must be named once in ChunkedSave.swift, in removeLeftovers (found ${removals.length})`,
+    );
+  }
+}
+
 function check(opts) {
   const violations = [];
   const add = (rule, file, p, what) => {
@@ -8204,6 +8374,9 @@ function check(opts) {
       }
     }
   }
+
+  // G8b-save-order, G8b-save-sweep (Phase 4 renderer R1).
+  if (fetchOn) checkSaveSequence(byFile.get("ChunkedSave.swift"), add);
 
   const summary = {
     generic: generic.map((e) => e.name),

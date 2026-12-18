@@ -6941,3 +6941,105 @@ describe("renderer slice R1: streamed save, metered query, confirmed", () => {
     );
   });
 });
+
+// Phase 4 renderer R1, wave 3 audit MINOR-6: the streamed save's order
+// (G8b-save-order) and the leftover sweep's filter (G8b-save-sweep), on the
+// real tree.
+describe("renderer slice R1: save order and leftover sweep", () => {
+  const CHUNKED = `${SOURCES}/ChunkedSave.swift`;
+  const TASK =
+    "        let task = ChunkedSaveTask(cancelling: localId)\n        defer { task.end() }\n";
+  const CONSENT_GUARD = "        guard !session.outcome.isSettled,\n";
+  const PICKER = "        guard let folder = try pickSaveFolder(session) else {\n";
+  const REGULAR_ONLY =
+    "                if (try? item.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true {\n                    try? fileManager.removeItem(at: item)\n                }\n";
+
+  test("the consent guard removed", () => {
+    expectViolationWith(
+      "G8b-save-order",
+      ["the consent guard must be", "(found 0 and 0)"],
+      [
+        CHUNKED,
+        "              try NativeConfirmPresenter.shared.confirm(req: consent(named: name)),\n",
+        "",
+      ],
+    );
+  });
+
+  test("an engine write before the folder picker", () => {
+    expectViolationWith(
+      "G8b-save-order",
+      ["the engine write must be", "(found 1 and 2)"],
+      [
+        CHUNKED,
+        PICKER,
+        `        _ = try engine.attachmentSaveToDir(messageId: messageId, idx: idx, dir: NSTemporaryDirectory(), progress: progress)\n${PICKER}`,
+      ],
+    );
+  });
+
+  test("the folder's security scope never started", () => {
+    expectViolationWith(
+      "G8b-save-order",
+      ["the folder's security scope must be", "(found 0 and 0)"],
+      [
+        CHUNKED,
+        "on every path.\n        let scoped = folder.startAccessingSecurityScopedResource()\n",
+        "on every path.\n        let scoped = false\n",
+      ],
+    );
+  });
+
+  test("the background task begun before the picker", () => {
+    expectViolationWith(
+      "G8b-save-order",
+      ["the background task must come after the folder picker"],
+      [CHUNKED, TASK, ""],
+      [CHUNKED, CONSENT_GUARD, `${TASK}${CONSENT_GUARD}`],
+    );
+  });
+
+  test("a background task begun outside its init", () => {
+    expectViolationWith(
+      "G8b-save-order",
+      ["beginBackgroundTask must be called once, in ChunkedSaveTask's init (found 2)"],
+      [
+        CHUNKED,
+        PICKER,
+        `        _ = UIApplication.shared.beginBackgroundTask(expirationHandler: nil)\n${PICKER}`,
+      ],
+    );
+  });
+
+  test("the sweep without the temp-name filter", () => {
+    expectViolationWith(
+      "G8b-save-sweep",
+      ["removeLeftovers must hold exactly one"],
+      [
+        CHUNKED,
+        "            for name in names where isSaveTemp(name) {\n",
+        "            for name in names {\n",
+      ],
+    );
+  });
+
+  test("the sweep without the regular-file guard", () => {
+    expectViolationWith(
+      "G8b-save-sweep",
+      ["removeLeftovers must hold exactly one"],
+      [CHUNKED, REGULAR_ONLY, "                try? fileManager.removeItem(at: item)\n"],
+    );
+  });
+
+  test("a removal outside the sweep loop", () => {
+    expectViolationWith(
+      "G8b-save-sweep",
+      ["removeItem must be named once in ChunkedSave.swift, in removeLeftovers (found 2)"],
+      [
+        CHUNKED,
+        "            remove(record)\n",
+        "            try? FileManager.default.removeItem(atPath: record)\n            remove(record)\n",
+      ],
+    );
+  });
+});

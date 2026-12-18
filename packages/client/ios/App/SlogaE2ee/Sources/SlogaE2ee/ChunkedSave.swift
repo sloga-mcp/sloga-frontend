@@ -30,15 +30,18 @@ enum ChunkedSave {
     /// there, verified, renamed, never an overwrite. The folder's security
     /// scope is held for the whole write; the write (the temp and its
     /// rename) runs inside an NSFileCoordinator write coordination of the
-    /// folder; the whole save runs inside a background task, and a save
-    /// still running when background time ends is cancelled through the
-    /// engine (it then removes its temp). Before the write a bookmark of the
-    /// folder is recorded, so a temp a crash left there is removed at the
-    /// next launch (sweepLeftoverSaves); the record goes when the save does.
+    /// folder; the write (from the picked folder on) runs inside a
+    /// background task, and a save still running when background time ends
+    /// is cancelled through the engine (it then removes its temp). Before
+    /// the write a bookmark of the folder is recorded, so a temp a crash
+    /// left there is removed at the next launch (sweepLeftoverSaves); the
+    /// record goes when the save does.
+    ///
+    /// The plugin runs this on its one fetch worker, so while the consent
+    /// or the folder picker is up, downloads queued behind it wait too: up
+    /// to `pickerTimeout` for a picker nobody answers.
     static func saveChunked(messageId: String, idx: UInt32, progress: AttachmentProgressRelay) throws -> String {
         dispatchPrecondition(condition: .notOnQueue(.main))
-        let task = ChunkedSaveTask()
-        defer { task.end() }
         // One streamed save at a time.
         guard let session = saveGate.enter() else {
             throw busy
@@ -52,7 +55,6 @@ enum ChunkedSave {
         // Metadata only: nothing is decrypted and no key unsealed here.
         let name = try engine.attachmentSaveName(messageId: messageId, idx: idx)
         let localId = try engine.attachmentSaveLocalId(messageId: messageId, idx: idx)
-        task.cancelOnExpiry(localId)
 
         // A navigation teardown settles the session; checked on both sides
         // of the consent so a torn-down save shows nothing further.
@@ -65,6 +67,12 @@ enum ChunkedSave {
         guard let folder = try pickSaveFolder(session) else {
             return "dismissed"
         }
+
+        // Background time covers the write only, never a dialog. Declared
+        // before the defers below, so it ends after they have run: the
+        // scope and the record are let go first.
+        let task = ChunkedSaveTask(cancelling: localId)
+        defer { task.end() }
 
         // Held until the engine call below has returned, on every path.
         let scoped = folder.startAccessingSecurityScopedResource()
@@ -83,6 +91,8 @@ enum ChunkedSave {
         coordinator.coordinate(writingItemAt: folder, options: .forMerging, error: &coordinationError) { directory in
             dispatchPrecondition(condition: .notOnQueue(.main))
             do {
+                // Releases an expiry waiting for this call to return.
+                defer { task.saveReturned() }
                 // The engine answers the final path; it stays here.
                 _ = try engine.attachmentSaveToDir(messageId: messageId, idx: idx, dir: directory.path, progress: progress)
                 written = true
@@ -219,53 +229,72 @@ enum ChunkedSave {
 
 // MARK: - Background task
 
-/// The UIKit background task of one streamed save, begun first and ended
-/// exactly once (by the save on every path, or when background time runs
-/// out). Out of time, a save that already knows its local id is cancelled
-/// through the engine, which stops it within about a second with nothing
-/// left in the folder, instead of leaving it frozen mid-write with the
-/// folder's scope and coordination held.
+/// The UIKit background task of one streamed save's write: begun once the
+/// folder is picked (never while a dialog is up) and ended exactly once, by
+/// the save on every path or when background time runs out. Out of time,
+/// the save is cancelled through the engine, which stops it within about a
+/// second with nothing left in the folder; the task ends once the engine
+/// call has returned (or `expiryWait` has passed), so the app is not
+/// suspended mid-write with the folder's scope and coordination held.
 private final class ChunkedSaveTask: @unchecked Sendable {
+    /// The longest an expiry waits for the cancelled engine call to return.
+    private static let expiryWait: TimeInterval = 2
+
+    private let localId: String
+    /// Signalled when the save's engine call returns, and by `end`.
+    private let returned = DispatchSemaphore(value: 0)
     private let lock = NSLock()
     private var identifier: UIBackgroundTaskIdentifier = .invalid
-    private var localId: String?
+    private var ended = false
 
-    init() {
+    /// Begins the task; `localId` is the id the engine's cancel stops this
+    /// save by.
+    init(cancelling localId: String) {
+        self.localId = localId
         let id = UIApplication.shared.beginBackgroundTask(withName: "gg.sloga.e2ee.attachment-save-chunked") { [weak self] in
             self?.expire()
         }
         lock.lock()
-        identifier = id
+        // An expiry that ran before this line already ended the save's
+        // task; end the identifier here so it is still ended once.
+        let endNow = ended
+        if !endNow {
+            identifier = id
+        }
         lock.unlock()
+        if endNow, id != .invalid {
+            UIApplication.shared.endBackgroundTask(id)
+        }
     }
 
-    /// The id the engine's cancel stops this save by.
-    func cancelOnExpiry(_ id: String) {
-        lock.lock()
-        localId = id
-        lock.unlock()
+    /// The save's engine call has returned (written, failed or cancelled).
+    func saveReturned() {
+        returned.signal()
     }
 
     /// The expiration handler, on main: the cancel goes to a thread of its
-    /// own (no engine call on main), and the task ends at once.
+    /// own (no engine call on main), then main waits, bounded, for the
+    /// engine call to return before the task ends.
     private func expire() {
-        lock.lock()
         let id = localId
-        lock.unlock()
-        if let id = id {
-            runOnDedicatedThread(name: "gg.sloga.e2ee.attachment-save-cancel") {
-                dispatchPrecondition(condition: .notOnQueue(.main))
-                try? E2eeRuntime.shared.engine().attachmentFetchCancel(localId: id)
-            }
+        runOnDedicatedThread(name: "gg.sloga.e2ee.attachment-save-cancel") {
+            dispatchPrecondition(condition: .notOnQueue(.main))
+            try? E2eeRuntime.shared.engine().attachmentFetchCancel(localId: id)
         }
+        _ = returned.wait(timeout: .now() + Self.expiryWait)
         end()
     }
 
+    /// Ends the task; every call after the first does nothing.
     func end() {
         lock.lock()
         let id = identifier
         identifier = .invalid
+        ended = true
         lock.unlock()
+        // A save that ends without reaching the engine call releases a
+        // waiting expiry too.
+        returned.signal()
         if id != .invalid {
             UIApplication.shared.endBackgroundTask(id)
         }
@@ -337,7 +366,9 @@ enum PendingSaves {
         }
     }
 
-    private static func removeLeftovers(_ bookmark: Data) {
+    /// The leftover temps of one recorded folder. Internal only for the
+    /// hosted test (TransferTests); `sweep` is its one caller.
+    static func removeLeftovers(_ bookmark: Data) {
         var stale = false
         guard let folder = try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
             return

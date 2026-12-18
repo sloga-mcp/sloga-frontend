@@ -661,8 +661,9 @@ final class TransferTests: XCTestCase {
 
 // MARK: - Phase 4 renderer R1: metered network and leftover save temps
 
-/// The metered answer and the leftover-temp match are pure; nothing here
-/// touches the network, the engine or a folder.
+/// The metered answer and the leftover-temp match are pure; the sweep test
+/// works in a throwaway folder of the test host's temp dir. Nothing here
+/// touches the network or the engine.
 final class ReceiveLargeFileTests: XCTestCase {
     private typealias Observed = NetworkMeter.Observed
 
@@ -710,5 +711,55 @@ final class ReceiveLargeFileTests: XCTestCase {
         for name in others {
             XCTAssertFalse(PendingSaves.isSaveTemp(name), name.debugDescription)
         }
+    }
+
+    /// The sweep of one recorded folder removes only regular files named
+    /// like the engine's temps. A user file, a near-miss name, and a
+    /// directory or a symlink under a temp's exact name all stay.
+    func testLeftoverSweepRemovesOnlyRegularTempFiles() throws {
+        let fileManager = FileManager.default
+        let folder = fileManager.temporaryDirectory
+            .appendingPathComponent("sloga-sweep-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? fileManager.removeItem(at: folder) }
+
+        let decoy = folder.appendingPathComponent("holiday.mov", isDirectory: false)
+        let decoyBytes = Data("the user's own file".utf8)
+        try decoyBytes.write(to: decoy)
+        let temp = folder.appendingPathComponent(".sloga-save-01J9Z3K4M5N6P7Q8R9S0T1V2W3.part", isDirectory: false)
+        try Data("left by a crashed save".utf8).write(to: temp)
+        let nearMiss = folder.appendingPathComponent(".sloga-save-01J9Z3K4M5N6P7Q8R9S0T1V2W.part", isDirectory: false)
+        try Data("25 characters, not a temp".utf8).write(to: nearMiss)
+        let directory = folder.appendingPathComponent(".sloga-save-01J9Z3K4M5N6P7Q8R9S0T1V2W4.part", isDirectory: true)
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: false)
+        let inner = directory.appendingPathComponent("inside.txt", isDirectory: false)
+        try Data("kept".utf8).write(to: inner)
+        // Points at the user file, so a guard that followed the link would
+        // see a regular file.
+        let link = folder.appendingPathComponent(".sloga-save-01J9Z3K4M5N6P7Q8R9S0T1V2W5.part", isDirectory: false)
+        try fileManager.createSymbolicLink(at: link, withDestinationURL: decoy)
+
+        // The names alone would match: only the item's type keeps them.
+        for name in [temp, directory, link].map(\.lastPathComponent) {
+            XCTAssertTrue(PendingSaves.isSaveTemp(name), name)
+        }
+        XCTAssertFalse(PendingSaves.isSaveTemp(nearMiss.lastPathComponent))
+
+        // The same bookmark kind PendingSaves.add records.
+        let bookmark = try folder.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+        PendingSaves.removeLeftovers(bookmark)
+
+        XCTAssertFalse(fileManager.fileExists(atPath: temp.path), "the regular temp is removed")
+        XCTAssertEqual(try Data(contentsOf: decoy), decoyBytes, "the user file is untouched")
+        XCTAssertTrue(fileManager.fileExists(atPath: nearMiss.path), "a near-miss name stays")
+        var isDirectory: ObjCBool = false
+        XCTAssertTrue(fileManager.fileExists(atPath: directory.path, isDirectory: &isDirectory), "the directory stays")
+        XCTAssertTrue(isDirectory.boolValue)
+        XCTAssertTrue(fileManager.fileExists(atPath: inner.path), "the directory's contents stay")
+        let linkType = try fileManager.attributesOfItem(atPath: link.path)[.type] as? FileAttributeType
+        XCTAssertEqual(linkType, .typeSymbolicLink, "the symlink itself stays")
+        XCTAssertEqual(try fileManager.destinationOfSymbolicLink(atPath: link.path), decoy.path)
+        let left = try fileManager.contentsOfDirectory(atPath: folder.path).sorted()
+        XCTAssertEqual(left, [decoy, nearMiss, directory, link].map(\.lastPathComponent).sorted())
     }
 }
