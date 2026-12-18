@@ -81,7 +81,11 @@ enum ChunkedSave {
                 folder.stopAccessingSecurityScopedResource()
             }
         }
-        let record = PendingSaves.add(folder)
+        // No record, no write: a crash mid-save would leave a temp nothing
+        // sweeps.
+        guard let record = PendingSaves.add(folder) else {
+            throw saveWriteFailed
+        }
         defer { PendingSaves.remove(record) }
 
         let coordinator = NSFileCoordinator(filePresenter: nil)

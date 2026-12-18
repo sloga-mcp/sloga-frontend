@@ -927,7 +927,7 @@ const SAVE_ORDER = [
   {
     step: "the pending-save record",
     key: "PendingSaves.add(",
-    text: "letrecord=PendingSaves.add(folder)defer{PendingSaves.remove(record)}",
+    text: "guardletrecord=PendingSaves.add(folder)else{throwsaveWriteFailed}defer{PendingSaves.remove(record)}",
   },
   {
     step: "the coordinated write",
