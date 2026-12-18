@@ -2,6 +2,7 @@ package com.acutest.app.e2ee
 
 import com.getcapacitor.JSObject
 import com.getcapacitor.PluginCall
+import com.getcapacitor.PluginResult
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -439,6 +440,74 @@ class E2eeGenericCallTest {
             val method = code.substring(body(signature))
             assertEquals("$signature reads confirmed once", 1, count(method, "confirmedArg(call.data)"))
             assertEquals("$signature passes what it read", 1, count(method, "confirmed,"))
+        }
+    }
+
+    // ---- Renderer R1: streamed saves ----
+
+    /**
+     * One save at a time: Capacitor gives every activity result to the call that started the
+     * plugin's last activity, so a second picker would take the first save's document. Both saves
+     * go through runSave, which takes the process-wide slot before anything else and rejects
+     * `busy` (the iOS shape) when it is held; only endSave gives it back, and the two save methods
+     * never do (the slot stays held until the picker answers).
+     */
+    @Test
+    fun savesAreOneAtATimeAndRefusedBusy() {
+        assertEquals(1, count(code, "private val saveInFlight = AtomicBoolean(false)\n"))
+        assertEquals("taken once", 1, count(code, "saveInFlight.compareAndSet(false, true)"))
+        assertEquals("given back once", 1, count(code, "saveInFlight.set(false)"))
+        assertEquals("named nowhere else", 3, Regex("\\bsaveInFlight\\b").findAll(code).count())
+        val run = code.substring(body("private fun runSave(call: PluginCall, body: () -> Unit)"))
+        val opening =
+            Regex(
+                "^\\{\\s*if \\(!saveInFlight\\.compareAndSet\\(false, true\\)\\) \\{\\n\\s*" +
+                    "call\\.reject\\(\"\\{\\\\\"type\\\\\":\\\\\"busy\\\\\"\\}\"\\)\\n\\s*return\\n",
+            )
+        assertTrue("runSave takes the slot before anything else, busy when held", opening.containsMatchIn(run))
+        val end = code.substring(body("private fun endSave(call: PluginCall?)"))
+        assertTrue(end.contains("bridge.executeOnMainThread { bridge.releaseCall(call) }"))
+        assertTrue(end.contains("saveInFlight.set(false)"))
+        for (signature in listOf(
+            "fun attachmentSaveChunked(call: PluginCall)",
+            "fun textAttachmentSaveChunked(call: PluginCall)",
+        )) {
+            val method = code.substring(body(signature))
+            assertEquals("$signature runs through runSave", 1, count(method, "runSave(call) {"))
+            assertFalse("$signature ends the save before the picker answers", method.contains("endSave("))
+        }
+    }
+
+    /**
+     * After process death Capacitor rebuilds the picker's call with CALLBACK_ID_DANGLING
+     * (Bridge.restoreInstanceState), and its own answer path drops answers to it: the page that
+     * asked is gone. Checked on Capacitor's call object (a null message handler would throw if
+     * the answer were sent). The save treats it as no call at all: the first branch of
+     * saveToDocument discards the picked document off main and ends the save, and answers,
+     * reads and writes nothing.
+     */
+    @Test
+    fun aRestoredSaveCallIsTreatedAsNoCall() {
+        assertEquals("-1", PluginCall.CALLBACK_ID_DANGLING)
+        val restored =
+            PluginCall(
+                null,
+                "E2ee",
+                PluginCall.CALLBACK_ID_DANGLING,
+                "attachmentSaveChunked",
+                JSObject("{\"messageId\":\"01J\",\"idx\":0}"),
+            )
+        restored.successCallback(PluginResult(JSObject()))
+        val save = code.substring(body("private fun saveToDocument("))
+        val head = "if (call == null || call.callbackId == PluginCall.CALLBACK_ID_DANGLING) {"
+        val first = Regex("\\n\\s*if \\(").find(save)
+        assertNotNull(first)
+        assertTrue("the no-page branch comes first", save.substring(first!!.range.first).trimStart().startsWith(head))
+        val branch = code.substring(body(head))
+        assertEquals(1, count(branch, "chunkedSaves.execute { discardDocument(app.contentResolver, picked) }"))
+        assertEquals(1, count(branch, "endSave(call)"))
+        for (never in listOf("resolveJson(", "reject(", "runTransfer(", "requireString(", "engine")) {
+            assertFalse("the no-page branch reaches $never", branch.contains(never))
         }
     }
 

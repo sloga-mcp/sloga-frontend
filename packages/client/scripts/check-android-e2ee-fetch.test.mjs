@@ -552,8 +552,8 @@ describe("6b. the R1 methods: off main, channel ones refused on the legacy bridg
       replaceOnce(
         r,
         PLUGIN_REL,
-        "    fun attachmentSaveChunked(call: PluginCall) {\n        run(call) {\n            val messageId = requireString(call, \"messageId\")\n",
-        "    fun attachmentSaveChunked(call: PluginCall) {\n        val early = requireString(call, \"messageId\")\n        run(call) {\n            val messageId = early\n",
+        "    fun attachmentSaveChunked(call: PluginCall) {\n        runSave(call) {\n            val messageId = requireString(call, \"messageId\")\n",
+        "    fun attachmentSaveChunked(call: PluginCall) {\n        val early = requireString(call, \"messageId\")\n        runSave(call) {\n            val messageId = early\n",
       ),
     );
     red(root, "threads", "attachmentSaveChunked does work before it leaves the plugin thread");
@@ -597,8 +597,8 @@ describe("8. streamed saves: ids only, picker after the lookups, record first, d
       replaceOnce(
         r,
         PLUGIN_REL,
-        "                releaseDocument(resolver, picked)\n                throw error\n",
-        "                releaseDocument(resolver, picked)\n",
+        "                endSave(call)\n                throw error\n",
+        "                endSave(call)\n",
       ),
     );
     red(root, "saves", "then rethrow the error as it is");
@@ -690,6 +690,161 @@ describe("8. streamed saves: ids only, picker after the lookups, record first, d
       ),
     );
     red(root, "saves", "onChannelSaveDocument does more than hand the answer to saveToDocument");
+  });
+
+  test("a document opened without truncation (\"w\")", () => {
+    const root = fixture((r) =>
+      replaceOnce(r, PLUGIN_REL, 'resolver.openFileDescriptor(uri, "wt") ?: throw', 'resolver.openFileDescriptor(uri, "w") ?: throw'),
+    );
+    red(root, "saves", "openDetachedFd does not open the document truncated");
+  });
+
+  test("a failed write of a finished save's record drop not retried", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "if (next.remove(uri) && !prefs.edit().putStringSet(PENDING_SAVES_KEY, next).commit()) {",
+        "if (next.remove(uri)) {",
+      ),
+    );
+    red(root, "saves", "dropping a save's record does not retry a failed write once");
+  });
+});
+
+describe("8b. one save at a time; no page to answer, nothing written", () => {
+  test("a second save let in while one is in flight (no compareAndSet)", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "        if (!saveInFlight.compareAndSet(false, true)) {\n" +
+          "            call.reject(\"{\\\"type\\\":\\\"busy\\\"}\")\n            return\n        }\n",
+        "",
+      ),
+    );
+    red(root, "saves", "runSave does not take the slot first, rejecting busy when it is held");
+  });
+
+  test("a save method that skips the slot", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "    fun attachmentSaveChunked(call: PluginCall) {\n        runSave(call) {\n",
+        "    fun attachmentSaveChunked(call: PluginCall) {\n        run(call) {\n",
+      ),
+    );
+    red(root, "threads", "attachmentSaveChunked does not run on 'runSave(call) {'");
+    red(root, "saves", "attachmentSaveChunked does not hold the slot through runSave until the picker answers");
+  });
+
+  test("the slot never given back", () => {
+    const root = fixture((r) => replaceOnce(r, PLUGIN_REL, "        saveInFlight.set(false)\n", ""));
+    red(root, "saves", "endSave does not release the call on main and give the slot back");
+  });
+
+  test("the call never released from the bridge", () => {
+    const root = fixture((r) =>
+      replaceOnce(r, PLUGIN_REL, "bridge.executeOnMainThread { bridge.releaseCall(call) }", "Unit"),
+    );
+    red(root, "saves", "endSave does not release the call on main and give the slot back");
+  });
+
+  test("the slot given back while the picker is up", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "            pickSaveDocument(call, name, \"onDmSaveDocument\")\n",
+        "            pickSaveDocument(call, name, \"onDmSaveDocument\")\n            endSave(call)\n",
+      ),
+    );
+    red(root, "saves", "attachmentSaveChunked does not hold the slot through runSave until the picker answers");
+  });
+
+  test("a failed lookup answered with the slot still held", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "                    endSave(call)\n                    rejectScrubbed(call, error)\n",
+        "                    rejectScrubbed(call, error)\n",
+      ),
+    );
+    red(root, "saves", "runSave answers a failed lookup without ending the save first");
+  });
+
+  test("a dismissed picker answered with the slot still held", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "            endSave(call)\n            resolveJson(call, org.json.JSONObject.quote(\"dismissed\"))\n",
+        "            resolveJson(call, org.json.JSONObject.quote(\"dismissed\"))\n",
+      ),
+    );
+    red(root, "saves", "the save answers without ending it first");
+  });
+
+  test("a finished save answered before the slot is given back", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "            endSave(call)\n            resolveJson(call, org.json.JSONObject.quote(\"saved\"))\n",
+        "            resolveJson(call, org.json.JSONObject.quote(\"saved\"))\n            endSave(call)\n",
+      ),
+    );
+    red(root, "saves", "the save answers without ending it first");
+  });
+
+  test("a picker Capacitor refused leaves the slot held", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "            } else if (bridge.getSavedCall(call.callbackId) == null) {\n                endSave(call)\n            }\n",
+        "            }\n",
+      ),
+    );
+    red(root, "saves", "a picker that does not start does not end the save");
+  });
+
+  test("a restored (dangling) call gets the full save", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "if (call == null || call.callbackId == PluginCall.CALLBACK_ID_DANGLING) {",
+        "if (call == null) {",
+      ),
+    );
+    red(root, "saves", "a picker answer with no call or a restored (dangling) call is not refused first");
+  });
+
+  test("a no-page answer that discards on main", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "                    chunkedSaves.execute { discardDocument(app.contentResolver, picked) }\n",
+        "                    discardDocument(app.contentResolver, picked)\n",
+      ),
+    );
+    red(root, "saves", "does more than discard the document off main and end the save");
+  });
+
+  test("a no-page answer that never ends the save", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "            endSave(call)\n            return\n        }\n        if (picked == null) {\n",
+        "            return\n        }\n        if (picked == null) {\n",
+      ),
+    );
+    red(root, "saves", "does more than discard the document off main and end the save");
   });
 });
 

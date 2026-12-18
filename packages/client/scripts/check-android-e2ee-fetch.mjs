@@ -48,6 +48,15 @@
  *     the document (DocumentsContract.deleteDocument) before the record is
  *     dropped and the error is rethrown as it is. load() sweeps the record
  *     once per process, off main, skipping the saves in flight.
+ *     One save at a time (Capacitor gives every activity result to the
+ *     plugin's last started call): runSave takes `saveInFlight` with
+ *     compareAndSet before the lookups and rejects `busy` when it is held;
+ *     only endSave gives it back, and every way a save settles calls it
+ *     before it answers; the lookups and the picker's start never do. A
+ *     picker answer with no call, or with the call Capacitor rebuilds after
+ *     process death (CALLBACK_ID_DANGLING), writes nothing: the document is
+ *     discarded off main and the save ends unanswered. Dropping a finished
+ *     save's record retries a failed write once.
  *  9. `networkMetered` answers the platform's reading, and unknown (no
  *     service, a failed query) is metered.
  *  7. Every AndroidManifest.xml and network security config under
@@ -526,8 +535,8 @@ function checkMethods(plugin, fail) {
     attachmentAckFlush: "runTransfer(call, chunkedTransfers) {",
     attachmentFetchCancel: "run(call) {",
     textAttachmentLocalId: "run(call) {",
-    attachmentSaveChunked: "run(call) {",
-    textAttachmentSaveChunked: "run(call) {",
+    attachmentSaveChunked: "runSave(call) {",
+    textAttachmentSaveChunked: "runSave(call) {",
   };
   for (const [name, runner] of Object.entries(methods)) {
     const signature = `fun ${name}(call: PluginCall)`;
@@ -540,7 +549,7 @@ function checkMethods(plugin, fail) {
     if (count(m.text, runner) !== 1) fail("threads", `${name} does not run on '${runner}'`);
     const before = m.text.slice(0, m.text.indexOf(runner));
     if (/engine\(\)|requireString/.test(before)) fail("threads", `${name} does work before it leaves the plugin thread`);
-    if (runner !== "run(call) {" && (/\brun\(call\)/.test(m.text) || m.text.includes("executor"))) {
+    if (runner.startsWith("runTransfer(") && (/\brun\(call\)/.test(m.text) || m.text.includes("executor"))) {
       fail("threads", `${name} uses the plugin executor`);
     }
   }
@@ -760,6 +769,119 @@ function checkSaves(plugin, fail) {
     }
   }
   if (count(code, "sweepPendingSaves(") !== 2) fail("saves", "the sweep runs from somewhere other than load()");
+  const drop = part("private fun dropPendingSave(");
+  if (
+    drop !== null &&
+    (count(drop, ".commit()") !== 2 ||
+      !/if \(next\.remove\(uri\) && !prefs\.edit\(\)\.putStringSet\(PENDING_SAVES_KEY, next\)\.commit\(\)\) \{\n\s*prefs\.edit\(\)\.putStringSet\(PENDING_SAVES_KEY, next\)\.commit\(\)\n\s*\}/.test(drop))
+  ) {
+    fail("saves", "dropping a save's record does not retry a failed write once");
+  }
+  checkSaveSlot(plugin, part, dm, channel, save, pick, fail);
+}
+
+/** The lines of `text` that answer the page or rethrow to an answer, trimmed, each with the line before it. */
+function answers(text) {
+  const lines = text
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l !== "");
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (/^(call\.reject\(|resolveJson\(call,|rejectScrubbed\(call,|throw error$)/.test(lines[i])) {
+      out.push({ line: lines[i], before: i > 0 ? lines[i - 1] : "" });
+    }
+  }
+  return out;
+}
+
+/**
+ * 8b. One save at a time. Capacitor gives every activity result to the call
+ * that started the plugin's last activity, so a second picker would take the
+ * first save's document. The slot is taken once, by runSave, before the
+ * lookups; given back once, by endSave; every settle path ends the save
+ * before it answers, and nothing between the lookups and the picker's answer
+ * ends it. A result with no page to answer (no call, or Capacitor's rebuilt
+ * CALLBACK_ID_DANGLING call) writes nothing.
+ */
+function checkSaveSlot(plugin, part, dm, channel, save, pick, fail) {
+  const { code } = plugin;
+  const runSave = part("private fun runSave(call: PluginCall, body: () -> Unit)");
+  const end = part("private fun endSave(call: PluginCall?)");
+  if (count(code, "private val saveInFlight = AtomicBoolean(false)\n") !== 1) {
+    fail("saves", "saveInFlight is not one process-wide AtomicBoolean(false)");
+  }
+  if (
+    (code.match(/\bsaveInFlight\b/g) ?? []).length !== 3 ||
+    count(code, "saveInFlight.compareAndSet(false, true)") !== 1 ||
+    count(code, "saveInFlight.set(false)") !== 1
+  ) {
+    fail("saves", "saveInFlight is taken or given back somewhere other than runSave and endSave");
+  }
+  if (runSave !== null) {
+    const opens =
+      /^\{\s*if \(!saveInFlight\.compareAndSet\(false, true\)\) \{\n\s*call\.reject\("\{\\"type\\":\\"busy\\"\}"\)\n\s*return\n\s*\}\n/.test(runSave);
+    if (!opens || !ascending(positions(runSave, ["return\n", "executor.execute {", "body()"]))) {
+      fail("saves", "runSave does not take the slot first, rejecting busy when it is held, then run on the plugin executor");
+    }
+    const held = answers(runSave).filter((a) => a.line !== 'call.reject("{\\"type\\":\\"busy\\"}")');
+    if (held.length !== 2 || held.some((a) => a.before !== "endSave(call)")) {
+      fail("saves", "runSave answers a failed lookup without ending the save first");
+    }
+  }
+  if (end !== null) {
+    const flat = end.replace(/\s+/g, " ").trim();
+    const want =
+      "{ if (call != null && call.callbackId != PluginCall.CALLBACK_ID_DANGLING) { " +
+      "bridge.executeOnMainThread { bridge.releaseCall(call) } } saveInFlight.set(false) }";
+    if (flat !== want) fail("saves", "endSave does not release the call on main and give the slot back");
+  }
+  for (const [text, label] of [
+    [dm, "attachmentSaveChunked"],
+    [channel, "textAttachmentSaveChunked"],
+  ]) {
+    if (text !== null && (count(text, "runSave(call) {") !== 1 || text.includes("endSave("))) {
+      fail("saves", `${label} does not hold the slot through runSave until the picker answers`);
+    }
+  }
+  if (count(code, "runSave(") !== 3) fail("saves", "runSave serves something other than the two saves");
+  // runSave 2, the picker's start 2, the answer 4 (no page, dismissed, failed, saved), and the declaration.
+  if (count(code, "endSave(") !== 9) fail("saves", `endSave( appears ${count(code, "endSave(")} times (must be 9)`);
+  if (pick !== null) {
+    const unended = answers(pick).filter((a) => a.before !== "endSave(call)");
+    const refused = plugin.body("else if (bridge.getSavedCall(call.callbackId) == null) {");
+    if (
+      unended.length > 0 ||
+      answers(pick).length !== 1 ||
+      refused.error ||
+      refused.text.replace(/\s+/g, "") !== "{endSave(call)}"
+    ) {
+      fail("saves", "a picker that does not start does not end the save");
+    }
+  }
+  if (save !== null) {
+    const unended = answers(save).filter((a) => a.before !== "endSave(call)");
+    if (unended.length > 0) fail("saves", `the save answers without ending it first ('${unended[0].line}')`);
+    const head = "if (call == null || call.callbackId == PluginCall.CALLBACK_ID_DANGLING) {";
+    const branch = plugin.body(head);
+    // The first statement-level `if` (`val picked = if (...)` is an expression).
+    const first = save.search(/\n\s*if \(/);
+    const firstIsHead = first >= 0 && save.slice(first).trimStart().startsWith(head);
+    if (branch.error || !firstIsHead || count(save, "call == null") !== 1) {
+      fail("saves", "a picker answer with no call or a restored (dangling) call is not refused first");
+    } else {
+      const b = branch.text;
+      if (
+        count(b, "chunkedSaves.execute { discardDocument(app.contentResolver, picked) }") !== 1 ||
+        count(b, "endSave(call)") !== 1 ||
+        !/endSave\(call\)\n\s*return\n\s*\}$/.test(b) ||
+        answers(b).length !== 0 ||
+        /runTransfer|requireString|engine/.test(b)
+      ) {
+        fail("saves", "a picker answer with no page to answer does more than discard the document off main and end the save");
+      }
+    }
+  }
 }
 
 function checkMetered(plugin, fail) {

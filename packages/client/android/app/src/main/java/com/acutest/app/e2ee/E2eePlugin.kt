@@ -167,6 +167,16 @@ private val pendingSavesLock = Any()
 /** The sweep runs once per process, at the first plugin load. */
 private val pendingSavesSwept = AtomicBoolean(false)
 
+/**
+ * One save at a time in the process, from its lookups to its answer.
+ * Capacitor hands every activity result to the call that started the
+ * plugin's last activity (Plugin.triggerActivityCallback), so a second
+ * picker would take the first save's document and leave the first call
+ * unanswered. Taken by [E2eePlugin.runSave] (held: `busy`), given back by
+ * [E2eePlugin.endSave] on every way a save settles.
+ */
+private val saveInFlight = AtomicBoolean(false)
+
 /** What the document picker is told the file is; the name comes from the core. */
 private const val SAVE_DOCUMENT_MIME = "application/octet-stream"
 
@@ -197,7 +207,11 @@ private fun dropPendingSave(context: Context, uri: String) {
             savesInFlight.remove(uri)
             val prefs = pendingSaves(context)
             val next = HashSet(prefs.getStringSet(PENDING_SAVES_KEY, null) ?: emptySet())
-            if (next.remove(uri)) prefs.edit().putStringSet(PENDING_SAVES_KEY, next).commit()
+            if (next.remove(uri) && !prefs.edit().putStringSet(PENDING_SAVES_KEY, next).commit()) {
+                // Once more, with a fresh editor: a URI left listed is deleted
+                // at the next start, a finished save's document included.
+                prefs.edit().putStringSet(PENDING_SAVES_KEY, next).commit()
+            }
         }
     } catch (error: Exception) {
         // The next start sweeps what is still listed.
@@ -208,6 +222,11 @@ private fun dropPendingSave(context: Context, uri: String) {
  * Remove a document a save did not finish. Best effort: a provider without
  * delete support refuses, and then the document is cut to zero bytes so no
  * part of the plaintext stays in it. Never throws.
+ *
+ * Also accepted: a provider whose URIs are paths gives the same URI to a
+ * later document of the same name. A URI still listed after a crash (or
+ * after both writes of [dropPendingSave] failed) can then name a document
+ * saved since, and the sweep at the next start deletes that one.
  */
 private fun discardDocument(resolver: ContentResolver, uri: Uri) {
     val deleted =
@@ -3961,8 +3980,49 @@ class E2eePlugin : Plugin() {
     // Progress is [ATTACHMENT_PROGRESS_EVENT] with phase `save`, under the
     // row's local id; [attachmentFetchCancel] of that id stops a save too.
     // A recreated activity does not stop a save: the core owns the
-    // descriptor and the thread is process-wide. Nothing here logs.
+    // descriptor and the thread is process-wide. One save at a time
+    // ([saveInFlight]): a second is rejected `busy` before its lookups.
+    // Nothing here logs.
     // ================================================================
+
+    /**
+     * [run] for a save's lookups, holding [saveInFlight]: a held slot
+     * rejects `busy` before anything is read. A lookup that fails, or a run
+     * that cannot start, gives the slot back before it answers.
+     */
+    private fun runSave(call: PluginCall, body: () -> Unit) {
+        if (!saveInFlight.compareAndSet(false, true)) {
+            call.reject("{\"type\":\"busy\"}")
+            return
+        }
+        try {
+            executor.execute {
+                try {
+                    body()
+                } catch (error: Throwable) {
+                    endSave(call)
+                    rejectScrubbed(call, error)
+                }
+            }
+        } catch (error: RejectedExecutionException) {
+            endSave(call)
+            call.reject("{\"type\":\"attachment_busy\"}")
+        }
+    }
+
+    /**
+     * A save has settled: Capacitor's saved copy of [call] is released (on
+     * main, where the bridge keeps its table) and [saveInFlight] given back.
+     * Called once per save, before it answers, so a page that starts the
+     * next save on the answer is not refused `busy`. A restored call
+     * ([PluginCall.CALLBACK_ID_DANGLING]) was never saved.
+     */
+    private fun endSave(call: PluginCall?) {
+        if (call != null && call.callbackId != PluginCall.CALLBACK_ID_DANGLING) {
+            bridge.executeOnMainThread { bridge.releaseCall(call) }
+        }
+        saveInFlight.set(false)
+    }
 
     /** The `idx` argument: a JSON integer, 0 or above. */
     private fun requireIdx(call: PluginCall): UInt {
@@ -3998,7 +4058,7 @@ class E2eePlugin : Plugin() {
     /** `e2ee_attachment_save_chunked`: save file `idx` of the DM message `messageId`. */
     @PluginMethod
     fun attachmentSaveChunked(call: PluginCall) {
-        run(call) {
+        runSave(call) {
             val messageId = requireString(call, "messageId")
             val idx = requireIdx(call)
             val engine = engine()
@@ -4019,7 +4079,7 @@ class E2eePlugin : Plugin() {
             call.reject("{\"type\":\"unavailable\"}")
             return
         }
-        run(call) {
+        runSave(call) {
             val channelId = requireString(call, "channelId")
             val messageId = requireString(call, "messageId")
             val idx = requireIdx(call)
@@ -4030,7 +4090,12 @@ class E2eePlugin : Plugin() {
         }
     }
 
-    /** Ask the system document picker for a new document named [name]; the answer goes to [callback]. */
+    /**
+     * Ask the system document picker for a new document named [name]; the
+     * answer goes to [callback]. A picker that does not start ends the save.
+     * Capacitor saves the call before it starts the picker, and answers a
+     * call it has no launcher for itself, without saving it.
+     */
     private fun pickSaveDocument(call: PluginCall, name: String, callback: String) {
         val intent =
             Intent(Intent.ACTION_CREATE_DOCUMENT)
@@ -4038,10 +4103,18 @@ class E2eePlugin : Plugin() {
                 .setType(SAVE_DOCUMENT_MIME)
                 .putExtra(Intent.EXTRA_TITLE, name)
         bridge.executeOnMainThread {
-            try {
-                startActivityForResult(call, intent, callback)
-            } catch (error: Exception) {
+            val started =
+                try {
+                    startActivityForResult(call, intent, callback)
+                    true
+                } catch (error: Exception) {
+                    false
+                }
+            if (!started) {
+                endSave(call)
                 call.reject("{\"type\":\"unavailable\"}")
+            } else if (bridge.getSavedCall(call.callbackId) == null) {
+                endSave(call)
             }
         }
     }
@@ -4063,13 +4136,18 @@ class E2eePlugin : Plugin() {
      * that to the core (which owns and closes it from then on), then drop
      * the record and give the grant back. Any failure first deletes the
      * document, then drops the record and rejects with the error as it is.
-     * With no call to answer, the empty document the picker made is deleted
-     * and nothing is written.
+     *
+     * No page to answer: no call, or the call Capacitor rebuilds after the
+     * process was killed while the picker was up (Bridge.restoreInstanceState,
+     * [PluginCall.CALLBACK_ID_DANGLING], whose answers go nowhere). Nothing is
+     * written; the empty document the picker made is deleted off main (cut to
+     * zero bytes where it cannot be). Every path ends the save ([endSave])
+     * before it answers.
      */
     private fun saveToDocument(call: PluginCall?, result: ActivityResult, channel: Boolean) {
         val picked = if (result.resultCode == Activity.RESULT_OK) result.data?.data else null
         val app = context.applicationContext
-        if (call == null) {
+        if (call == null || call.callbackId == PluginCall.CALLBACK_ID_DANGLING) {
             if (picked != null) {
                 try {
                     chunkedSaves.execute { discardDocument(app.contentResolver, picked) }
@@ -4077,9 +4155,11 @@ class E2eePlugin : Plugin() {
                     // Left empty: nothing was written to it.
                 }
             }
+            endSave(call)
             return
         }
         if (picked == null) {
+            endSave(call)
             resolveJson(call, org.json.JSONObject.quote("dismissed"))
             return
         }
@@ -4104,10 +4184,12 @@ class E2eePlugin : Plugin() {
                 discardDocument(resolver, picked)
                 dropPendingSave(app, uri)
                 releaseDocument(resolver, picked)
+                endSave(call)
                 throw error
             }
             dropPendingSave(app, uri)
             releaseDocument(resolver, picked)
+            endSave(call)
             resolveJson(call, org.json.JSONObject.quote("saved"))
         }
     }
