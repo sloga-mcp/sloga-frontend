@@ -434,6 +434,57 @@ test("toAttachmentError: every native tag of the plane, typed", () => {
   );
 });
 
+test("toAttachmentError: the chunked transfer tags carry their parsed reason", () => {
+  const of = (e: unknown) => toAttachmentError(e).failure;
+  const paused = {
+    type: "transfer_paused",
+    reason: "budget",
+    retry_after_secs: 3600,
+  };
+  assert.deepEqual(of(paused), {
+    code: "native",
+    type: "transfer_paused",
+    field: null,
+    transfer: {
+      tag: "transfer_paused",
+      reason: "budget",
+      retryAfterSecs: 3600,
+    },
+  });
+  assert.deepEqual(of({ type: "transfer_failed", reason: "digest" }), {
+    code: "native",
+    type: "transfer_failed",
+    field: null,
+    transfer: { tag: "transfer_failed", reason: "digest" },
+  });
+  assert.deepEqual(of({ type: "transfer_busy" }), {
+    code: "native",
+    type: "transfer_busy",
+    field: null,
+    transfer: { tag: "transfer_busy" },
+  });
+  // A reason this build does not know: a plain refusal, nothing guessed.
+  for (const e of [
+    { type: "transfer_paused", reason: "later", retry_after_secs: 0 },
+    { type: "transfer_paused", reason: "budget" },
+    { type: "transfer_failed", reason: "BadBase" },
+  ]) {
+    assert.deepEqual(
+      of(e),
+      { code: "native", type: e.type, field: null },
+      JSON.stringify(e),
+    );
+  }
+  // The answer still reaches the notice rules as native sent it.
+  assert.deepEqual(toAttachmentError(paused).flow, {
+    source: "native",
+    error: paused,
+  });
+  // Every other native tag keeps no `transfer` key at all.
+  assert.equal("transfer" in of({ type: "attachment_busy" }), false);
+  assert.equal("transfer" in of({ type: "busy" }), false);
+});
+
 test("error flow: the shape protectedNoticeForError reads, with the answer's own body", async () => {
   const flowOf = async (work: () => unknown) => {
     try {

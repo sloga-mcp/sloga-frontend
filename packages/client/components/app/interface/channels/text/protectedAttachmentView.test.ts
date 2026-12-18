@@ -3,9 +3,12 @@
 //
 // Run: node --conditions=browser --test \
 //   components/app/interface/channels/text/protectedAttachmentView.test.ts
-// `PROTECTED_ATTACHMENT_VIEW_TS=<path>` runs another copy (named controls).
+// `PROTECTED_ATTACHMENT_VIEW_TS=<path>` runs another copy (named controls);
+// `PROTECTED_ENV_TS=<path>` reads the size block of another env.ts.
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
@@ -26,6 +29,7 @@ const {
   afterFetch,
   afterFetchError,
   autoFetchWanted,
+  chunkedShow,
   fetchHeldMs,
   fetchIsRetry,
   fetchOffered,
@@ -50,6 +54,40 @@ const {
     ? pathToFileURL(process.env.PROTECTED_ATTACHMENT_VIEW_TS).href
     : new URL("./protectedAttachmentView.ts", import.meta.url).href
 )) as typeof import("./protectedAttachmentView.ts");
+
+/**
+ * The component's size inputs, from the real `e2eeSizes.ts` (which env.ts
+ * re-exports): its E2EE size block is lifted out of the source with its
+ * types stripped, so `PROTECTED_ENV_TS` may name a copy of either file.
+ */
+function sizeBlock(src: string): string {
+  const start = src.indexOf("export const E2EE_CHUNKED_THRESHOLD");
+  assert.ok(start >= 0, "sizes: no E2EE_CHUNKED_THRESHOLD");
+  const fn = src.indexOf("export function isChunkedSize(", start);
+  assert.ok(fn > start, "sizes: no isChunkedSize after the constants");
+  const end = src.indexOf("\n}\n", fn);
+  assert.ok(end > fn, "sizes: isChunkedSize is not closed");
+  return src.slice(start, end + 2);
+}
+const { E2EE_STREAMED_CEILING, isChunkedSize } = (await import(
+  "data:text/javascript," +
+    encodeURIComponent(
+      stripTypeScriptTypes(
+        sizeBlock(
+          readFileSync(
+            process.env.PROTECTED_ENV_TS ||
+              new URL("../../../../common/lib/e2eeSizes.ts", import.meta.url),
+            "utf8",
+          ),
+        ),
+      ),
+    )
+)) as { E2EE_STREAMED_CEILING: number; isChunkedSize: (n: unknown) => boolean };
+/** What the component passes for a file of this size. */
+const sizeInputs = (size: number) => ({
+  chunked: isChunkedSize(size),
+  overCeiling: !(size <= E2EE_STREAMED_CEILING),
+});
 
 const meta = (over: Partial<FileMeta> = {}): FileMeta => ({
   idx: 0,
@@ -78,6 +116,7 @@ const show = (
   hold: FileHold | null = null,
   over: Partial<FileAttempt> = {},
   now = NOON,
+  chunked = false,
 ) =>
   shownState({
     file,
@@ -85,6 +124,7 @@ const show = (
     mobileShell,
     hold,
     now,
+    chunked,
   });
 const unavailable = () => meta({ state: "failed", fail_reason: "unavailable" });
 const bridgeError = (
@@ -243,6 +283,7 @@ test("lazy: only a pending file, on screen, with the file plane, in a channel th
     allowed: true,
     visible: true,
     attempt: FRESH,
+    chunked: false,
   } as const;
   assert.equal(autoFetchWanted(yes), true);
   assert.equal(autoFetchWanted({ ...yes, visible: false }), false);
@@ -276,6 +317,119 @@ test("lazy: only a pending file, on screen, with the file plane, in a channel th
       want,
     );
   }
+});
+
+test("M7: a file above the chunked floor is never fetched on its own", () => {
+  const yes = {
+    state: "pending",
+    available: true,
+    allowed: true,
+    visible: true,
+    attempt: FRESH,
+  } as const;
+  // the floor itself is a one-shot file: unchanged
+  assert.equal(
+    autoFetchWanted({ ...yes, chunked: isChunkedSize(90_000_000) }),
+    true,
+  );
+  assert.equal(
+    autoFetchWanted({ ...yes, chunked: isChunkedSize(90_000_001) }),
+    false,
+  );
+  for (const state of PROTECTED_FILE_STATES) {
+    assert.equal(autoFetchWanted({ ...yes, state, chunked: true }), false);
+  }
+  // anything but a literal false is chunked
+  for (const chunked of [undefined, null, 1, "false"]) {
+    assert.equal(
+      autoFetchWanted({ ...yes, chunked: chunked as unknown as boolean }),
+      false,
+      String(chunked),
+    );
+  }
+});
+
+test("chunked: size alone sends a file to the card, never its type", () => {
+  const big = 90_000_001;
+  const at = (
+    file: FileMeta,
+    over: Partial<Parameters<typeof chunkedShow>[0]> = {},
+  ) =>
+    chunkedShow({
+      ...sizeInputs(file.size),
+      file,
+      available: true,
+      hold: null,
+      ...over,
+    });
+  const tooLarge = (size: number) =>
+    meta({ size, state: "failed", fail_reason: "too_large" });
+
+  // at or under the floor: not this path, whatever the state
+  for (const size of [10, 90_000_000]) {
+    for (const state of ["pending", "ready"]) {
+      assert.equal(at(meta({ size, state })), null, `${size} ${state}`);
+    }
+    assert.equal(at(tooLarge(size)), null, `${size} too_large`);
+  }
+  // above it: the card, for any type
+  for (const mime of ["image/png", "video/mp4", "application/zip", ""]) {
+    for (const state of ["pending", "ready"]) {
+      assert.equal(at(meta({ size: big, mime, state })), "card", mime);
+    }
+  }
+  // what is on the device opens in a hold; nothing is fetched in one
+  for (const hold of ["not_ready", "downloads_frozen", "deleted"] as const) {
+    assert.equal(at(meta({ size: big, state: "ready" }), { hold }), "card");
+    assert.equal(at(meta({ size: big }), { hold }), "row", hold);
+  }
+  // no buttons until the shell says it has the file plane
+  for (const available of [null, false]) {
+    for (const state of ["pending", "ready"]) {
+      assert.equal(at(meta({ size: big, state }), { available }), "row");
+    }
+  }
+  // a verdict from a build that could not take it, up to the ceiling only
+  for (const size of [big, 10_000_000_000, E2EE_STREAMED_CEILING]) {
+    assert.equal(at(tooLarge(size)), "arrived_too_early", String(size));
+    assert.equal(at(tooLarge(size), { available: null }), "arrived_too_early");
+  }
+  assert.equal(at(tooLarge(E2EE_STREAMED_CEILING + 1)), "row");
+  assert.equal(
+    at(meta({ size: E2EE_STREAMED_CEILING + 1, state: "pending" })),
+    "row",
+  );
+  // every other verdict keeps its own line and no button
+  for (const file of [
+    meta({ size: big, state: "failed", fail_reason: "unavailable" }),
+    meta({ size: big, state: "failed", fail_reason: "malformed" }),
+    meta({ size: big, state: "failed", fail_reason: "conflict" }),
+    meta({ size: big, state: "failed", fail_reason: "unsupported" }),
+    meta({ size: big, state: "failed" }),
+    meta({ size: big, state: "expired" }),
+    meta({ size: big, state: "teleported" }),
+  ]) {
+    assert.equal(at(file), "row", JSON.stringify(file));
+  }
+  // anything but a literal false is chunked
+  assert.equal(
+    at(meta({ size: 10 }), { chunked: undefined as unknown as boolean }),
+    "card",
+  );
+});
+
+test("chunked: the row of a large file reads no type, on any shell", () => {
+  const zip = meta({ size: 90_000_001, mime: "application/zip" });
+  const big = (hold: FileHold | null) =>
+    show(zip, IDLE, true, hold, {}, NOON, true);
+  assert.equal(big(null), "pending");
+  assert.equal(big("not_ready"), "not_ready");
+  assert.equal(
+    show({ ...zip, state: "ready" }, IDLE, true, null, {}, NOON, true),
+    "ready",
+  );
+  // unchanged under the floor
+  assert.equal(show(zip, IDLE, true), "type_unsupported");
 });
 
 test("H1: the channel's answer is the bridge's literal true; without one nothing may fetch", () => {
@@ -363,7 +517,10 @@ test("H1: the bridge's own not_ready asks nothing, uses nothing up, and never lo
     allowed: true,
     attempt: tries.get("k"),
   } as const;
-  assert.equal(autoFetchWanted({ ...at, visible: true }), false);
+  assert.equal(
+    autoFetchWanted({ ...at, visible: true, chunked: false }),
+    false,
+  );
   assert.equal(fetchOffered({ ...at, refusal: null, now: NOON }), true);
   assert.equal(
     fetchOffered({ ...at, allowed: false, refusal: null, now: NOON }),
@@ -405,6 +562,7 @@ test("H1: the day's limit is its own state that day, and a press the next", () =
         mobileShell: false,
         hold,
         now,
+        chunked: false,
       });
     const offered = (now: number, allowed = true) =>
       fetchOffered({
@@ -434,6 +592,7 @@ test("H1: the day's limit is its own state that day, and a press the next", () =
           allowed: true,
           visible: true,
           attempt,
+          chunked: false,
         }),
         false,
       );
@@ -538,6 +697,7 @@ test("L4: attempts outlive the row, per file and per session", () => {
       allowed: true,
       visible: true,
       attempt: again,
+      chunked: false,
     }),
     false,
   );
@@ -555,6 +715,7 @@ test("L4: attempts outlive the row, per file and per session", () => {
         allowed: true,
         visible: true,
         attempt: first.get(gone),
+        chunked: false,
       }),
       i < AUTO_FETCHES_MAX,
     );
@@ -590,6 +751,7 @@ test("L14: leaving is not an answer, but not a way to fetch without end either",
       allowed: true,
       visible: true,
       attempt: tries.get("k"),
+      chunked: false,
     });
   let fetches = 0;
   while (wanted() && fetches < 10) {

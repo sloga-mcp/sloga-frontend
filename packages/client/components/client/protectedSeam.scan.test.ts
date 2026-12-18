@@ -17,8 +17,9 @@
 //      S3 amendment: the file commands (`TEXT_ATTACHMENT_COMMANDS`) are a
 //      second list with a second dispatch, pinned by S14; S5 reads every
 //      OTHER `e2ee_text_` literal, unchanged;
-//  S6  no edit to `NativeTransport` or any transport class beyond the S7 and
-//      S3 additions (the region is byte-identical to the pinned region);
+//  S6  no edit to `NativeTransport` or any transport class beyond the S7, S3
+//      and Phase 4 R1 additions (the region is byte-identical to the pinned
+//      region);
 //  S7  `markReady()` runs on EVERY `#onReady`, capable or not (W4a audit);
 //  S8  the manager is built only once `status.device_id` is known; seeding
 //      uses `Promise.allSettled`; `port.sleep` rejects after dispose;
@@ -37,7 +38,10 @@
 //      Android-only transfers, the send's `protectedFiles`. The file members
 //      are lifted out of the source and RUN over the real
 //      `protectedAttachmentBridge.ts`, its fetch gate over the real shield
-//      and its attach gate over the real `canAttach`.
+//      and its attach gate over the real `canAttach`. Phase 4 R1: the
+//      chunked channel-file commands (`TEXT_CHUNKED_COMMANDS`) reach native
+//      by the same rule through `#protectedChunkedInvoke`, its own
+//      allow-list and dispatch inside the block; lifted and RUN too.
 //  S15 (FE-M1) the advert: a failed read keeps the last good one; re-read on
 //      a connect and an open, bounded. Lifted and RUN.
 //
@@ -52,6 +56,7 @@ import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
 
+import { isChunkedSize } from "../common/lib/e2eeSizes.ts";
 import * as Bridge from "./protectedAttachmentBridge.ts";
 import { canAttach } from "./protectedAttachmentPolicy.ts";
 import {
@@ -73,6 +78,7 @@ import {
 import { computeShieldState, shieldInputsFromView } from "./protectedShield.ts";
 import {
   TEXT_ATTACHMENT_COMMANDS,
+  TEXT_CHUNKED_COMMANDS,
   TEXT_COMMANDS,
 } from "./protectedTextTypes.ts";
 
@@ -161,9 +167,24 @@ const SRC = readFileSync(FILE, "utf8");
  *   off Android before the plugin is named.
  * The value is that of the merge of S3 (c325e81d...) over main 85e956f6
  * (04b005b3...): git merged the region by itself, with no conflict in it.
+ *
+ * Re-pinned for Phase 4 renderer R1 (wave-4 integration over frontend
+ * dfec3c66, whose region is d5a412ea...), on purpose, for the chunked file
+ * transfers. Against d5a412ea... it only ADDS lines (183, in 7 hunks):
+ * - `NativeTransport`: the 8 optional Android-only chunked methods and
+ *   `subscribeAttachmentProgress`;
+ * - `subscribeAttachmentProgress` in the Tauri, Electron and Capacitor
+ *   transports, each a listener on `e2ee-attachment-progress`;
+ * - the same 8 entries, and an `addListener` overload for that event, in
+ *   `E2eeCapacitorPlugin`;
+ * - `CapacitorTransport`'s 8 wrappers, each refused off Android before the
+ *   plugin is named (pinned whole by `e2eeChunked.scan.test.ts` and by the
+ *   iOS gate's ANDROID_ONLY_PLUGIN_METHODS).
+ * The 3 channel ones are reached only through `#protectedChunkedInvoke`
+ * (S14). Any other change to the region is still a defect.
  */
 const TRANSPORT_REGION_SHA256 =
-  "d5a412ea3849804826aeef3972042bb0e008c55258967a3bb305918e88a445bc";
+  "a8bdc5bdc6f0eb21ae44aee5383281c919c772d4c95b857645487c5e533754ed";
 
 /**
  * S7 D9 / PA-7: the text commands Android signs only after a tap on a native
@@ -666,7 +687,7 @@ test("S5: protectedTextCapable ANDs every W4 term with C4's hold and storeOwnerA
 
 // ---- S6 transports untouched ----------------------------------------------------
 
-test("S6: NativeTransport and the transport classes carry only the S7 and S3 additions", () => {
+test("S6: NativeTransport and the transport classes carry only the S7, S3 and R1 additions", () => {
   const start = SRC.indexOf("interface NativeTransport {");
   const end = SRC.indexOf("function resumeRecordStorage");
   assert.ok(start >= 0 && end > start, "transport region present");
@@ -674,7 +695,7 @@ test("S6: NativeTransport and the transport classes carry only the S7 and S3 add
   assert.equal(
     sha,
     TRANSPORT_REGION_SHA256,
-    "transport region byte-identical to the pinned S7 + add-device + S3 region",
+    "transport region byte-identical to the pinned S7 + add-device + S3 + R1 region",
   );
 });
 
@@ -1945,6 +1966,61 @@ const RAW_ROUTES: readonly [string, string][] = [
   ["ElectronTransport", "e2ee_text_attachment_store"],
 ];
 
+/** R1: each chunked channel-file command and its Android plugin method. */
+const CHUNKED_CALLS: Readonly<Record<string, string>> = {
+  e2ee_text_attachment_fetch_chunked: "textAttachmentFetchChunked",
+  e2ee_text_attachment_local_id: "textAttachmentLocalId",
+  e2ee_text_attachment_save_chunked: "textAttachmentSaveChunked",
+};
+const CHUNKED_INVOKE = /\n {2}#protectedChunkedInvoke\(/;
+const CHUNKED_DISPATCH = /\n {2}#protectedChunkedDispatch\(/;
+
+test("S14 (R1): TEXT_CHUNKED_COMMANDS is its own list of 3, in neither other list", () => {
+  assert.deepEqual([...TEXT_CHUNKED_COMMANDS], Object.keys(CHUNKED_CALLS));
+  for (const c of TEXT_CHUNKED_COMMANDS) {
+    assert.ok(!(TEXT_COMMANDS as readonly string[]).includes(c), c);
+    assert.ok(!(TEXT_ATTACHMENT_COMMANDS as readonly string[]).includes(c), c);
+  }
+});
+
+test("S14 (R1): #protectedChunkedInvoke is allow-listed, refuses unless capable, raises the A-1 latch; one arm per command", () => {
+  const body = stripComments(member(SRC, CHUNKED_INVOKE));
+  assert.match(
+    body,
+    /^\{\s*if \(!\(TEXT_CHUNKED_COMMANDS as readonly string\[\]\)\.includes\(cmd\)\) \{\s*return Promise\.reject\(\{ source: "client", reason: "not_allowed" \}\);\s*\}\s*if \(!this\.protectedTextCapable\(\)\) \{\s*return Promise\.reject\(\{ source: "client", reason: "not_capable" \}\);\s*\}\s*return this\.#protectedChunkedDispatch\(cmd, args\)\.catch\(/,
+  );
+  assert.match(
+    body,
+    /"mls_store_owned_by_another_account"\s*\) \{\s*this\.#raiseStoreOwnedByAnotherAccount\(\);\s*\}\s*throw error;/,
+  );
+  assert.equal(count(body, "this.#invoke"), 0, "no direct #invoke here");
+  assert.equal(
+    count(SRC, "this.#protectedChunkedDispatch("),
+    1,
+    "the dispatch has one caller",
+  );
+  const dispatch = stripComments(member(SRC, CHUNKED_DISPATCH));
+  for (const [name, method] of Object.entries(CHUNKED_CALLS)) {
+    const arm =
+      `case "${name}":\n        return this.#chunkedAndroid()\n` +
+      `          ? this.#transport.${method}!(args)\n` +
+      `          : this.#invoke<unknown>("${name}", args);`;
+    assert.equal(count(dispatch, arm), 1, `${name}: its one arm`);
+    // Android's method is reached from this arm alone
+    assert.equal(count(SRC, `this.#transport.${method}`), 1, method);
+  }
+  assert.equal(count(dispatch, "case "), TEXT_CHUNKED_COMMANDS.length);
+  assert.equal(count(dispatch, "this.#invoke"), TEXT_CHUNKED_COMMANDS.length);
+  assert.equal(
+    [...dispatch.matchAll(ATTACHMENT_LIT)].length,
+    2 * TEXT_CHUNKED_COMMANDS.length,
+  );
+  assert.match(
+    dispatch,
+    /default: \{\s*const _exhaustive: never = command;\s*return Promise\.reject\(\{ source: "client", reason: "not_allowed" \}\);\s*\}/,
+  );
+});
+
 test("S14: TEXT_ATTACHMENT_COMMANDS is its own list of 12, disjoint from TEXT_COMMANDS", () => {
   assert.deepEqual(
     [...TEXT_ATTACHMENT_COMMANDS],
@@ -2014,11 +2090,15 @@ test("S14: the file dispatch has one literal arm per command, raw bodies only fo
   );
 });
 
-test("S14: outside its dispatch a file command is named only by the seam's calls and the raw routes", () => {
+test("S14: outside its dispatches a file command is named only by the seam's calls and the raw routes", () => {
   const dispatch = member(SRC, ATTACHMENT_DISPATCH);
   const dAt = SRC.indexOf(dispatch);
+  // R1: the chunked dispatch's arms are pinned above
+  const chunked = member(SRC, CHUNKED_DISPATCH);
+  const cAt = SRC.indexOf(chunked);
   const block = [SRC.indexOf(BEGIN), SRC.indexOf(END)];
   const calls = new Map<string, number>();
+  const chunkedCalls = new Map<string, number>();
   const routes: [string, string][] = [];
   const classes = ["ElectronTransport", "CapacitorTransport"].map((name) => {
     const body = member(
@@ -2034,12 +2114,25 @@ test("S14: outside its dispatch a file command is named only by the seam's calls
   for (const m of SRC.matchAll(ATTACHMENT_LIT)) {
     const at = m.index!;
     if (at >= dAt && at < dAt + dispatch.length) continue;
+    if (at >= cAt && at < cAt + chunked.length) {
+      assert.ok(Object.hasOwn(CHUNKED_CALLS, m[1]), `${m[1]} in R1's dispatch`);
+      continue;
+    }
     const route = classes.find((c) => at > c.at && at < c.end);
     if (route) {
       routes.push([route.name, m[1]]);
       continue;
     }
     assert.ok(at > block[0] && at < block[1], `${m[1]} outside the seam`);
+    if (Object.hasOwn(CHUNKED_CALLS, m[1])) {
+      assert.match(
+        SRC.slice(0, at),
+        /this\.#protectedChunkedInvoke\(\s*$/,
+        `${m[1]} (offset ${at}) is not a chunked seam call's command`,
+      );
+      chunkedCalls.set(m[1], (chunkedCalls.get(m[1]) ?? 0) + 1);
+      continue;
+    }
     assert.match(
       SRC.slice(0, at),
       /this\.#protectedAttachmentInvoke\(\s*$/,
@@ -2055,6 +2148,14 @@ test("S14: outside its dispatch a file command is named only by the seam's calls
     count(SRC, "this.#protectedAttachmentInvoke("),
     Object.values(ATTACHMENT_CALLS).reduce((a, b) => a + b, 0),
     "every call names its command with a literal",
+  );
+  for (const name of TEXT_CHUNKED_COMMANDS) {
+    assert.equal(chunkedCalls.get(name) ?? 0, 1, name);
+  }
+  assert.equal(
+    count(SRC, "this.#protectedChunkedInvoke("),
+    TEXT_CHUNKED_COMMANDS.length,
+    "every chunked call names its command with a literal",
   );
 });
 
@@ -2230,6 +2331,8 @@ interface FileHarness {
   latched: number;
   /** `protectedFileStates.fetched` calls. */
   fetched: unknown[][];
+  /** What `protectedFileStates.get` knows, by `channel/message/idx`. */
+  sizes: Map<string, { size: number }>;
   transport: Record<string, unknown>;
   /** The manager's view of CH; its native verdict decides the shield. */
   view: ReturnType<typeof greenView>;
@@ -2372,6 +2475,7 @@ function fileHarness(
 }`;
   const names = Object.keys(Bridge);
   const fetched: unknown[][] = [];
+  const sizes = new Map<string, { size: number }>();
   const Cls = new Function(
     "B",
     "TEXT_ATTACHMENT_COMMANDS",
@@ -2381,6 +2485,7 @@ function fileHarness(
     "globalThis",
     "bytesToBase64",
     "protectedFileStates",
+    "isChunkedSize",
     "canAttach",
     "computeShieldState",
     "shieldInputsFromView",
@@ -2403,7 +2508,11 @@ function fileHarness(
       },
     },
     (b: Uint8Array) => Buffer.from(b).toString("base64"),
-    { fetched: (...a: unknown[]) => fetched.push(a) },
+    {
+      fetched: (...a: unknown[]) => fetched.push(a),
+      get: (c: string, m: string, i: number) => sizes.get(`${c}/${m}/${i}`),
+    },
+    isChunkedSize,
     canAttach,
     computeShieldState,
     shieldInputsFromView,
@@ -2425,6 +2534,7 @@ function fileHarness(
     (globalThis as Record<string, unknown>).XMLHttpRequest = ambient.xhr;
   const h = new Cls() as FileHarness;
   h.fetched = fetched;
+  h.sizes = sizes;
   h.answers.e2ee_text_attachment_capability = () => 1;
   return h;
 }
@@ -2550,6 +2660,107 @@ test("S14 run: the capability is asked once, only when capable, never on iOS; an
     android.protectedAttachmentUrl(CH, "M", 1),
     `/_e2ee-att/c/${CH}/M/1`,
   );
+});
+
+test("S14 run (R1): a chunked channel file never takes the one-shot fetch or URL", async () => {
+  const h = fileHarness("web", { fetch: () => assert.fail("fetched") });
+  assert.equal(await h.protectedAttachmentsAvailable(), true);
+  h.sizes.set(`${CH}/M/0`, { size: 90_000_001 });
+  h.sizes.set(`${CH}/M/1`, { size: 90_000_000 });
+  assert.equal(h.protectedAttachmentUrl(CH, "M", 0), undefined);
+  assert.equal(
+    h.protectedAttachmentUrl(CH, "M", 1),
+    `https://e2ee-att.localhost/c/${CH}/M/1`,
+  );
+  assert.equal(
+    await codeOf(h.fetchProtectedAttachment(CH, "M", 0)),
+    "not_available",
+  );
+  assert.deepEqual(commands(h), ["capability"], "nothing else asked");
+  assert.deepEqual(h.fetched, []);
+});
+
+/** `#protectedChunkedInvoke` and its dispatch, lifted out and RUN. */
+function chunkedHarness(android: boolean) {
+  const ts = `class H {
+  capable = true; android = ${android}; latched = 0; native = [];
+  answer = () => "ready";
+  transport = Object.fromEntries(
+    ${JSON.stringify(Object.values(CHUNKED_CALLS))}.map((m) => [m, (a) => this.#reach(m, a)]),
+  );
+  get #transport() { return this.transport; }
+  #reach(name, args) {
+    this.native.push(name);
+    return Promise.resolve().then(() => this.answer(name, args));
+  }
+  #chunkedAndroid() { return this.android; }
+  protectedTextCapable() { return this.capable; }
+  #raiseStoreOwnedByAnotherAccount() { this.latched++; }
+  #invoke(command, args) { return this.#reach(command, args); }
+  call(cmd, args) { return this.#protectedChunkedInvoke(cmd, args); }
+  ${memberDecl(SRC, CHUNKED_INVOKE)}
+  ${memberDecl(SRC, CHUNKED_DISPATCH)}
+}`;
+  const H = new Function(
+    "TEXT_CHUNKED_COMMANDS",
+    `${stripTypeScriptTypes(ts)}\nreturn H;`,
+  )(TEXT_CHUNKED_COMMANDS);
+  return new H() as {
+    capable: boolean;
+    latched: number;
+    native: string[];
+    answer: (name: string, args: unknown) => unknown;
+    call(cmd: string, args: Record<string, unknown>): Promise<unknown>;
+  };
+}
+
+test("S14 run (R1): a chunked channel command reaches native only when capable, on its own route; a foreign store latches", async () => {
+  const why = async (work: Promise<unknown>) => {
+    try {
+      await work;
+    } catch (error) {
+      const e = error as { reason?: string; type?: string };
+      return e.reason ?? e.type;
+    }
+    return "resolved";
+  };
+  for (const android of [false, true]) {
+    const h = chunkedHarness(android);
+    h.capable = false;
+    for (const c of TEXT_CHUNKED_COMMANDS) {
+      assert.equal(await why(h.call(c, { idx: 0 })), "not_capable", c);
+    }
+    assert.deepEqual(h.native, [], "not capable: nothing reaches native");
+    for (const c of ["e2ee_text_attachment_prepare", "e2ee_network_metered"]) {
+      assert.equal(await why(h.call(c, {})), "not_allowed", c);
+    }
+    h.capable = true;
+    for (const c of TEXT_CHUNKED_COMMANDS) {
+      assert.equal(await h.call(c, { idx: 0 }), "ready", c);
+    }
+    assert.deepEqual(
+      h.native,
+      android ? Object.values(CHUNKED_CALLS) : [...TEXT_CHUNKED_COMMANDS],
+    );
+    assert.equal(h.latched, 0);
+    h.answer = () => {
+      throw { type: "transfer_busy" };
+    };
+    assert.equal(
+      await why(h.call("e2ee_text_attachment_fetch_chunked", {})),
+      "transfer_busy",
+      "the native error, unchanged",
+    );
+    assert.equal(h.latched, 0, "only a foreign store latches");
+    h.answer = () => {
+      throw { type: "mls_store_owned_by_another_account" };
+    };
+    assert.equal(
+      await why(h.call("e2ee_text_attachment_save_chunked", {})),
+      "mls_store_owned_by_another_account",
+    );
+    assert.equal(h.latched, 1);
+  }
 });
 
 test("S14 run: without a manager (signed out, not built) every file operation is refused", async () => {

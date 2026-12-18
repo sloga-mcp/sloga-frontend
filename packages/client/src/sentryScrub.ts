@@ -7,6 +7,11 @@
  * navigation as a breadcrumb, so without this a report holds a token that
  * may still work.
  *
+ * Every address also loses its query string and its fragment: a signed
+ * storage link carries its signature in the query, and an API link can
+ * carry a session token there. Native code keeps those out of the page;
+ * this is the second line.
+ *
  * Leaf module: no imports, so `node --test` loads it (`sentryScrub.test.ts`).
  */
 
@@ -30,15 +35,45 @@ const TOKEN_PATH =
 const OAUTH_CODE = /(\/login\/oauth[^\s"'<>]*?[?&#]code=)[^&#\s"'<>]*/gi;
 
 /**
- * Replace every token in a piece of text. Takes a full URL, a bare path, or
- * any text that contains one; text with no token comes back unchanged.
+ * A run of text an address can sit in: up to a space, a quote or an angle
+ * bracket, like the patterns above.
+ */
+const WORD = /[^\s"'<>]+/g;
+
+/**
+ * Cut the query string and the fragment off an address: everything from the
+ * first `?` or `#` after its first `/`. A word with no `/` is not an
+ * address, and a lone `?` or `#` at its end is punctuation, so both are left
+ * as they are.
+ *
+ * One pass over each word, so a long run of slashes (a logged base64
+ * string) costs no more than its length.
+ */
+function cutQuery(word: string): string {
+  const slash = word.indexOf("/");
+  if (slash < 0) return word;
+  for (let i = slash + 1; i < word.length; i++) {
+    const c = word[i];
+    if (c === "?" || c === "#") {
+      return i + 1 < word.length ? word.slice(0, i) : word;
+    }
+  }
+  return word;
+}
+
+/**
+ * Replace every token in a piece of text, and cut the query string and the
+ * fragment off every address in it. Takes a full URL, a bare path, or any
+ * text that contains one; text with neither comes back unchanged.
  * @param text Text
- * @returns The text with each token replaced by `[token]`
+ * @returns The text with each token replaced by `[token]` and each address
+ *   ending at its path
  */
 export function scrubUrl(text: string): string {
   return text
     .replace(TOKEN_PATH, `$1${SCRUBBED}`)
-    .replace(OAUTH_CODE, `$1${SCRUBBED}`);
+    .replace(OAUTH_CODE, `$1${SCRUBBED}`)
+    .replace(WORD, cutQuery);
 }
 
 /** Scrub a value only when it is text */
@@ -142,6 +177,8 @@ type EventLike = {
   exception?: { values?: ExceptionLike[] };
   request?: {
     url?: string;
+    query_string?: unknown;
+    fragment?: unknown;
     headers?: { [key: string]: string };
   };
   transaction?: string;
@@ -150,8 +187,9 @@ type EventLike = {
 
 /**
  * Scrub an event: its message, the text and stack frames of every exception
- * on it, the page address, the referrer, the transaction name and every
- * breadcrumb. Returns a copy; the event given is not changed.
+ * on it, the page address (and its query and fragment where those are sent
+ * apart), the referrer, the transaction name and every breadcrumb. Returns a
+ * copy; the event given is not changed.
  * @param event Event
  * @returns The scrubbed event
  */
@@ -176,6 +214,9 @@ export function scrubEvent<T extends EventLike>(event: T): T {
   if (next.request && typeof next.request === "object") {
     const request = { ...next.request };
     if (typeof request.url === "string") request.url = scrubUrl(request.url);
+    // The query and the fragment of the page address, when sent apart from it
+    delete request.query_string;
+    delete request.fragment;
 
     if (request.headers && typeof request.headers === "object") {
       const headers = { ...request.headers };

@@ -743,6 +743,104 @@ for (const [method, answer] of [
   });
 }
 
+// Phase 4 renderer R1: Android's chunked transfers, each guarded in its own
+// CapacitorTransport wrapper like the S3 file transfers above (the checker's
+// CHUNKED_ANDROID_METHODS). iOS serves the same commands through `call`.
+const CHUNKED_ANDROID = [
+  "attachmentFetchChunked",
+  "textAttachmentFetchChunked",
+  "attachmentFetchCancel",
+  "attachmentAckFlush",
+  "textAttachmentLocalId",
+  "attachmentSaveChunked",
+  "textAttachmentSaveChunked",
+  "networkMetered",
+];
+const chunkedCall = (method) =>
+  `      const { json } = await this.#plugin.${method}(request);\n`;
+
+/** A wrapper's head up to the end of its guard: unique, it names the method. */
+function chunkedHead(src, method) {
+  const at = src.indexOf(`  async ${method}(`);
+  assert.notEqual(at, -1, `no wrapper for ${method}`);
+  assert.equal(src.indexOf(`  async ${method}(`, at + 1), -1, method);
+  const guard = src.indexOf(FILE_GUARD, at);
+  assert.ok(guard > at && guard < src.indexOf(chunkedCall(method), at));
+  return src.slice(at, guard + FILE_GUARD.length);
+}
+
+describe("G6 Android-only chunked transfers (Phase 4 R1)", () => {
+  const real = readFileSync(join(ROOT, FE), "utf8");
+
+  test("the eight guarded wrappers pass", () => {
+    const root = copyTree();
+    const src = readFileSync(join(root, FE), "utf8");
+    for (const method of CHUNKED_ANDROID) {
+      assert.equal(src.split(chunkedCall(method)).length, 2, method);
+      chunkedHead(src, method);
+    }
+    const result = run(root);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  });
+
+  for (const method of CHUNKED_ANDROID) {
+    test(`${method}: the guard admits iOS`, () => {
+      const head = chunkedHead(real, method);
+      expectViolationWith(
+        "G6-fe-route",
+        [
+          `Android-only plugin method ${method}, but `,
+          "its wrapper is not the pinned one",
+        ],
+        [FE, head, head.replace('"android"', '"web"')],
+      );
+    });
+  }
+
+  test("a second direct plugin call", () => {
+    expectViolationWith(
+      "G6-fe-route",
+      [
+        "Android-only plugin method networkMetered, but ",
+        "must appear once, inside the wrapper (found 2)",
+      ],
+      [
+        FE,
+        KEYS_LISTENER,
+        `    void this.#plugin.networkMetered({});\n${KEYS_LISTENER}`,
+      ],
+    );
+  });
+
+  test("an unlisted Android-only name, guarded the same way, is still caught", () => {
+    // The list is by name: a new wrapper with the very same guard is a
+    // plugin method iOS lacks until it is listed and its wrapper pinned.
+    const head = chunkedHead(real, "networkMetered");
+    expectViolationWith(
+      "G6-fe-route",
+      ["CapacitorTransport calls plugin method attachmentPrefetchChunked"],
+      [
+        FE,
+        head,
+        "  async attachmentPrefetchChunked(\n" +
+          "    request: Record<string, unknown>,\n" +
+          "  ): Promise<unknown> {\n" +
+          `    ${FILE_GUARD}` +
+          "    try {\n" +
+          "      const { json } = await this.#plugin.attachmentPrefetchChunked(\n" +
+          "        request,\n" +
+          "      );\n" +
+          "      return JSON.parse(json) as unknown;\n" +
+          "    } catch (error) {\n" +
+          "      this.#rethrow(error);\n" +
+          "    }\n" +
+          "  }\n\n" +
+          head,
+      ],
+    );
+  });
+});
+
 describe("G7 threads and consent", () => {
   test("a gated name added as a generic case", () => {
     expectViolation("G7-gated-case", [

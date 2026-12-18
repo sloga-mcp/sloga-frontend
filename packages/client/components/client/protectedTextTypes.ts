@@ -16,9 +16,9 @@
  * - Command arguments follow Tauri's mapping: top-level argument names in
  *   camelCase, nested structs snake_case. An optional native parameter is
  *   `T | null` and always sent; never an omitted key.
- * - Type-only apart from the `as const` tables; no runtime imports. Loadable
- *   by `node --test --conditions=browser` (the spec pins the tables against
- *   the native sources).
+ * - Type-only apart from the `as const` tables and `parseTransferError`; no
+ *   runtime imports. Loadable by `node --test --conditions=browser` (the
+ *   spec pins the tables against the native sources).
  * - Nothing here holds key material. Logs carry ids only (plan D16).
  */
 import type {
@@ -842,6 +842,20 @@ export const TEXT_ATTACHMENT_COMMANDS = [
 export type TextAttachmentCommand = (typeof TEXT_ATTACHMENT_COMMANDS)[number];
 
 /**
+ * Phase 4 R1: the chunked channel-file commands (desktop 1f90d4f). Not
+ * `TEXT_ATTACHMENT_COMMANDS` entries (that list is the S3 native table);
+ * the bridge sends them by the same rule, through its own allow-list and
+ * dispatch. Android serves each on a plugin method of its own, iOS none.
+ */
+export const TEXT_CHUNKED_COMMANDS = [
+  "e2ee_text_attachment_fetch_chunked",
+  "e2ee_text_attachment_local_id",
+  "e2ee_text_attachment_save_chunked",
+] as const;
+
+export type TextChunkedCommand = (typeof TEXT_CHUNKED_COMMANDS)[number];
+
+/**
  * The commands whose file bytes are the raw body of the call (`body` here),
  * their other arguments percent-encoded headers.
  */
@@ -1347,6 +1361,108 @@ export type _NativeErrorTagsComplete = Assert<
 export type _TextNativeErrorTagsComplete = Assert<
   Equal<TextNativeError["type"], TextNativeErrorTag>
 >;
+
+// ---------------------------------------------------------------------------
+// Chunked file transfers (Phase 4; e2ee-core `error.rs` at desktop 1f90d4f)
+// ---------------------------------------------------------------------------
+
+/**
+ * The three transfer errors, last in native's `Error` enum. Kept out of
+ * `NATIVE_ERROR_TAGS` and `TEXT_NATIVE_ERROR_TAGS`: they concern one file
+ * download, never the channel's state, and they are read only through
+ * `parseTransferError`.
+ */
+export const TRANSFER_NATIVE_ERROR_TAGS = [
+  "transfer_paused",
+  "transfer_failed",
+  "transfer_busy",
+] as const;
+
+export type TransferNativeErrorTag =
+  (typeof TRANSFER_NATIVE_ERROR_TAGS)[number];
+
+/** Native `TransferPause`, in enum order. The job keeps its part file. */
+export const TRANSFER_PAUSE_REASONS = [
+  "budget",
+  "rate",
+  "network",
+  "frozen",
+  "feature_off",
+  "disk",
+  "cancelled",
+  "confirm",
+] as const;
+
+export type TransferPauseReason = (typeof TRANSFER_PAUSE_REASONS)[number];
+
+/** Native `TransferFail`, in enum order. Waiting alone does not fix these. */
+export const TRANSFER_FAIL_REASONS = [
+  "auth",
+  "bad_base",
+  "gone",
+  "digest",
+  "too_large",
+  "store_io",
+  "protocol",
+] as const;
+
+export type TransferFailReason = (typeof TRANSFER_FAIL_REASONS)[number];
+
+/** A transfer error as it crosses IPC, field for field. */
+export type TransferNativeError =
+  | {
+      type: "transfer_paused";
+      reason: TransferPauseReason;
+      /** The earliest retry native knows of; 0 when it knows none. */
+      retry_after_secs: number;
+    }
+  | { type: "transfer_failed"; reason: TransferFailReason }
+  | { type: "transfer_busy" };
+
+export type _TransferNativeErrorTagsComplete = Assert<
+  Equal<TransferNativeError["type"], TransferNativeErrorTag>
+>;
+
+/** A transfer error as the renderer reads it. */
+export type TransferError =
+  | {
+      tag: "transfer_paused";
+      reason: TransferPauseReason;
+      retryAfterSecs: number;
+    }
+  | { tag: "transfer_failed"; reason: TransferFailReason }
+  | { tag: "transfer_busy" };
+
+/**
+ * A rejected native call as a transfer error, or null when it is not one.
+ * An unknown tag, an unknown reason or a wait that is not a whole number of
+ * seconds is null, never a guess: the caller's fail-closed path takes it.
+ */
+export function parseTransferError(raw: unknown): TransferError | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return null;
+  }
+  const e = raw as Record<string, unknown>;
+  switch (e.type) {
+    case "transfer_paused": {
+      const reason = TRANSFER_PAUSE_REASONS.find((r) => r === e.reason);
+      const secs = e.retry_after_secs;
+      if (reason === undefined) return null;
+      if (typeof secs !== "number" || !Number.isInteger(secs) || secs < 0) {
+        return null;
+      }
+      return { tag: "transfer_paused", reason, retryAfterSecs: secs };
+    }
+    case "transfer_failed": {
+      const reason = TRANSFER_FAIL_REASONS.find((r) => r === e.reason);
+      return reason === undefined ? null : { tag: "transfer_failed", reason };
+    }
+    case "transfer_busy":
+      return { tag: "transfer_busy" };
+    default:
+      return null;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Server REST shapes the text plane reads (design 7.2)

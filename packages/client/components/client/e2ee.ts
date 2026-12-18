@@ -57,10 +57,22 @@ import {
   UserFlags,
 } from "stoat.js";
 
+import {
+  E2EE_CONFIRM_MAX_DESKTOP,
+  E2EE_CONFIRM_MAX_MOBILE,
+  isChunkedSize,
+} from "../common/lib/e2eeSizes.ts";
 import { purgeSensitive } from "../common/lib/translation";
 import type { ResumeCommitRef, ResumePrefetch } from "../rtc/mlsRejoinPolicy";
 import { workerProbeResult } from "../rtc/workerProbe";
 import { ENCRYPTED_ONLY_BLOCKED_ERROR_NAME } from "./apiErrorType.ts";
+import {
+  type ChunkedRow,
+  type ChunkedTarget,
+  type ChunkedUnavailable,
+  type ChunkedView,
+  ChunkedQueue,
+} from "./chunkedQueue.ts";
 import { classifyDeviceDelete } from "./deviceDeleteClassifier.ts";
 import { dmMarks } from "./dmMarks.ts";
 import { nativeRejectError } from "./e2eeCallPlaneIos";
@@ -352,11 +364,13 @@ import {
   type TextAttachmentCommand,
   type TextAttachmentCommandArgs,
   type TextAttachmentCommandResult,
+  type TextChunkedCommand,
   type TextCommand,
   type TextCommandArgs,
   type TextCommandResult,
   type TimelineMarker,
   TEXT_ATTACHMENT_COMMANDS,
+  TEXT_CHUNKED_COMMANDS,
   TEXT_COMMANDS,
 } from "./protectedTextTypes";
 
@@ -785,6 +799,15 @@ export type E2EEAttachmentMeta = {
   fail_reason?: string | null;
   blob_id: string | null;
 };
+
+/** A file above the chunked floor, and what its card shows (`chunkedQueue.ts`). */
+export type { ChunkedTarget, ChunkedView };
+
+/**
+ * The event every shell sends chunked transfer progress on, keyed by local
+ * id: `{ local_id, done, total, phase }`. An event name, not a URL.
+ */
+const ATTACHMENT_PROGRESS_EVENT = "e2ee-attachment-progress";
 
 type HistoryRow = {
   id: string;
@@ -1782,6 +1805,33 @@ interface NativeTransport {
     authValue: string;
   }): Promise<NativeFetchAnswer>;
   /**
+   * Android only: the chunked file commands (Phase 4), which the plugin's
+   * generic `call()` does not serve. Each is the command of the same name on
+   * the other shells (`e2ee_attachment_fetch_chunked` and so on), takes the
+   * same arguments and answers the parsed `{json}`. Refused off Android.
+   */
+  attachmentFetchChunked?(request: Record<string, unknown>): Promise<unknown>;
+  textAttachmentFetchChunked?(
+    request: Record<string, unknown>,
+  ): Promise<unknown>;
+  attachmentFetchCancel?(request: Record<string, unknown>): Promise<unknown>;
+  attachmentAckFlush?(request: Record<string, unknown>): Promise<unknown>;
+  textAttachmentLocalId?(request: Record<string, unknown>): Promise<unknown>;
+  attachmentSaveChunked?(request: Record<string, unknown>): Promise<unknown>;
+  textAttachmentSaveChunked?(
+    request: Record<string, unknown>,
+  ): Promise<unknown>;
+  networkMetered?(request: Record<string, unknown>): Promise<unknown>;
+  /**
+   * Subscribe to `e2ee-attachment-progress`: `{local_id, done, total,
+   * phase}` of a chunked download or save, counts and a phase word only.
+   * Desktop shells send it to the main window alone. Rejects on a shell
+   * without the event.
+   */
+  subscribeAttachmentProgress(
+    callback: (payload: unknown) => void,
+  ): Promise<() => void>;
+  /**
    * Present when the recovery-code surface is a native DIALOG rather than a
    * separate webview window (Capacitor: an Android dialog, an iOS sheet).
    * The desktop shell instead opens the bundled `e2ee-recovery` window and
@@ -1918,6 +1968,16 @@ class TauriTransport implements NativeTransport {
       callback(event.payload),
     );
   }
+
+  async subscribeAttachmentProgress(
+    callback: (payload: unknown) => void,
+  ): Promise<() => void> {
+    if (!this.#tauri.event) throw { type: "unavailable" };
+    return this.#tauri.event.listen<unknown>(
+      ATTACHMENT_PROGRESS_EVENT,
+      (event) => callback(event.payload),
+    );
+  }
 }
 
 /** Electron shell bridge surface (see electron-shell/src/preload.cjs) */
@@ -2042,6 +2102,12 @@ class ElectronTransport implements NativeTransport {
   ): Promise<() => void> {
     return this.#e2ee.on("e2ee-messages-removed", callback);
   }
+
+  async subscribeAttachmentProgress(
+    callback: (payload: unknown) => void,
+  ): Promise<() => void> {
+    return this.#e2ee.on(ATTACHMENT_PROGRESS_EVENT, callback);
+  }
 }
 
 /**
@@ -2095,6 +2161,33 @@ type E2eeCapacitorPlugin = {
   protectedAttachmentFetch(
     options: Record<string, unknown>,
   ): Promise<{ json: string }>;
+  /**
+   * Chunked files (Phase 4), Android only: the download, the cancel, the ack
+   * flush, a channel file's local id, the streamed saves (system document
+   * picker first) and the metered query, as dedicated methods.
+   */
+  attachmentFetchChunked(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  textAttachmentFetchChunked(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  attachmentFetchCancel(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  attachmentAckFlush(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  textAttachmentLocalId(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  attachmentSaveChunked(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  textAttachmentSaveChunked(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  networkMetered(options: Record<string, unknown>): Promise<{ json: string }>;
   /** Native-dialog CREATE: mints + displays the code, returns the bundle */
   backupCreate(options: Record<string, unknown>): Promise<{ json: string }>;
   /** Native-dialog ROTATE: as create, continuing the generation counter */
@@ -2164,6 +2257,11 @@ type E2eeCapacitorPlugin = {
   /** Rows the core removed (see `subscribeMessagesRemoved`). */
   addListener(
     eventName: "e2ee-messages-removed",
+    listenerFunc: (payload: unknown) => void,
+  ): Promise<{ remove: () => Promise<void> }>;
+  /** Chunked transfer progress (see `subscribeAttachmentProgress`). */
+  addListener(
+    eventName: typeof ATTACHMENT_PROGRESS_EVENT,
     listenerFunc: (payload: unknown) => void,
   ): Promise<{ remove: () => Promise<void> }>;
 };
@@ -2451,6 +2549,101 @@ class CapacitorTransport implements NativeTransport {
     }
   }
 
+  // Chunked files (Phase 4), Android only: each refused anywhere else before
+  // the plugin is named (iOS serves the same commands through `call`).
+
+  async attachmentFetchChunked(
+    request: Record<string, unknown>,
+  ): Promise<unknown> {
+    if (Capacitor.getPlatform() !== "android") throw { type: "unavailable" };
+    try {
+      const { json } = await this.#plugin.attachmentFetchChunked(request);
+      return JSON.parse(json) as unknown;
+    } catch (error) {
+      this.#rethrow(error);
+    }
+  }
+
+  async textAttachmentFetchChunked(
+    request: Record<string, unknown>,
+  ): Promise<unknown> {
+    if (Capacitor.getPlatform() !== "android") throw { type: "unavailable" };
+    try {
+      const { json } = await this.#plugin.textAttachmentFetchChunked(request);
+      return JSON.parse(json) as unknown;
+    } catch (error) {
+      this.#rethrow(error);
+    }
+  }
+
+  async attachmentFetchCancel(
+    request: Record<string, unknown>,
+  ): Promise<unknown> {
+    if (Capacitor.getPlatform() !== "android") throw { type: "unavailable" };
+    try {
+      const { json } = await this.#plugin.attachmentFetchCancel(request);
+      return JSON.parse(json) as unknown;
+    } catch (error) {
+      this.#rethrow(error);
+    }
+  }
+
+  async attachmentAckFlush(request: Record<string, unknown>): Promise<unknown> {
+    if (Capacitor.getPlatform() !== "android") throw { type: "unavailable" };
+    try {
+      const { json } = await this.#plugin.attachmentAckFlush(request);
+      return JSON.parse(json) as unknown;
+    } catch (error) {
+      this.#rethrow(error);
+    }
+  }
+
+  async textAttachmentLocalId(
+    request: Record<string, unknown>,
+  ): Promise<unknown> {
+    if (Capacitor.getPlatform() !== "android") throw { type: "unavailable" };
+    try {
+      const { json } = await this.#plugin.textAttachmentLocalId(request);
+      return JSON.parse(json) as unknown;
+    } catch (error) {
+      this.#rethrow(error);
+    }
+  }
+
+  async attachmentSaveChunked(
+    request: Record<string, unknown>,
+  ): Promise<unknown> {
+    if (Capacitor.getPlatform() !== "android") throw { type: "unavailable" };
+    try {
+      const { json } = await this.#plugin.attachmentSaveChunked(request);
+      return JSON.parse(json) as unknown;
+    } catch (error) {
+      this.#rethrow(error);
+    }
+  }
+
+  async textAttachmentSaveChunked(
+    request: Record<string, unknown>,
+  ): Promise<unknown> {
+    if (Capacitor.getPlatform() !== "android") throw { type: "unavailable" };
+    try {
+      const { json } = await this.#plugin.textAttachmentSaveChunked(request);
+      return JSON.parse(json) as unknown;
+    } catch (error) {
+      this.#rethrow(error);
+    }
+  }
+
+  async networkMetered(request: Record<string, unknown>): Promise<unknown> {
+    if (Capacitor.getPlatform() !== "android") throw { type: "unavailable" };
+    try {
+      const { json } = await this.#plugin.networkMetered(request);
+      return JSON.parse(json) as unknown;
+    } catch (error) {
+      this.#rethrow(error);
+    }
+  }
+
   async backupCreateDialog(userId: string): Promise<BackupBundle> {
     try {
       const { json } = await this.#plugin.backupCreate({ userId });
@@ -2533,6 +2726,19 @@ class CapacitorTransport implements NativeTransport {
   ): Promise<() => void> {
     const handle = await this.#plugin.addListener(
       "e2ee-messages-removed",
+      callback,
+    );
+    return () => {
+      void handle.remove();
+    };
+  }
+
+  /** Android and iOS both send it (`notifyListeners`), DM and channel alike. */
+  async subscribeAttachmentProgress(
+    callback: (payload: unknown) => void,
+  ): Promise<() => void> {
+    const handle = await this.#plugin.addListener(
+      ATTACHMENT_PROGRESS_EVENT,
       callback,
     );
     return () => {
@@ -2746,6 +2952,49 @@ export class E2EEBridge implements E2EEAdapter {
 
   /** Attachment fetches currently in flight (dedupe across syncs) */
   #fetchingAttachments = new Set<string>();
+
+  /**
+   * Files above the chunked floor (Phase 4): one queue for the page, its
+   * progress kept by local id apart from `attachmentMeta` (which every
+   * re-inject overwrites). Native downloads, verifies and saves them; the
+   * webview never fetches one. See `chunkedQueue.ts`.
+   */
+  readonly #chunked = new ChunkedQueue({
+    port: {
+      fetchDm: (localId, confirmed) => this.#chunkedFetchDm(localId, confirmed),
+      fetchChannel: (channelId, localId, confirmed) =>
+        this.#chunkedFetchChannel(channelId, localId, confirmed),
+      channelLocalId: (channelId, messageId, idx) =>
+        this.#chunkedChannelLocalId(channelId, messageId, idx),
+      cancel: (localId) => this.#chunkedCancel(localId),
+      ackFlush: () => this.#chunkedAckFlush(),
+      saveDm: (messageId, idx) => this.#chunkedSaveDm(messageId, idx),
+      saveChannel: (channelId, messageId, idx) =>
+        this.#chunkedSaveChannel(channelId, messageId, idx),
+      metered: () => this.#chunkedMetered(),
+      listen: (onProgress) =>
+        this.#transport.subscribeAttachmentProgress(onProgress),
+    },
+    confirmMax:
+      Capacitor.getPlatform() === "android" || Capacitor.getPlatform() === "ios"
+        ? E2EE_CONFIRM_MAX_MOBILE
+        : E2EE_CONFIRM_MAX_DESKTOP,
+    unavailable: (target) => this.#chunkedUnavailable(target),
+    row: (target) => this.#chunkedRow(target),
+    // A channel file: the same check `fetchProtectedAttachment` makes (a
+    // 404 there would cost the file a re-fetch of the day)
+    fetchAllowed: (target) =>
+      target.kind !== "channel" || this.protectedFetchAllowed(target.channelId),
+    views: new ReactiveMap<string, ChunkedView>(),
+    localIds: new ReactiveMap<string, string>(),
+    storage: () => {
+      try {
+        return globalThis.localStorage ?? null;
+      } catch {
+        return null;
+      }
+    },
+  });
 
   /**
    * Set when reconcile reports own devices the native store has not pinned
@@ -4036,6 +4285,8 @@ export class E2EEBridge implements E2EEAdapter {
     const state = this.status.get("state");
     if (state) this.status.set("state", { ...state, claimed: accepted });
     this.#settleClaim(accepted);
+    // Signed in: the DM acks earlier downloads still owe, once per page
+    if (accepted) this.#chunkedAckFlushOnce();
 
     if (!accepted) {
       // Multi-device refusals (plan D4/D8) say why, so neither needs the
@@ -8297,8 +8548,15 @@ export class E2EEBridge implements E2EEAdapter {
    * interceptor), which decrypts natively per request: key material never
    * crosses to the webview. Both path segments are ULIDs / integers, so no
    * encoding is needed.
+   *
+   * A file above the chunked floor has none (`about:blank`): it is never
+   * served whole, only downloaded and saved by native code.
    */
   attachmentUrl(messageId: string, idx: number): string {
+    const meta = this.attachmentMeta
+      .get(messageId)
+      ?.find((entry) => (entry.idx ?? 0) === idx);
+    if (meta && isChunkedSize(meta.size)) return "about:blank";
     return this.#transport.attachmentUrl(messageId, idx);
   }
 
@@ -8354,10 +8612,172 @@ export class E2EEBridge implements E2EEAdapter {
     this.attachmentMeta.set(row.id, row.attachments);
 
     for (const meta of row.attachments) {
+      // The size alone decides: a chunked file never takes the one-shot
+      // path, whatever else its meta carries (a blob id included)
+      if (isChunkedSize(meta.size)) {
+        this.#chunkedOffer(row, meta);
+        continue;
+      }
       if (meta.state === "pending" && meta.blob_id) {
         void this.#fetchAttachment(row.id, meta);
       }
     }
+  }
+
+  /** A received chunked file: an automatic download if D1 allows it. */
+  #chunkedOffer(row: HistoryRow, meta: E2EEAttachmentMeta): void {
+    if (row.direction !== "in" || meta.state !== "pending") return;
+    if (meta.idx === null) return;
+    this.#chunked.offerAuto({
+      target: { kind: "dm", messageId: row.id, idx: meta.idx },
+      localId: meta.local_id,
+      size: meta.size,
+      peer: row.sender_user_id ?? row.conversation,
+    });
+  }
+
+  // ---- Chunked files (Phase 4) ----
+
+  /**
+   * What the card of a file above the chunked floor shows. Reactive. Read
+   * from this page's progress store when it has asked about the file,
+   * otherwise from the stored row.
+   */
+  chunkedView(target: ChunkedTarget): ChunkedView {
+    return this.#chunked.view(target);
+  }
+
+  /**
+   * Download a chunked file (a press). `confirmed: true` only from a press:
+   * it lets native begin a file above this device's confirm maximum.
+   */
+  chunkedDownload(target: ChunkedTarget, opts: { confirmed: boolean }): void {
+    this.#chunked.download(target, opts);
+  }
+
+  /** Stop a chunked file's download or save (a press); the card goes idle. */
+  chunkedCancel(target: ChunkedTarget): void {
+    this.#chunked.cancel(target);
+  }
+
+  /**
+   * Save a downloaded chunked file through the native picker. `"saved"` or
+   * `"dismissed"`; rejects with the scrubbed native error, or `busy` while
+   * another save of this page runs.
+   */
+  chunkedSave(target: ChunkedTarget): Promise<"saved" | "dismissed"> {
+    return this.#chunked.save(target);
+  }
+
+  /**
+   * Why this page cannot move chunked files at all: the commands and the
+   * progress event are the main window's, there is none on the web, and
+   * iOS has no protected channels.
+   */
+  #chunkedUnavailable(target: ChunkedTarget): ChunkedUnavailable | null {
+    if (!IS_MAIN_WINDOW) return "main_window_only";
+    if (!nativeE2EEAvailable()) return "no_shell";
+    if (target.kind === "channel" && Capacitor.getPlatform() === "ios") {
+      return "no_shell";
+    }
+    return null;
+  }
+
+  #chunkedRow(target: ChunkedTarget): ChunkedRow | undefined {
+    if (target.kind === "dm") {
+      const meta = this.attachmentMeta
+        .get(target.messageId)
+        ?.find((entry) => (entry.idx ?? 0) === target.idx);
+      return meta
+        ? {
+            state: meta.state,
+            failReason: meta.fail_reason ?? null,
+            localId: meta.local_id,
+          }
+        : undefined;
+    }
+    const file = protectedFileStates.get(
+      target.channelId,
+      target.messageId,
+      target.idx,
+    );
+    return file
+      ? { state: file.state, failReason: file.fail_reason ?? null }
+      : undefined;
+  }
+
+  /** Android serves the chunked commands on dedicated plugin methods. */
+  #chunkedAndroid(): boolean {
+    return (
+      this.#transport.nativeBlobTransfer &&
+      Capacitor.getPlatform() === "android"
+    );
+  }
+
+  /**
+   * The autumn base and the session token a chunked download needs. Native
+   * sends the token only to the base it pinned; any other base is
+   * `bad_base` there. Never logged, never in an error.
+   */
+  #chunkedAuth(): { autumnBase: string; sessionToken: string } {
+    const autumnBase = this.#client.configuration?.features.autumn.url;
+    if (typeof autumnBase !== "string" || autumnBase === "") {
+      throw { type: "transfer_failed", reason: "bad_base" };
+    }
+    const [header, sessionToken] = this.#client.authenticationHeader;
+    if (header !== "X-Session-Token" || !sessionToken) {
+      throw { type: "transfer_failed", reason: "auth" };
+    }
+    return { autumnBase, sessionToken };
+  }
+
+  async #chunkedFetchDm(localId: string, confirmed: boolean): Promise<unknown> {
+    // `allowDirect` stays false in this release (D4)
+    const args = {
+      localId,
+      ...this.#chunkedAuth(),
+      allowDirect: false,
+      confirmed,
+    };
+    return this.#chunkedAndroid()
+      ? this.#transport.attachmentFetchChunked!(args)
+      : this.#invoke<unknown>("e2ee_attachment_fetch_chunked", args);
+  }
+
+  // A channel file's download, local id and save are the seam's
+  // (`#protectedChunkedInvoke`, inside the protected seam block).
+
+  async #chunkedCancel(localId: string): Promise<unknown> {
+    const args = { localId };
+    return this.#chunkedAndroid()
+      ? this.#transport.attachmentFetchCancel!(args)
+      : this.#invoke<unknown>("e2ee_attachment_fetch_cancel", args);
+  }
+
+  async #chunkedAckFlush(): Promise<unknown> {
+    const args = this.#chunkedAuth();
+    return this.#chunkedAndroid()
+      ? this.#transport.attachmentAckFlush!(args)
+      : this.#invoke<unknown>("e2ee_attachment_ack_flush", args);
+  }
+
+  async #chunkedSaveDm(messageId: string, idx: number): Promise<unknown> {
+    const args = { messageId, idx };
+    return this.#chunkedAndroid()
+      ? this.#transport.attachmentSaveChunked!(args)
+      : this.#invoke<unknown>("e2ee_attachment_save_chunked", args);
+  }
+
+  async #chunkedMetered(): Promise<unknown> {
+    return this.#chunkedAndroid()
+      ? this.#transport.networkMetered!({})
+      : this.#invoke<unknown>("e2ee_network_metered");
+  }
+
+  /** Queue the flush of owed DM acks, once after sign-in (main window). */
+  #chunkedAckFlushOnce(): void {
+    if (!IS_MAIN_WINDOW || !nativeE2EEAvailable()) return;
+    this.#chunked.ackFlushOnce();
   }
 
   /**
@@ -8370,6 +8790,8 @@ export class E2EEBridge implements E2EEAdapter {
     messageId: string,
     meta: E2EEAttachmentMeta,
   ): Promise<void> {
+    // Never a chunked file, by size alone: it is native's to download
+    if (isChunkedSize(meta.size)) return;
     if (this.#fetchingAttachments.has(meta.local_id)) return;
     this.#fetchingAttachments.add(meta.local_id);
 
@@ -8798,6 +9220,8 @@ export class E2EEBridge implements E2EEAdapter {
   }
 
   #stopEphemeral(): void {
+    // Chunked jobs end with the bridge: the running one is cancelled
+    this.#chunked.stop();
     this.#expiry.stop();
     this.#retractor.stop();
     this.#unwatchRemoved();
@@ -8812,6 +9236,8 @@ export class E2EEBridge implements E2EEAdapter {
 
   /** A wipe destroyed the store: nothing of it may be shown, or owed. */
   #forgetEphemeral(userId?: string, deviceId?: string | null): void {
+    // The wiped store held every chunked row: queue and progress go
+    this.#chunked.clear();
     this.#expiry.reset();
     this.#ownBlobs.clear();
     this.messageMeta.clear();
@@ -8960,6 +9386,12 @@ export class E2EEBridge implements E2EEAdapter {
 
   /** Take one row out of the app, with the events everything else hears. */
   #dropRow(id: string, channelId: string): void {
+    // The row's chunked jobs stop before it leaves; its local ids are read
+    // here, before the delete below takes them away
+    this.#chunked.forget(
+      (this.attachmentMeta.get(id) ?? []).map((meta) => meta.local_id),
+      [id],
+    );
     this.attachmentMeta.delete(id);
     this.messageMeta.delete(id);
     this.#rowStatus.delete(id);
@@ -13224,6 +13656,8 @@ export class E2EEBridge implements E2EEAdapter {
 
   #protectedForget(ids: string[]): void {
     if (ids.length === 0) return;
+    // A deleted channel message's chunked jobs stop with it
+    this.#chunked.forget([], ids);
     for (const id of ids) {
       this.protectedViews.delete(id);
       this.#ptPending.delete(id);
@@ -14161,6 +14595,12 @@ export class E2EEBridge implements E2EEAdapter {
     idx: number,
     signal: AbortSignal,
   ): Promise<FileMeta> {
+    // Never a chunked file: native downloads those (`chunkedDownload`)
+    if (
+      isChunkedSize(protectedFileStates.get(channelId, messageId, idx)?.size)
+    ) {
+      throw new ProtectedAttachmentError({ code: "not_available" });
+    }
     const slot = { channelId, messageId, idx };
     const gate = this.#ptFileGate;
     const ready = () => this.protectedFetchAllowed(channelId);
@@ -14227,6 +14667,17 @@ export class E2EEBridge implements E2EEAdapter {
   ): Promise<boolean> {
     try {
       await this.#protectedRequireFiles();
+      // A chunked file is saved streamed, by its coordinates, on Android too
+      const size = protectedFileStates.get(channelId, messageId, idx)?.size;
+      if (isChunkedSize(size)) {
+        const answer = await this.chunkedSave({
+          kind: "channel",
+          channelId,
+          messageId,
+          idx,
+        });
+        return answer === "saved";
+      }
       if (this.#transport.nativeBlobTransfer) {
         throw new ProtectedAttachmentError({ code: "not_available" });
       }
@@ -14251,6 +14702,12 @@ export class E2EEBridge implements E2EEAdapter {
   ): string | undefined {
     // A tracked read: a UI memo re-runs when the capability is known.
     if (!this.protectedTextCapable() || !this.#ptFilesOk) return undefined;
+    // A chunked file is never served whole
+    if (
+      isChunkedSize(protectedFileStates.get(channelId, messageId, idx)?.size)
+    ) {
+      return undefined;
+    }
     return protectedFileUrl(
       this.#protectedTransportKind(),
       Capacitor.getPlatform(),
@@ -15106,6 +15563,106 @@ export class E2EEBridge implements E2EEAdapter {
 
   seatsSnapshot(channelId: string) {
     return this.protectedChannels.get(channelId)?.seats ?? null;
+  }
+
+  /**
+   * Phase 4 R1: the ONLY way a chunked channel-file command reaches native,
+   * by `#protectedAttachmentInvoke`'s rule: listed in
+   * `TEXT_CHUNKED_COMMANDS`, refused unless `protectedTextCapable()`, and a
+   * foreign store raises the A-1 latch. Not a `TEXT_ATTACHMENT_COMMANDS`
+   * entry: that list is the S3 native table.
+   */
+  #protectedChunkedInvoke(
+    cmd: TextChunkedCommand,
+    args: Record<string, unknown>,
+  ): Promise<unknown> {
+    if (!(TEXT_CHUNKED_COMMANDS as readonly string[]).includes(cmd)) {
+      return Promise.reject({ source: "client", reason: "not_allowed" });
+    }
+    if (!this.protectedTextCapable()) {
+      return Promise.reject({ source: "client", reason: "not_capable" });
+    }
+    return this.#protectedChunkedDispatch(cmd, args).catch((error: unknown) => {
+      if (
+        (error as NativeError | null)?.type ===
+        "mls_store_owned_by_another_account"
+      ) {
+        this.#raiseStoreOwnedByAnotherAccount();
+      }
+      throw error;
+    });
+  }
+
+  /**
+   * `#protectedChunkedInvoke`'s native call; nothing else calls it. One
+   * literal arm per command; Android serves each on its own plugin method.
+   */
+  #protectedChunkedDispatch(
+    cmd: TextChunkedCommand,
+    args: Record<string, unknown>,
+  ): Promise<unknown> {
+    const command: TextChunkedCommand = cmd;
+    switch (command) {
+      case "e2ee_text_attachment_fetch_chunked":
+        return this.#chunkedAndroid()
+          ? this.#transport.textAttachmentFetchChunked!(args)
+          : this.#invoke<unknown>("e2ee_text_attachment_fetch_chunked", args);
+      case "e2ee_text_attachment_local_id":
+        return this.#chunkedAndroid()
+          ? this.#transport.textAttachmentLocalId!(args)
+          : this.#invoke<unknown>("e2ee_text_attachment_local_id", args);
+      case "e2ee_text_attachment_save_chunked":
+        return this.#chunkedAndroid()
+          ? this.#transport.textAttachmentSaveChunked!(args)
+          : this.#invoke<unknown>("e2ee_text_attachment_save_chunked", args);
+      default: {
+        // Unreachable: the allow-list above already refused anything else.
+        const _exhaustive: never = command;
+        return Promise.reject({ source: "client", reason: "not_allowed" });
+      }
+    }
+  }
+
+  /** A channel file's chunked download (the queue's port). */
+  async #chunkedFetchChannel(
+    channelId: string,
+    localId: string,
+    confirmed: boolean,
+  ): Promise<unknown> {
+    const args = {
+      channelId,
+      localId,
+      ...this.#chunkedAuth(),
+      allowDirect: false,
+      confirmed,
+    };
+    return this.#protectedChunkedInvoke(
+      "e2ee_text_attachment_fetch_chunked",
+      args,
+    );
+  }
+
+  /** A channel file's local id, which keys its chunked progress. */
+  async #chunkedChannelLocalId(
+    channelId: string,
+    messageId: string,
+    idx: number,
+  ): Promise<unknown> {
+    const args = { channelId, messageId, idx };
+    return this.#protectedChunkedInvoke("e2ee_text_attachment_local_id", args);
+  }
+
+  /** Save a downloaded chunked channel file through the native picker. */
+  async #chunkedSaveChannel(
+    channelId: string,
+    messageId: string,
+    idx: number,
+  ): Promise<unknown> {
+    const args = { channelId, messageId, idx };
+    return this.#protectedChunkedInvoke(
+      "e2ee_text_attachment_save_chunked",
+      args,
+    );
   }
 
   // END protected seam

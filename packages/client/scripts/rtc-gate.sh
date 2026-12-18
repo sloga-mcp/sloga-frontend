@@ -413,7 +413,7 @@ EXPECTED=(
   # the rules of the signed-out passkey screens, with what a refused last
   # request of a sign-in means; and the Cipher checkout's decisions, with
   # the "add and confirm an email" refusal text.
-  "src/sentryScrub.test.ts 17 0"
+  "src/sentryScrub.test.ts 23 0"
   "components/auth/src/flows/passkeySignup.test.ts 34 0"
   "components/app/interface/settings/user/cipherCheckout.test.ts 72 0"
 )

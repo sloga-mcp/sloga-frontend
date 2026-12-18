@@ -28,6 +28,7 @@ import type {
   ProtectedMessageView,
 } from "@revolt/client/protectedTextTypes";
 import { useProtectedShield } from "@revolt/client/useProtectedChannel";
+import { E2EE_STREAMED_CEILING, isChunkedSize } from "@revolt/common/lib/env";
 import { useModals } from "@revolt/modal";
 import { MediaSaveButton } from "@revolt/ui/components/features/messaging/elements/MediaSaveButton";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
@@ -35,12 +36,14 @@ import { humanFileSize } from "@revolt/ui/components/utils/files/humanFileSize";
 
 // Relative, not the `@revolt/app` barrel (see EncryptedAttachment.tsx).
 import { MessageContextMenu } from "../../../menus/MessageContextMenu";
+import { ChunkedFileCard } from "./ChunkedFileCard";
 import { useMessage } from "./Message";
 import {
   type FileHold,
   type FileTone,
   afterFetch,
   autoFetchWanted,
+  chunkedShow,
   fetchHeldMs,
   fetchIsRetry,
   fetchOffered,
@@ -72,6 +75,8 @@ import {
  * once it is on screen, and after a refusal only when asked. None is started
  * while the bridge says the channel may not fetch, pressed or not: an access
  * miss answers like a missing file and uses up the file's fetches of the day.
+ * A file above the chunked floor is the chunked card instead: downloaded in
+ * parts by native only when asked, saved by the shell, never previewed.
  *
  * A file that can't be shown says so in grey or in a plain card, never with
  * the red message marker. Where the files can't be listed (a shell without
@@ -240,6 +245,12 @@ function ProtectedAttachment(props: {
   /** Android and iOS: no native save dialog, so no Save. */
   const mobileShell = Capacitor.isNativePlatform();
 
+  /**
+   * Above the chunked floor, by size alone: never fetched whole, previewed
+   * or exported here, only through the chunked card.
+   */
+  const chunked = createMemo(() => isChunkedSize(props.meta.size));
+
   const state = createMemo(() =>
     shownState({
       file: file(),
@@ -247,8 +258,30 @@ function ProtectedAttachment(props: {
       mobileShell,
       hold: props.hold,
       now: now(),
+      chunked: chunked(),
     }),
   );
+
+  /** The chunked card and the bridge it needs; undefined for the row. */
+  const card = createMemo(() => {
+    const bridge = props.e2ee;
+    const how = chunkedShow({
+      chunked: chunked(),
+      overCeiling: !(props.meta.size <= E2EE_STREAMED_CEILING),
+      file: file(),
+      available: props.available,
+      hold: props.hold,
+    });
+    return bridge && (how === "card" || how === "arrived_too_early")
+      ? { bridge, arrivedTooEarly: how === "arrived_too_early" }
+      : undefined;
+  });
+  const target = createMemo(() => ({
+    kind: "channel" as const,
+    channelId: props.channelId,
+    messageId: props.messageId,
+    idx: props.meta.idx,
+  }));
   const refusal = createMemo(() => shownRefusal(state(), attempt().work));
   /** What is left of a 429's wait; 0 without one. */
   const heldMs = createMemo(() => fetchHeldMs(refusal(), now()));
@@ -257,7 +290,7 @@ function ProtectedAttachment(props: {
   const humanSize = () => humanFileSize(props.meta.size);
 
   const url = createMemo(() =>
-    state() === "ready" && props.available === true
+    state() === "ready" && props.available === true && !chunked()
       ? props.e2ee?.protectedAttachmentUrl(
           props.channelId,
           props.messageId,
@@ -278,6 +311,7 @@ function ProtectedAttachment(props: {
     preview()?.kind === kind ? preview()!.src : undefined;
 
   const canSave = () =>
+    !chunked() &&
     saveOffered({
       state: state(),
       available: props.available,
@@ -285,6 +319,7 @@ function ProtectedAttachment(props: {
     });
 
   const canFetch = () =>
+    !chunked() &&
     fetchOffered({
       state: state(),
       available: props.available,
@@ -300,7 +335,7 @@ function ProtectedAttachment(props: {
 
   async function download(pressed: boolean) {
     const bridge = props.e2ee;
-    if (!bridge || held() || !canFetch()) return;
+    if (!bridge || chunked() || held() || !canFetch()) return;
     const channelId = props.channelId;
     // Not only the memo: asked again at the moment of the fetch.
     if (!protectedFetchAllowed(bridge, channelId)) return;
@@ -333,7 +368,7 @@ function ProtectedAttachment(props: {
 
   async function save() {
     const bridge = props.e2ee;
-    if (!bridge || saving || !canSave()) return;
+    if (!bridge || saving || chunked() || !canSave()) return;
     saving = true;
     try {
       // false: the save dialog was cancelled
@@ -370,7 +405,7 @@ function ProtectedAttachment(props: {
   // fetch. The observer is the owning window's (see ListView2).
   createEffect(() => {
     const el = host();
-    if (!el || visible() || state() !== "pending") return;
+    if (!el || visible() || chunked() || state() !== "pending") return;
     const view = el.ownerDocument.defaultView;
     if (!view || typeof view.IntersectionObserver !== "function") return;
     const observer = new view.IntersectionObserver(
@@ -389,6 +424,7 @@ function ProtectedAttachment(props: {
       allowed: props.allowed,
       visible: visible(),
       attempt: attempt(),
+      chunked: chunked(),
     });
     if (wanted) void untrack(() => download(false));
   });
@@ -436,7 +472,8 @@ function ProtectedAttachment(props: {
     if (broken() && state() === "ready" && !canSave()) {
       return fileStateCopy("type_unsupported");
     }
-    return fileStateCopy(state());
+    // the size picks the line of a large file that came too early
+    return fileStateCopy(state(), props.meta.size);
   };
   /** Read out only after a press here, and never each second of a wait. */
   const hintRole = () => (asked() && !held() ? "status" : undefined);
@@ -507,6 +544,17 @@ function ProtectedAttachment(props: {
           </FileCard>
         }
       >
+        <Match when={card()}>
+          {(chunkedCard) => (
+            <ChunkedFileCard
+              e2ee={chunkedCard().bridge}
+              target={target()}
+              name={name()}
+              size={props.meta.size}
+              arrivedTooEarly={chunkedCard().arrivedTooEarly}
+            />
+          )}
+        </Match>
         <Match when={previewOf("image")}>
           {(src) => (
             <div class={mediaHost}>

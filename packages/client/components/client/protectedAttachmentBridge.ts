@@ -28,7 +28,9 @@ import type {
   ProtectedSendFiles,
   TextAttachmentCommandArgs,
   TextFlowFailure,
+  TransferError,
 } from "./protectedTextTypes.ts";
+import { parseTransferError } from "./protectedTextTypes.ts";
 
 // ---------------------------------------------------------------------------
 // Limits
@@ -114,8 +116,17 @@ export type ProtectedAttachmentFailure =
   | { code: "digest_mismatch" }
   /** Native has no such pending file (e.g. it is `ready` already). */
   | { code: "wrong_state"; state: string | null }
-  /** Any other native refusal, by tag. */
-  | { code: "native"; type: string; field: string | null };
+  /**
+   * Any other native refusal, by tag. A chunked transfer error carries its
+   * parsed reason in `transfer` (absent for every other tag, and for a
+   * transfer tag whose reason this build does not know).
+   */
+  | {
+      code: "native";
+      type: string;
+      field: string | null;
+      transfer?: TransferError;
+    };
 
 export type ProtectedAttachmentFailureCode = ProtectedAttachmentFailure["code"];
 
@@ -240,6 +251,15 @@ function nativeFailure(
       return { code: "digest_mismatch" };
     case "attachment_unavailable":
       return { code: "wrong_state", state: str(e.state) };
+    case "transfer_paused":
+    case "transfer_failed":
+    case "transfer_busy": {
+      // An unknown reason stays a plain native refusal (no `transfer`).
+      const transfer = parseTransferError(e);
+      return transfer === null
+        ? { code: "native", type, field: null }
+        : { code: "native", type, field: null, transfer };
+    }
     default:
       return { code: "native", type, field: str(e.field) };
   }

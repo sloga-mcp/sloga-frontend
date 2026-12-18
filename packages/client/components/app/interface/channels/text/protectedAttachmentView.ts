@@ -285,11 +285,14 @@ export function shownState(i: {
   mobileShell: boolean;
   hold: FileHold | null;
   now: number;
+  /** Above the chunked floor: never previewed, so its type is not read. */
+  chunked: boolean;
 }): ProtectedFileState {
   const { attempt, hold } = i;
   const state = protectedFileState(i.file);
   if (
     (state === "pending" || state === "ready") &&
+    i.chunked !== true &&
     !fileUsable(i.file.mime, i.mobileShell)
   ) {
     return "type_unsupported";
@@ -320,7 +323,8 @@ export const AUTO_FETCHES_MAX = 2;
 /**
  * Whether to fetch without being asked: `pending`, on screen, the shell has
  * the file plane, the channel may fetch, and no answer for the file yet in
- * this session. Never off screen.
+ * this session. Never off screen, and never a file above the chunked floor:
+ * a channel's large files are downloaded only when asked.
  */
 export function autoFetchWanted(i: {
   state: ProtectedFileState;
@@ -328,8 +332,11 @@ export function autoFetchWanted(i: {
   allowed: boolean;
   visible: boolean;
   attempt: FileAttempt;
+  /** `isChunkedSize` of the file's size. */
+  chunked: boolean;
 }): boolean {
   return (
+    i.chunked === false &&
     i.state === "pending" &&
     i.available === true &&
     i.allowed === true &&
@@ -337,6 +344,35 @@ export function autoFetchWanted(i: {
     i.attempt.answered === false &&
     i.attempt.autos < AUTO_FETCHES_MAX
   );
+}
+
+/**
+ * How a file above the chunked floor shows; null for any other file. Such a
+ * file is never fetched whole, previewed or exported here: it is the chunked
+ * card (`card`), the card's note that it came before this build could take
+ * it (`arrived_too_early`, a `too_large` verdict up to the streamed
+ * ceiling), or the plain row with its state line and no button (`row`). The
+ * card's buttons only with the file plane, for a file that is on the device
+ * or that may be fetched now. Size decides, never the type.
+ */
+export type ChunkedShow = "card" | "arrived_too_early" | "row";
+
+export function chunkedShow(i: {
+  /** `isChunkedSize` of the file's size. */
+  chunked: boolean;
+  /** The size is above the streamed ceiling. */
+  overCeiling: boolean;
+  file: FileMeta;
+  available: boolean | null;
+  hold: FileHold | null;
+}): ChunkedShow | null {
+  if (i.chunked === false) return null;
+  if (i.overCeiling !== false) return "row";
+  const state = protectedFileState(i.file);
+  if (state === "too_large") return "arrived_too_early";
+  if (i.available !== true) return "row";
+  if (state === "ready") return "card";
+  return state === "pending" && i.hold === null ? "card" : "row";
 }
 
 /**

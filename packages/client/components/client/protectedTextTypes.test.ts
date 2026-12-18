@@ -19,6 +19,13 @@
 // the fixture names, override `S2_NATIVE_REPO`) and skip, loudly, when they
 // are absent.
 //
+// Phase 4 chunked transfers: `TRANSFER_NATIVE_ERROR_TAGS` and the two reason
+// tables are pinned against the fixture's `transfer` block, and that block
+// against `error.rs` at its own desktop commit (`git show` in the repo it
+// names, override `TRANSFER_NATIVE_REPO`). That check never skips: an
+// unreadable source fails it. `parseTransferError` is run on every tag and
+// reason and on the shapes it must refuse.
+//
 // S2 D40 / OR-6 / design 7.5: `textApi`, `onEvent` and
 // `joinIntentSignedFields` (e2ee.ts) are lifted out of the source with their
 // types stripped and RUN against stubs (e2ee.ts cannot load under Node), to
@@ -65,6 +72,8 @@ import {
   type TextCommitInfo,
   type TextDecrypted,
   type TextProcessOutcome,
+  type TransferFailReason,
+  type TransferPauseReason,
   type _TextAttachmentArgsAlwaysSent,
   type _TextAttachmentArgsComplete,
   type _TextAttachmentDisjoint,
@@ -76,6 +85,10 @@ import {
   TEXT_COMMANDS,
   TEXT_LEFT_REASONS,
   TEXT_NATIVE_ERROR_TAGS,
+  TRANSFER_FAIL_REASONS,
+  TRANSFER_NATIVE_ERROR_TAGS,
+  TRANSFER_PAUSE_REASONS,
+  parseTransferError,
 } from "./protectedTextTypes.ts";
 
 // ---------------------------------------------------------------------------
@@ -150,6 +163,15 @@ const ERRORS = fixture<{
   text_left_reason: string[];
   seat_list_rejection: string[];
   history_link_invalid_reason: string[];
+  transfer: {
+    source_file: string;
+    source_repo: string;
+    source_commit: string;
+    source_sha256: string;
+    tags: string[];
+    pause_reasons: string[];
+    fail_reasons: string[];
+  };
 }>("native-error-tags.json");
 
 const ERROR_RS_PATH = "acutest-desktop/src-tauri/e2ee-core/src/error.rs";
@@ -601,6 +623,256 @@ test(
     ]);
   },
 );
+
+// ---------------------------------------------------------------------------
+// Phase 4 chunked transfers
+// ---------------------------------------------------------------------------
+
+const TRANSFER = ERRORS.transfer;
+
+test("transfer: the tags are a table of their own, in no other error table", () => {
+  assert.deepEqual(TRANSFER.tags, [
+    "transfer_paused",
+    "transfer_failed",
+    "transfer_busy",
+  ]);
+  assert.deepEqual([...TRANSFER_NATIVE_ERROR_TAGS], TRANSFER.tags);
+  for (const t of TRANSFER_NATIVE_ERROR_TAGS) {
+    assert.equal(has(TEXT_NATIVE_ERROR_TAGS, t), false, t);
+    assert.equal(has(NATIVE_ERROR_TAGS, t), false, t);
+  }
+});
+
+/** Every reason, written out (tsc refuses a missing or an extra one). */
+const PAUSE_REASONS: Record<TransferPauseReason, true> = {
+  budget: true,
+  rate: true,
+  network: true,
+  frozen: true,
+  feature_off: true,
+  disk: true,
+  cancelled: true,
+  confirm: true,
+};
+const FAIL_REASONS: Record<TransferFailReason, true> = {
+  auth: true,
+  bad_base: true,
+  gone: true,
+  digest: true,
+  too_large: true,
+  store_io: true,
+  protocol: true,
+};
+
+test("transfer: the reason tables equal the fixture, in native order", () => {
+  assert.deepEqual([...TRANSFER_PAUSE_REASONS], TRANSFER.pause_reasons);
+  assert.deepEqual([...TRANSFER_FAIL_REASONS], TRANSFER.fail_reasons);
+  assert.deepEqual(
+    sorted(Object.keys(PAUSE_REASONS)),
+    sorted(TRANSFER.pause_reasons),
+  );
+  assert.deepEqual(
+    sorted(Object.keys(FAIL_REASONS)),
+    sorted(TRANSFER.fail_reasons),
+  );
+  // The pause word is `confirm`, never the argument's name `confirmed`.
+  assert.equal(TRANSFER.pause_reasons.at(-1), "confirm");
+  assert.equal(
+    TRANSFER.source_commit,
+    "1f90d4f123d1e2596a502cf33b80a876218ab5e1",
+    "desktop 1f90d4f (P4 renderer R1)",
+  );
+  assert.match(TRANSFER.source_sha256, /^[0-9a-f]{64}$/);
+  assert.equal(TRANSFER.source_file, ERROR_RS_PATH);
+});
+
+const TRANSFER_REPO = process.env.TRANSFER_NATIVE_REPO ?? TRANSFER.source_repo;
+const TRANSFER_ERROR_SRC = (() => {
+  try {
+    return execFileSync(
+      "git",
+      [
+        "-C",
+        TRANSFER_REPO,
+        "show",
+        `${TRANSFER.source_commit}:${TRANSFER.source_file}`,
+      ],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    );
+  } catch {
+    return null;
+  }
+})();
+
+/** The text of one braced variant of `Error`, up to its `},` line. */
+function variantBody(body: string, name: string): string {
+  return between(body, `\n    ${name} {`, "\n    },");
+}
+
+// No `skip`: a missing source is a failure here, never a pass.
+test("transfer: the fixture block matches error.rs at its pinned commit", () => {
+  assert.ok(
+    TRANSFER_ERROR_SRC,
+    `desktop ${TRANSFER.source_commit} not readable in ${TRANSFER_REPO} ` +
+      "(set TRANSFER_NATIVE_REPO to a clone that has it)",
+  );
+  const src = TRANSFER_ERROR_SRC;
+  assert.equal(sha256(src), TRANSFER.source_sha256);
+  const text = src.toString("utf8").replace(/\r\n/g, "\n");
+
+  // The serde shape: a `type` tag and snake_case words everywhere.
+  assert.match(
+    text,
+    /#\[serde\(tag = "type", rename_all = "snake_case"\)\]\npub enum Error \{/,
+  );
+  for (const name of ["TransferPause", "TransferFail"]) {
+    assert.match(
+      text,
+      new RegExp(
+        `#\\[serde\\(rename_all = "snake_case"\\)\\]\\npub enum ${name} \\{`,
+      ),
+      name,
+    );
+  }
+
+  // The three close the enum, after everything S3 appended.
+  const body = enumBody(text, "Error");
+  const all = variants(body).map(snake);
+  assert.deepEqual(all.slice(-3), TRANSFER.tags);
+  assert.deepEqual(
+    all.slice(-3 - ERRORS.s3_appended.length, -3),
+    ERRORS.s3_appended,
+  );
+
+  // Their fields, as they cross IPC.
+  const paused = variantBody(body, "TransferPaused");
+  assert.deepEqual(
+    [...paused.matchAll(/^ {8}([a-z_]+): ([A-Za-z0-9]+),$/gm)].map((m) => [
+      m[1],
+      m[2],
+    ]),
+    [
+      ["reason", "TransferPause"],
+      ["retry_after_secs", "u64"],
+    ],
+  );
+  assert.match(body, /^ {4}TransferFailed \{ reason: TransferFail \},$/m);
+  assert.match(body, /^ {4}TransferBusy,$/m);
+
+  // The reason enums, in order.
+  const pause = variants(enumBody(text, "TransferPause")).map(snake);
+  assert.deepEqual(pause, TRANSFER.pause_reasons);
+  const fail = variants(enumBody(text, "TransferFail")).map(snake);
+  assert.deepEqual(fail, TRANSFER.fail_reasons);
+});
+
+test("parseTransferError: every tag, every reason, both ends of the wait", () => {
+  // u64::MAX as JSON.parse reads it off the wire
+  const u64Max = JSON.parse("18446744073709551615") as number;
+  for (const reason of TRANSFER.pause_reasons) {
+    for (const secs of [0, 3600, u64Max]) {
+      assert.deepEqual(
+        parseTransferError({
+          type: "transfer_paused",
+          reason,
+          retry_after_secs: secs,
+        }),
+        { tag: "transfer_paused", reason, retryAfterSecs: secs },
+        `${reason}/${secs}`,
+      );
+    }
+  }
+  for (const reason of TRANSFER.fail_reasons) {
+    assert.deepEqual(parseTransferError({ type: "transfer_failed", reason }), {
+      tag: "transfer_failed",
+      reason,
+    });
+  }
+  assert.deepEqual(parseTransferError({ type: "transfer_busy" }), {
+    tag: "transfer_busy",
+  });
+  // Every wire tag parses; nothing else of the wire is read.
+  for (const type of TRANSFER_NATIVE_ERROR_TAGS) {
+    const raw =
+      type === "transfer_paused"
+        ? { type, reason: "network", retry_after_secs: 0 }
+        : type === "transfer_failed"
+          ? { type, reason: "gone" }
+          : { type };
+    assert.equal(parseTransferError(raw)?.tag, type, type);
+  }
+});
+
+test("parseTransferError: an unknown tag, reason or wait is null, never a guess", () => {
+  const paused = (reason: unknown, secs: unknown) => ({
+    type: "transfer_paused",
+    reason,
+    retry_after_secs: secs,
+  });
+  const failed = (reason: unknown) => ({ type: "transfer_failed", reason });
+  // Native's own closed-set refusals, plus the other set's words.
+  for (const bad of [
+    "FeatureOff",
+    "featureOff",
+    "auth",
+    "wrong_thread",
+    "confirmed",
+    "",
+    "toString",
+    "__proto__",
+    null,
+    undefined,
+    0,
+  ]) {
+    assert.equal(
+      parseTransferError(paused(bad, 0)),
+      null,
+      `pause ${String(bad)}`,
+    );
+  }
+  for (const bad of [
+    "BadBase",
+    "badBase",
+    "budget",
+    "wrong_thread",
+    "",
+    "toString",
+    null,
+    undefined,
+    1,
+  ]) {
+    assert.equal(parseTransferError(failed(bad)), null, `fail ${String(bad)}`);
+  }
+  for (const secs of [-1, 1.5, "3600", null, undefined, NaN, Infinity]) {
+    assert.equal(
+      parseTransferError(paused("budget", secs)),
+      null,
+      `wait ${String(secs)}`,
+    );
+  }
+  assert.equal(
+    parseTransferError({ type: "transfer_paused", reason: "budget" }),
+    null,
+    "no wait",
+  );
+  for (const raw of [
+    null,
+    undefined,
+    "transfer_busy",
+    '{"type":"transfer_busy"}',
+    ["transfer_busy"],
+    42,
+    {},
+    { type: "Transfer_busy" },
+    { type: "transferBusy" },
+    { type: "attachment_busy" },
+    { type: "busy" },
+    { type: "transfer_cancelled" },
+    { reason: "budget", retry_after_secs: 0 },
+  ]) {
+    assert.equal(parseTransferError(raw), null, JSON.stringify(raw));
+  }
+});
 
 test("S2 + S4: the three appended tags close the pinned enum, in native order", () => {
   assert.deepEqual(ERRORS.s2_appended, [

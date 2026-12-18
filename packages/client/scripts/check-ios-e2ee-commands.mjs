@@ -104,7 +104,8 @@
  *                      caller and the FE calls no plugin method iOS lacks
  *                      except for `.out` names (those reject, fail closed)
  *                      and ANDROID_ONLY_PLUGIN_METHODS (textCapability,
- *                      protectedAttachmentUpload, protectedAttachmentFetch),
+ *                      protectedAttachmentUpload, protectedAttachmentFetch,
+ *                      and Phase 4 R1's eight chunked transfers),
  *                      each only while its pinned Android-only guard holds
  * G7, threads and consent (all files under the Swift sources dir)
  *   G7-gated-case      no dedicated (confirm-gated) name is a case label
@@ -1052,13 +1053,39 @@ const CALL_EXPORTS = [
  *      guarded wrapper), and no string literal holds the name;
  *   4. `Capacitor` is the named import from "@capacitor/core" and nothing in
  *      the file declares another one.
+ *
+ * The chunked transfers (Phase 4 renderer R1: CHUNKED_ANDROID_METHODS, the
+ * downloads, the cancel, the ack flush, a channel file's local id, the two
+ * streamed saves and the metered query) are guarded the same local way and
+ * proven by the same four hops, against their own pinned wrapper (one
+ * `request: Record<string, unknown>`, the answer parsed as `unknown`). iOS
+ * serves the same commands through `call` (the `.chunked*` mux entries),
+ * never through these methods. The allow-list is by name: another method
+ * with the same guard is still a method iOS lacks.
  */
+const CHUNKED_ANDROID_METHODS = [
+  "attachmentFetchChunked",
+  "textAttachmentFetchChunked",
+  "attachmentFetchCancel",
+  "attachmentAckFlush",
+  "textAttachmentLocalId",
+  "attachmentSaveChunked",
+  "textAttachmentSaveChunked",
+  "networkMetered",
+];
+
 const ANDROID_ONLY_PLUGIN_METHODS = {
   textCapability: textCapabilityGuard,
   protectedAttachmentUpload: (fe, cls, calls) =>
     fileTransferGuard("protectedAttachmentUpload", fe, cls, calls),
   protectedAttachmentFetch: (fe, cls, calls) =>
     fileTransferGuard("protectedAttachmentFetch", fe, cls, calls),
+  ...Object.fromEntries(
+    CHUNKED_ANDROID_METHODS.map((method) => [
+      method,
+      (fe, cls, calls) => fileTransferGuard(method, fe, cls, calls),
+    ]),
+  ),
 };
 
 /** The whole pinned wrapper (flatTs) of each Android file transfer. */
@@ -1084,6 +1111,15 @@ const FILE_TRANSFER_PIN = Object.fromEntries(
       "catch(error){this.#rethrow(error);}}",
   ]),
 );
+
+for (const method of CHUNKED_ANDROID_METHODS) {
+  FILE_TRANSFER_PIN[method] =
+    `async ${method}(request:Record<string,unknown>):Promise<unknown>{` +
+    'if(Capacitor.getPlatform()!=="android")throw{type:"unavailable"};' +
+    `try{const{json}=await this.#plugin.${method}(request);` +
+    "return JSON.parse(json)as unknown;}" +
+    "catch(error){this.#rethrow(error);}}";
+}
 
 /** textCapability's guard chain (see ANDROID_ONLY_PLUGIN_METHODS). */
 const TEXT_CAPABILITY_PIN = {

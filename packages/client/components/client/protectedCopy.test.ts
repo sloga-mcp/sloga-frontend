@@ -71,6 +71,13 @@ import type {
   ProtectedMarkerKind,
   ProtectedToastKind,
   TimelineMarker,
+  TransferFailReason,
+  TransferPauseReason,
+} from "./protectedTextTypes.ts";
+import {
+  TRANSFER_FAIL_REASONS,
+  TRANSFER_PAUSE_REASONS,
+  parseTransferError,
 } from "./protectedTextTypes.ts";
 
 const COPY_URL = new URL("./protectedCopy.ts", import.meta.url).href;
@@ -111,6 +118,7 @@ registerHooks({
 const {
   CLIENT_REASONS_WITH_COPY,
   REMOVED_NAMES_LISTED_MAX,
+  arrivedTooEarlyCopy,
   attachRefusalCopy,
   auditActionLabel,
   auditCopy,
@@ -135,6 +143,10 @@ const {
   settingsCopy,
   timelineCopy,
   toastCopy,
+  transferBusyCopy,
+  transferErrorCopy,
+  transferFailCopy,
+  transferPauseCopy,
 }: typeof import("./protectedCopy.ts") = await import(COPY_URL);
 
 const AUTHORITY_NEEDS_V2 =
@@ -1788,4 +1800,181 @@ test("S3 copy: no id, placeholder, dash or byte count; an unknown kind fails clo
       FILE_NOTICES.file_too_large,
     );
   }
+});
+
+// ------------------------------------------------- P4 chunked files --
+
+const TOO_EARLY =
+  "This file arrived before this app could open files this large. Ask the sender to send it again.";
+/** `E2EE_CHUNKED_THRESHOLD` and `E2EE_STREAMED_CEILING` (env.ts). */
+const CHUNKED_FLOOR = 90_000_000;
+const STREAMED_CEILING = 256_000_000_000;
+
+test("P4 D8: a too_large row says it came too early only above the chunked floor and up to the ceiling", () => {
+  assert.equal(arrivedTooEarlyCopy(), TOO_EARLY);
+  const cases: [unknown, string][] = [
+    [89_999_999, FILE_STATES.too_large as string],
+    [CHUNKED_FLOOR, FILE_STATES.too_large as string],
+    [90_000_001, TOO_EARLY],
+    [5_000_000_000, TOO_EARLY],
+    [STREAMED_CEILING, TOO_EARLY],
+    [STREAMED_CEILING + 1, FILE_STATES.too_large as string],
+    [20_971_521, FILE_STATES.too_large as string],
+  ];
+  for (const [size, text] of cases) {
+    assert.equal(
+      fileStateCopy("too_large", size as number),
+      text,
+      String(size),
+    );
+  }
+  // No size, or one that is not a finite number: today's line.
+  for (const size of [undefined, null, Number.NaN, Infinity, -1, "100000000"]) {
+    assert.equal(
+      fileStateCopy("too_large", size as number),
+      FILE_STATES.too_large,
+      String(size),
+    );
+  }
+  // Only `too_large` has the branch.
+  for (const state of Object.keys(FILE_STATES) as ProtectedFileState[]) {
+    if (state === "too_large") continue;
+    assert.equal(fileStateCopy(state, 100_000_000), FILE_STATES[state], state);
+  }
+});
+
+const PAUSES: Record<TransferPauseReason, string> = {
+  budget: "", // spec'd by its wait below
+  rate: "Download paused because of too many requests. Try again later.",
+  network:
+    "Download paused because the server can't be reached. Check your connection and try again.",
+  frozen: FILE_NOTICES.downloads_frozen,
+  feature_off:
+    "Encrypted file downloads are turned off on this server right now.",
+  disk: "There isn't enough free space on this device to download this file.",
+  cancelled: "Download canceled.",
+  confirm: "This file is large, so it isn't downloaded automatically.",
+};
+
+const FAILS: Record<TransferFailReason, string> = {
+  auth: "Your session has ended. Sign in again to download this file.",
+  bad_base: "This file isn't available on this server.",
+  gone: "This file is no longer available.",
+  digest: "This file was changed after it was sent, so it can't be opened.",
+  too_large: FILE_STATES.too_large as string,
+  store_io: "This file couldn't be stored on this device.",
+  protocol: FILE_NOTICES.file_load_failed,
+};
+
+const BUSY =
+  "Another download is in progress. This one starts when it finishes.";
+
+/** A clock at the given UTC time. */
+const at = (iso: string) => Date.parse(iso);
+const NOW = at("2026-12-17T20:00:00Z");
+
+test("P4 transfer pauses: every reason has its own text", () => {
+  for (const reason of TRANSFER_PAUSE_REASONS) {
+    if (reason === "budget") continue;
+    assert.equal(transferPauseCopy(reason, 0, NOW), PAUSES[reason], reason);
+    // The wait never changes a reason other than budget.
+    assert.equal(transferPauseCopy(reason, 3600, NOW), PAUSES[reason], reason);
+  }
+  const texts = TRANSFER_PAUSE_REASONS.map((r) => transferPauseCopy(r, 0, NOW));
+  assert.equal(new Set(texts).size, texts.length);
+  // `cancelled`: US spelling.
+  assert.doesNotMatch(PAUSES.cancelled, /cancelled/);
+});
+
+test("P4 budget: native's wait when it knows one, else the wait to the next UTC day", () => {
+  const used = "Today's download allowance is used up.";
+  const cases: [number, number, string][] = [
+    // native's wait, rounded up like the 429 line
+    [30, NOW, "Try again in a minute."],
+    [119, NOW, "Try again in a minute."],
+    [120, NOW, "Try again in 2 minutes."],
+    [3600, NOW, "Try again in 60 minutes."],
+    [7140, NOW, "Try again in 119 minutes."],
+    [7141, NOW, "Try again in 2 hours."],
+    [86_400, NOW, "Try again in 24 hours."],
+    // no wait known: to the next 00:00 UTC
+    [0, NOW, "Try again in 4 hours."],
+    [0, at("2026-12-17T22:30:00Z"), "Try again in 90 minutes."],
+    [0, at("2026-12-17T23:59:30Z"), "Try again in a minute."],
+    [0, at("2026-12-17T00:00:00Z"), "Try again in 24 hours."],
+    [0, at("2026-12-31T23:00:00Z"), "Try again in 60 minutes."],
+    [0, at("2028-02-28T21:00:00Z"), "Try again in 3 hours."],
+    // a wait that is not a day's at most is not trusted
+    [86_401, NOW, "Try again in 4 hours."],
+    [-1, NOW, "Try again in 4 hours."],
+    [1.5, NOW, "Try again in 4 hours."],
+    [Number.NaN, NOW, "Try again in 4 hours."],
+    [
+      JSON.parse("18446744073709551615") as number,
+      NOW,
+      "Try again in 4 hours.",
+    ],
+  ];
+  for (const [secs, now, tail] of cases) {
+    assert.equal(
+      transferPauseCopy("budget", secs, now),
+      `${used} ${tail}`,
+      `${secs} @ ${new Date(now).toISOString()}`,
+    );
+  }
+});
+
+test("P4 transfer failures: every reason has its text; digest reads as a changed file", () => {
+  for (const reason of TRANSFER_FAIL_REASONS) {
+    assert.equal(transferFailCopy(reason), FAILS[reason], reason);
+  }
+  const texts = Object.values(FAILS);
+  assert.equal(new Set(texts).size, texts.length);
+  // D9: shown after the one retry, so never "try again".
+  assert.doesNotMatch(FAILS.digest, /try again/i);
+  assert.match(FAILS.bad_base, /available on this server/);
+  assert.equal(transferBusyCopy(), BUSY);
+});
+
+test("P4 transfer errors: every native shape reads its line through parseTransferError", () => {
+  for (const reason of TRANSFER_PAUSE_REASONS) {
+    const raw = { type: "transfer_paused", reason, retry_after_secs: 7200 };
+    const parsed = parseTransferError(raw);
+    assert.ok(parsed, reason);
+    assert.equal(
+      transferErrorCopy(parsed, NOW),
+      transferPauseCopy(reason, 7200, NOW),
+      reason,
+    );
+  }
+  for (const reason of TRANSFER_FAIL_REASONS) {
+    const parsed = parseTransferError({ type: "transfer_failed", reason });
+    assert.ok(parsed, reason);
+    assert.equal(transferErrorCopy(parsed), FAILS[reason], reason);
+  }
+  const busy = parseTransferError({ type: "transfer_busy" });
+  assert.ok(busy);
+  assert.equal(transferErrorCopy(busy), BUSY);
+});
+
+test("P4 transfer copy: plain ASCII, no placeholder or id; an unknown reason fails closed", () => {
+  const all = [
+    TOO_EARLY,
+    BUSY,
+    ...Object.values(FAILS),
+    ...TRANSFER_PAUSE_REASONS.map((r) => transferPauseCopy(r, 0, NOW)),
+  ];
+  for (const text of all) {
+    assert.match(text, /^[\x20-\x7e]+$/, text);
+    assert.doesNotMatch(text, /[{}$!]|undefined|null|NaN|\[object/, text);
+    assert.equal(text, text.trim());
+    // The budget wait is the only number any of them shows.
+    if (!text.startsWith("Today's download allowance")) {
+      assert.doesNotMatch(text, /\d/, text);
+    }
+  }
+  const failed = FILE_NOTICES.file_load_failed;
+  assert.equal(transferPauseCopy("later" as never, 0, NOW), failed);
+  assert.equal(transferFailCopy("later" as never), failed);
+  assert.equal(transferErrorCopy({ tag: "later" } as never), failed);
 });

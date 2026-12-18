@@ -1,11 +1,11 @@
 // Run from packages/client:
 //   node --test --conditions=browser src/sentryScrub.test.ts
-// Declared test count: 17 (the runner exits 0 when it finds no tests at all,
+// Declared test count: 23 (the runner exits 0 when it finds no tests at all,
 // so compare this against its pass count).
 //
 // Known-bad control: set SENTRY_SCRUB_UNDER_TEST to the path of a changed
 // copy of sentryScrub.ts (for example one whose scrubUrl returns its input)
-// and the specs that name a token fail.
+// and the specs that name a token or a query fail.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -39,16 +39,16 @@ describe("scrubUrl", () => {
   });
 
   // Fails if: a token stays when the address is absolute, or the query and
-  // the hash after it are lost or read as part of the token
-  it("works on absolute addresses and keeps the query and the hash", () => {
+  // the hash after it are kept
+  it("works on absolute addresses and drops the query and the hash", () => {
     for (const path of TOKEN_PATHS) {
       assert.equal(
         scrubUrl(`https://app.example.test${path}${TOKEN}?from=mail#top`),
-        `https://app.example.test${path}[token]?from=mail#top`,
+        `https://app.example.test${path}[token]`,
       );
       assert.equal(
         scrubUrl(`https://app.example.test${path}${TOKEN}#top`),
-        `https://app.example.test${path}[token]#top`,
+        `https://app.example.test${path}[token]`,
       );
       assert.equal(scrubUrl(`${path}${TOKEN}/`), `${path}[token]/`);
     }
@@ -69,22 +69,22 @@ describe("scrubUrl", () => {
     );
   });
 
-  // Fails if: the OAuth handoff code stays in the address, or other query
-  // values are dropped with it
-  it("drops the code of an OAuth redirect and nothing else", () => {
+  // Fails if: the OAuth handoff code stays in the address, or the path
+  // before it is lost
+  it("drops the code of an OAuth redirect", () => {
     assert.equal(
       scrubUrl(`https://app.example.test/login/oauth?code=${TOKEN}`),
-      "https://app.example.test/login/oauth?code=[token]",
+      "https://app.example.test/login/oauth",
     );
     assert.equal(
       scrubUrl(`/login/oauth?state=abc&code=${TOKEN}&next=home#x`),
-      "/login/oauth?state=abc&code=[token]&next=home#x",
+      "/login/oauth",
     );
   });
 
-  // Fails if: an address with no token is changed (a wrong pattern would
-  // then hide ordinary addresses in every report)
-  it("leaves addresses with no token alone", () => {
+  // Fails if: an address with no token is changed beyond its query (a wrong
+  // pattern would then hide ordinary addresses in every report)
+  it("leaves addresses with no token alone but for the query", () => {
     for (const text of [
       "",
       "/",
@@ -92,17 +92,24 @@ describe("scrubUrl", () => {
       "/login/reset",
       "/login/reset/",
       "/login/passkey/recover",
-      "/login/passkey/recover?x=1",
       "/login/passkey/create/invitecode",
       "/login/create/invitecode",
       "/login/oauth",
-      "/login/oauth?error=denied",
       "/server/01ABC/channel/01DEF",
-      "https://app.example.test/server/01ABC/channel/01DEF?code=abc",
       "https://api.example.test/auth/account/verify",
       "a line of text with no address in it",
     ]) {
       assert.equal(scrubUrl(text), text, text);
+    }
+    for (const [text, path] of [
+      ["/login/passkey/recover?x=1", "/login/passkey/recover"],
+      ["/login/oauth?error=denied", "/login/oauth"],
+      [
+        "https://app.example.test/server/01ABC/channel/01DEF?code=abc",
+        "https://app.example.test/server/01ABC/channel/01DEF",
+      ],
+    ]) {
+      assert.equal(scrubUrl(text), path, text);
     }
   });
 
@@ -126,11 +133,11 @@ describe("scrubUrl", () => {
     }
     assert.equal(
       scrubUrl(`https://app.example.test/Login/Reset/${TOKEN}?a=1`),
-      "https://app.example.test/Login/Reset/[token]?a=1",
+      "https://app.example.test/Login/Reset/[token]",
     );
     assert.equal(
       scrubUrl(`/Login/OAuth?state=abc&Code=${TOKEN}`),
-      "/Login/OAuth?state=abc&Code=[token]",
+      "/Login/OAuth",
     );
   });
 });
@@ -152,7 +159,7 @@ describe("scrubBreadcrumb", () => {
       category: "navigation",
       data: {
         from: "/login/passkey/recover/[token]",
-        to: "/login/reset/[token]?x=1",
+        to: "/login/reset/[token]",
       },
     });
     assert.equal(JSON.stringify(scrubbed).includes(TOKEN), false);
@@ -243,7 +250,7 @@ describe("scrubEvent", () => {
       request: {
         url: "https://app.example.test/login/passkey/recover/[token]",
         headers: {
-          Referer: "https://app.example.test/login/oauth?code=[token]",
+          Referer: "https://app.example.test/login/oauth",
           "User-Agent": "test",
         },
       },
@@ -306,7 +313,7 @@ describe("scrubEvent", () => {
           },
           {
             type: "TypeError",
-            value: "bad redirect /login/oauth?code=[token]&next=home",
+            value: "bad redirect /login/oauth",
           },
           { type: "Error", value: "no address here" },
         ],
@@ -387,5 +394,159 @@ describe("scrubEvent", () => {
       }),
       { request: { headers: { referer: "/login/reset/[token]" } } },
     );
+  });
+});
+
+// A presigned storage link and a file-server link with a session token, as
+// they would look if one ever reached the page
+const SIGNED_PATH = "https://x.r2.cloudflarestorage.com/b/k";
+const SIGNED = `${SIGNED_PATH}?X-Amz-Signature=abc&X-Amz-Credential=def#frag`;
+const SESSION = "SeSsIoN_t0ken-fedcba9876543210";
+const AUTUMN_PATH = "https://autumn.example.test/e2ee/blobs/01ABC/parts/3";
+const AUTUMN = `${AUTUMN_PATH}?token=${SESSION}`;
+
+/** Text that must not be anywhere in a scrubbed result */
+const SECRETS = ["X-Amz", "abc&", "def", "frag", "token=", SESSION];
+
+function assertNoSecret(value: unknown) {
+  const json = JSON.stringify(value);
+  for (const secret of SECRETS) {
+    assert.equal(json.includes(secret), false, `${secret} in ${json}`);
+  }
+}
+
+describe("query strings and fragments", () => {
+  // Fails if: the signature, the credential or the fragment of a signed
+  // link survives, or the path before them is changed
+  it("cut a signed storage link back to its path", () => {
+    assert.equal(scrubUrl(SIGNED), SIGNED_PATH);
+    assert.equal(scrubUrl(`${SIGNED_PATH}#frag`), SIGNED_PATH);
+    assert.equal(scrubUrl(scrubUrl(SIGNED)), SIGNED_PATH);
+  });
+
+  // Fails if: a session token in the query of a file-server link survives
+  it("cut a file-server link with a token back to its path", () => {
+    assert.equal(scrubUrl(AUTUMN), AUTUMN_PATH);
+    assert.equal(scrubUrl(`${AUTUMN}#x`), AUTUMN_PATH);
+    assert.equal(
+      scrubUrl(`https://autumn.example.test?token=${SESSION}`),
+      "https://autumn.example.test",
+    );
+  });
+
+  // Fails if: an address with no query or fragment is changed, or a
+  // question or a lone `?` in plain text loses its mark
+  it("leave an address with no query alone, and plain text too", () => {
+    for (const text of [
+      SIGNED_PATH,
+      `${SIGNED_PATH}/`,
+      AUTUMN_PATH,
+      "blob:https://app.example.test/0b5c6d8e-1f2a-4b3c-8d9e-0a1b2c3d4e5f",
+      "is this ok?",
+      "and/or?",
+      "the #general channel",
+      "1/2 done? yes",
+      "where?x=1 has no address",
+    ]) {
+      assert.equal(scrubUrl(text), text, text);
+    }
+  });
+
+  // Fails if: an address quoted inside longer text, JSON or brackets keeps
+  // its query, or the text around it is lost
+  it("cut addresses inside longer text", () => {
+    assert.equal(
+      scrubUrl(`Failed to fetch ${SIGNED} after 3 tries`),
+      `Failed to fetch ${SIGNED_PATH} after 3 tries`,
+    );
+    assert.equal(
+      scrubUrl(JSON.stringify({ url: AUTUMN, n: 1 })),
+      JSON.stringify({ url: AUTUMN_PATH, n: 1 }),
+    );
+    assert.equal(
+      scrubUrl(`GET <${AUTUMN}> failed: '${SIGNED}'`),
+      `GET <${AUTUMN_PATH}> failed: '${SIGNED_PATH}'`,
+    );
+  });
+
+  // Fails if: any place an event or a breadcrumb carries an address keeps
+  // the query: the page address, its query and fragment sent apart, the
+  // referrer, the transaction, the message, exception text, stack frames,
+  // navigation and request breadcrumbs, console lines and their arguments
+  it("leave no query anywhere in an event or a breadcrumb", () => {
+    const event = {
+      message: `could not load ${SIGNED}`,
+      transaction: `/server/01ABC?token=${SESSION}`,
+      request: {
+        url: AUTUMN,
+        method: "GET",
+        query_string: `token=${SESSION}`,
+        fragment: "frag",
+        headers: { Referer: SIGNED, "User-Agent": "test" },
+      },
+      exception: {
+        values: [
+          {
+            type: "TypeError",
+            value: `Failed to fetch ${AUTUMN}`,
+            stacktrace: {
+              frames: [{ filename: SIGNED, abs_path: AUTUMN, lineno: 1 }],
+            },
+          },
+        ],
+      },
+      breadcrumbs: [
+        { category: "navigation", data: { from: SIGNED, to: AUTUMN } },
+        {
+          category: "fetch",
+          data: { method: "GET", url: SIGNED, status_code: 403 },
+        },
+        { category: "xhr", data: { method: "PUT", url: AUTUMN } },
+        {
+          category: "console",
+          message: `fetch ${SIGNED}`,
+          data: { logger: "console", arguments: ["fetch", AUTUMN, 3] },
+        },
+      ],
+    };
+
+    const scrubbed = scrubEvent(event);
+
+    assertNoSecret(scrubbed);
+    assert.deepEqual(scrubbed.request, {
+      url: AUTUMN_PATH,
+      method: "GET",
+      headers: { Referer: SIGNED_PATH, "User-Agent": "test" },
+    });
+    assert.equal(scrubbed.transaction, "/server/01ABC");
+    assert.deepEqual(scrubbed.breadcrumbs[1].data, {
+      method: "GET",
+      url: SIGNED_PATH,
+      status_code: 403,
+    });
+    assert.deepEqual(scrubbed.breadcrumbs[3].data, {
+      logger: "console",
+      arguments: ["fetch", AUTUMN_PATH, 3],
+    });
+    // The event given is not changed
+    assert.equal(event.request.url, AUTUMN);
+    assert.equal(event.request.query_string, `token=${SESSION}`);
+
+    const crumb = scrubBreadcrumb({
+      category: "navigation",
+      data: { from: SIGNED, to: AUTUMN },
+    });
+    assert.deepEqual(crumb.data, { from: SIGNED_PATH, to: AUTUMN_PATH });
+  });
+
+  // Fails if: the cut restarts at every `/` and backtracks, which on a long
+  // logged string full of slashes stalls the page in the crash reporter
+  it("take time in proportion to the text on a long run of slashes", () => {
+    const text = "a/".repeat(1_000_000);
+    const started = performance.now();
+    const scrubbed = scrubUrl(text);
+    const elapsed = performance.now() - started;
+    assert.equal(scrubbed, text);
+    assert.ok(elapsed < 2000, `${Math.round(elapsed)} ms`);
   });
 });

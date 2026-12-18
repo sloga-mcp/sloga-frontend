@@ -16201,3 +16201,112 @@ msgstr "Animated Cipher badge preview"
 msgid "Every Cipher gets a numbered badge, and the top tier's badge decrypts like this."
 msgstr "Every Cipher gets a numbered badge, and the top tier's badge decrypts like this."
 
+
+#: components/client/protectedCopy.ts
+msgid "Another download is in progress. This one starts when it finishes."
+msgstr "Another download is in progress. This one starts when it finishes."
+
+#: components/app/interface/channels/text/chunkedFileCardView.ts
+msgid "Another file is being saved. Try again when it's done."
+msgstr "Another file is being saved. Try again when it's done."
+
+#: components/app/interface/channels/text/chunkedFileCardView.ts
+msgid "Checking what was already downloaded…"
+msgstr "Checking what was already downloaded…"
+
+#: components/app/interface/channels/text/chunkedFileCardView.ts
+#: components/app/interface/channels/text/chunkedFileCardView.ts
+msgid "Couldn't save this file."
+msgstr "Couldn't save this file."
+
+#: components/app/interface/channels/text/ChunkedFileCard.tsx
+msgid "Download ({size})"
+msgstr "Download ({size})"
+
+#: components/app/interface/channels/text/ChunkedFileCard.tsx
+msgid "Download {file} ({size})"
+msgstr "Download {file} ({size})"
+
+#: components/client/protectedCopy.ts
+msgid "Download canceled."
+msgstr "Download canceled."
+
+#: components/client/protectedCopy.ts
+msgid "Download paused because of too many requests. Try again later."
+msgstr "Download paused because of too many requests. Try again later."
+
+#: components/client/protectedCopy.ts
+msgid "Download paused because the server can't be reached. Check your connection and try again."
+msgstr "Download paused because the server can't be reached. Check your connection and try again."
+
+#: components/app/interface/channels/text/chunkedFileCardView.ts
+msgid "Download this file in the Sloga app."
+msgstr "Download this file in the Sloga app."
+
+#: components/client/protectedCopy.ts
+msgid "Encrypted file downloads are turned off on this server right now."
+msgstr "Encrypted file downloads are turned off on this server right now."
+
+#: components/app/interface/channels/text/chunkedFileCardView.ts
+msgid "Open in the main window to download this file."
+msgstr "Open in the main window to download this file."
+
+#: components/app/interface/channels/text/ChunkedFileCard.tsx
+msgid "Stop downloading {file}"
+msgstr "Stop downloading {file}"
+
+#: components/client/protectedCopy.ts
+msgid "There isn't enough free space on this device to download this file."
+msgstr "There isn't enough free space on this device to download this file."
+
+#: components/app/interface/channels/text/chunkedFileCardView.ts
+msgid "There isn't enough free space on this device to save this file."
+msgstr "There isn't enough free space on this device to save this file."
+
+#: components/client/protectedCopy.ts
+msgid "This file arrived before this app could open files this large. Ask the sender to send it again."
+msgstr "This file arrived before this app could open files this large. Ask the sender to send it again."
+
+#: components/client/protectedCopy.ts
+msgid "This file couldn't be stored on this device."
+msgstr "This file couldn't be stored on this device."
+
+#: components/client/protectedCopy.ts
+msgid "This file is large, so it isn't downloaded automatically."
+msgstr "This file is large, so it isn't downloaded automatically."
+
+#: components/client/protectedCopy.ts
+msgid "This file is no longer available."
+msgstr "This file is no longer available."
+
+#: components/client/protectedCopy.ts
+msgid "This file isn't available on this server."
+msgstr "This file isn't available on this server."
+
+#: components/client/protectedCopy.ts
+msgid "This file was changed after it was sent, so it can't be opened."
+msgstr "This file was changed after it was sent, so it can't be opened."
+
+#: components/client/protectedCopy.ts
+msgid "Today's download allowance is used up. Try again in {hours} hours."
+msgstr "Today's download allowance is used up. Try again in {hours} hours."
+
+#: components/client/protectedCopy.ts
+msgid "Today's download allowance is used up. Try again in {minutes} minutes."
+msgstr "Today's download allowance is used up. Try again in {minutes} minutes."
+
+#: components/client/protectedCopy.ts
+msgid "Today's download allowance is used up. Try again in a minute."
+msgstr "Today's download allowance is used up. Try again in a minute."
+
+#: components/app/interface/channels/text/chunkedFileCardView.ts
+msgid "Verifying…"
+msgstr "Verifying…"
+
+#: components/app/interface/channels/text/chunkedFileCardView.ts
+msgid "Waiting to download…"
+msgstr "Waiting to download…"
+
+#: components/client/protectedCopy.ts
+msgid "Your session has ended. Sign in again to download this file."
+msgstr "Your session has ended. Sign in again to download this file."

@@ -423,3 +423,17 @@ export default {
     ? (import.meta.env.VITE_USER_ID as string)
     : undefined,
 };
+
+/*
+ * The E2EE file sizes the native engine compiles in live in `e2eeSizes.ts`,
+ * which imports nothing and reads no build setting, so code that cannot
+ * load this file (a Node spec, a bundle without Vite's build values) can
+ * load them. Re-exported here so existing imports keep working.
+ */
+export {
+  E2EE_CHUNKED_THRESHOLD,
+  E2EE_CONFIRM_MAX_DESKTOP,
+  E2EE_CONFIRM_MAX_MOBILE,
+  E2EE_STREAMED_CEILING,
+  isChunkedSize,
+} from "./e2eeSizes.ts";

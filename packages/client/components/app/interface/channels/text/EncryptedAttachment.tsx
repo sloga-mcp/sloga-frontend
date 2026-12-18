@@ -1,4 +1,4 @@
-import { Match, Show, Switch, onCleanup } from "solid-js";
+import { Match, Show, Switch, createMemo, onCleanup } from "solid-js";
 
 import { useLingui } from "@lingui-solid/solid/macro";
 import { Message } from "stoat.js";
@@ -6,6 +6,7 @@ import { css } from "styled-system/css";
 import { styled } from "styled-system/jsx";
 
 import type { E2EEAttachmentMeta, E2EEBridge } from "@revolt/client";
+import { E2EE_STREAMED_CEILING, isChunkedSize } from "@revolt/common/lib/env";
 import { useModals } from "@revolt/modal";
 import { canCopyImageToClipboard, copyImageToClipboard } from "@revolt/ui";
 import { MediaSaveButton } from "@revolt/ui/components/features/messaging/elements/MediaSaveButton";
@@ -15,11 +16,74 @@ import { Symbol } from "@revolt/ui/components/utils/Symbol";
 // which imports this file — going through it would close a module cycle on
 // `useMessage` at evaluation time. Message.tsx reaches the menu the same way.
 import { MessageContextMenu } from "../../../menus/MessageContextMenu";
+import { ChunkedFileCard } from "./ChunkedFileCard";
 import { useMessage } from "./Message";
 import { attachmentListed, viewersShowing } from "./disappearingRow";
 
+type EncryptedAttachmentProps = {
+  meta: E2EEAttachmentMeta;
+  messageId: string;
+  message?: Message;
+  e2ee: E2EEBridge;
+};
+
 /**
- * One end-to-end encrypted attachment (slice 3.5).
+ * One end-to-end encrypted attachment.
+ *
+ * The size decides first, before the state or the file type: a file above
+ * the chunked threshold is a file card that downloads and saves natively.
+ * It never gets a render URL, an inline player or the one-shot save. A file
+ * an older build refused as too large, but that this build can fetch, gets
+ * the card with the "arrived too early" copy. Everything else renders as
+ * before.
+ */
+export function EncryptedAttachment(props: EncryptedAttachmentProps) {
+  const tooLarge = () =>
+    props.meta.state === "failed" && props.meta.fail_reason === "too_large";
+
+  const arrivedTooEarly = () =>
+    tooLarge() &&
+    isChunkedSize(props.meta.size) &&
+    props.meta.size <= E2EE_STREAMED_CEILING;
+
+  const chunked = () =>
+    isChunkedSize(props.meta.size) && (!tooLarge() || arrivedTooEarly());
+
+  const target = createMemo(
+    () => ({
+      kind: "dm" as const,
+      messageId: props.messageId,
+      idx: props.meta.idx ?? 0,
+    }),
+    undefined,
+    { equals: (a, b) => a.messageId === b.messageId && a.idx === b.idx },
+  );
+
+  return (
+    <Show
+      when={chunked()}
+      fallback={
+        <OneShotAttachment
+          meta={props.meta}
+          messageId={props.messageId}
+          message={props.message}
+          e2ee={props.e2ee}
+        />
+      }
+    >
+      <ChunkedFileCard
+        e2ee={props.e2ee}
+        target={target()}
+        name={props.meta.name}
+        size={props.meta.size}
+        arrivedTooEarly={arrivedTooEarly()}
+      />
+    </Show>
+  );
+}
+
+/**
+ * One end-to-end encrypted attachment the one-shot path serves (slice 3.5).
  *
  * Renders EXCLUSIVELY from the bridge's reactive attachment metadata and
  * the desktop shell's `e2ee-att` protocol — decryption happens natively
@@ -28,12 +92,7 @@ import { attachmentListed, viewersShowing } from "./disappearingRow";
  * about loss): a pending fetch shows progress, an expired blob says so,
  * and bytes that failed digest verification are never displayed.
  */
-export function EncryptedAttachment(props: {
-  meta: E2EEAttachmentMeta;
-  messageId: string;
-  message?: Message;
-  e2ee: E2EEBridge;
-}) {
+function OneShotAttachment(props: EncryptedAttachmentProps) {
   const { t } = useLingui();
   const modals = useModals();
   const { openModal, showError } = modals;
@@ -68,9 +127,7 @@ export function EncryptedAttachment(props: {
   const save = () =>
     void props.e2ee
       .attachmentSave(props.messageId, props.meta.idx ?? 0)
-      .catch((error) =>
-        console.error("[e2ee] attachment save failed", error),
-      );
+      .catch((error) => console.error("[e2ee] attachment save failed", error));
 
   const kind = () => props.meta.mime.split("/")[0];
 

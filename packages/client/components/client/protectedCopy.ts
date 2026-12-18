@@ -28,6 +28,10 @@ import { t } from "@lingui/core/macro";
 import { humanFileSize } from "../ui/components/utils/files/humanFileSize.ts";
 
 import type {
+  E2EE_CHUNKED_THRESHOLD,
+  E2EE_STREAMED_CEILING,
+} from "../common/lib/env";
+import type {
   CanAttachResult,
   ProtectedAttachRefusal,
   ProtectedFileState,
@@ -50,6 +54,9 @@ import type {
   ProtectedMarkerKind,
   ProtectedToastKind,
   TimelineMarker,
+  TransferError,
+  TransferFailReason,
+  TransferPauseReason,
 } from "./protectedTextTypes";
 
 // ---------------------------------------------------------------------------
@@ -176,6 +183,11 @@ function fileLimitCopy(): string {
 /** Notice `file_load_failed`, file state `failed`. */
 function fileLoadFailedCopy(): string {
   return t`This file couldn't be loaded.`;
+}
+
+/** File state `too_large`, also the transfer failure `too_large`. */
+function fileTooLargeForVersionCopy(): string {
+  return t`This file is too large for this version of Sloga.`;
 }
 
 /** Notice `files_unavailable`, also the fail-closed refusal. */
@@ -1344,8 +1356,16 @@ export function attachRefusalCopy(
   }
 }
 
-/** A file's state line; null when the file itself is what shows. */
-export function fileStateCopy(state: ProtectedFileState): string | null {
+/**
+ * A file's state line; null when the file itself is what shows. `size` is
+ * the row's plaintext size: a `too_large` row of a chunked file (above the
+ * chunked floor, up to the ceiling) arrived before this build could take
+ * it, and says so (plan D8).
+ */
+export function fileStateCopy(
+  state: ProtectedFileState,
+  size?: number | null,
+): string | null {
   switch (state) {
     case "ready":
       return null;
@@ -1358,7 +1378,9 @@ export function fileStateCopy(state: ProtectedFileState): string | null {
     case "unsupported":
       return t`Update Sloga to open this file.`;
     case "too_large":
-      return t`This file is too large for this version of Sloga.`;
+      return arrivedTooEarlySize(size)
+        ? arrivedTooEarlyCopy()
+        : fileTooLargeForVersionCopy();
     case "malformed":
       return t`This file is damaged and can't be opened.`;
     case "conflict":
@@ -1379,6 +1401,152 @@ export function fileStateCopy(state: ProtectedFileState): string | null {
       return t`Files were deleted from Sloga's servers.`;
     default: {
       const _exhaustive: never = state;
+      return fileLoadFailedCopy();
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Chunked files (Phase 4): transfer errors, and files that came too early
+// ---------------------------------------------------------------------------
+
+/**
+ * The engine's chunked floor and streamed ceiling. `env.ts` holds them but
+ * cannot load outside the build, so they are repeated here; the `typeof`
+ * types make tsc refuse any other value.
+ */
+const CHUNKED_FLOOR: typeof E2EE_CHUNKED_THRESHOLD = 90_000_000;
+const STREAMED_CEILING: typeof E2EE_STREAMED_CEILING = 256_000_000_000;
+
+/** Above the chunked floor (as `isChunkedSize`) and at most the ceiling. */
+function arrivedTooEarlySize(size: unknown): boolean {
+  return (
+    typeof size === "number" &&
+    Number.isFinite(size) &&
+    size > CHUNKED_FLOOR &&
+    size <= STREAMED_CEILING
+  );
+}
+
+/**
+ * A chunked file a `too_large` row refused before this build could take
+ * it (plan D8). The card's `arrivedTooEarly` line.
+ */
+export function arrivedTooEarlyCopy(): string {
+  return t`This file arrived before this app could open files this large. Ask the sender to send it again.`;
+}
+
+/** Seconds from `nowMs` to the next 00:00 UTC, at least 1. */
+function secondsToNextUtcDay(nowMs: number): number {
+  const now = new Date(nowMs);
+  const next = Date.UTC(
+    now.getUTCFullYear(),
+    now.getUTCMonth(),
+    now.getUTCDate() + 1,
+  );
+  return Math.max(1, Math.ceil((next - nowMs) / 1000));
+}
+
+/**
+ * A spent daily budget. Native's wait when it knows one (at most a day);
+ * otherwise the wait to the next UTC day, when the budget starts again.
+ */
+function budgetPausedCopy(retryAfterSecs: number, nowMs: number): string {
+  const known =
+    Number.isSafeInteger(retryAfterSecs) &&
+    retryAfterSecs > 0 &&
+    retryAfterSecs <= 86_400;
+  const seconds = known ? retryAfterSecs : secondsToNextUtcDay(nowMs);
+  if (seconds < 120) {
+    return t`Today's download allowance is used up. Try again in a minute.`;
+  }
+  if (seconds <= 7140) {
+    const minutes = Math.ceil(seconds / 60);
+    return t`Today's download allowance is used up. Try again in ${minutes} minutes.`;
+  }
+  const hours = Math.ceil(seconds / 3600);
+  return t`Today's download allowance is used up. Try again in ${hours} hours.`;
+}
+
+/**
+ * A paused chunked download. `retryAfterSecs` is native's wait (0 when it
+ * knows none); `nowMs` is the clock the `budget` wait is counted from.
+ */
+export function transferPauseCopy(
+  reason: TransferPauseReason,
+  retryAfterSecs: number,
+  nowMs: number = Date.now(),
+): string {
+  switch (reason) {
+    case "budget":
+      return budgetPausedCopy(retryAfterSecs, nowMs);
+    case "rate":
+      return t`Download paused because of too many requests. Try again later.`;
+    case "network":
+      return t`Download paused because the server can't be reached. Check your connection and try again.`;
+    case "frozen":
+      return downloadsFrozenCopy();
+    case "feature_off":
+      return t`Encrypted file downloads are turned off on this server right now.`;
+    case "disk":
+      return t`There isn't enough free space on this device to download this file.`;
+    case "cancelled":
+      return t`Download canceled.`;
+    case "confirm":
+      return t`This file is large, so it isn't downloaded automatically.`;
+    default: {
+      const _exhaustive: never = reason;
+      return fileLoadFailedCopy();
+    }
+  }
+}
+
+/**
+ * A failed chunked download. `digest` is only shown after the one automatic
+ * retry (plan D9), so it reads as a changed file.
+ */
+export function transferFailCopy(reason: TransferFailReason): string {
+  switch (reason) {
+    case "auth":
+      return t`Your session has ended. Sign in again to download this file.`;
+    case "bad_base":
+      return t`This file isn't available on this server.`;
+    case "gone":
+      return t`This file is no longer available.`;
+    case "digest":
+      return t`This file was changed after it was sent, so it can't be opened.`;
+    case "too_large":
+      return fileTooLargeForVersionCopy();
+    case "store_io":
+      return t`This file couldn't be stored on this device.`;
+    case "protocol":
+      return fileLoadFailedCopy();
+    default: {
+      const _exhaustive: never = reason;
+      return fileLoadFailedCopy();
+    }
+  }
+}
+
+/** Another chunked download holds the one slot; this one waits for it. */
+export function transferBusyCopy(): string {
+  return t`Another download is in progress. This one starts when it finishes.`;
+}
+
+/** Any parsed transfer error (`parseTransferError`). */
+export function transferErrorCopy(
+  error: TransferError,
+  nowMs: number = Date.now(),
+): string {
+  switch (error.tag) {
+    case "transfer_paused":
+      return transferPauseCopy(error.reason, error.retryAfterSecs, nowMs);
+    case "transfer_failed":
+      return transferFailCopy(error.reason);
+    case "transfer_busy":
+      return transferBusyCopy();
+    default: {
+      const _exhaustive: never = error;
       return fileLoadFailedCopy();
     }
   }

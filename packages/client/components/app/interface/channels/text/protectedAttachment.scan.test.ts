@@ -22,7 +22,10 @@
 //  A8  names are text: the stripped name everywhere, isolated; the buttons
 //      name the file; a row is a live region only after a press on it;
 //  A9  no `styled()` over an imported component, `use:floating` on native
-//      elements only, no barrel of this folder's own package.
+//      elements only, no barrel of this folder's own package;
+//  A10 a file above the chunked floor (size alone) is the chunked card,
+//      ahead of every type branch, and never fetched whole, observed,
+//      given a render URL or saved by the one-shot export.
 //
 // Run: node --conditions=browser --test \
 //   components/app/interface/channels/text/protectedAttachment.scan.test.ts
@@ -87,7 +90,7 @@ test("A1: a file is fetched on screen once, or when asked, and no other way", ()
     squash(download),
     "async function download(pressed: boolean) { " +
       "const bridge = props.e2ee; " +
-      "if (!bridge || held() || !canFetch()) return; " +
+      "if (!bridge || chunked() || held() || !canFetch()) return; " +
       "const channelId = props.channelId; " +
       "if (!protectedFetchAllowed(bridge, channelId)) return; " +
       "const messageId = props.messageId; const meta = props.meta; " +
@@ -118,7 +121,7 @@ test("A1: a file is fetched on screen once, or when asked, and no other way", ()
   assert.equal(count("hold={channel.hold()}"), 1);
   assert.ok(
     squash(CODE).includes(
-      "const canFetch = () => fetchOffered({ state: state(), " +
+      "const canFetch = () => !chunked() && fetchOffered({ state: state(), " +
         "available: props.available, allowed: props.allowed, " +
         "refusal: refusal(), attempt: attempt(), now: now(), });",
     ),
@@ -166,7 +169,7 @@ test("A1: a file is fetched on screen once, or when asked, and no other way", ()
   const effect = between(CODE, "const wanted = autoFetchWanted({", "});");
   assert.equal(
     squash(effect),
-    "const wanted = autoFetchWanted({ state: state(), available: props.available, allowed: props.allowed, visible: visible(), attempt: attempt(), });",
+    "const wanted = autoFetchWanted({ state: state(), available: props.available, allowed: props.allowed, visible: visible(), attempt: attempt(), chunked: chunked(), });",
   );
   assert.match(
     CODE,
@@ -235,7 +238,7 @@ test("A3: a failed file is never the red marker", () => {
   const hint = between(CODE, "const hint = () => {", "\n  };\n");
   assert.equal(
     squash(hint),
-    'const hint = () => { const refused = refusal(); if (refused && held()) { const left = refused.max === null ? null : Math.ceil(heldMs() / 1000); return noticeCopy(refused.notice, left); } if (refused && refused.retryAt === null) { return noticeCopy(refused.notice, refused.max); } if (broken() && state() === "ready" && !canSave()) { return fileStateCopy("type_unsupported"); } return fileStateCopy(state()); };',
+    'const hint = () => { const refused = refusal(); if (refused && held()) { const left = refused.max === null ? null : Math.ceil(heldMs() / 1000); return noticeCopy(refused.notice, left); } if (refused && refused.retryAt === null) { return noticeCopy(refused.notice, refused.max); } if (broken() && state() === "ready" && !canSave()) { return fileStateCopy("type_unsupported"); } return fileStateCopy(state(), props.meta.size); };',
   );
   // The wait shown is what is left of it.
   assert.match(
@@ -250,11 +253,14 @@ test("A4: Save shows behind canSave only", () => {
   const canSave = between(CODE, "const canSave = () =>", "});");
   assert.equal(
     squash(canSave),
-    "const canSave = () => saveOffered({ state: state(), available: props.available, mobileShell, });",
+    "const canSave = () => !chunked() && saveOffered({ state: state(), available: props.available, mobileShell, });",
   );
   assert.match(CODE, /const mobileShell = Capacitor\.isNativePlatform\(\);/);
   const save = between(CODE, "async function save() {", "\n  }\n");
-  assert.match(save, /if \(!bridge \|\| saving \|\| !canSave\(\)\) return;/);
+  assert.match(
+    save,
+    /if \(!bridge \|\| saving \|\| chunked\(\) \|\| !canSave\(\)\) return;/,
+  );
   assert.equal(count("exportProtectedAttachment("), 1);
 
   // Each control that saves sits directly in its own canSave() Show.
@@ -321,7 +327,7 @@ test("A5: fed from the decrypted view and the file state store only", () => {
   assert.equal(count("protectedFileStates.recheck("), 1);
   assert.match(
     squash(CODE),
-    /const state = createMemo\(\(\) => shownState\(\{ file: file\(\), attempt: attempt\(\), mobileShell, hold: props\.hold, now: now\(\), \}\), \);/,
+    /const state = createMemo\(\(\) => shownState\(\{ file: file\(\), attempt: attempt\(\), mobileShell, hold: props\.hold, now: now\(\), chunked: chunked\(\), \}\), \);/,
   );
   assert.match(
     CODE,
@@ -352,7 +358,7 @@ test("A6: a preview that fails to load is the file row, and one re-check", () =>
   const urls = between(CODE, "const url = createMemo(() =>", "\n  );\n");
   assert.match(
     squash(urls),
-    /state\(\) === "ready" && props\.available === true \?/,
+    /state\(\) === "ready" && props\.available === true && !chunked\(\) \?/,
   );
 });
 
@@ -389,8 +395,8 @@ test("A8: names are text, stripped and isolated", () => {
   assert.equal(count('<FileName dir="auto">{name()}</FileName>'), 2);
   assert.equal(
     count("name()"),
-    6,
-    "two rows, the alt text, the viewer, the two labels",
+    7,
+    "two rows, the alt text, the viewer, the two labels, the chunked card",
   );
   assert.ok(
     squash(CODE).includes(
@@ -434,4 +440,70 @@ test("A9: string tags, native elements for use:floating, no own barrel", () => {
     assert.match(tags[tags.length - 1], /^(img|video|audio)$/);
   }
   assert.doesNotMatch(SRC, /from "@revolt\/(app|ui)"/);
+});
+
+test("A10: a large file is the chunked card, ahead of every type, and nothing of the one-shot path", () => {
+  assert.match(
+    SRC,
+    /import \{ E2EE_STREAMED_CEILING, isChunkedSize \} from "@revolt\/common\/lib\/env";/,
+  );
+  assert.match(SRC, /import \{ ChunkedFileCard \} from "\.\/ChunkedFileCard";/);
+  // size alone, the view's, read once
+  assert.equal(count("isChunkedSize("), 1);
+  assert.ok(
+    squash(CODE).includes(
+      "const chunked = createMemo(() => isChunkedSize(props.meta.size));",
+    ),
+  );
+  // the card from the pure answer, only with a bridge
+  const card = between(CODE, "const card = createMemo(() => {", "\n  });\n");
+  assert.equal(
+    squash(card),
+    "const card = createMemo(() => { const bridge = props.e2ee; " +
+      "const how = chunkedShow({ chunked: chunked(), " +
+      "overCeiling: !(props.meta.size <= E2EE_STREAMED_CEILING), " +
+      "file: file(), available: props.available, hold: props.hold, }); " +
+      'return bridge && (how === "card" || how === "arrived_too_early") ' +
+      '? { bridge, arrivedTooEarly: how === "arrived_too_early" } ' +
+      ": undefined; });",
+  );
+  assert.ok(
+    squash(CODE).includes(
+      "const target = createMemo(() => ({ " +
+        'kind: "channel" as const, channelId: props.channelId, ' +
+        "messageId: props.messageId, idx: props.meta.idx, }));",
+    ),
+  );
+  // the Switch's first branch, before every preview
+  assert.deepEqual(
+    [...CODE.matchAll(/<Match when=\{([^}]*)\}>/g)].map((m) => m[1]),
+    [
+      "card()",
+      'previewOf("image")',
+      'previewOf("video")',
+      'previewOf("audio")',
+    ],
+  );
+  assert.equal(count("<ChunkedFileCard"), 1);
+  assert.equal(
+    squash(between(CODE, "<Match when={card()}>", "</Match>")),
+    "<Match when={card()}> {(chunkedCard) => ( <ChunkedFileCard " +
+      "e2ee={chunkedCard().bridge} target={target()} name={name()} " +
+      "size={props.meta.size} " +
+      "arrivedTooEarly={chunkedCard().arrivedTooEarly} /> )} </Match>",
+  );
+  // every way into the one-shot path asks first
+  for (const pin of [
+    "if (!bridge || chunked() || held() || !canFetch()) return;",
+    "if (!bridge || saving || chunked() || !canSave()) return;",
+    "const canFetch = () => !chunked() && fetchOffered(",
+    "const canSave = () => !chunked() && saveOffered(",
+    'state() === "ready" && props.available === true && !chunked() ?',
+    "attempt: attempt(), chunked: chunked(), });",
+    "now: now(), chunked: chunked(), }),",
+    'if (!el || visible() || chunked() || state() !== "pending") return;',
+  ]) {
+    assert.ok(squash(CODE).includes(pin), pin);
+  }
+  assert.equal(count("chunked()"), 9, "the pins above and the card's");
 });
