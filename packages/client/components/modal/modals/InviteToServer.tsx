@@ -5,6 +5,7 @@ import { Trans, useLingui } from "@lingui-solid/solid/macro";
 import { useClient } from "@revolt/client";
 import { attachE2EESendOptions, newMid } from "@revolt/client/e2eeEphemeral";
 import { inviteUrl } from "@revolt/common";
+import { pickInviteChannel } from "@revolt/common/lib/inviteChannel";
 import { useState } from "@revolt/state";
 import {
   enforceSentTimer,
@@ -68,12 +69,8 @@ export function InviteToServerModal(
     setPending(true);
 
     try {
-      // Find a channel in this server we can invite from
-      const channel = props.server.orderedChannels
-        .find((cat) =>
-          cat.channels.find((ch) => ch.havePermission("InviteOthers")),
-        )
-        ?.channels.find((ch) => ch.havePermission("InviteOthers"));
+      // A text channel first: servers without the forum fix refuse a forum
+      const channel = pickInviteChannel(props.server);
 
       if (!channel) {
         showError(new Error(t`No channels available to create an invite for.`));

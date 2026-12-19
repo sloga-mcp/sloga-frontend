@@ -53,13 +53,21 @@ export function CreateInviteModal(
   const { showError } = useModals();
   const state = useState();
   const [link, setLink] = createSignal("...");
+  const [created, setCreated] = createSignal(false);
 
   const concealed = () => streamerModeHides(state.settings, "invites");
 
   const fetchInvite = useMutation(() => ({
     mutationFn: () =>
-      props.channel.createInvite().then(({ _id }) => setLink(inviteUrl(_id))),
-    onError: showError,
+      props.channel.createInvite().then(({ _id }) => {
+        setLink(inviteUrl(_id));
+        setCreated(true);
+      }),
+    // No invite to show: say why and close, rather than leave an empty box
+    onError: (error) => {
+      showError(error);
+      props.onClose();
+    },
   }));
 
   onMount(() => fetchInvite.mutate());
@@ -74,7 +82,7 @@ export function CreateInviteModal(
         {
           text: <Trans>Copy Link</Trans>,
           onClick: () => {
-            navigator.clipboard.writeText(link());
+            if (created()) navigator.clipboard.writeText(link());
             return false;
           },
         },

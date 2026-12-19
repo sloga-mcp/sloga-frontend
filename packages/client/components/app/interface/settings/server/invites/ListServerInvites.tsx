@@ -4,6 +4,7 @@ import { Trans, useLingui } from "@lingui-solid/solid/macro";
 import { useQuery, useQueryClient } from "@tanstack/solid-query";
 import { Server, ServerInvite } from "stoat.js";
 
+import { pickInviteChannel } from "@revolt/common/lib/inviteChannel";
 import { useModals } from "@revolt/modal";
 import {
   Avatar,
@@ -32,6 +33,22 @@ export function ListServerInvites(props: { server: Server }) {
   const serverDoesntHaveChannels = () =>
     !props.server.defaultChannel || props.server.channels.length == 0;
 
+  /**
+   * The channel a new invite goes to: a text channel first, because servers
+   * without the forum fix refuse an invite on a forum
+   */
+  const inviteChannel = () => pickInviteChannel(props.server);
+
+  /**
+   * Why the button is off, if it is
+   */
+  const disabledReason = () =>
+    serverDoesntHaveChannels()
+      ? t`Create a channel before inviting others!`
+      : inviteChannel()
+        ? undefined
+        : t`No channels available to create an invite for.`;
+
   async function deleteInvite(invite: ServerInvite) {
     try {
       await invite.delete();
@@ -45,12 +62,11 @@ export function ListServerInvites(props: { server: Server }) {
   }
 
   async function createInvite() {
-    const defaultChannel =
-      props.server.defaultChannel || props.server.channels[0] || null;
-    if (defaultChannel) {
+    const channel = inviteChannel();
+    if (channel) {
       openModal({
         type: "create_invite",
-        channel: defaultChannel,
+        channel,
       });
     }
   }
@@ -60,11 +76,11 @@ export function ListServerInvites(props: { server: Server }) {
       <Button
         group="standard"
         onPress={createInvite}
-        isDisabled={serverDoesntHaveChannels()}
+        isDisabled={!!disabledReason()}
         use:floating={{
-          tooltip: serverDoesntHaveChannels()
+          tooltip: disabledReason()
             ? {
-                content: t`Create a channel before inviting others!`,
+                content: disabledReason()!,
                 placement: "bottom",
               }
             : undefined,
