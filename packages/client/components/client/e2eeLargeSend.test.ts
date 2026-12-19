@@ -7,7 +7,7 @@
 // (the known-bad controls).
 //
 // Run: node --test --conditions=browser components/client/e2eeLargeSend.test.ts
-// Declared test count: 18.
+// Declared test count: 19.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -1144,6 +1144,32 @@ test("a send stopped by its signal stops between pushes and abandons the stream"
   );
   assert.deepEqual(
     native.args.filter((a) => LARGE_COMMANDS.has(a.cmd)),
+    [],
+  );
+});
+
+test("a send stopped while its stream finishes reports the id and starts no upload", async () => {
+  const { bridge, dm } = await ready();
+  const stop = new AbortController();
+  native.handlers.set("e2ee_attachment_stream_finish", (args) => {
+    stop.abort();
+    return { local_id: args.localId, digest: "d", ciphertext_size: 1 };
+  });
+  const reported: unknown[] = [];
+  const error = await failure(
+    bridge.prepareDraftAttachments(dm, [{ file: fakeFile(25_000_000).file }], {
+      signal: stop.signal,
+      onLargeLocalId: (...a: unknown[]) => reported.push(a),
+    }),
+  );
+  assert.ok(error instanceof lib.E2EESendError);
+  assert.deepEqual(reported, [[0, "L1"]], "the caller can drop it by id");
+  assert.deepEqual(
+    cmds(
+      "e2ee_attachment_stream_abort",
+      "e2ee_attachment_upload",
+      "e2ee_attachment_send_check",
+    ),
     [],
   );
 });

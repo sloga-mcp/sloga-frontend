@@ -91,6 +91,11 @@ const FILE_IDS = () =>
     /\n {2}private async protectedFileIds\([\s\S]*?Promise<string\[\]>/,
   );
 const CANCEL = () => member(SRC, /\n {2}cancelSend\(/);
+const UPLOAD_LARGE = () =>
+  member(
+    SRC,
+    /\n {2}private async uploadLarge\([\s\S]*?Promise<\{ ids: string\[\] \| null \} \| null>/,
+  );
 const RESET = () => member(SRC, /\n {2}private resetProtectedFiles\(/);
 const BIND = () => member(SRC, /\n {2}bindClient\(client: Client\)/);
 
@@ -381,7 +386,11 @@ describe("protected Draft source scans", () => {
       CANCEL(),
       /if \(running\) \{[\s\S]*?e2ee\?\.cancelProtectedSend\?\.\(channel\.id, idempotencyKey\);\s*\}\s*\}$/,
     );
-    assert.equal(count(SRC, "new AbortController()"), 1);
+    // One per protected send, made in that send; the only other one in the
+    // file is each large upload's own stop, made in `uploadLarge`
+    assert.equal(count(send, "new AbortController()"), 1);
+    assert.equal(count(SRC, "new AbortController()"), 2);
+    assert.equal(count(UPLOAD_LARGE(), "stop: new AbortController()"), 1);
     assert.match(FILE_IDS(), /signal: stop,/);
   });
 

@@ -3,7 +3,7 @@
  *
  *     node --conditions=browser --test components/state/stores/Draft.largeUpload.test.ts
  *
- * Declared test count: 15 (the runner also exits 0 when it finds no tests,
+ * Declared test count: 21 (the runner also exits 0 when it finds no tests,
  * so read the count from its summary).
  *
  * Large encrypted files in the outbox of `./Draft.ts` (files above
@@ -25,9 +25,15 @@
  *   good;
  * - Cancel stops the upload natively and pauses the entry; Discard drops
  *   each file natively, then the entry;
+ * - Cancel or Discard while a file streams in aborts the bridge's signal:
+ *   no upload starts; a cancelled entry with nothing in the engine fails
+ *   (Retry sends it again), one with an id is paused; an id reported after
+ *   a Discard is dropped;
  * - one large upload at a time across the store;
  * - a conversation that is not encrypted sends the file the plain way, as
- *   before; a resumed one never does.
+ *   before; a resumed one never does. One known to be unencrypted (its
+ *   send mode, or a device not opted in) never takes the large route; one
+ *   not known on an opted-in device does.
  *
  * `./Draft.ts` is loaded through the `module.registerHooks` substitution
  * `./draftUpload.test.ts` documents. Every import of the module under test
@@ -129,6 +135,9 @@ const { Draft, LARGE_UPLOAD_LOST_SEND_ERROR } = await import(UNDER_TEST);
 /** `LEGACY_ONE_SHOT`: files above it take the large route */
 const LEGACY_ONE_SHOT = 20_971_520;
 
+/** What the bridge's stop says (`uploadPauseCopy("cancelled")`) */
+const CANCELLED = "Upload canceled.";
+
 type Entry = {
   idempotencyKey: string;
   status: string;
@@ -170,12 +179,61 @@ async function flush() {
 }
 
 /**
+ * Stand in for the plain route's single-request upload (files up to the
+ * chunked threshold): every request succeeds with `xhr-<n>`
+ * @returns Puts the real one back
+ */
+function fakeXhr(): () => void {
+  const scope = globalThis as { XMLHttpRequest?: unknown };
+  const before = scope.XMLHttpRequest;
+  let n = 0;
+  scope.XMLHttpRequest = class {
+    readyState = 0;
+    status = 0;
+    response: unknown = null;
+    responseType = "";
+    timeout = 0;
+    #on = new Map<string, (() => void)[]>();
+    #upload = new Map<string, (() => void)[]>();
+    upload = {
+      addEventListener: (name: string, fn: () => void) =>
+        this.#upload.set(name, [...(this.#upload.get(name) ?? []), fn]),
+    };
+    addEventListener(name: string, fn: () => void) {
+      this.#on.set(name, [...(this.#on.get(name) ?? []), fn]);
+    }
+    open() {}
+    setRequestHeader() {}
+    send() {
+      queueMicrotask(() => {
+        for (const fn of this.#upload.get("load") ?? []) fn();
+        this.readyState = 4;
+        this.status = 200;
+        this.response = { id: `xhr-${++n}` };
+        for (const fn of this.#on.get("loadend") ?? []) fn();
+      });
+    }
+  };
+  return () => {
+    scope.XMLHttpRequest = before;
+  };
+}
+
+/**
  * A Draft over a real solid store, two channels and a client whose bridge
  * streams large files in (reporting each id), uploads them, and answers
  * the large-upload calls
  */
 function harness(
-  options: { stored?: unknown; type?: string; pending?: string[] } = {},
+  options: {
+    stored?: unknown;
+    type?: string;
+    pending?: string[];
+    /** The bridge's send mode by conversation (DM: `peer-<channel>`) */
+    modes?: Record<string, string>;
+    /** This device's E2EE status; absent: not read yet */
+    status?: { enabled: boolean; published: boolean };
+  } = {},
 ) {
   const probe = new Draft({} as never);
   const initial = options.stored
@@ -192,14 +250,23 @@ function harness(
   draft.hydrate();
 
   const log = {
-    prepares: [] as { items: number; largeLocalIds?: (string | undefined)[] }[],
+    prepares: [] as {
+      items: number;
+      largeLocalIds?: (string | undefined)[];
+      signal?: AbortSignal;
+    }[],
     begins: 0,
+    /** Streams abandoned because the signal was aborted */
+    streamAborts: 0,
+    /** Native uploads started, by local id */
+    uploads: [] as string[],
     cancels: [] as string[],
     discards: [] as string[],
     resumes: [] as string[],
   };
   const sends: Sent[] = [];
   const holds: Promise<void>[] = [];
+  const streamHolds: { wait: Promise<void>; finishes: boolean }[] = [];
   const outcomes: (Outcome | undefined)[] = [];
   const sendFailures: unknown[] = [];
   const resumeFails = new Set<string>();
@@ -208,6 +275,7 @@ function harness(
   const channelOf = (id: string) => ({
     id,
     type: options.type ?? "DirectMessage",
+    recipient: { id: `peer-${id}` },
     async sendMessage(data: Record<string, unknown>, key: string) {
       sends.push({
         channel: id,
@@ -230,6 +298,10 @@ function harness(
   ]);
 
   const e2ee = {
+    sendModes: {
+      get: (conversationId: string) => options.modes?.[conversationId],
+    },
+    status: { get: () => options.status },
     setProtectedOutboxKeys() {},
     willSplitFirstSend: async () => false,
     isEncryptedMessage: () => true,
@@ -239,6 +311,7 @@ function harness(
       opts?: {
         largeLocalIds?: (string | undefined)[];
         onLargeLocalId?: (index: number, localId: string) => void;
+        signal?: AbortSignal;
       },
     ) {
       log.prepares.push({
@@ -246,20 +319,40 @@ function harness(
         largeLocalIds: opts?.largeLocalIds
           ? [...opts.largeLocalIds]
           : undefined,
+        signal: opts?.signal,
       });
       const outcome = outcomes.shift();
       // The conversation is not encrypted: the plain route takes the files
       if (outcome === "plain") return null;
 
+      // The bridge's stop (`#largeCancelled`)
+      const stopped = () =>
+        Object.assign(new Error(CANCELLED), {
+          name: "E2EESendError",
+          kind: "delivery_failed",
+        });
       const ids: string[] = [];
       for (const [index, { file }] of items.entries()) {
         if (file.size > LEGACY_ONE_SHOT) {
           let id = opts?.largeLocalIds?.[index];
           if (!id) {
+            if (opts?.signal?.aborted) throw stopped();
             log.begins++;
             id = lid(++next);
+            // Its slices are still going in: the stream is abandoned if the
+            // signal is aborted meanwhile, unless it was already finishing
+            const stream = streamHolds.shift();
+            if (stream) {
+              await stream.wait;
+              if (opts?.signal?.aborted && !stream.finishes) {
+                log.streamAborts++;
+                throw stopped();
+              }
+            }
             opts?.onLargeLocalId?.(index, id);
           }
+          // Streamed and reported: stopped now, no upload starts
+          if (opts?.signal?.aborted) throw stopped();
           ids.push(id);
         } else {
           ids.push(`small-${++next}`);
@@ -267,6 +360,7 @@ function harness(
       }
 
       // The upload itself
+      log.uploads.push(...ids.filter((id) => !id.startsWith("small-")));
       const hold = holds.shift();
       if (hold) await hold;
       if (outcome && "pause" in outcome) {
@@ -335,6 +429,19 @@ function harness(
     hold(): () => void {
       let release!: () => void;
       holds.push(new Promise<void>((resolve) => (release = resolve)));
+      return () => release();
+    },
+    /**
+     * The next new stream waits, mid-file, until the returned function is
+     * called; `finishes`: it was already finishing, so it ends with its id
+     * even when stopped meanwhile
+     */
+    holdStream(finishes = false): () => void {
+      let release!: () => void;
+      streamHolds.push({
+        wait: new Promise<void>((resolve) => (release = resolve)),
+        finishes,
+      });
       return () => release();
     },
     /** The next sends throw these, in order */
@@ -641,6 +748,102 @@ describe("Cancel and Discard", () => {
     assert.equal(h.sends.length, 0);
     assert.equal(h.entries().length, 0, "not put back");
   });
+
+  it("Cancel while a file streams in: streaming stops, no upload starts, and with nothing in the engine the entry fails, for Retry to send again", async () => {
+    const h = harness();
+    const go = h.holdStream();
+    const done = send(h, "video", [bigFile("a.mp4")]);
+    await flush();
+    const [entry] = h.entries();
+    assert.equal(entry.status, "uploading");
+    assert.deepEqual(entry.largeLocalIds, [null], "no id yet");
+    assert.ok(h.log.prepares[0].signal, "preparation gets a signal");
+
+    await h.draft.cancelUpload(entry.mid);
+    assert.equal(h.log.prepares[0].signal?.aborted, true, "stopped at once");
+    go();
+    await done;
+
+    assert.equal(h.log.streamAborts, 1, "the stream is abandoned");
+    assert.deepEqual(h.log.uploads, [], "no upload started");
+    assert.equal(h.sends.length, 0, "nothing sent");
+    assert.equal(h.caught, undefined);
+    const [after] = h.entries();
+    assert.equal(after.status, "failed", "nothing to resume");
+    assert.equal(after.pauseReason, undefined);
+    assert.equal(after.permanent, undefined);
+    assert.equal(after.error, CANCELLED);
+
+    h.draft.retrySend(h.client, h.channel(), after.idempotencyKey);
+    await flush();
+    assert.equal(h.log.begins, 2, "streamed again");
+    assert.deepEqual(h.log.uploads, [lid(2)]);
+    assert.equal(h.sends.length, 1);
+    assert.deepEqual(h.sends[0].data.e2eeAttachments, [lid(2)]);
+    assert.equal(h.entries().length, 0);
+  });
+
+  it("Cancel as a file's stream finishes: its id is kept, no upload starts, and the entry is paused to resume under it", async () => {
+    const h = harness();
+    const go = h.holdStream(true);
+    const done = send(h, "video", [bigFile("a.mp4")]);
+    await flush();
+    const [entry] = h.entries();
+    await h.draft.cancelUpload(entry.mid);
+    go();
+    await done;
+
+    assert.deepEqual(h.log.uploads, [], "no upload started");
+    assert.equal(h.sends.length, 0);
+    const [after] = h.entries();
+    assert.equal(after.status, "paused");
+    assert.equal(after.pauseReason, "cancelled");
+    assert.deepEqual(after.largeLocalIds, [lid(1)]);
+
+    await h.draft.resumeUpload(entry.mid);
+    assert.equal(h.log.begins, 1, "not streamed again");
+    assert.deepEqual(h.log.uploads, [lid(1)]);
+    assert.equal(h.sends.length, 1);
+  });
+
+  it("Discard while a file streams in: streaming stops, no upload starts, the entry goes", async () => {
+    const h = harness();
+    const go = h.holdStream();
+    const done = send(h, "video", [bigFile("a.mp4")]);
+    await flush();
+    const [entry] = h.entries();
+    await h.draft.discardUpload(entry.mid);
+    assert.equal(h.log.prepares[0].signal?.aborted, true, "stopped at once");
+    assert.equal(h.entries().length, 0, "the entry goes at once");
+    go();
+    await done;
+    await flush();
+
+    assert.equal(h.log.streamAborts, 1, "the stream is abandoned");
+    assert.deepEqual(h.log.uploads, []);
+    assert.deepEqual(h.log.discards, [], "nothing in the engine");
+    assert.equal(h.sends.length, 0);
+    assert.equal(h.entries().length, 0, "not put back");
+    assert.equal(h.caught, undefined);
+  });
+
+  it("Discard as a file's stream finishes: the id reported after it is dropped, no upload starts", async () => {
+    const h = harness();
+    const go = h.holdStream(true);
+    const done = send(h, "video", [bigFile("a.mp4")]);
+    await flush();
+    const [entry] = h.entries();
+    await h.draft.discardUpload(entry.mid);
+    go();
+    await done;
+    await flush();
+
+    assert.deepEqual(h.log.discards, [lid(1)], "dropped as it came");
+    assert.deepEqual(h.log.uploads, [], "no upload started");
+    assert.equal(h.sends.length, 0);
+    assert.equal(h.entries().length, 0, "not put back");
+    assert.equal(h.caught, undefined);
+  });
 });
 
 // ---- one at a time ---------------------------------------------------------------------------
@@ -672,6 +875,66 @@ describe("concurrency", () => {
 // ---- plain route ---------------------------------------------------------------------------------
 
 describe("the plain route", () => {
+  it("a DM known to be unencrypted: a 50 MB file goes the plain way at once, not behind another chat's large upload", async () => {
+    const h = harness({
+      modes: { "peer-C2": "plaintext" },
+      status: { enabled: true, published: true },
+    });
+    const release = h.hold();
+    const first = send(h, "a", [bigFile("a.mp4")], "C1");
+    await flush();
+    assert.equal(h.entries("C1")[0]?.status, "uploading");
+
+    h.outcome("plain");
+    const restore = fakeXhr();
+    try {
+      const second = send(h, "b", [bigFile("b.bin", 50_000_000)], "C2");
+      await flush();
+      assert.equal(h.log.prepares.length, 2, "not behind the other upload");
+      assert.equal(h.log.prepares[1].largeLocalIds, undefined, "plain call");
+      assert.equal(h.log.prepares[1].signal, undefined);
+      assert.deepEqual(
+        h.sends.map((s) => s.channel),
+        ["C2"],
+        "sent while the other one uploads",
+      );
+      assert.deepEqual(h.sends[0].data.attachments, ["xhr-1"]);
+      assert.equal(h.sends[0].data.e2eeAttachments, undefined);
+      assert.equal(h.entries("C2").length, 0);
+      await second;
+      assert.equal(h.caught, undefined);
+    } finally {
+      restore();
+    }
+
+    release();
+    await first;
+    assert.deepEqual(
+      h.sends.map((s) => s.channel),
+      ["C2", "C1"],
+    );
+  });
+
+  it("a send mode not read yet: the large route on a device that is opted in, the plain one on a device that is not", async () => {
+    const h = harness({ status: { enabled: true, published: true } });
+    const release = h.hold();
+    const done = send(h, "video", [bigFile("a.mp4", 50_000_000)]);
+    await flush();
+    assert.equal(h.entries()[0]?.status, "uploading");
+    assert.deepEqual(h.log.prepares[0].largeLocalIds, [undefined]);
+    assert.ok(h.log.prepares[0].signal);
+    release();
+    await done;
+    assert.deepEqual(h.sends[0].data.e2eeAttachments, [lid(1)]);
+
+    const off = harness({ status: { enabled: false, published: false } });
+    off.outcome("plain");
+    await send(off, "hi", [bigFile("b.bin", 100_000_000)]);
+    assert.equal(off.caught, undefined);
+    assert.equal(off.log.prepares[0].largeLocalIds, undefined, "plain call");
+    assert.deepEqual(off.sends[0].data.attachments, ["autumn-1"]);
+  });
+
   it("a large file in a conversation that is not encrypted goes the plain way, as before", async () => {
     const h = harness({ type: "Group" });
     h.outcome("plain");

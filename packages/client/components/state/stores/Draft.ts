@@ -717,6 +717,7 @@ type FirstSendAdapter = {
  * for a text message. `largeLocalIds`: by item, the local id a large file
  * already has (it is uploaded under it, never streamed in again);
  * `onLargeLocalId` hands over each one the engine gives a large file.
+ * `signal`: aborted, streaming stops and no upload starts.
  */
 type PrepareAttachments = (
   channel: Channel,
@@ -725,8 +726,20 @@ type PrepareAttachments = (
     textWentPlain?: boolean;
     largeLocalIds?: (string | undefined)[];
     onLargeLocalId?: (index: number, localId: string) => void;
+    signal?: AbortSignal;
   },
 ) => Promise<string[] | null>;
+
+/**
+ * The bridge's send modes and this device's E2EE status, read structurally
+ * like `PrepareAttachments`
+ */
+interface SendModeView {
+  sendModes?: { get(conversationId: string): unknown };
+  status?: {
+    get(key: "state"): { enabled?: boolean; published?: boolean } | undefined;
+  };
+}
 
 /**
  * The bridge's calls for large encrypted files, read structurally like
@@ -745,12 +758,14 @@ interface LargeUploadPlane {
  * What was asked of one large upload while it runs or waits its turn
  */
 interface LargeRun {
-  /** Stop it and keep the entry paused */
+  /** Stop it and never send it (`settleCancelled`) */
   cancel?: true;
   /** Its entry is gone: send nothing, and drop every file it streams */
   discard?: true;
   /** Local ids the engine gave its files so far */
   ids: string[];
+  /** Aborted by Cancel or Discard: streaming stops and no upload starts */
+  stop: AbortController;
 }
 
 /**
@@ -1880,7 +1895,8 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     // the store, under an entry shown as uploading: it is not sent, and its
     // timer does not start, until every one of them is up
     const large =
-      !kept && (!!reloaded || (!!e2ee && this.hasLargeFiles(channel, draft)));
+      !kept &&
+      (!!reloaded || (!!e2ee && this.hasLargeFiles(e2ee, channel, draft)));
     const timerWaited = awaitsLargeUpload({
       largeLocalIds: (draft as Partial<UnsentMessage>).largeLocalIds ?? [],
       largeUploaded: (draft as Partial<UnsentMessage>).largeUploaded,
@@ -2358,21 +2374,47 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
 
   /**
    * Whether a send has encrypted files that take the large route: one
-   * above `LEGACY_ONE_SHOT` in a conversation that may be encrypted, or an
-   * entry that already went that way
+   * above `LEGACY_ONE_SHOT` in a conversation not known to be unencrypted,
+   * or an entry that already went that way
+   * @param e2ee Bridge
    * @param channel Channel
    * @param draft Draft or outbox entry
    */
-  private hasLargeFiles(channel: Channel, draft: DraftData): boolean {
+  private hasLargeFiles(
+    e2ee: object,
+    channel: Channel,
+    draft: DraftData,
+  ): boolean {
     if (channel.type !== "DirectMessage" && channel.type !== "Group") {
       return false;
     }
     if (Array.isArray((draft as Partial<UnsentMessage>).largeLocalIds)) {
       return true;
     }
+    if (this.knownPlain(e2ee, channel)) return false;
     return (draft.files ?? []).some(
       (id) => (this.fileCache[id]?.file.size ?? 0) > LEGACY_ONE_SHOT,
     );
+  }
+
+  /**
+   * Whether a DM or group is known to send unencrypted, read as the
+   * composer reads it: its send mode is plaintext, or it has none yet and
+   * this device's own status says it is not opted in. Anything not known
+   * may go encrypted. Only the route depends on it: preparation decides
+   * from native either way and never sends an encrypted chat's file plain.
+   * @param e2ee Bridge
+   * @param channel Channel
+   */
+  private knownPlain(e2ee: object, channel: Channel): boolean {
+    const conversationId =
+      channel.type === "Group" ? channel.id : channel.recipient?.id;
+    if (!conversationId) return false;
+    const view = e2ee as SendModeView;
+    const mode = view.sendModes?.get(conversationId);
+    if (mode !== undefined) return mode === "plaintext";
+    const status = view.status?.get("state");
+    return !!status && !(status.enabled && status.published);
   }
 
   /**
@@ -2500,7 +2542,9 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     textWent: UnsentMessage["textWent"],
     reloaded: string[] | null,
   ): Promise<{ ids: string[] | null } | null> {
-    const run: LargeRun = { ids: [] };
+    const run: LargeRun = { ids: [], stop: new AbortController() };
+    // A run it replaces streams no further
+    this.largeRuns.get(mid)?.stop.abort();
     this.largeRuns.set(mid, run);
     // Replaced by a later run for the same entry (Resume after Cancel)
     const superseded = () => this.largeRuns.get(mid) !== run;
@@ -2521,6 +2565,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
           largeLocalIds: stored.map((id) => id ?? undefined),
           onLargeLocalId: (index, localId) =>
             this.noteLargeLocalId(channel.id, key, run, e2ee, index, localId),
+          signal: run.stop.signal,
         },
       );
       return { ids };
@@ -2534,9 +2579,14 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
         up = await job;
       } catch (error) {
         if (superseded() || gone()) return null;
+        // Stopped by Cancel: what it threw is the stop, not a failure
+        if (run.cancel) {
+          this.settleCancelled(channel.id, key, error);
+          return null;
+        }
         throw error;
       }
-      if (!up || superseded()) return null;
+      if (superseded()) return null;
 
       // Deleted meanwhile (`cancelSend`): what it streamed is dropped
       if (gone()) {
@@ -2544,15 +2594,13 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
         return null;
       }
 
-      // Cancelled after its files were up: kept paused, never sent. Resume
-      // uploads them again under their ids, which answers at once.
+      // Cancelled, even after its files were up: never sent. Resume uploads
+      // them again under their ids, which answers at once.
       if (run.cancel) {
-        this.patchEntry(channel.id, key, {
-          status: "paused",
-          pauseReason: "cancelled",
-        });
+        this.settleCancelled(channel.id, key);
         return null;
       }
+      if (!up) return null;
 
       // Never sent without its large files: not plain, not without one
       const recorded = (this.entryOf(channel.id, key)?.largeLocalIds ?? [])
@@ -2662,6 +2710,33 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
         .then(() => plane?.discardLargeUpload?.(id))
         .catch(() => {});
     }
+  }
+
+  /**
+   * The state of an entry whose upload Cancel stopped. With a file the
+   * engine holds it is paused, to resume under its ids. With none, nothing
+   * is kept in the engine or on the server, so there is nothing to resume:
+   * it fails, and Retry sends it again from its files.
+   * @param channelId Channel ID
+   * @param key Entry key
+   * @param error What the stopped upload threw, if it threw
+   */
+  private settleCancelled(channelId: string, key: string, error?: unknown) {
+    const entry = this.entryOf(channelId, key);
+    if (!entry) return;
+    if (entry.largeLocalIds?.some(isLocalId)) {
+      this.patchEntry(channelId, key, {
+        status: "paused",
+        pauseReason: "cancelled",
+        error: undefined,
+      });
+      return;
+    }
+    this.patchEntry(channelId, key, {
+      status: "failed",
+      pauseReason: undefined,
+      error: error === undefined ? undefined : describeSendError(error),
+    });
   }
 
   /**
@@ -3556,8 +3631,9 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
   }
 
   /**
-   * Stop an upload (Cancel on the row): the engine stops it and the entry
-   * is paused, never sent until resumed
+   * Stop an upload (Cancel on the row): streaming stops, the engine stops
+   * the upload, and the entry is never sent until resumed. It is paused,
+   * or failed when no file reached the engine (`settleCancelled`).
    * @param mid Entry id
    */
   async cancelUpload(mid: string): Promise<void> {
@@ -3566,11 +3642,11 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     const { channelId, entry } = found;
 
     const run = this.largeRuns.get(mid);
-    if (run) run.cancel = true;
-    this.patchEntry(channelId, entry.idempotencyKey, {
-      status: "paused",
-      pauseReason: "cancelled",
-    });
+    if (run) {
+      run.cancel = true;
+      run.stop.abort();
+    }
+    this.settleCancelled(channelId, entry.idempotencyKey);
 
     const plane = this.largePlane();
     for (const id of (entry.largeLocalIds ?? []).filter(isLocalId)) {
@@ -3597,13 +3673,22 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
       throw new LargeUploadResumeError("unavailable");
     }
 
+    // Its streaming stops now; an id the engine reports after this is
+    // dropped as it comes (`noteLargeLocalId`)
     const run = this.largeRuns.get(mid);
-    if (run) run.discard = true;
+    if (run) {
+      run.discard = true;
+      run.stop.abort();
+    }
     try {
       for (const id of ids) await plane!.discardLargeUpload!(id);
     } catch (error) {
-      // Kept as it was; one whose upload ended meanwhile is paused
-      if (run) delete run.discard;
+      // Kept, stopped as by Cancel; one whose upload ended meanwhile is
+      // paused
+      if (run) {
+        delete run.discard;
+        run.cancel = true;
+      }
       if (
         !this.largeRuns.has(mid) &&
         this.entryOf(channelId, key)?.status === "uploading"
