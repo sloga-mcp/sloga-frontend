@@ -3,7 +3,7 @@
  *
  *     node --conditions=browser --test components/state/stores/Draft.largeUpload.test.ts
  *
- * Declared test count: 21 (the runner also exits 0 when it finds no tests,
+ * Declared test count: 30 (the runner also exits 0 when it finds no tests,
  * so read the count from its summary).
  *
  * Large encrypted files in the outbox of `./Draft.ts` (files above
@@ -33,7 +33,12 @@
  * - a conversation that is not encrypted sends the file the plain way, as
  *   before; a resumed one never does. One known to be unencrypted (its
  *   send mode, or a device not opted in) never takes the large route; one
- *   not known on an opted-in device does.
+ *   not known on an opted-in device does;
+ * - a timed message waiting on its large files keeps its text no longer
+ *   than the engine keeps them (a day from when it was queued), nor once
+ *   the engine no longer lists one of them after a reload: it is removed
+ *   (a failed row says so) and the engine drops its files. Untimed ones
+ *   are kept as before.
  *
  * `./Draft.ts` is loaded through the `module.registerHooks` substitution
  * `./draftUpload.test.ts` documents. Every import of the module under test
@@ -128,7 +133,8 @@ registerHooks({
   },
 });
 
-const { Draft, LARGE_UPLOAD_LOST_SEND_ERROR } = await import(UNDER_TEST);
+const { Draft, LARGE_UPLOAD_LOST_SEND_ERROR, LARGE_UPLOAD_KEEP_MS } =
+  await import(UNDER_TEST);
 
 // ---- fixtures ---------------------------------------------------------------
 
@@ -233,20 +239,24 @@ function harness(
     modes?: Record<string, string>;
     /** This device's E2EE status; absent: not read yet */
     status?: { enabled: boolean; published: boolean };
+    /** No bridge bound yet (the app binds its client later) */
+    unbound?: boolean;
   } = {},
 ) {
-  const probe = new Draft({} as never);
-  const initial = options.stored
-    ? probe.clean(options.stored as never)
-    : probe.default();
-  const [store, setStore] = createStore({ draft: initial });
+  // Read back by the store that then holds it, as `State.hydrate()` does
+  let store!: { draft: ReturnType<InstanceType<typeof Draft>["default"]> };
+  let setStore!: unknown;
   const state = {
     get: (key: "draft") => store[key],
     set: (...args: unknown[]) =>
-      (setStore as unknown as (...args: unknown[]) => void)(...args),
+      (setStore as (...args: unknown[]) => void)(...args),
     layout: { getSectionState: () => true },
   };
   const draft = new Draft(state as never);
+  const initial = options.stored
+    ? draft.clean(options.stored as never)
+    : draft.default();
+  [store, setStore] = createStore({ draft: initial });
   draft.hydrate();
 
   const log = {
@@ -409,7 +419,7 @@ function harness(
     plainWriteGuard: () => {},
     e2ee,
   };
-  draft.bindClient(client as never);
+  if (!options.unbound) draft.bindClient(client as never);
 
   const h = {
     draft,
@@ -484,6 +494,39 @@ async function pausedEntry(content = "video", names = ["a.mp4"]) {
   const [entry] = h.entries();
   assert.equal(entry?.status, "paused");
   return { h, entry };
+}
+
+/**
+ * The engine's keep window for an unsent large file (`e2ee-core`: the
+ * unsent-row prune's 24 h), written out so a wrong constant fails
+ */
+const DAY = 24 * 60 * 60 * 1000;
+
+/** A paused timed entry ("secret", 30 s timer) with one large file */
+async function timedPausedEntry(options: Parameters<typeof harness>[0] = {}) {
+  const h = harness(options);
+  h.draft.setDraftTimer("C1", 30);
+  h.outcome({ pause: "network" });
+  await send(h, "secret", [bigFile("a.mp4")]);
+  const [entry] = h.entries();
+  assert.equal(entry?.status, "paused");
+  assert.equal(entry.ttlS, 30);
+  return { h, entry };
+}
+
+/** Whether the text "secret" is anywhere a reload would read back */
+const storesSecret = (h: Harness) =>
+  JSON.stringify(h.persisted()).includes("secret");
+
+/** The row left in place of a removed timed message */
+function assertRemoved(h: Harness, key: string) {
+  const row = h.entries().find((e) => e.idempotencyKey === key);
+  assert.ok(row, "a row says it was removed");
+  assert.equal(row.dropped, "expired");
+  assert.equal(row.status, "failed");
+  assert.equal(row.content, "");
+  assert.equal(row.largeLocalIds, undefined);
+  assert.equal(storesSecret(h), false, "its text is not stored");
 }
 
 afterEach(() => {
@@ -971,5 +1014,154 @@ describe("the plain route", () => {
     );
     assert.equal(h.entries()[0].status, "failed");
     assert.deepEqual(h.entries()[0].largeLocalIds, [lid(1)]);
+  });
+});
+
+// ---- timed messages waiting on large files ------------------------------------------------------
+
+describe("a timed message waiting on its large files", () => {
+  it("keeps its text no longer than the engine's keep window of a day", () => {
+    assert.equal(LARGE_UPLOAD_KEEP_MS, DAY);
+  });
+
+  it("read back a day after it was queued: removed, its text not stored, and the engine drops its files; a minute younger it stays paused", async () => {
+    mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+    const { h, entry } = await timedPausedEntry();
+    const saved = h.persisted();
+    assert.equal(JSON.stringify(saved).includes("secret"), true);
+
+    mock.timers.tick(DAY - 60_000);
+    const young = harness({ stored: saved, pending: [lid(1)] });
+    await flush();
+    assert.equal(young.entries()[0].status, "paused", "a minute younger");
+    assert.equal(young.entries()[0].content, "secret");
+    assert.deepEqual(young.log.discards, []);
+
+    mock.timers.tick(60_000);
+    const old = harness({ stored: saved, pending: [lid(1)] });
+    await flush();
+    assertRemoved(old, entry.idempotencyKey);
+    assert.deepEqual(old.log.discards, [lid(1)]);
+    assert.deepEqual(old.log.resumes, []);
+    assert.equal(old.sends.length, 0);
+  });
+
+  it("read back when the engine no longer lists one of its files: removed, and the engine drops the files; one it lists stays paused", async () => {
+    const { h, entry } = await timedPausedEntry();
+    const saved = h.persisted();
+
+    const listed = harness({ stored: saved, pending: [lid(1)] });
+    await flush();
+    assert.equal(listed.entries()[0].status, "paused");
+    assert.equal(listed.entries()[0].content, "secret");
+    assert.deepEqual(listed.log.discards, []);
+
+    const gone = harness({ stored: saved, pending: [] });
+    await flush();
+    assertRemoved(gone, entry.idempotencyKey);
+    assert.deepEqual(gone.log.discards, [lid(1)]);
+    assert.equal(gone.sends.length, 0);
+  });
+
+  it("read back a day after it was queued with no bridge bound yet: its text is gone at once, and the engine drops its files once one is", async () => {
+    mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+    const { h, entry } = await timedPausedEntry();
+    const saved = h.persisted();
+    mock.timers.tick(DAY);
+
+    const reloaded = harness({
+      stored: saved,
+      pending: [lid(1)],
+      unbound: true,
+    });
+    await flush();
+    assertRemoved(reloaded, entry.idempotencyKey);
+    assert.deepEqual(reloaded.log.discards, [], "no bridge yet");
+
+    reloaded.draft.bindClient(reloaded.client as never);
+    await flush();
+    assert.deepEqual(reloaded.log.discards, [lid(1)]);
+    assertRemoved(reloaded, entry.idempotencyKey);
+  });
+
+  it("an untimed one is kept as before: past a day, or with a file the engine no longer lists", async () => {
+    mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+    const { h } = await pausedEntry("plain text");
+    const saved = h.persisted();
+    mock.timers.tick(2 * DAY);
+    const reloaded = harness({ stored: saved, pending: [] });
+    await flush();
+    mock.timers.tick(2 * DAY);
+    await flush();
+    const [row] = reloaded.entries();
+    assert.equal(row.status, "paused");
+    assert.equal(row.content, "plain text");
+    assert.deepEqual(reloaded.log.discards, []);
+  });
+
+  it("paused in this session: removed a day after it was queued, its files dropped", async () => {
+    mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+    const { h, entry } = await timedPausedEntry();
+    mock.timers.tick(DAY - 1_000);
+    await flush();
+    assert.equal(h.entries()[0].status, "paused", "not before");
+    mock.timers.tick(2_000);
+    await flush();
+    assertRemoved(h, entry.idempotencyKey);
+    assert.deepEqual(h.log.discards, [lid(1)]);
+  });
+
+  it("still uploading a day after it was queued: its upload stops, the engine drops its files, and nothing is sent when the upload ends", async () => {
+    mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000_000 });
+    const h = harness();
+    h.draft.setDraftTimer("C1", 30);
+    const release = h.hold();
+    const done = send(h, "secret", [bigFile("a.mp4")]);
+    await flush();
+    const [entry] = h.entries();
+    assert.equal(entry.status, "uploading");
+
+    mock.timers.tick(DAY + 100);
+    await flush();
+    assertRemoved(h, entry.idempotencyKey);
+    assert.equal(h.log.prepares[0].signal?.aborted, true, "upload stopped");
+    assert.deepEqual(h.log.discards, [lid(1)]);
+
+    release();
+    await done;
+    await flush();
+    assert.equal(h.sends.length, 0, "nothing sent");
+    assertRemoved(h, entry.idempotencyKey);
+  });
+
+  it("Resume a day after it was queued: removed, nothing uploaded or sent", async () => {
+    // The clock only: the day's own check is not what removes it here
+    mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+    const { h, entry } = await timedPausedEntry();
+    mock.timers.tick(DAY);
+    await h.draft.resumeUpload(entry.mid);
+    assertRemoved(h, entry.idempotencyKey);
+    assert.equal(h.log.prepares.length, 1, "not prepared again");
+    assert.deepEqual(h.log.discards, [lid(1)]);
+    assert.equal(h.sends.length, 0);
+  });
+
+  it("Resume after a reload of a file the engine lost meanwhile: removed, never failed with its text kept", async () => {
+    const { h, entry } = await timedPausedEntry();
+    const options = { stored: h.persisted(), pending: [lid(1)] };
+    const reloaded = harness(options);
+    await flush();
+    assert.equal(reloaded.entries()[0].status, "paused");
+
+    options.pending = [];
+    reloaded.resumeFails.add(lid(1));
+    let caught: unknown;
+    await reloaded.draft
+      .resumeUpload(entry.mid)
+      .catch((e: unknown) => (caught = e));
+    assert.equal((caught as { name?: string })?.name, "LargeUploadResumeError");
+    assertRemoved(reloaded, entry.idempotencyKey);
+    assert.deepEqual(reloaded.log.discards, [lid(1)]);
+    assert.equal(reloaded.sends.length, 0);
   });
 });

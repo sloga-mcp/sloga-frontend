@@ -39,6 +39,7 @@ import java.net.URL
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.ThreadPoolExecutor
@@ -124,11 +125,41 @@ private val protectedUploads: ExecutorService = Executors.newFixedThreadPool(2)
 private val protectedFetches: ExecutorService = Executors.newFixedThreadPool(2)
 
 /**
- * One-shot DM fetches (`attachmentFetch`) run here: each holds its whole
- * file, up to [MAX_ATTACHMENT_CIPHERTEXT], so no more than 2 do at once (the
- * next one waits, holding nothing). Process-wide, like the pools above.
+ * One-shot DM fetches (`attachmentFetch`) run here, no more than 2 at once
+ * (the next one waits, holding nothing). Each reads a body of 20 MiB or less
+ * here, holding the whole file; a larger one goes to [largeOneShotFetches].
+ * Process-wide, like the pools above.
  */
 private val oneShotFetches: ExecutorService = Executors.newFixedThreadPool(2)
+
+/**
+ * The body of a one-shot DM fetch that may be larger than a 20 MiB file
+ * ([isLargeOneShotBody]) is read here, one at a time: no two such buffers, up
+ * to [MAX_ATTACHMENT_CIPHERTEXT] each, are on the heap at once. The fetch
+ * thread that opened it hands it over and takes the next fetch at once, so
+ * fetches of 20 MiB or less still run 2 at a time. One waiting here holds its
+ * open connection, never a buffer. Never main. Process-wide, like the pools
+ * above.
+ */
+private val largeOneShotFetches: ExecutorService =
+    ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, LinkedBlockingQueue())
+
+/**
+ * Whether a one-shot DM fetch answer that declares [length] bytes (-1: none)
+ * may hold more than a 20 MiB file (20_971_520 bytes of plaintext, AE2A
+ * length [LEGACY_ONE_SHOT_CIPHERTEXT]). One that declares no length may grow
+ * to [MAX_ATTACHMENT_CIPHERTEXT], so it counts as large.
+ */
+internal fun isLargeOneShotBody(length: Long): Boolean = length < 0 || length > LEGACY_ONE_SHOT_CIPHERTEXT
+
+/**
+ * Run [read], the body read of a one-shot DM fetch whose answer declared
+ * [length]: on the calling thread when it is 20 MiB or less, else on
+ * [largeOneShotFetches], after every large one handed over before it.
+ */
+internal fun readOneShotBody(length: Long, read: Runnable) {
+    if (isLargeOneShotBody(length)) largeOneShotFetches.execute(read) else read.run()
+}
 
 /**
  * Prepares run one at a time: each holds a file in memory several times over.
@@ -3718,23 +3749,21 @@ class E2eePlugin : Plugin() {
                 connection.setRequestProperty(authHeader, authValue)
                 when (val status = connection.responseCode) {
                     200 -> {
-                        // Ciphertext ceiling: the bundled core's cap; a
-                        // larger GET body is a hostile sender or server
-                        // (OOM DoS #4). The declared length is allocated
-                        // once, not grown into.
-                        val bytes =
-                            connection.inputStream.use {
-                                readBounded(it, MAX_ATTACHMENT_CIPHERTEXT, connection.contentLengthLong)
-                            }
-                        connection.disconnect()
-                        try {
-                            engine().attachmentStore(localId, bytes)
-                            "ready"
-                        } catch (error: E2eeException) {
-                            // Digest mismatch / undecryptable — the core
-                            // already marked the row failed (terminal)
-                            "failed"
-                        }
+                        // A body that may be above 20 MiB is read on its own
+                        // thread, one at a time; this thread is free now
+                        val length = connection.contentLengthLong
+                        readOneShotBody(
+                            length,
+                            Runnable {
+                                try {
+                                    val stored = storeOneShotBody(localId, connection, length)
+                                    resolveJson(call, org.json.JSONObject.quote(stored))
+                                } catch (error: Throwable) {
+                                    rejectScrubbed(call, error)
+                                }
+                            },
+                        )
+                        return@runTransfer
                     }
                     404, 410 -> {
                         connection.disconnect()
@@ -3754,6 +3783,35 @@ class E2eePlugin : Plugin() {
             }
 
             resolveJson(call, org.json.JSONObject.quote(state))
+        }
+    }
+
+    /**
+     * Read a one-shot DM fetch's 200 body, of declared [length] (-1: none),
+     * and hand it to the core: `ready`, `failed` (digest mismatch or
+     * undecryptable; the core already marked the row failed, terminal) or
+     * `pending` (the network failed mid-body; the next sync retries). A body
+     * above its bound is the core's `oversized` refusal, thrown.
+     */
+    private fun storeOneShotBody(localId: String, connection: HttpURLConnection, length: Long): String {
+        val bytes =
+            try {
+                // Ciphertext ceiling: the bundled core's cap; a larger GET
+                // body is a hostile sender or server (OOM DoS #4). The
+                // declared length is allocated once, not grown into.
+                connection.inputStream.use { readBounded(it, MAX_ATTACHMENT_CIPHERTEXT, length) }
+            } catch (error: E2eeException) {
+                throw error
+            } catch (error: Exception) {
+                return "pending"
+            } finally {
+                connection.disconnect()
+            }
+        return try {
+            engine().attachmentStore(localId, bytes)
+            "ready"
+        } catch (error: E2eeException) {
+            "failed"
         }
     }
 

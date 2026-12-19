@@ -940,6 +940,37 @@ describe("7. byte-identical to the baseline", () => {
       red(root, "baseline", "one-shot readBounded differs", ...mode);
     });
 
+    test(`a large one-shot body read on the fetch thread${label}`, () => {
+      const root = fixture((r) =>
+        replaceOnce(
+          r,
+          PLUGIN_REL,
+          "    if (isLargeOneShotBody(length)) largeOneShotFetches.execute(read) else read.run()",
+          "    read.run()",
+        ),
+      );
+      red(root, "baseline", "one-shot readOneShotBody differs", ...mode);
+    });
+
+    test(`a 20 MiB bound moved up${label}`, () => {
+      const root = fixture((r) =>
+        replaceOnce(r, PLUGIN_REL, "length > LEGACY_ONE_SHOT_CIPHERTEXT", "length > MAX_PROTECTED_CIPHERTEXT"),
+      );
+      red(root, "baseline", "one-shot isLargeOneShotBody differs", ...mode);
+    });
+
+    test(`a one-shot body read past the ceiling${label}`, () => {
+      const root = fixture((r) =>
+        replaceOnce(
+          r,
+          PLUGIN_REL,
+          "readBounded(it, MAX_ATTACHMENT_CIPHERTEXT, length)",
+          "readBounded(it, Long.MAX_VALUE, length)",
+        ),
+      );
+      red(root, "baseline", "one-shot storeOneShotBody differs", ...mode);
+    });
+
     test(`openAutumn following redirects${label}`, () => {
       const root = fixture((r) =>
         replaceOnce(r, PLUGIN_REL, "instanceFollowRedirects = false", "instanceFollowRedirects = true"),

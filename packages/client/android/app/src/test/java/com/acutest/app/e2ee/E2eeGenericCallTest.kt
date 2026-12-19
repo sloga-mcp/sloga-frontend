@@ -1803,8 +1803,20 @@ class E2eeGenericCallTest {
         ceiling.isAccessible = true
         assertEquals("the DM one-shot fetch ceiling", 90_001_388L, ceiling.get(null))
         val fetch = code.substring(body("fun attachmentFetch(call: PluginCall)"))
-        assertTrue(fetch.contains("readBounded(it, MAX_ATTACHMENT_CIPHERTEXT, connection.contentLengthLong)"))
-        // At most 2 one-shot fetches hold a file at once, whatever the page asks for.
+        val store =
+            code.substring(
+                body("private fun storeOneShotBody(localId: String, connection: HttpURLConnection, length: Long): String"),
+            )
+        assertTrue(store.contains("readBounded(it, MAX_ATTACHMENT_CIPHERTEXT, length)"))
+        assertEquals("the body is read once, by the answer's own length", 1, count(code, "readBounded(it, MAX_ATTACHMENT_CIPHERTEXT"))
+        assertTrue(fetch.contains("val length = connection.contentLengthLong"))
+        // The body read goes through readOneShotBody only (large ones one at a time).
+        assertEquals(1, count(fetch, "readOneShotBody("))
+        assertEquals(1, count(fetch, "storeOneShotBody(localId, connection, length)"))
+        assertEquals(1, count(code, "storeOneShotBody(localId, connection, length)"))
+        assertEquals("the fetch reads no body itself", 0, count(fetch, "connection.inputStream"))
+        // At most 2 one-shot fetches run at once, whatever the page asks for (a body above
+        // 20 MiB is read on its own single thread: largeOneShotBodiesAreReadOneAtATime).
         assertEquals(1, count(fetch, "runTransfer(call, oneShotFetches) {"))
         assertFalse(Regex("\\brun\\(call\\)").containsMatchIn(fetch))
         assertEquals(2, pool("oneShotFetches").maximumPoolSize)
@@ -1815,5 +1827,83 @@ class E2eeGenericCallTest {
         val upload = code.substring(body("fun attachmentUpload(call: PluginCall)"))
         val cap = upload.indexOf("if (ciphertext.size > LEGACY_ONE_SHOT_CIPHERTEXT) {")
         assertTrue(cap in 0 until upload.indexOf("openAutumn("))
+    }
+
+    /**
+     * On the real process-wide pools: a one-shot body read that may be above 20 MiB (or declares
+     * no length) is handed to its own single thread, so two never overlap and the fetch thread is
+     * free at once; one of 20 MiB or less is read on the fetch thread, and two of those still run
+     * at once, even while a large one is being read.
+     */
+    @Test
+    fun largeOneShotBodiesAreReadOneAtATime() {
+        assertEquals("the AE2A length of 20 MiB", 20_971_520L + 12 + 16 * 20, LEGACY_ONE_SHOT_CIPHERTEXT.toLong())
+        assertFalse(isLargeOneShotBody(0))
+        assertFalse("20 MiB exactly", isLargeOneShotBody(LEGACY_ONE_SHOT_CIPHERTEXT.toLong()))
+        assertTrue(isLargeOneShotBody(LEGACY_ONE_SHOT_CIPHERTEXT + 1L))
+        assertTrue(isLargeOneShotBody(90_001_388L))
+        assertTrue("no declared length", isLargeOneShotBody(-1L))
+        val large = pool("largeOneShotFetches")
+        assertEquals(1, large.corePoolSize)
+        assertEquals(1, large.maximumPoolSize)
+        val fetches = pool("oneShotFetches")
+        assertEquals(2, fetches.maximumPoolSize)
+
+        val running = java.util.concurrent.atomic.AtomicInteger(0)
+        val most = java.util.concurrent.atomic.AtomicInteger(0)
+        val release = CountDownLatch(1)
+        val firstIn = CountDownLatch(1)
+        val largeDone = CountDownLatch(2)
+        val handedOver = CountDownLatch(2)
+        val fetchThreads = java.util.Collections.synchronizedSet(HashSet<Thread>())
+        val largeOnFetchThread = java.util.concurrent.atomic.AtomicBoolean(false)
+        val largeRead =
+            Runnable {
+                if (Thread.currentThread() in fetchThreads) largeOnFetchThread.set(true)
+                most.accumulateAndGet(running.incrementAndGet()) { a, b -> maxOf(a, b) }
+                firstIn.countDown()
+                release.await(10, TimeUnit.SECONDS)
+                Thread.sleep(100)
+                running.decrementAndGet()
+                largeDone.countDown()
+            }
+        try {
+            for (length in listOf(LEGACY_ONE_SHOT_CIPHERTEXT + 1L, -1L)) {
+                fetches.execute {
+                    fetchThreads.add(Thread.currentThread())
+                    readOneShotBody(length, largeRead)
+                    handedOver.countDown()
+                }
+            }
+            assertTrue("a large read held its fetch thread", handedOver.await(5, TimeUnit.SECONDS))
+            assertTrue("the large read never started", firstIn.await(5, TimeUnit.SECONDS))
+
+            // Two small reads while a large one is held: both on fetch threads, at once.
+            val together = CountDownLatch(2)
+            val met = java.util.concurrent.atomic.AtomicInteger(0)
+            val smallDone = CountDownLatch(2)
+            repeat(2) {
+                fetches.execute {
+                    val caller = Thread.currentThread()
+                    readOneShotBody(
+                        LEGACY_ONE_SHOT_CIPHERTEXT.toLong(),
+                        Runnable {
+                            assertTrue("a small read left its fetch thread", Thread.currentThread() === caller)
+                            together.countDown()
+                            if (together.await(5, TimeUnit.SECONDS)) met.incrementAndGet()
+                        },
+                    )
+                    smallDone.countDown()
+                }
+            }
+            assertTrue("the small reads never ended", smallDone.await(15, TimeUnit.SECONDS))
+            assertEquals("two small reads ran at once beside a large one", 2, met.get())
+            assertEquals("only one large read ran meanwhile", 1, running.get())
+        } finally {
+            release.countDown()
+        }
+        assertTrue("the large reads never ended", largeDone.await(15, TimeUnit.SECONDS))
+        assertEquals("two large reads overlapped", 1, most.get())
+        assertFalse("a large read ran on a fetch thread", largeOnFetchThread.get())
     }
 }

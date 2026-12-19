@@ -349,6 +349,50 @@ export function awaitsLargeUpload(entry: {
 }
 
 /**
+ * How long the engine keeps a large encrypted file that was never sent: a
+ * day. Mirrors the core's unsent-row prune (`prune_stale_attachments_at`
+ * in `e2ee-core/src/attachments.rs`, threshold now - 24 h) and its keep
+ * windows for an unsent upload (`UPLOAD_KEEP_SECS` there and
+ * `FINISHED_LARGE_KEEP_SECS` in `e2ee-core/src/attachment_stream.rs`).
+ * A timed message waiting on such a file keeps its text no longer.
+ */
+export const LARGE_UPLOAD_KEEP_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Whether a timed entry waiting on its large files has outlived
+ * `LARGE_UPLOAD_KEEP_MS`, counted from when it was queued. One without a
+ * usable start has, and so has one queued that far ahead of the clock (a
+ * clock set back): its text is never kept open-ended.
+ * @param entry Outbox entry, or what storage holds for one
+ * @param now Unix ms
+ */
+export function outlivedLargeUploadKeep(
+  entry: { createdAt?: unknown },
+  now: number,
+): boolean {
+  const at = entry.createdAt;
+  if (typeof at !== "number" || !Number.isFinite(at)) return true;
+  return Math.abs(now - at) >= LARGE_UPLOAD_KEEP_MS;
+}
+
+/**
+ * Whether an entry is a timed message whose large files are not all
+ * uploaded: uploading, paused, or failed in a way Retry can still upload
+ * them (one being sent settles with its send). Its timer has not started,
+ * so its text is dropped instead once the engine can't have its files any
+ * more: past `LARGE_UPLOAD_KEEP_MS`, or a file the engine no longer lists.
+ * @param entry Outbox entry
+ */
+function timedUploadWaiting(entry: UnsentMessage): boolean {
+  return (
+    entry.ttlS !== undefined &&
+    !entry.dropped &&
+    entry.status !== "sending" &&
+    awaitsLargeUpload(entry)
+  );
+}
+
+/**
  * Stored large-file ids, checked
  * @param value As read from storage
  * @returns The ids, or null when they are not usable as stored
@@ -1278,6 +1322,13 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
   private largeRuns = new Map<string, LargeRun>();
 
   /**
+   * Large-file ids of timed messages dropped while the outbox was read
+   * back, for the engine to drop once a bridge is bound. Memory only: one
+   * lost with the page is pruned by the engine on its own.
+   */
+  private staleLargeIds: string[] = [];
+
+  /**
    * Disappearing timer picked in each channel's composer, in seconds. Read
    * by `draftTimer()`; plain copy for the send path, signal for readers.
    */
@@ -1320,6 +1371,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
         this.armExpiry(channelId, entry);
       }
     }
+    void this.sweepTimedUploads();
   }
 
   /**
@@ -1394,8 +1446,22 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
    * @param entry Outbox entry
    */
   private armExpiry(channelId: string, entry: UnsentMessage) {
+    // Not while its large files upload: the timer starts once they are up.
+    // Until then its text is kept no longer than the engine keeps them.
+    if (timedUploadWaiting(entry)) {
+      const at = entry.createdAt as number;
+      const wait = Number.isFinite(at)
+        ? Math.min(
+            Math.max(at + LARGE_UPLOAD_KEEP_MS - Date.now(), 0) + 50,
+            2 * LARGE_UPLOAD_KEEP_MS,
+          )
+        : 0;
+      const handle = setTimeout(() => this.expireStaleUploads(channelId), wait);
+      (handle as unknown as { unref?: () => void }).unref?.();
+      return;
+    }
+
     const deadline = timedDraftDeadline(entry);
-    // Not while its large files upload: the timer starts once they are up
     if (deadline === undefined || entry.dropped || awaitsLargeUpload(entry)) {
       return;
     }
@@ -1405,6 +1471,104 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     const handle = setTimeout(() => this.expireDue(channelId), wait);
     // Never holds a process open (node specs)
     (handle as unknown as { unref?: () => void }).unref?.();
+  }
+
+  /**
+   * Drop every timed entry of a channel whose large files are still
+   * waiting and that has outlived `LARGE_UPLOAD_KEEP_MS`
+   * @param channelId Channel ID
+   */
+  private expireStaleUploads(channelId: string) {
+    const now = Date.now();
+    for (const entry of this.getPendingMessages(channelId)) {
+      if (timedUploadWaiting(entry) && outlivedLargeUploadKeep(entry, now)) {
+        this.dropTimedUpload(channelId, entry);
+      }
+    }
+  }
+
+  /**
+   * Drop a timed message whose large files can't be sent: its upload
+   * stops, the engine drops each file, and a failed row says the message
+   * was removed (its text is not kept)
+   * @param channelId Channel ID
+   * @param entry Outbox entry
+   */
+  private dropTimedUpload(channelId: string, entry: UnsentMessage) {
+    const run = entry.mid ? this.largeRuns.get(entry.mid) : undefined;
+    if (run) {
+      run.discard = true;
+      run.stop.abort();
+    }
+
+    const ids = (entry.largeLocalIds ?? []).filter(isLocalId);
+    const plane = this.largePlane();
+    if (typeof plane?.discardLargeUpload === "function") {
+      this.discardIds(plane, ids);
+    } else {
+      this.staleLargeIds.push(...ids);
+    }
+
+    this.dropEntry(channelId, entry.idempotencyKey, "expired");
+  }
+
+  /**
+   * Check the timed entries waiting on large files once the outbox is read
+   * back and a bridge is bound. Ids dropped while reading it back go to the
+   * engine; an entry past `LARGE_UPLOAD_KEEP_MS` goes; and one a reload
+   * left without its bytes goes when the engine no longer lists one of its
+   * files as waiting. Never throws; an unreadable answer decides nothing.
+   */
+  private async sweepTimedUploads(): Promise<void> {
+    const plane = this.largePlane();
+    if (!this.outboxLoaded || !plane) return;
+
+    if (typeof plane.discardLargeUpload === "function") {
+      this.discardIds(plane, this.staleLargeIds.splice(0));
+    }
+
+    const outbox = () => Object.keys(this.get().outbox ?? {});
+    for (const channelId of outbox()) this.expireStaleUploads(channelId);
+
+    // Paused after a reload, checked against what the engine lists now.
+    // Only these: any other still holds its bytes, or is uploading.
+    const waiting = (channelId: string) =>
+      this.getPendingMessages(channelId).filter(
+        (entry) =>
+          entry.status === "paused" &&
+          timedUploadWaiting(entry) &&
+          !(entry.mid && this.largeRuns.has(entry.mid)) &&
+          !!this.reloadedLargeIds(entry)?.length,
+      );
+    const before = new Set(
+      outbox().flatMap((channelId) =>
+        waiting(channelId).map((entry) => entry.idempotencyKey),
+      ),
+    );
+    if (!before.size || typeof plane.pendingLargeUploads !== "function") {
+      return;
+    }
+
+    let listed: Set<string>;
+    try {
+      const answer = await plane.pendingLargeUploads();
+      if (!Array.isArray(answer)) return;
+      listed = pendingIdsOf(answer);
+    } catch {
+      return;
+    }
+
+    // Paused before the answer was asked for and still paused, so each of
+    // its ids was in the engine then if it is anywhere
+    for (const channelId of outbox()) {
+      for (const entry of waiting(channelId)) {
+        if (!before.has(entry.idempotencyKey)) continue;
+        const ids = this.reloadedLargeIds(entry) ?? [];
+        if (ids.some((id) => !listed.has(id))) {
+          this.dropTimedUpload(channelId, entry);
+        }
+      }
+    }
   }
 
   /**
@@ -1483,6 +1647,9 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
         name: (error as { name?: unknown } | null)?.name,
       });
     }
+
+    // Timed messages waiting on large files the engine may no longer have
+    void this.sweepTimedUploads();
   }
 
   /**
@@ -1652,6 +1819,18 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
                   if (ids?.every(isLocalId)) {
                     msg.status = "paused";
                     delete msg.error;
+                    // A timed one is not kept past the engine's keep window:
+                    // its text goes now, its files once a bridge is bound
+                    if (
+                      timedUploadWaiting(msg) &&
+                      outlivedLargeUploadKeep(msg, Date.now())
+                    ) {
+                      this.staleLargeIds.push(...(ids as string[]));
+                      messages.push(
+                        droppedEntry(message.idempotencyKey, "expired"),
+                      );
+                      continue;
+                    }
                   } else {
                     msg.status = "failed";
                     msg.error = LARGE_UPLOAD_LOST_SEND_ERROR;
@@ -2453,7 +2632,13 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
    * @param idempotencyKey Entry key
    */
   private markLargeLost(channelId: string, idempotencyKey: string) {
-    const mid = this.entryOf(channelId, idempotencyKey)?.mid;
+    const entry = this.entryOf(channelId, idempotencyKey);
+    // A timed one waits for nothing more: removed, its text not kept
+    if (entry && entry.ttlS !== undefined) {
+      this.dropTimedUpload(channelId, entry);
+      return;
+    }
+    const mid = entry?.mid;
     if (mid) this.preparedFiles.delete(mid);
     this.patchEntry(channelId, idempotencyKey, {
       status: "failed",
@@ -2511,6 +2696,8 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
       ),
       entry,
     ]);
+    // A timed one's text is not kept past the engine's keep window
+    this.armExpiry(channelId, entry);
     return key;
   }
 
@@ -3599,7 +3786,8 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
    * Resume a paused upload (Resume on the row): its large files are
    * uploaded under the ids they have, then the message is sent. After a
    * reload only those ids can send it; when the engine no longer has every
-   * file the entry fails for good, saying so.
+   * file the entry fails for good, saying so. A timed message is removed
+   * instead, as it is once past `LARGE_UPLOAD_KEEP_MS`.
    * @param mid Entry id
    * @throws what stopped it; a pause is not thrown (the entry says it)
    */
@@ -3607,6 +3795,15 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     const found = this.entryByMid(mid);
     if (found?.entry.status !== "paused") return;
     const { channelId, entry } = found;
+
+    // A timed message past the engine's keep window is removed, not sent
+    if (
+      timedUploadWaiting(entry) &&
+      outlivedLargeUploadKeep(entry, Date.now())
+    ) {
+      this.dropTimedUpload(channelId, entry);
+      return;
+    }
 
     const client = this.boundClient;
     const channel = client?.channels.get(channelId);

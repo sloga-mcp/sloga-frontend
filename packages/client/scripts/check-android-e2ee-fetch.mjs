@@ -70,8 +70,11 @@
  *     and `readBounded` were changed on purpose by the Phase 4 send side
  *     (the DM one-shot raise to 90 MB, plan S8 / M4: ceiling 21 MiB ->
  *     90_001_388, the declared length allocated once, at most 2 fetches
- *     at once on their own pool): they are pinned to
- *     their new text in REPINNED_SHA256 instead, in both modes.
+ *     at once on their own pool; a body that may be above 20 MiB, or that
+ *     declares no length, read on its own single thread, never two at
+ *     once: readOneShotBody, isLargeOneShotBody, storeOneShotBody): they
+ *     are pinned to their new text in REPINNED_SHA256 instead, in both
+ *     modes.
  * 10. Large sends (Phase 4 send side): one `@PluginMethod` per desktop
  *     command (LARGE_SEND_METHODS), each leaving the plugin thread on its
  *     runner before it reads anything: the stream steps on `largeSends` and
@@ -152,7 +155,8 @@ export const PIECES = {
  * The one-shot pieces the Phase 4 send side changed on purpose (rule 7), and
  * the SHA-256 of their new text. At BASELINE_COMMIT they were
  * attachmentFetch 231a080c…, MAX_ATTACHMENT_CIPHERTEXT 855665fd… (21 MiB) and
- * readBounded 2dbf13f2… (a member that grew its buffer).
+ * readBounded 2dbf13f2… (a member that grew its buffer); the three one-shot
+ * body helpers did not exist.
  */
 export const REPINNED = {
   attachmentFetch: { start: "    @PluginMethod\n    fun attachmentFetch(call: PluginCall) {", body: true },
@@ -161,11 +165,20 @@ export const REPINNED = {
     start: "internal fun readBounded(input: InputStream, max: Long, length: Long = -1L): ByteArray {",
     body: true,
   },
+  isLargeOneShotBody: { start: "internal fun isLargeOneShotBody(length: Long): Boolean =", body: false },
+  readOneShotBody: { start: "internal fun readOneShotBody(length: Long, read: Runnable) {", body: true },
+  storeOneShotBody: {
+    start: "    private fun storeOneShotBody(localId: String, connection: HttpURLConnection, length: Long): String {",
+    body: true,
+  },
 };
 export const REPINNED_SHA256 = {
-  attachmentFetch: "1806efdfba2d1792fd2576b335c3de601a70d74ebbf24de10ebb8310e03da28d",
+  attachmentFetch: "e7c30a6a640e0fa79da07de5f29b7e8e8e462549af56d12c1e8f86d3fd37ae32",
   MAX_ATTACHMENT_CIPHERTEXT: "f82a87afbc3badfb76f55cad2aabeda639708ef6a9036e0ae2d416f8f7536edf",
   readBounded: "4aec0ac8d22b390fe2bcfd4978db811f13b82282112d99af34c73619d54e25cf",
+  isLargeOneShotBody: "aaf86dde9bdf9627ba2d239579cbe280e97f14d07c4a4f6b9e4a0c166d054fa1",
+  readOneShotBody: "8a215a0698afd7c96224d6420cffa3adc827246fb5c8e65810bc829298335871",
+  storeOneShotBody: "42624cce5d4fdf921ca091a36d799e77c8f39261378e9170e0cad8de949c12ab",
 };
 
 /** Each large-send method (rule 10), the runner it must use, and its desktop command. */
