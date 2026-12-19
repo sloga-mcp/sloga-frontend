@@ -39,9 +39,12 @@ import {
   CLIENT_PREFIX,
   extractPieces,
   GRADLE_REL,
+  LARGE_SEND_METHODS,
   NATIVE_REL,
   PIECES,
   PLUGIN_REL,
+  REPINNED,
+  REPINNED_SHA256,
   UNIFFI_REL,
 } from "./check-android-e2ee-fetch.mjs";
 
@@ -180,6 +183,22 @@ describe("the real tree", () => {
       .map((p) => p.slice(CLIENT_PREFIX.length))
       .sort();
     assert.deepEqual(set, [...BASELINE_FILES].sort());
+  });
+
+  test("the Phase 4 send pins are this tree's, and the baseline had the 21 MiB ceiling", () => {
+    const sha = (data) => createHash("sha256").update(data).digest("hex");
+    const now = extractPieces(readFileSync(join(CLIENT, PLUGIN_REL), "utf8"), REPINNED);
+    assert.deepEqual(Object.keys(REPINNED_SHA256), Object.keys(REPINNED));
+    for (const [name, piece] of Object.entries(now)) {
+      assert.equal(piece.error, undefined, name);
+      assert.equal(REPINNED_SHA256[name], sha(piece.text), name);
+    }
+    assert.equal(now.MAX_ATTACHMENT_CIPHERTEXT.text, "private const val MAX_ATTACHMENT_CIPHERTEXT: Long = 90_001_388L");
+    const r = spawnSync("git", ["-C", REPO, "show", `${BASELINE}:${CLIENT_PREFIX}${PLUGIN_REL}`], { maxBuffer: 64 * 1024 * 1024 });
+    assert.equal(r.status, 0);
+    const was = extractPieces(r.stdout.toString("utf8"), REPINNED);
+    assert.equal(was.MAX_ATTACHMENT_CIPHERTEXT.text, "private const val MAX_ATTACHMENT_CIPHERTEXT: Long = 21L * 1024 * 1024");
+    assert.notEqual(sha(was.attachmentFetch.text), REPINNED_SHA256.attachmentFetch);
   });
 });
 
@@ -490,7 +509,7 @@ describe("4b. confirmed is true only for a JSON true (renderer R1)", () => {
 describe("5b. progress reaches the live page only through load()", () => {
   test("a relay built somewhere else", () => {
     const root = fixture((r) => addMember(r, "    private val spare = AttachmentProgressRelay()\n"));
-    red(root, "sink", "built somewhere other than the two downloads and the two saves");
+    red(root, "sink", "built somewhere other than the two downloads, the two saves and the two uploads");
   });
 
   test("progressPlugin set outside load() and handleOnDestroy()", () => {
@@ -909,9 +928,16 @@ describe("7. byte-identical to the baseline", () => {
 
     test(`a raised one-shot ceiling${label}`, () => {
       const root = fixture((r) =>
-        replaceOnce(r, PLUGIN_REL, "MAX_ATTACHMENT_CIPHERTEXT: Long = 21L * 1024 * 1024", "MAX_ATTACHMENT_CIPHERTEXT: Long = 210L * 1024 * 1024"),
+        replaceOnce(r, PLUGIN_REL, "MAX_ATTACHMENT_CIPHERTEXT: Long = 90_001_388L", "MAX_ATTACHMENT_CIPHERTEXT: Long = 900_013_880L"),
       );
       red(root, "baseline", "one-shot MAX_ATTACHMENT_CIPHERTEXT differs", ...mode);
+    });
+
+    test(`a readBounded that grows past the declared length${label}`, () => {
+      const root = fixture((r) =>
+        replaceOnce(r, PLUGIN_REL, "        if (input.read() >= 0) throw oversizedAttachment()\n", ""),
+      );
+      red(root, "baseline", "one-shot readBounded differs", ...mode);
     });
 
     test(`openAutumn following redirects${label}`, () => {
@@ -926,5 +952,155 @@ describe("7. byte-identical to the baseline", () => {
     const root = fixture((r) => rmSync(join(r, MAIN_MANIFEST_REL)));
     assert.ok(!existsSync(join(root, MAIN_MANIFEST_REL)));
     red(root, "baseline", "AndroidManifest.xml is missing");
+  });
+});
+
+/** Replace the first occurrence of `from` at or after `anchor` in the plugin. */
+function replaceAfter(root, anchor, from, to) {
+  const path = join(root, PLUGIN_REL);
+  const src = readFileSync(path, "utf8");
+  const a = src.indexOf(anchor);
+  assert.ok(a >= 0, `anchor not found: ${anchor}`);
+  const at = src.indexOf(from, a);
+  assert.ok(at >= 0, `needle not found after ${anchor}: ${from}`);
+  writeFileSync(path, src.slice(0, at) + to + src.slice(at + from.length));
+}
+
+describe("10. large sends (Phase 4 send side)", () => {
+  test("seventeen methods, one per desktop command", () => {
+    assert.equal(Object.keys(LARGE_SEND_METHODS).length, 17);
+    assert.equal(new Set(Object.values(LARGE_SEND_METHODS).map(([, c]) => c)).size, 17);
+  });
+
+  test("a push decoded before its length is checked", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "    if (base64.length > MAX_PUSH_BASE64) throw invalidArgument(\"plaintextBase64\")\n    return try {\n        Base64.decode(base64, Base64.DEFAULT)\n",
+        "    val decoded = Base64.decode(base64, Base64.DEFAULT)\n    if (base64.length > MAX_PUSH_BASE64) throw invalidArgument(\"plaintextBase64\")\n    return try {\n        decoded\n",
+      ),
+    );
+    red(root, "large-sends", "pushBodyArg does not refuse an overlong base64 before it decodes it");
+  });
+
+  test("a push that decodes its own bytes", () => {
+    const root = fixture((r) =>
+      replaceAfter(r, "fun attachmentStreamPush(call: PluginCall)", "val bytes = pushBodyArg(call.data)", "val bytes = Base64.decode(requireString(call, \"plaintextBase64\"), Base64.DEFAULT)"),
+    );
+    red(root, "large-sends", "attachmentStreamPush does not read its bytes through pushBodyArg only");
+  });
+
+  test("a DM prepare decoded before its length is checked", () => {
+    const root = fixture((r) =>
+      replaceAfter(
+        r,
+        "private fun attachmentPrepare(engine: E2eeEngine, call: PluginCall): String",
+        "        if (held.base64.length > MAX_PROTECTED_BASE64) {\n            throw E2eeException.Failure(\"{\\\"type\\\":\\\"invalid_argument\\\",\\\"field\\\":\\\"plaintext\\\"}\")\n        }\n",
+        "",
+      ),
+    );
+    red(root, "large-sends", "the DM prepare does not refuse an overlong base64 before it decodes it");
+  });
+
+  test("a DM prepare whose body is not held for the prepare pool", () => {
+    const root = fixture((r) =>
+      replaceOnce(r, PLUGIN_REL, ' || name == "e2ee_attachment_prepare") holdFileBody(call)', ") holdFileBody(call)"),
+    );
+    red(root, "large-sends", "the DM prepare's body is not held");
+  });
+
+  test("an unbounded stream queue", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        "ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(LARGE_SEND_QUEUE))",
+        "ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, java.util.concurrent.LinkedBlockingQueue())",
+      ),
+    );
+    red(root, "large-sends", "largeSends as one thread with a bounded queue");
+  });
+
+  test("a full queue answered with something else than transfer_busy", () => {
+    const root = fixture((r) =>
+      replaceOnce(r, PLUGIN_REL, "if (!executeOrRefuse(pool, task)) call.reject(TRANSFER_BUSY)", "if (!executeOrRefuse(pool, task)) call.reject(\"{}\")"),
+    );
+    red(root, "large-sends", "runBounded does not refuse a full queue with transfer_busy");
+  });
+
+  test("a stream step on the plugin executor", () => {
+    const root = fixture((r) =>
+      replaceAfter(r, "fun attachmentStreamFinish(call: PluginCall)", "runBounded(call, largeSends) {", "run(call) {"),
+    );
+    red(root, "large-sends", "attachmentStreamFinish does not run on");
+  });
+
+  test("an upload on the stream pool", () => {
+    const root = fixture((r) =>
+      replaceAfter(r, "fun attachmentUploadLarge(call: PluginCall)", "runBounded(call, engineUploads) {", "runBounded(call, largeSends) {"),
+    );
+    red(root, "large-sends", "attachmentUploadLarge does not run on");
+  });
+
+  test("an upload that reads allowDirect from the page", () => {
+    const root = fixture((r) =>
+      replaceAfter(r, "fun textAttachmentUploadLarge(call: PluginCall)", "allowDirect = false,", "allowDirect = allowDirectArg(call.data),"),
+    );
+    red(root, "large-sends", "textAttachmentUploadLarge must pass the literal allowDirect = false");
+  });
+
+  test("a channel stream step without the legacy-bridge refusal", () => {
+    const root = fixture((r) => {
+      const path = join(r, PLUGIN_REL);
+      const src = readFileSync(path, "utf8");
+      const fn = src.indexOf("fun textAttachmentStreamPush(call: PluginCall) {");
+      const guard =
+        "        if (!MessageHandler.usingWebMessageListener) {\n" +
+        "            call.reject(\"{\\\"type\\\":\\\"unavailable\\\"}\")\n            return\n        }\n";
+      const at = src.indexOf(guard, fn);
+      assert.ok(at > fn && at < fn + 200, "guard not found");
+      writeFileSync(path, src.slice(0, at) + src.slice(at + guard.length));
+    });
+    red(root, "large-sends", "textAttachmentStreamPush does not open with the legacy-bridge refusal");
+  });
+
+  test("a large send that reads its arguments on the plugin thread", () => {
+    const root = fixture((r) =>
+      replaceAfter(
+        r,
+        "fun attachmentUploadCancel(call: PluginCall)",
+        "        run(call) {\n",
+        "        val early = requireString(call, \"localId\")\n        run(call) {\n",
+      ),
+    );
+    red(root, "large-sends", "attachmentUploadCancel does work before it leaves the plugin thread");
+  });
+
+  test("a large send without @PluginMethod", () => {
+    const root = fixture((r) =>
+      replaceOnce(r, PLUGIN_REL, "    @PluginMethod\n    fun attachmentSendPrecheck(", "    fun attachmentSendPrecheck("),
+    );
+    red(root, "large-sends", "attachmentSendPrecheck is not a @PluginMethod");
+  });
+
+  test("a generic call() arm for a stream push", () => {
+    const root = fixture((r) =>
+      replaceOnce(
+        r,
+        PLUGIN_REL,
+        '                "e2ee_attachment_prepare" -> resolveJson(call, attachmentPrepare(engine, call))\n',
+        '                "e2ee_attachment_prepare" -> resolveJson(call, attachmentPrepare(engine, call))\n' +
+          '                "e2ee_attachment_stream_push" -> resolveJson(call, "null")\n',
+      ),
+    );
+    red(root, "large-sends", 'call() has an arm "e2ee_attachment_stream_push"');
+  });
+
+  test("an upload without its progress relay", () => {
+    const root = fixture((r) =>
+      replaceAfter(r, "fun attachmentUploadLarge(call: PluginCall)", "progress = AttachmentProgressRelay(),", "progress = object : AttachmentProgressSink { override fun onProgress(localId: String, done: ULong, total: ULong, phase: String) {} },"),
+    );
+    red(root, "sink", "AttachmentProgressRelay is built somewhere other than");
   });
 });

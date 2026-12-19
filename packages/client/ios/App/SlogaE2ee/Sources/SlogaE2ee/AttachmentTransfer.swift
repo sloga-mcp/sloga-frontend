@@ -249,7 +249,7 @@ enum AttachmentTransfer {
     /// Upload response: a tiny `{id}`.
     private static let uploadResponseCap = 64 * 1024
     /// The bundled core's one-shot ciphertext ceiling (Android's MAX_ATTACHMENT_CIPHERTEXT).
-    private static let fetchCiphertextCap = 21 * 1024 * 1024
+    private static let fetchCiphertextCap = 90_001_388
     private static let pasteboardLifetime: TimeInterval = 120
     /// A picker nobody answers stops holding the save slot after this long.
     private static let pickerTimeout: TimeInterval = 600

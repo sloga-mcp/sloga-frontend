@@ -54,29 +54,40 @@ import uniffi.acutest_e2ee.splitConfirmCopy
 
 /**
  * Bounds the inbound attachment ciphertext GET. The native core bundled in
- * this APK accepts at most `MAX_ATTACHMENT_PLAINTEXT` (20 MiB) of plaintext,
- * i.e. at most 20_971_852 bytes of AE2A ciphertext, and rejects any other
- * length; 21 MiB is that ceiling plus slack. A larger body is from a hostile
- * sender or server and is refused as soon as it crosses this bound, before
- * the rest of it is buffered. Moves together with the core's
- * `MAX_ATTACHMENT_PLAINTEXT` (`e2ee-core/src/attachments.rs`), never with
- * Autumn's larger blob ceiling.
+ * this APK takes a one-shot file of at most `MAX_RENDER_PLAINTEXT`
+ * (90,000,000 bytes) of plaintext, i.e. at most 90_001_388 bytes of AE2A
+ * ciphertext (12 + 90,000,000 + 16 per started MiB), and rejects any other
+ * length. The core exports no per-row length for a DM file, so this is the
+ * ceiling. A larger body is from a hostile sender or server and is refused
+ * as soon as it crosses this bound, before the rest of it is buffered.
+ * Moves together with the core's `MAX_RENDER_PLAINTEXT`
+ * (`e2ee-core/src/attachments.rs`), never with Autumn's larger blob ceiling.
  */
-private const val MAX_ATTACHMENT_CIPHERTEXT: Long = 21L * 1024 * 1024
+private const val MAX_ATTACHMENT_CIPHERTEXT: Long = 90_001_388L
 
 // ---- Protected channel files (S3) -----------------------------------------
 
 /**
- * The longest `plaintextBase64` [E2eePlugin]'s `textAttachmentPrepare` decodes:
- * 20 MiB (core's channel cap) in base64. Core refuses the odd byte above it.
+ * The longest `plaintextBase64` [E2eePlugin]'s whole-buffer prepares decode
+ * (`textAttachmentPrepare`, and `attachmentPrepare` for a DM file): 20 MiB
+ * (the core's legacy whole-buffer cap) in base64. Core refuses the odd byte
+ * above it. A larger file is streamed (`attachmentStreamPush`).
  */
 internal const val MAX_PROTECTED_BASE64: Int = 27_962_028
 
 /**
- * The AE2A length of a 20 MiB file: no signed file of a channel is longer, so
- * no fetch buffer is either. Moves with core's channel cap.
+ * The ceiling of a channel's one-shot fetch buffer: the AE2A length of the
+ * core's 90,000,000-byte one-shot cap. Each fetch allocates exactly the
+ * signed length the core answers for its file, never more than this.
  */
-internal const val MAX_PROTECTED_CIPHERTEXT: Int = 20_971_852
+internal const val MAX_PROTECTED_CIPHERTEXT: Int = 90_001_388
+
+/**
+ * The AE2A length of a 20 MiB file: the most the whole-buffer DM
+ * `attachmentUpload` ever sends. A larger file goes through the core's own
+ * upload (`attachmentUploadLarge`).
+ */
+internal const val LEGACY_ONE_SHOT_CIPHERTEXT: Int = 20_971_852
 
 /** The most of an upload or error answer that is read. */
 internal const val MAX_PROTECTED_ANSWER: Int = 64 * 1024
@@ -113,6 +124,13 @@ private val protectedUploads: ExecutorService = Executors.newFixedThreadPool(2)
 private val protectedFetches: ExecutorService = Executors.newFixedThreadPool(2)
 
 /**
+ * One-shot DM fetches (`attachmentFetch`) run here: each holds its whole
+ * file, up to [MAX_ATTACHMENT_CIPHERTEXT], so no more than 2 do at once (the
+ * next one waits, holding nothing). Process-wide, like the pools above.
+ */
+private val oneShotFetches: ExecutorService = Executors.newFixedThreadPool(2)
+
+/**
  * Prepares run one at a time: each holds a file in memory several times over.
  * At most 4 wait behind it, each with its base64 (one message has 5 files, and
  * the webview sends them one after another); the next one is refused.
@@ -129,6 +147,141 @@ private val protectedPrepares: ExecutorService =
  * like the protected transfer pools.
  */
 private val chunkedTransfers: ExecutorService = Executors.newFixedThreadPool(2)
+
+/**
+ * The stream steps of a large outbound file (Phase 4 send side: begin, push,
+ * finish and abort, DM and channel) run here, one at a time, in the order
+ * the page sent them; never main, never the plugin's executor. One push
+ * holds at most 1 MiB decoded at a time. At most [LARGE_SEND_QUEUE] calls
+ * wait behind the running one, each with its base64; the next is refused
+ * `transfer_busy` at once. Process-wide, like the transfer pools.
+ */
+private val largeSends: ExecutorService =
+    ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(LARGE_SEND_QUEUE))
+
+/**
+ * The core's own uploads of large files (Phase 4 send side, DM and channel)
+ * run here, one at a time: an upload blocks for the whole transfer and the
+ * core holds one upload slot. Never main, never the plugin's executor, never
+ * behind a download or a push. At most [ENGINE_UPLOAD_QUEUE] wait (ids
+ * only); the next is refused `transfer_busy` at once.
+ */
+private val engineUploads: ExecutorService =
+    ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(ENGINE_UPLOAD_QUEUE))
+
+/**
+ * An upload's discard, the limits read and the owed flush: network calls
+ * that must never wait behind an upload (a discard cancels the running one
+ * and waits for it to stop). Process-wide.
+ */
+private val uploadUpkeep: ExecutorService = Executors.newFixedThreadPool(2)
+
+/** How many stream steps may wait for [largeSends]. */
+internal const val LARGE_SEND_QUEUE: Int = 4
+
+/** How many uploads may wait for [engineUploads]. */
+internal const val ENGINE_UPLOAD_QUEUE: Int = 2
+
+/** The answer to a call a full queue refuses: the core's own `transfer_busy`. */
+internal const val TRANSFER_BUSY = "{\"type\":\"transfer_busy\"}"
+
+/**
+ * The most base64 characters one stream push carries: 1 MiB of plaintext
+ * (4 x ceil(1_048_576 / 3)). The core takes up to 16 MiB a push; the page
+ * sends 1 MiB.
+ */
+internal const val MAX_PUSH_BASE64: Int = 1_398_104
+
+/** Hands [task] to [pool]; false, with nothing run, when the pool refuses it. */
+internal fun executeOrRefuse(pool: ExecutorService, task: Runnable): Boolean =
+    try {
+        pool.execute(task)
+        true
+    } catch (error: RejectedExecutionException) {
+        false
+    }
+
+/** The core's `invalid_argument` refusal of [field]. */
+internal fun invalidArgument(field: String): E2eeException =
+    E2eeException.Failure("{\"type\":\"invalid_argument\",\"field\":\"" + field + "\"}")
+
+/**
+ * A byte count or offset (`total`, `offset`, a `sizes` entry) as the core's
+ * u64: a JSON integer from 0 to Long.MAX_VALUE. A negative, a fraction, a
+ * string, a boolean, null or anything else is `invalid_argument` [field],
+ * never coerced, truncated or wrapped.
+ */
+internal fun byteCount(value: Any?, field: String): ULong {
+    val count =
+        when (value) {
+            is Int -> value.toLong()
+            is Long -> value
+            else -> throw invalidArgument(field)
+        }
+    if (count < 0) throw invalidArgument(field)
+    return count.toULong()
+}
+
+/** The byte count under [key] (see [byteCount]); absent is refused. */
+internal fun byteCountArg(data: JSObject, key: String): ULong = byteCount(data.opt(key), key)
+
+/** The list of byte counts under [key]; one bad entry refuses the whole list. */
+internal fun byteCountsArg(data: JSObject, key: String): List<ULong> {
+    val list = data.opt(key) as? org.json.JSONArray ?: throw invalidArgument(key)
+    return (0 until list.length()).map { byteCount(list.opt(it), key) }
+}
+
+/**
+ * A stream push's bytes, from `plaintextBase64`: at most [MAX_PUSH_BASE64]
+ * characters. The length is refused BEFORE anything is decoded, so an
+ * oversized string never becomes a buffer here.
+ */
+internal fun pushBodyArg(data: JSObject): ByteArray {
+    val base64 = data.opt("plaintextBase64") as? String ?: throw invalidArgument("plaintextBase64")
+    if (base64.length > MAX_PUSH_BASE64) throw invalidArgument("plaintextBase64")
+    return try {
+        Base64.decode(base64, Base64.DEFAULT)
+    } catch (error: IllegalArgumentException) {
+        throw invalidArgument("plaintextBase64")
+    }
+}
+
+/**
+ * Read at most [max] bytes; a larger body is a hostile server (#4). With a
+ * declared [length] (the answer's Content-Length) the buffer is exactly that
+ * long, allocated once: a declared length above [max], or a body longer than
+ * declared, is refused the same way, and a body that ends early is an
+ * IOException. Without one (-1) the buffer grows, never past [max].
+ */
+internal fun readBounded(input: InputStream, max: Long, length: Long = -1L): ByteArray {
+    if (length > max || length > Int.MAX_VALUE) throw oversizedAttachment()
+    if (length >= 0) {
+        val buffer = ByteArray(length.toInt())
+        var filled = 0
+        while (filled < buffer.size) {
+            val read = input.read(buffer, filled, buffer.size - filled)
+            if (read < 0) throw IOException("body ended early")
+            filled += read
+        }
+        if (input.read() >= 0) throw oversizedAttachment()
+        return buffer
+    }
+    val out = java.io.ByteArrayOutputStream()
+    val buffer = ByteArray(64 * 1024)
+    var total = 0L
+    while (true) {
+        val read = input.read(buffer)
+        if (read < 0) break
+        total += read
+        if (total > max) throw oversizedAttachment()
+        out.write(buffer, 0, read)
+    }
+    return out.toByteArray()
+}
+
+/** The refusal of a body above its bound. */
+private fun oversizedAttachment(): E2eeException =
+    E2eeException.Failure("{\"type\":\"attachment_unavailable\",\"state\":\"oversized\"}")
 
 /**
  * Streamed saves (Phase 4 renderer R1) run here: never main, never the
@@ -635,8 +788,8 @@ internal const val MESSAGES_REMOVED_EVENT = "e2ee-messages-removed"
 /**
  * The page event for a chunked download's progress, the desktop event of the
  * same name: `{local_id, done, total, phase}`, counts and the core's phase word
- * (`rehash`, `fetch` or `verify`; `save` for a streamed save) only. DM and
- * channel files alike.
+ * (`rehash`, `fetch` or `verify`; `save` for a streamed save; `hash`, then
+ * `upload` for a large file's upload) only. DM and channel files alike.
  */
 internal const val ATTACHMENT_PROGRESS_EVENT = "e2ee-attachment-progress"
 
@@ -708,6 +861,13 @@ internal fun keyguardBlocks(locked: Boolean?): Boolean = locked != false
  *    core downloads a file over the chunked floor itself, to the autumn base
  *    [E2eeNative.engine] pinned when it built the engine. The pin is native
  *    setup and never a method of this plugin.
+ *  - The large sends (Phase 4 send side): the stream steps of a file above
+ *    20 MiB (`attachmentStreamBegin` / `Push` / `Finish` / `Abort` and their
+ *    `textAttachmentStream*` channel twins), the core's own upload of it
+ *    (`attachmentUploadLarge` / `textAttachmentUploadLarge`) with its
+ *    cancel, discard, limits read and owed flush, the pending list and the
+ *    two sender checks. The file never crosses the bridge whole, and the
+ *    upload, like the chunked download, goes only to the pinned base.
  */
 @CapacitorPlugin(name = "E2ee")
 class E2eePlugin : Plugin() {
@@ -825,7 +985,7 @@ class E2eePlugin : Plugin() {
             return
         }
 
-        if (name == "e2ee_text_attachment_prepare") holdFileBody(call)
+        if (name == "e2ee_text_attachment_prepare" || name == "e2ee_attachment_prepare") holdFileBody(call)
 
         run(call) {
             val engine = engine()
@@ -1033,16 +1193,7 @@ class E2eePlugin : Plugin() {
                             optionalString(call, "openedTo"),
                         ),
                     )
-                "e2ee_attachment_prepare" ->
-                    resolveJson(
-                        call,
-                        engine.attachmentPrepare(
-                            requireString(call, "peerUserId"),
-                            requireString(call, "name"),
-                            requireString(call, "mime"),
-                            Base64.decode(requireString(call, "plaintextBase64"), Base64.DEFAULT),
-                        ),
-                    )
+                "e2ee_attachment_prepare" -> resolveJson(call, attachmentPrepare(engine, call))
                 "e2ee_attachment_attach_blob" -> {
                     engine.attachmentAttachBlob(
                         requireString(call, "localId"),
@@ -3481,29 +3632,11 @@ class E2eePlugin : Plugin() {
         return connection
     }
 
-    /** Read at most [max] bytes; a larger body is a hostile server (#4). */
-    private fun readBounded(input: java.io.InputStream, max: Long): ByteArray {
-        val out = java.io.ByteArrayOutputStream()
-        val buffer = ByteArray(64 * 1024)
-        var total = 0L
-        while (true) {
-            val read = input.read(buffer)
-            if (read < 0) break
-            total += read
-            if (total > max) {
-                throw E2eeException.Failure(
-                    "{\"type\":\"attachment_unavailable\",\"state\":\"oversized\"}",
-                )
-            }
-            out.write(buffer, 0, read)
-        }
-        return out.toByteArray()
-    }
-
     /**
      * Upload a prepared outbound attachment's CIPHERTEXT to Autumn's
      * opaque-blob route and record the returned blob id — entirely native,
-     * so the ciphertext never transits the JS bridge.
+     * so the ciphertext never transits the JS bridge. Files up to the legacy
+     * 20 MiB cap only: a larger one goes through [attachmentUploadLarge].
      */
     @PluginMethod
     fun attachmentUpload(call: PluginCall) {
@@ -3515,6 +3648,11 @@ class E2eePlugin : Plugin() {
             val recipientsJson = requireString(call, "recipientsJson")
 
             val ciphertext = engine().attachmentCiphertext(localId)
+            // The core refuses a larger row before reading it; nothing above
+            // the legacy cap is ever sent from one buffer here either.
+            if (ciphertext.size > LEGACY_ONE_SHOT_CIPHERTEXT) {
+                throw E2eeException.Failure("{\"type\":\"attachment_unavailable\",\"state\":\"too_large\"}")
+            }
 
             val boundary = "sloga-e2ee-" + System.nanoTime()
             val connection = openAutumn(url)
@@ -3569,7 +3707,7 @@ class E2eePlugin : Plugin() {
      */
     @PluginMethod
     fun attachmentFetch(call: PluginCall) {
-        run(call) {
+        runTransfer(call, oneShotFetches) {
             val localId = requireString(call, "localId")
             val url = requireString(call, "url")
             val authHeader = requireString(call, "authHeader")
@@ -3582,10 +3720,11 @@ class E2eePlugin : Plugin() {
                     200 -> {
                         // Ciphertext ceiling: the bundled core's cap; a
                         // larger GET body is a hostile sender or server
-                        // (OOM DoS #4)
+                        // (OOM DoS #4). The declared length is allocated
+                        // once, not grown into.
                         val bytes =
                             connection.inputStream.use {
-                                readBounded(it, MAX_ATTACHMENT_CIPHERTEXT)
+                                readBounded(it, MAX_ATTACHMENT_CIPHERTEXT, connection.contentLengthLong)
                             }
                         connection.disconnect()
                         try {
@@ -3668,6 +3807,34 @@ class E2eePlugin : Plugin() {
                 throw E2eeException.Failure("{\"type\":\"invalid_argument\",\"field\":\"plaintext\"}")
             }
         return engine.textAttachmentPrepare(channelId, name, mime, bytes)
+    }
+
+    /**
+     * `e2ee_attachment_prepare`: the whole-buffer prepare of a DM file up to
+     * the legacy 20 MiB cap, as [textAttachmentPrepare] does it. Its body is
+     * held ([holdFileBody]), so [run] queues it on the bounded prepare pool;
+     * the length is refused before anything is decoded. A larger file is
+     * streamed ([attachmentStreamPush]).
+     */
+    private fun attachmentPrepare(engine: E2eeEngine, call: PluginCall): String {
+        val peerUserId = requireString(call, "peerUserId")
+        val name = requireString(call, "name")
+        val mime = requireString(call, "mime")
+        val held =
+            call.data.remove("plaintextBase64") as? HeldFileBody
+                ?: throw E2eeException.Failure(
+                    "{\"type\":\"invalid_argument\",\"field\":\"plaintextBase64\"}",
+                )
+        if (held.base64.length > MAX_PROTECTED_BASE64) {
+            throw E2eeException.Failure("{\"type\":\"invalid_argument\",\"field\":\"plaintext\"}")
+        }
+        val bytes =
+            try {
+                Base64.decode(held.base64, Base64.DEFAULT)
+            } catch (error: IllegalArgumentException) {
+                throw E2eeException.Failure("{\"type\":\"invalid_argument\",\"field\":\"plaintext\"}")
+            }
+        return engine.attachmentPrepare(peerUserId, name, mime, bytes)
     }
 
     /** Where a transfer goes and as whom. */
@@ -3963,6 +4130,317 @@ class E2eePlugin : Plugin() {
     @PluginMethod
     fun networkMetered(call: PluginCall) {
         resolveJson(call, if (networkMeteredNow(context)) "true" else "false")
+    }
+
+    // ================================================================
+    // Large sends (Phase 4 send side)
+    //
+    // A file above the legacy 20 MiB cap never crosses the bridge whole: the
+    // page streams its plaintext into the core 1 MiB at a time (begin, push
+    // at the offset reached, finish; abort to give it up), and the core
+    // uploads the finished ciphertext itself, to the autumn base
+    // [E2eeNative.engine] pinned, with recipients it computes. One method per
+    // desktop command, its camelCase name without `e2ee_`
+    // (`e2ee_attachment_stream_push` is [attachmentStreamPush]); the one
+    // exception is `e2ee_attachment_upload`, [attachmentUploadLarge] (and its
+    // twin [textAttachmentUploadLarge]), since [attachmentUpload] is the
+    // whole-buffer upload of a file up to 20 MiB. Arguments are the desktop
+    // names; a push's bytes arrive as `plaintextBase64` (the prepare's name).
+    // `total`, `offset` and `sizes` are JSON integers ([byteCountArg]).
+    // `allowDirect` is never read: an upload passes `false` (the direct
+    // transport stays off in this build, whatever the page sends). Answers
+    // are `{json}`: a begin's local id and an upload's blob id as JSON
+    // strings, a finish's PreparedAttachment and the pending list as the
+    // core's JSON, the limits and the flush count as JSON numbers, the rest
+    // `null`. Errors are the core's JSON through [rejectScrubbed], and
+    // `transfer_busy` when a queue is full. An upload's progress is
+    // [ATTACHMENT_PROGRESS_EVENT], phases `hash` then `upload`. Channel
+    // methods are refused `unavailable` on the legacy bridge. Nothing here
+    // logs an argument, retries or formats an error.
+    // ================================================================
+
+    /** [runTransfer] on a bounded pool: a full queue answers `transfer_busy` at once. */
+    private fun runBounded(call: PluginCall, pool: ExecutorService, body: () -> Unit) {
+        val task =
+            Runnable {
+                try {
+                    body()
+                } catch (error: Throwable) {
+                    rejectScrubbed(call, error)
+                }
+            }
+        if (!executeOrRefuse(pool, task)) call.reject(TRANSFER_BUSY)
+    }
+
+    /**
+     * `e2ee_attachment_stream_begin`: open the stream of a DM file of `total`
+     * plaintext bytes for `peerUserId`. Resolves its local id.
+     */
+    @PluginMethod
+    fun attachmentStreamBegin(call: PluginCall) {
+        runBounded(call, largeSends) {
+            val peerUserId = requireString(call, "peerUserId")
+            val name = requireString(call, "name")
+            val mime = requireString(call, "mime")
+            val total = byteCountArg(call.data, "total")
+            val localId = engine().attachmentStreamBegin(peerUserId, name, mime, total)
+            resolveJson(call, org.json.JSONObject.quote(localId))
+        }
+    }
+
+    /**
+     * `e2ee_attachment_stream_push`: the next bytes of the stream `localId`
+     * at `offset`. At most 1 MiB, refused before it is decoded; our copy is
+     * zeroed once the core has it.
+     */
+    @PluginMethod
+    fun attachmentStreamPush(call: PluginCall) {
+        runBounded(call, largeSends) {
+            val localId = requireString(call, "localId")
+            val offset = byteCountArg(call.data, "offset")
+            val bytes = pushBodyArg(call.data)
+            try {
+                engine().attachmentStreamPush(localId, offset, bytes)
+            } finally {
+                bytes.fill(0)
+            }
+            resolveJson(call, "null")
+        }
+    }
+
+    /** `e2ee_attachment_stream_finish`: resolves the core's PreparedAttachment. */
+    @PluginMethod
+    fun attachmentStreamFinish(call: PluginCall) {
+        runBounded(call, largeSends) {
+            val localId = requireString(call, "localId")
+            resolveJson(call, engine().attachmentStreamFinish(localId))
+        }
+    }
+
+    /** `e2ee_attachment_stream_abort`: drop the stream, its file and its key. */
+    @PluginMethod
+    fun attachmentStreamAbort(call: PluginCall) {
+        runBounded(call, largeSends) {
+            val localId = requireString(call, "localId")
+            engine().attachmentStreamAbort(localId)
+            resolveJson(call, "null")
+        }
+    }
+
+    /** `e2ee_text_attachment_stream_begin`: [attachmentStreamBegin] for a file of `channelId`. */
+    @PluginMethod
+    fun textAttachmentStreamBegin(call: PluginCall) {
+        if (!MessageHandler.usingWebMessageListener) {
+            call.reject("{\"type\":\"unavailable\"}")
+            return
+        }
+        runBounded(call, largeSends) {
+            val channelId = requireString(call, "channelId")
+            val name = requireString(call, "name")
+            val mime = requireString(call, "mime")
+            val total = byteCountArg(call.data, "total")
+            val localId = engine().channelAttachmentStreamBegin(channelId, name, mime, total)
+            resolveJson(call, org.json.JSONObject.quote(localId))
+        }
+    }
+
+    /** `e2ee_text_attachment_stream_push`: [attachmentStreamPush] for a stream of `channelId`. */
+    @PluginMethod
+    fun textAttachmentStreamPush(call: PluginCall) {
+        if (!MessageHandler.usingWebMessageListener) {
+            call.reject("{\"type\":\"unavailable\"}")
+            return
+        }
+        runBounded(call, largeSends) {
+            val channelId = requireString(call, "channelId")
+            val localId = requireString(call, "localId")
+            val offset = byteCountArg(call.data, "offset")
+            val bytes = pushBodyArg(call.data)
+            try {
+                engine().channelAttachmentStreamPush(channelId, localId, offset, bytes)
+            } finally {
+                bytes.fill(0)
+            }
+            resolveJson(call, "null")
+        }
+    }
+
+    /** `e2ee_text_attachment_stream_finish`: resolves the core's ChannelPrepared. */
+    @PluginMethod
+    fun textAttachmentStreamFinish(call: PluginCall) {
+        if (!MessageHandler.usingWebMessageListener) {
+            call.reject("{\"type\":\"unavailable\"}")
+            return
+        }
+        runBounded(call, largeSends) {
+            val channelId = requireString(call, "channelId")
+            val localId = requireString(call, "localId")
+            resolveJson(call, engine().channelAttachmentStreamFinish(channelId, localId))
+        }
+    }
+
+    /** `e2ee_text_attachment_stream_abort`: [attachmentStreamAbort] for a stream of `channelId`. */
+    @PluginMethod
+    fun textAttachmentStreamAbort(call: PluginCall) {
+        if (!MessageHandler.usingWebMessageListener) {
+            call.reject("{\"type\":\"unavailable\"}")
+            return
+        }
+        runBounded(call, largeSends) {
+            val channelId = requireString(call, "channelId")
+            val localId = requireString(call, "localId")
+            engine().channelAttachmentStreamAbort(channelId, localId)
+            resolveJson(call, "null")
+        }
+    }
+
+    /**
+     * `e2ee_attachment_upload`: the core uploads the finished DM file
+     * `localId` (above 20 MiB) and records its blob id; resolves the blob id.
+     * BLOCKS on [engineUploads] for the whole upload. `transfer_paused` keeps
+     * the session for the next call; [attachmentUploadCancel] stops it.
+     */
+    @PluginMethod
+    fun attachmentUploadLarge(call: PluginCall) {
+        runBounded(call, engineUploads) {
+            val selfUserId = requireString(call, "selfUserId")
+            val localId = requireString(call, "localId")
+            val autumnBase = requireString(call, "autumnBase")
+            val sessionToken = requireString(call, "sessionToken")
+            val blobId =
+                engine().attachmentUpload(
+                    selfUserId,
+                    localId,
+                    autumnBase,
+                    sessionToken,
+                    allowDirect = false,
+                    progress = AttachmentProgressRelay(),
+                )
+            resolveJson(call, org.json.JSONObject.quote(blobId))
+        }
+    }
+
+    /** `e2ee_text_attachment_upload`: [attachmentUploadLarge] for a file of `channelId`. */
+    @PluginMethod
+    fun textAttachmentUploadLarge(call: PluginCall) {
+        if (!MessageHandler.usingWebMessageListener) {
+            call.reject("{\"type\":\"unavailable\"}")
+            return
+        }
+        runBounded(call, engineUploads) {
+            val selfUserId = requireString(call, "selfUserId")
+            val channelId = requireString(call, "channelId")
+            val localId = requireString(call, "localId")
+            val autumnBase = requireString(call, "autumnBase")
+            val sessionToken = requireString(call, "sessionToken")
+            val blobId =
+                engine().channelAttachmentUpload(
+                    selfUserId,
+                    channelId,
+                    localId,
+                    autumnBase,
+                    sessionToken,
+                    allowDirect = false,
+                    progress = AttachmentProgressRelay(),
+                )
+            resolveJson(call, org.json.JSONObject.quote(blobId))
+        }
+    }
+
+    /**
+     * `e2ee_attachment_upload_cancel`: stop the running upload of `localId`
+     * (DM or channel); its own call then rejects `transfer_paused`
+     * `{cancelled}`. A no-op otherwise. On [executor], never behind an upload.
+     */
+    @PluginMethod
+    fun attachmentUploadCancel(call: PluginCall) {
+        run(call) {
+            engine().attachmentUploadCancel(requireString(call, "localId"))
+            resolveJson(call, "null")
+        }
+    }
+
+    /**
+     * `e2ee_attachment_upload_discard`: the user's Discard of an unsent large
+     * file (`channelId` a string, or absent/null for a DM file). May wait for
+     * its upload to stop and for the network, so it runs on [uploadUpkeep].
+     * A channel file is refused `unavailable` on the legacy bridge.
+     */
+    @PluginMethod
+    fun attachmentUploadDiscard(call: PluginCall) {
+        runTransfer(call, uploadUpkeep) {
+            val channelId = optionalString(call, "channelId")
+            if (channelId != null && !MessageHandler.usingWebMessageListener) {
+                throw E2eeException.Failure("{\"type\":\"unavailable\"}")
+            }
+            val localId = requireString(call, "localId")
+            val autumnBase = requireString(call, "autumnBase")
+            val sessionToken = requireString(call, "sessionToken")
+            engine().attachmentUploadDiscard(channelId, localId, autumnBase, sessionToken)
+            resolveJson(call, "null")
+        }
+    }
+
+    /**
+     * `e2ee_attachment_upload_limits`: the server's `max_bytes` for this
+     * account as a JSON number (20000000 when unknown: large sends stay off).
+     */
+    @PluginMethod
+    fun attachmentUploadLimits(call: PluginCall) {
+        runTransfer(call, uploadUpkeep) {
+            val autumnBase = requireString(call, "autumnBase")
+            val sessionToken = requireString(call, "sessionToken")
+            resolveJson(call, engine().attachmentUploadLimits(autumnBase, sessionToken).toString())
+        }
+    }
+
+    /** `e2ee_attachment_owed_flush`: send owed aborts and deletes; resolves how many settled. */
+    @PluginMethod
+    fun attachmentOwedFlush(call: PluginCall) {
+        runTransfer(call, uploadUpkeep) {
+            val autumnBase = requireString(call, "autumnBase")
+            val sessionToken = requireString(call, "sessionToken")
+            resolveJson(call, engine().attachmentOwedFlush(autumnBase, sessionToken).toString())
+        }
+    }
+
+    /** `e2ee_attachment_uploads_pending`: the core's PendingUpload list. */
+    @PluginMethod
+    fun attachmentUploadsPending(call: PluginCall) {
+        run(call) {
+            resolveJson(call, engine().attachmentUploadsPending())
+        }
+    }
+
+    /**
+     * `e2ee_attachment_send_check`: whether a message of `conversation` with
+     * the files `localIds` may be sent as far as sizes go (the core's
+     * `recipients_lack_large_files` otherwise). Resolves `null`.
+     */
+    @PluginMethod
+    fun attachmentSendCheck(call: PluginCall) {
+        run(call) {
+            val selfUserId = requireString(call, "selfUserId")
+            val localIds = requireStringList(call, "localIds")
+            val conversation = requireString(call, "conversation")
+            engine().attachmentSendCheck(selfUserId, localIds, conversation)
+            resolveJson(call, "null")
+        }
+    }
+
+    /**
+     * `e2ee_attachment_send_precheck`: the same check for files of `sizes`
+     * plaintext bytes, before any of them is streamed. Resolves `null`.
+     */
+    @PluginMethod
+    fun attachmentSendPrecheck(call: PluginCall) {
+        run(call) {
+            val selfUserId = requireString(call, "selfUserId")
+            val conversation = requireString(call, "conversation")
+            val sizes = byteCountsArg(call.data, "sizes")
+            engine().attachmentSendPrecheck(selfUserId, conversation, sizes)
+            resolveJson(call, "null")
+        }
     }
 
     // ================================================================

@@ -53,6 +53,19 @@
 // resolving a bare JSON bool. They compile only against bindings
 // regenerated from desktop 1f90d4f or later. The save's "saved" and
 // "dismissed" answers need the folder picker, so they are not driven here.
+//
+// Phase 4 send side (sending large files): the `.largeSend`,
+// `.engineUpload`, `.engineUploadCancel` and `.uploadUpkeep` routes with
+// their hand-typed name sets (151 rows), compile-time references to the 17
+// engine methods with the labels the arms pass, the argument refusals
+// (64-bit sizes read as Int64, negatives refused; a push's base64 refused
+// above 1,398,104 characters, before it is decoded), `allowDirect` of any
+// shape never read and never refused, every base but the pinned one refused
+// as bad_base by both uploads, the limits read and the owed flush, the
+// bounded large-send worker answering transfer_busy, and none of the 17
+// reachable as a plugin method or selector. They compile only against
+// bindings regenerated from desktop feat/p4-send (115edeb or later). An
+// upload itself needs a server, so none is driven past the base check here.
 //   - The surface Capacitor resolves: JS name, method list, selectors.
 //   - Behaviour through a real CAPPluginCall, invoked the way Capacitor's
 //     handleJSCall does (`perform(selector, with:)` on a serial queue):
@@ -215,6 +228,47 @@ private let contractNetworkMetered: [String] = [
     "e2ee_network_metered",
 ]
 
+/// Phase 4 send side: the eleven names the `call` mux runs on the bounded
+/// LARGE-SEND worker (the stream steps and their channel twins, the two
+/// sender checks, the pending list), the Tauri names. Hand-typed, NOT read
+/// from E2eeCommands.
+private let contractLargeSend: [String] = [
+    "e2ee_attachment_stream_begin",
+    "e2ee_attachment_stream_push",
+    "e2ee_attachment_stream_finish",
+    "e2ee_attachment_stream_abort",
+    "e2ee_text_attachment_stream_begin",
+    "e2ee_text_attachment_stream_push",
+    "e2ee_text_attachment_stream_finish",
+    "e2ee_text_attachment_stream_abort",
+    "e2ee_attachment_send_check",
+    "e2ee_attachment_send_precheck",
+    "e2ee_attachment_uploads_pending",
+]
+
+/// Phase 4 send side: the two uploads, on the UPLOAD worker.
+private let contractEngineUpload: [String] = [
+    "e2ee_attachment_upload",
+    "e2ee_text_attachment_upload",
+]
+
+/// Phase 4 send side: the upload cancel, on a worker of its own.
+private let contractEngineUploadCancel: [String] = [
+    "e2ee_attachment_upload_cancel",
+]
+
+/// Phase 4 send side: discard, limits and owed flush, on the UPKEEP worker.
+private let contractUploadUpkeep: [String] = [
+    "e2ee_attachment_upload_discard",
+    "e2ee_attachment_upload_limits",
+    "e2ee_attachment_owed_flush",
+]
+
+/// The base64 length a push may carry (1 MiB of plaintext), hand-typed.
+private let maxPushBase64Length = 1_398_104
+
+private let transferBusyJSON = "{\"type\":\"transfer_busy\"}"
+
 /// The production autumn base, hand-typed: SLOGA_AUTUMN_ORIGIN of both
 /// build configs, which the app's Info.plist SlogaAutumnOrigin carries and
 /// E2eeRuntime.engine() pins when it builds the engine.
@@ -337,6 +391,19 @@ private let unroutableNames: [String] = [
     "e2ee_attachment_save_chunked ",
     "E2EE_ATTACHMENT_SAVE_CHUNKED",
     "e2ee_save_chunked",
+    // Phase 4 send side: the engine method names of the new commands and
+    // near-misses of their names (the channel twins' commands are
+    // e2ee_text_*).
+    "attachmentStreamPush",
+    "attachmentUpload",
+    "attachmentUploadCancel",
+    "attachmentUploadLimits",
+    "e2ee_channel_attachment_upload",
+    "e2ee_channel_attachment_stream_push",
+    "e2ee_attachment_upload ",
+    "E2EE_ATTACHMENT_STREAM_PUSH",
+    "e2ee_attachment_stream",
+    "e2ee_attachment_upload_direct",
     "",
     "e2ee_",
     "E2EE_STATUS",
@@ -401,12 +468,23 @@ private func routeBlock(_ route: E2eeRoute) -> String {
         return "chunkedSave"
     case .networkMetered:
         return "networkMetered"
+    case .largeSend:
+        return "largeSend"
+    case .engineUpload:
+        return "engineUpload"
+    case .engineUploadCancel:
+        return "engineUploadCancel"
+    case .uploadUpkeep:
+        return "uploadUpkeep"
     case .out:
         return "out"
     }
 }
 
-private let routeBlocks = ["generic", "native", "call", "dedicated", "chunkedFetch", "chunkedFetchCancel", "chunkedSave", "networkMetered", "out"]
+private let routeBlocks = [
+    "generic", "native", "call", "dedicated", "chunkedFetch", "chunkedFetchCancel", "chunkedSave", "networkMetered",
+    "largeSend", "engineUpload", "engineUploadCancel", "uploadUpkeep", "out",
+]
 
 /// e2ee_call_frame_keys → callFrameKeys: drop `e2ee_`, camelCase the rest
 /// (the uniffi Swift naming the `.call` route relies on).
@@ -495,6 +573,32 @@ private func saveEngineMethods() -> [(method: String, reference: Any)] {
         ("attachmentSaveName", E2eeEngine.attachmentSaveName(messageId:idx:) as Any),
         ("attachmentSaveLocalId", E2eeEngine.attachmentSaveLocalId(messageId:idx:) as Any),
         ("attachmentSaveToDir", E2eeEngine.attachmentSaveToDir(messageId:idx:dir:progress:) as Any),
+    ]
+}
+
+/// Phase 4 send side's 17 engine methods, same technique: the labels the
+/// arms pass, keyed by command. The channel twins' methods are
+/// channelAttachment* (not derived from their command names). Compiles only
+/// against bindings that export them.
+private func largeSendEngineMethods() -> [(command: String, method: String, reference: Any)] {
+    [
+        ("e2ee_attachment_stream_begin", "attachmentStreamBegin", E2eeEngine.attachmentStreamBegin(peerUserId:name:mime:total:) as Any),
+        ("e2ee_attachment_stream_push", "attachmentStreamPush", E2eeEngine.attachmentStreamPush(localId:offset:bytes:) as Any),
+        ("e2ee_attachment_stream_finish", "attachmentStreamFinish", E2eeEngine.attachmentStreamFinish(localId:) as Any),
+        ("e2ee_attachment_stream_abort", "attachmentStreamAbort", E2eeEngine.attachmentStreamAbort(localId:) as Any),
+        ("e2ee_text_attachment_stream_begin", "channelAttachmentStreamBegin", E2eeEngine.channelAttachmentStreamBegin(channelId:name:mime:total:) as Any),
+        ("e2ee_text_attachment_stream_push", "channelAttachmentStreamPush", E2eeEngine.channelAttachmentStreamPush(channelId:localId:offset:bytes:) as Any),
+        ("e2ee_text_attachment_stream_finish", "channelAttachmentStreamFinish", E2eeEngine.channelAttachmentStreamFinish(channelId:localId:) as Any),
+        ("e2ee_text_attachment_stream_abort", "channelAttachmentStreamAbort", E2eeEngine.channelAttachmentStreamAbort(channelId:localId:) as Any),
+        ("e2ee_attachment_send_check", "attachmentSendCheck", E2eeEngine.attachmentSendCheck(selfUserId:localIds:conversation:) as Any),
+        ("e2ee_attachment_send_precheck", "attachmentSendPrecheck", E2eeEngine.attachmentSendPrecheck(selfUserId:conversation:sizes:) as Any),
+        ("e2ee_attachment_uploads_pending", "attachmentUploadsPending", E2eeEngine.attachmentUploadsPending as Any),
+        ("e2ee_attachment_upload", "attachmentUpload", E2eeEngine.attachmentUpload(selfUserId:localId:autumnBase:sessionToken:allowDirect:progress:) as Any),
+        ("e2ee_text_attachment_upload", "channelAttachmentUpload", E2eeEngine.channelAttachmentUpload(selfUserId:channelId:localId:autumnBase:sessionToken:allowDirect:progress:) as Any),
+        ("e2ee_attachment_upload_cancel", "attachmentUploadCancel", E2eeEngine.attachmentUploadCancel(localId:) as Any),
+        ("e2ee_attachment_upload_discard", "attachmentUploadDiscard", E2eeEngine.attachmentUploadDiscard(channelId:localId:autumnBase:sessionToken:) as Any),
+        ("e2ee_attachment_upload_limits", "attachmentUploadLimits", E2eeEngine.attachmentUploadLimits(autumnBase:sessionToken:) as Any),
+        ("e2ee_attachment_owed_flush", "attachmentOwedFlush", E2eeEngine.attachmentOwedFlush(autumnBase:sessionToken:) as Any),
     ]
 }
 
@@ -704,8 +808,16 @@ final class CommandTableTests: XCTestCase {
         let chunkedFetchCancel = tableNames { $0 == .chunkedFetchCancel }
         let chunkedSave = tableNames { $0 == .chunkedSave }
         let networkMetered = tableNames { $0 == .networkMetered }
+        let largeSend = tableNames { $0 == .largeSend }
+        let engineUpload = tableNames { $0 == .engineUpload }
+        let engineUploadCancel = tableNames { $0 == .engineUploadCancel }
+        let uploadUpkeep = tableNames { $0 == .uploadUpkeep }
         let out = tableNames { $0 == .out }
 
+        XCTAssertEqual(largeSend.count, pin(11, wrong: 10))
+        XCTAssertEqual(engineUpload.count, 2)
+        XCTAssertEqual(engineUploadCancel.count, 1)
+        XCTAssertEqual(uploadUpkeep.count, 3)
         XCTAssertEqual(generic.count, pin(47, wrong: 46))
         XCTAssertEqual(native.count, 2)
         XCTAssertEqual(call.count, pin(22, wrong: 23))
@@ -748,11 +860,16 @@ final class CommandTableTests: XCTestCase {
         XCTAssertEqual(E2eeCommands.chunkedFetchCancelCount, pin(1, wrong: 0))
         XCTAssertEqual(E2eeCommands.chunkedSaveCount, 1)
         XCTAssertEqual(E2eeCommands.networkMeteredCount, 1)
+        XCTAssertEqual(E2eeCommands.largeSendCount, pin(11, wrong: 0))
+        XCTAssertEqual(E2eeCommands.engineUploadCount, 2)
+        XCTAssertEqual(E2eeCommands.engineUploadCancelCount, 1)
+        XCTAssertEqual(E2eeCommands.uploadUpkeepCount, 3)
         XCTAssertEqual(E2eeCommands.outCount, 49)
         // Phase 4 slice 4 added four new names (none moved out of `.out`):
         // 126 before it. Phase 4 renderer R1 added four more: 130 before it.
-        XCTAssertEqual(E2eeCommands.table.count, 47 + 2 + 22 + 8 + 3 + 1 + 1 + 1 + 49)
-        XCTAssertEqual(E2eeCommands.table.count, 134)
+        // Phase 4 send side added seventeen: 134 before it.
+        XCTAssertEqual(E2eeCommands.table.count, 47 + 2 + 22 + 8 + 3 + 1 + 1 + 1 + 11 + 2 + 1 + 3 + 49)
+        XCTAssertEqual(E2eeCommands.table.count, 151)
     }
 
     func testChunkedFetchSetsAreExactlyTheContract() {
@@ -821,6 +938,51 @@ final class CommandTableTests: XCTestCase {
         ))
         for method in methods {
             XCTAssertTrue(unroutableNames.contains(method), method)
+        }
+    }
+
+    func testLargeSendAndUploadSetsAreExactlyTheContract() {
+        XCTAssertEqual(contractLargeSend.count, 11, "the hand-typed contract list itself")
+        XCTAssertEqual(contractEngineUpload.count, 2)
+        XCTAssertEqual(contractEngineUploadCancel.count, 1)
+        XCTAssertEqual(contractUploadUpkeep.count, 3)
+        let all = contractLargeSend + contractEngineUpload + contractEngineUploadCancel + contractUploadUpkeep
+        XCTAssertEqual(all.count, 17)
+        XCTAssertEqual(duplicates(all), [])
+        let earlier = contractGeneric + contractCall + contractNative + contractChunkedFetch + contractChunkedFetchCancel
+            + contractChunkedSave + contractNetworkMetered + unroutableNames
+        XCTAssertTrue(Set(all).isDisjoint(with: earlier))
+        XCTAssertTrue(Set(all).isDisjoint(with: contractDedicated.keys))
+
+        let blocks: [(E2eeRoute, [String])] = [
+            (.largeSend, contractLargeSend),
+            (.engineUpload, contractEngineUpload),
+            (.engineUploadCancel, contractEngineUploadCancel),
+            (.uploadUpkeep, contractUploadUpkeep),
+        ]
+        for (route, names) in blocks {
+            let actual = Set(tableNames { $0 == route })
+            let expected = Set(pin(names, wrong: Array(names.dropLast())))
+            XCTAssertEqual(actual, expected, "\(route) extra: \(actual.subtracting(expected).sorted()), missing: \(expected.subtracting(actual).sorted())")
+            for name in names {
+                XCTAssertEqual(E2eeCommands.route(for: name), route, name)
+            }
+        }
+        // The one-shot upload keeps its dedicated method, outside `call`.
+        XCTAssertTrue(E2eeCommands.dedicatedMethods.contains("attachmentUpload"))
+        XCTAssertEqual(E2eeCommands.route(for: "attachmentUpload"), .out)
+
+        // The 17 engine methods exist with the labels the arms pass, one per
+        // command, and every command has one.
+        let references = largeSendEngineMethods()
+        XCTAssertEqual(references.count, 17)
+        XCTAssertEqual(duplicates(references.map { $0.method }), [])
+        XCTAssertEqual(Set(references.map { $0.command }), Set(pin(all, wrong: Array(all.dropFirst()))))
+        // Only the channel twins' methods are not the derivation of their
+        // command name: their arms name them explicitly.
+        for entry in references {
+            let derived = engineMethodName(entry.command) == entry.method
+            XCTAssertEqual(derived, !entry.command.hasPrefix("e2ee_text_"), entry.command)
         }
     }
 
@@ -1009,6 +1171,14 @@ final class CommandTableTests: XCTestCase {
         XCTAssertFalse(names.contains("attachmentSaveLocalId"))
         XCTAssertFalse(names.contains("saveChunked"))
         XCTAssertFalse(names.contains("networkMetered"))
+        // Phase 4 send side: the 17 commands go through `call`; none is a
+        // plugin method under its engine method's name (attachmentUpload is
+        // the older one-shot method and keeps its own arguments).
+        for entry in largeSendEngineMethods() where entry.method != "attachmentUpload" {
+            XCTAssertEqual(names.contains(entry.method), pin(false, wrong: true), entry.method)
+        }
+        XCTAssertFalse(names.contains("runUpload"))
+        XCTAssertFalse(names.contains("runLargeSend"))
         for method in methods {
             XCTAssertEqual(method.returnType ?? "", "promise", method.name ?? "")
             XCTAssertEqual(method.returnType ?? "", CAPPluginReturnPromise, method.name ?? "")
@@ -1045,6 +1215,13 @@ final class CommandTableTests: XCTestCase {
         XCTAssertFalse(plugin.responds(to: NSSelectorFromString("attachmentSaveLocalId:")))
         XCTAssertFalse(plugin.responds(to: NSSelectorFromString("saveChunked:")))
         XCTAssertFalse(plugin.responds(to: NSSelectorFromString("runSave:")))
+        // Phase 4 send side: no selector reaches a stream step, an engine
+        // upload, its cancel or its upkeep directly.
+        for entry in largeSendEngineMethods() where entry.method != "attachmentUpload" {
+            XCTAssertEqual(plugin.responds(to: NSSelectorFromString(entry.method + ":")), pin(false, wrong: true), entry.method)
+        }
+        XCTAssertFalse(plugin.responds(to: NSSelectorFromString("runUpload:")))
+        XCTAssertFalse(plugin.responds(to: NSSelectorFromString("runLargeSend:")))
     }
 
     func testRunningAppRegistersThisPluginUnderItsJsName() {
@@ -1503,6 +1680,410 @@ final class CommandTableTests: XCTestCase {
             XCTAssertTrue(json == "true" || json == "false", "a bare JSON bool, got \(String(describing: json))")
             XCTAssertEqual(json == "true" || json == "false", pin(true, wrong: false))
         }
+    }
+
+    /// Phase 4 send side: each malformed argument of the eleven large-send
+    /// commands is refused as invalid_argument{<Tauri argument name>} on
+    /// the large-send worker, before the engine method runs. `total`,
+    /// `offset` and each `sizes` entry must be an integral JSON number from
+    /// 0 to Int64.max; a push's base64 must be strict and at most
+    /// 1,398,104 characters (a longer one is refused even when it is valid
+    /// base64).
+    func testLargeSendCommandsRefuseMalformedArguments() {
+        let over = String(repeating: "A", count: maxPushBase64Length + 4)
+        let tooBig = UInt64(1) << 63
+        let push: [String: Any] = [
+            "__cmd": "e2ee_attachment_stream_push",
+            "localId": "l-1",
+            "offset": 0,
+            "plaintextBase64": "AAAA",
+        ]
+        let channelPush: [String: Any] = [
+            "__cmd": "e2ee_text_attachment_stream_push",
+            "channelId": conversationId,
+            "localId": "l-1",
+            "offset": 0,
+            "plaintextBase64": "AAAA",
+        ]
+        let begin: [String: Any] = [
+            "__cmd": "e2ee_attachment_stream_begin",
+            "peerUserId": peerId,
+            "name": "a.bin",
+            "mime": "application/octet-stream",
+            "total": 30_000_000,
+        ]
+        let channelBegin: [String: Any] = [
+            "__cmd": "e2ee_text_attachment_stream_begin",
+            "channelId": conversationId,
+            "name": "a.bin",
+            "mime": "application/octet-stream",
+            "total": 30_000_000,
+        ]
+        let finish: [String: Any] = ["__cmd": "e2ee_attachment_stream_finish", "localId": "l-1"]
+        let abort: [String: Any] = ["__cmd": "e2ee_attachment_stream_abort", "localId": "l-1"]
+        let channelFinish: [String: Any] = ["__cmd": "e2ee_text_attachment_stream_finish", "channelId": conversationId, "localId": "l-1"]
+        let channelAbort: [String: Any] = ["__cmd": "e2ee_text_attachment_stream_abort", "channelId": conversationId, "localId": "l-1"]
+        let check: [String: Any] = [
+            "__cmd": "e2ee_attachment_send_check",
+            "selfUserId": selfId,
+            "localIds": ["l-1"],
+            "conversation": peerId,
+        ]
+        let precheck: [String: Any] = [
+            "__cmd": "e2ee_attachment_send_precheck",
+            "selfUserId": selfId,
+            "conversation": peerId,
+            "sizes": [30_000_000],
+        ]
+        // One bad key per case, the rest well formed. nil removes the key.
+        let cases: [([String: Any], String, Any?)] = [
+            (push, "localId", nil),
+            (push, "localId", 5),
+            (push, "offset", nil),
+            (push, "offset", NSNull()),
+            (push, "offset", -1),
+            (push, "offset", 1.5),
+            (push, "offset", true),
+            (push, "offset", "0"),
+            (push, "offset", tooBig),
+            (push, "plaintextBase64", nil),
+            (push, "plaintextBase64", 5),
+            (push, "plaintextBase64", "AA AA"),
+            (push, "plaintextBase64", "!!!!"),
+            (push, "plaintextBase64", over),
+            (channelPush, "channelId", nil),
+            (channelPush, "localId", [1]),
+            (channelPush, "offset", -1),
+            (channelPush, "plaintextBase64", over),
+            (begin, "peerUserId", nil),
+            (begin, "name", 5),
+            (begin, "mime", nil),
+            (begin, "total", nil),
+            (begin, "total", -1),
+            (begin, "total", 2.5),
+            (begin, "total", false),
+            (begin, "total", "30000000"),
+            (begin, "total", tooBig),
+            (channelBegin, "channelId", nil),
+            (channelBegin, "total", -1),
+            (finish, "localId", nil),
+            (abort, "localId", ["l-1"]),
+            (channelFinish, "channelId", nil),
+            (channelAbort, "localId", nil),
+            (check, "selfUserId", nil),
+            (check, "localIds", nil),
+            (check, "localIds", "l-1"),
+            (check, "localIds", [5]),
+            (check, "conversation", nil),
+            (precheck, "selfUserId", 5),
+            (precheck, "conversation", nil),
+            (precheck, "sizes", nil),
+            (precheck, "sizes", 30_000_000),
+            (precheck, "sizes", [-1]),
+            (precheck, "sizes", [1.5]),
+            (precheck, "sizes", ["30000000"]),
+            (precheck, "sizes", [true]),
+            (precheck, "sizes", [30_000_000, tooBig] as [Any]),
+        ]
+        for (options, field, value) in cases {
+            var options = options
+            options[field] = value
+            let result = invoke("call", options)
+            assertInvalidArgument(result, field: field, inline: false, "\(options["__cmd"] ?? "") \(field): \(String(describing: value))")
+        }
+    }
+
+    /// Phase 4 send side: total, offset and sizes are 64-bit.
+    /// Read as an Int64: 0 up to Int64.max pass unchanged (above 4 GiB
+    /// too), a negative, a fraction, a boolean, a string or a value above
+    /// Int64.max is invalid_argument, never wrapped or truncated.
+    func testByteCountsAreReadAsInt64AndRefuseNegatives() {
+        let cases: [(Any?, UInt64?)] = [
+            (0, 0),
+            (1, 1),
+            (4_294_967_296, 4_294_967_296),
+            (5_000_000_000, 5_000_000_000),
+            (4_294_967_297.0, 4_294_967_297),
+            (Int64.max, UInt64(Int64.max)),
+            (-1, nil),
+            (Int64.min, nil),
+            (1.5, nil),
+            (true, nil),
+            (false, nil),
+            ("5", nil),
+            (nil, nil),
+            (NSNull(), nil),
+            (UInt64(1) << 63, nil),
+            ([5], nil),
+        ]
+        for (value, expected) in cases {
+            var options: [String: Any] = ["__cmd": "e2ee_attachment_stream_push"]
+            options["offset"] = value
+            guard let call = pluginCall(options) else {
+                XCTFail("CAPPluginCall init returned nil")
+                return
+            }
+            let read = try? E2eeCallArgs(call).byteCount("offset")
+            XCTAssertEqual(read, pin(expected, wrong: expected.map { $0 &+ 1 } ?? 0), "offset: \(String(describing: value))")
+        }
+
+        let lists: [(Any?, [UInt64]?)] = [
+            ([], []),
+            ([0, 20_971_521, 5_000_000_000], [0, 20_971_521, 5_000_000_000]),
+            ([-1], nil),
+            ([1, "2"] as [Any], nil),
+            ([true], nil),
+            ([1.5], nil),
+            ([UInt64(1) << 63], nil),
+            (5, nil),
+            (nil, nil),
+        ]
+        for (value, expected) in lists {
+            var options: [String: Any] = ["__cmd": "e2ee_attachment_send_precheck"]
+            options["sizes"] = value
+            guard let call = pluginCall(options) else {
+                XCTFail("CAPPluginCall init returned nil")
+                return
+            }
+            let read = try? E2eeCallArgs(call).byteCounts("sizes")
+            XCTAssertEqual(read, pin(expected, wrong: expected.map { $0 + [1] } ?? []), "sizes: \(String(describing: value))")
+        }
+    }
+
+    /// Phase 4 send side: a push's base64 is refused above
+    /// 1,398,104 characters BEFORE it is decoded. The control string just
+    /// over the cap is valid base64 (it would decode), so its refusal is
+    /// the length check's; the string at the cap decodes to 1 MiB + 2.
+    func testPushBodyChecksTheLengthBeforeDecoding() {
+        XCTAssertEqual(maxPushBase64Length % 4, 0)
+        XCTAssertEqual(E2eeCallArgs.maxPushBase64, pin(maxPushBase64Length, wrong: maxPushBase64Length + 4))
+        let atCap = String(repeating: "A", count: maxPushBase64Length)
+        let over = String(repeating: "A", count: maxPushBase64Length + 4)
+        XCTAssertNotNil(Data(base64Encoded: over), "the over-cap control is valid base64")
+
+        let read: (Any?) -> Result<Data, Error>? = { value in
+            var options: [String: Any] = ["__cmd": "e2ee_attachment_stream_push"]
+            options["plaintextBase64"] = value
+            guard let call = self.pluginCall(options) else {
+                return nil
+            }
+            return Result { try E2eeCallArgs(call).pushBody("plaintextBase64") }
+        }
+        let refused = E2eeReject.invalidArgument("plaintextBase64")
+        XCTAssertEqual(try read(atCap)?.get().count, 1_048_578)
+        XCTAssertEqual(try read("AAAA")?.get(), Data([0, 0, 0]))
+        XCTAssertEqual(try read("")?.get(), Data())
+        for bad in [over, "AAA", "AA AA", "AAAA\n", "!!!!", nil] as [Any?] {
+            guard let outcome = read(bad) else {
+                XCTFail("CAPPluginCall init returned nil")
+                return
+            }
+            switch outcome {
+            case .success(let data):
+                XCTFail("accepted \(String(describing: bad).prefix(40)): \(data.count) bytes")
+            case .failure(let error):
+                XCTAssertEqual(error as? E2eeReject, pin(refused, wrong: E2eeReject.cryptoFailure))
+            }
+        }
+    }
+
+    /// Phase 4 send side: the large-send worker takes at most a few waiting
+    /// calls; the next is refused at once (the plugin answers
+    /// transfer_busy), and a call is taken again once one drains.
+    func testBoundedSubmitRefusesWhenTheQueueIsFull() {
+        XCTAssertEqual(E2eeReject.transferBusy.json, transferBusyJSON)
+        let pool = WorkerPool(name: "t6.bounded", threads: 1)
+        let gate = DispatchSemaphore(value: 0)
+        let running = DispatchSemaphore(value: 0)
+        let drained = DispatchSemaphore(value: 0)
+        XCTAssertTrue(pool.submit(waitingAtMost: 2) {
+            running.signal()
+            gate.wait()
+        })
+        // The first job runs (it no longer waits), so two more may wait.
+        XCTAssertEqual(running.wait(timeout: .now() + 5), .success)
+        XCTAssertTrue(pool.submit(waitingAtMost: 2) {})
+        XCTAssertTrue(pool.submit(waitingAtMost: 2) { drained.signal() })
+        XCTAssertEqual(pool.submit(waitingAtMost: 2) {}, pin(false, wrong: true), "a third waiting job was queued")
+        gate.signal()
+        XCTAssertEqual(drained.wait(timeout: .now() + 5), .success)
+        XCTAssertTrue(pool.submit(waitingAtMost: 2) {})
+    }
+
+    /// Phase 4 send side: each malformed argument of the two uploads, the
+    /// cancel, the discard, the limits read and the owed flush is refused
+    /// as invalid_argument{<Tauri argument name>} before the engine method
+    /// runs. The base is one the engine refuses anyway, so a missed refusal
+    /// still sends nothing.
+    func testUploadCommandsRefuseMalformedArguments() {
+        let base = refusedAutumnBases[0]
+        let upload: [String: Any] = [
+            "__cmd": "e2ee_attachment_upload",
+            "selfUserId": selfId,
+            "localId": "l-1",
+            "autumnBase": base,
+            "sessionToken": "t",
+        ]
+        let channel: [String: Any] = [
+            "__cmd": "e2ee_text_attachment_upload",
+            "selfUserId": selfId,
+            "channelId": conversationId,
+            "localId": "l-1",
+            "autumnBase": base,
+            "sessionToken": "t",
+        ]
+        let cancel: [String: Any] = ["__cmd": "e2ee_attachment_upload_cancel", "localId": "l-1"]
+        let discard: [String: Any] = [
+            "__cmd": "e2ee_attachment_upload_discard",
+            "localId": "l-1",
+            "autumnBase": base,
+            "sessionToken": "t",
+        ]
+        let limits: [String: Any] = ["__cmd": "e2ee_attachment_upload_limits", "autumnBase": base, "sessionToken": "t"]
+        let flush: [String: Any] = ["__cmd": "e2ee_attachment_owed_flush", "autumnBase": base, "sessionToken": "t"]
+        let cases: [([String: Any], String, Any?)] = [
+            (upload, "selfUserId", nil),
+            (upload, "selfUserId", 5),
+            (upload, "localId", nil),
+            (upload, "localId", NSNull()),
+            (upload, "autumnBase", nil),
+            (upload, "autumnBase", [base]),
+            (upload, "sessionToken", nil),
+            (upload, "sessionToken", true),
+            (channel, "selfUserId", nil),
+            (channel, "channelId", nil),
+            (channel, "channelId", 5),
+            (channel, "localId", nil),
+            (channel, "autumnBase", NSNull()),
+            (channel, "sessionToken", ["t"]),
+            (cancel, "localId", nil),
+            (cancel, "localId", ["l-1"]),
+            (discard, "channelId", 5),
+            (discard, "channelId", [conversationId]),
+            (discard, "localId", nil),
+            (discard, "autumnBase", nil),
+            (discard, "sessionToken", 5),
+            (limits, "autumnBase", nil),
+            (limits, "autumnBase", 1),
+            (limits, "sessionToken", nil),
+            (flush, "autumnBase", nil),
+            (flush, "sessionToken", 5),
+        ]
+        for (options, field, value) in cases {
+            var options = options
+            options[field] = value
+            let result = invoke("call", options)
+            assertInvalidArgument(result, field: field, inline: false, "\(options["__cmd"] ?? "") \(field): \(String(describing: value))")
+        }
+    }
+
+    /// Phase 4 send side (slice 4 I-HOST carried to uploads): every base but
+    /// the pinned one is transfer_failed{bad_base} in the engine before any
+    /// request, for both uploads, the limits read and the owed flush.
+    /// `allowDirect` of any shape is never read and never refused (the
+    /// engine gets false in this build), so none of these is an
+    /// invalid_argument.
+    func testUploadsRefuseEveryBaseButThePinnedOne() {
+        for base in refusedAutumnBases {
+            let commands: [[String: Any]] = [
+                ["__cmd": "e2ee_attachment_upload", "selfUserId": selfId, "localId": "l-1", "autumnBase": base, "sessionToken": "t", "allowDirect": true],
+                ["__cmd": "e2ee_text_attachment_upload", "selfUserId": selfId, "channelId": conversationId, "localId": "l-1", "autumnBase": base, "sessionToken": "t"],
+                ["__cmd": "e2ee_attachment_upload_limits", "autumnBase": base, "sessionToken": "t"],
+                ["__cmd": "e2ee_attachment_owed_flush", "autumnBase": base, "sessionToken": "t"],
+            ]
+            for options in commands {
+                assertRejected(invoke("call", options), pin(badBaseJSON, wrong: unprovisionedJSON), "\(options["__cmd"] ?? "") base \(base.debugDescription)")
+            }
+        }
+        let allowDirect: [Any?] = [nil, NSNull(), true, false, 1, "true", [true], ["allowDirect": true]]
+        for value in allowDirect {
+            for name in ["e2ee_attachment_upload", "e2ee_text_attachment_upload"] {
+                var options: [String: Any] = [
+                    "__cmd": name,
+                    "selfUserId": selfId,
+                    "channelId": conversationId,
+                    "localId": "l-1",
+                    "autumnBase": refusedAutumnBases[0],
+                    "sessionToken": "t",
+                ]
+                options["allowDirect"] = value
+                assertRejected(invoke("call", options), badBaseJSON, "\(name) allowDirect: \(String(describing: value))")
+            }
+        }
+    }
+
+    /// Phase 4 send side: a cancel while nothing uploads is a no-op that
+    /// resolves null, in any store state.
+    func testUploadCancelResolvesNullWhenNothingRuns() {
+        let result = invoke("call", ["__cmd": "e2ee_attachment_upload_cancel", "localId": "l-1"])
+        XCTAssertEqual(resolvedJSON(result, "upload cancel"), pin("null", wrong: "\"null\""))
+    }
+
+    /// Phase 4 send side: with no store, the pending list is empty, the owed
+    /// flush with the pinned base settles nothing (nothing is owed, so no
+    /// request), a stream begin is not_enabled (as a store with no account
+    /// answers), a push, finish or abort of an unknown stream is the core's
+    /// invalid_argument{local_id} (the push gets past the Swift reader: an
+    /// offset above 4 GiB and a push at the length cap are well formed, so
+    /// the field is the core's, not `offset` or `plaintextBase64`), and
+    /// nothing provisions. With a store only the reads that change nothing
+    /// are made.
+    func testLargeSendReadsNeverProvision() {
+        let before = resolvedJSON(invoke("call", ["__cmd": "e2ee_is_provisioned"]), "is_provisioned (before)")
+        XCTAssertTrue(before == "true" || before == "false", "is_provisioned resolves a bare JSON bool, got \(String(describing: before))")
+
+        let pendingText = resolvedJSON(invoke("call", ["__cmd": "e2ee_attachment_uploads_pending"]), "uploads pending")
+        XCTAssertTrue(pendingText.flatMap(jsonValue) is [Any], "a JSON array, got \(String(describing: pendingText))")
+        guard before == "false" else {
+            return
+        }
+        XCTAssertEqual(pendingText, "[]")
+        let flush = invoke("call", [
+            "__cmd": "e2ee_attachment_owed_flush",
+            "autumnBase": productionAutumnBase,
+            "sessionToken": "t",
+        ])
+        XCTAssertEqual(resolvedJSON(flush, "owed flush with the pinned base"), pin("0", wrong: "null"))
+
+        let begin = invoke("call", [
+            "__cmd": "e2ee_attachment_stream_begin",
+            "peerUserId": peerId,
+            "name": "a.bin",
+            "mime": "application/octet-stream",
+            "total": 5_000_000_000,
+        ])
+        XCTAssertEqual(begin.outcome.resolves.count, 0, "a stream begin with no store resolved")
+        XCTAssertEqual(begin.outcome.rejects.count, 1)
+        XCTAssertEqual(
+            begin.outcome.rejects.first?.message,
+            pin("{\"type\":\"not_enabled\"}", wrong: "{\"type\":\"invalid_argument\",\"field\":\"total\"}"),
+            "begin with no store"
+        )
+        let push = invoke("call", [
+            "__cmd": "e2ee_attachment_stream_push",
+            "localId": "l-1",
+            "offset": 5_000_000_000,
+            "plaintextBase64": String(repeating: "A", count: maxPushBase64Length),
+        ])
+        let finish = invoke("call", ["__cmd": "e2ee_attachment_stream_finish", "localId": "l-1"])
+        let abort = invoke("call", ["__cmd": "e2ee_attachment_stream_abort", "localId": "l-1"])
+        let unknownStream = "{\"type\":\"invalid_argument\",\"field\":\"local_id\"}"
+        for (result, what, readerRefusal) in [
+            (push, "push", "{\"type\":\"invalid_argument\",\"field\":\"plaintextBase64\"}"),
+            (finish, "finish", "{\"type\":\"invalid_argument\",\"field\":\"localId\"}"),
+            (abort, "abort", "{\"type\":\"invalid_argument\",\"field\":\"localId\"}"),
+        ] {
+            XCTAssertEqual(result.outcome.resolves.count, 0, "\(what) of an unknown stream resolved")
+            XCTAssertEqual(result.outcome.rejects.count, 1, what)
+            XCTAssertEqual(
+                result.outcome.rejects.first?.message,
+                pin(unknownStream, wrong: readerRefusal),
+                "\(what) of an unknown stream: the core's answer"
+            )
+        }
+
+        let after = resolvedJSON(invoke("call", ["__cmd": "e2ee_is_provisioned"]), "is_provisioned (after)")
+        XCTAssertEqual(after, pin("false", wrong: "true"))
     }
 
     /// Phase 4 slice 4: the progress relay. Called on main (the strictest

@@ -7018,10 +7018,10 @@ describe("renderer slice R1: streamed save, metered query, confirmed", () => {
     );
   });
 
-  test("a third progress relay", () => {
+  test("a fourth progress relay", () => {
     expectViolationWith(
       "G8b-progress-sink",
-      ["(found 3)"],
+      ["(found 4)"],
       [
         PLUGIN,
         "        case .chunkedFetchCancel:\n",

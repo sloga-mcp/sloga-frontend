@@ -36,6 +36,10 @@ struct E2eeReject: Error, Equatable {
 
     /// The user cancelled a native dialog or sheet.
     static let declined = E2eeReject(json: "{\"type\":\"declined\"}")
+
+    /// A worker already holds as many waiting calls as it takes; the page
+    /// retries later (the core's own `transfer_busy`).
+    static let transferBusy = E2eeReject(json: "{\"type\":\"transfer_busy\"}")
 }
 
 /// The reject payload for any error thrown on a plugin path: a typed core
@@ -112,6 +116,20 @@ final class WorkerPool: @unchecked Sendable {
         jobs.append(job)
         condition.signal()
         condition.unlock()
+    }
+
+    /// Like `submit`, but refuses `job` (false, nothing queued) while
+    /// `limit` jobs are already waiting, so a page that floods this worker
+    /// holds at most `limit` calls (and their arguments) here.
+    func submit(waitingAtMost limit: Int, _ job: @escaping () -> Void) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        guard jobs.count < limit else {
+            return false
+        }
+        jobs.append(job)
+        condition.signal()
+        return true
     }
 
     private func drain() {
@@ -308,6 +326,73 @@ private final class BackgroundTask: @unchecked Sendable {
         let id = identifier
         identifier = .invalid
         lock.unlock()
+        if id != .invalid {
+            UIApplication.shared.endBackgroundTask(id)
+        }
+    }
+}
+
+/// One engine upload's UIKit background task (Phase 4 send side): begun
+/// just before the upload's engine call, ended when that call returns. If
+/// iOS expires the task first, the expiry cancels the upload by its local
+/// id (the upload then stops within about two seconds as
+/// `transfer_paused{cancelled}`, its session kept for a later resume),
+/// waits a bounded time for the engine call to return, and ends the task.
+/// The task ends exactly once, here or in the expiry.
+final class UploadTask: @unchecked Sendable {
+    /// The longest an expiry waits for the cancelled upload to return.
+    private static let expiryWait: TimeInterval = 2
+
+    private let localId: String
+    /// Signalled by `end`, once the upload's engine call has returned.
+    private let returned = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var identifier: UIBackgroundTaskIdentifier = .invalid
+    private var ended = false
+
+    /// Begins the task; `localId` is the id the engine's upload cancel
+    /// stops this upload by.
+    init(cancelling localId: String) {
+        self.localId = localId
+        let id = UIApplication.shared.beginBackgroundTask(withName: "gg.sloga.e2ee.attachment-upload-engine") { [weak self] in
+            self?.expire()
+        }
+        lock.lock()
+        // An expiry that ran before this line already ended the task; end
+        // the identifier here so it is still ended once.
+        let endNow = ended
+        if !endNow {
+            identifier = id
+        }
+        lock.unlock()
+        if endNow, id != .invalid {
+            UIApplication.shared.endBackgroundTask(id)
+        }
+    }
+
+    /// The expiration handler, on main: the cancel goes to a thread of its
+    /// own (no engine call on main), then main waits, bounded, for the
+    /// upload's engine call to return before the task ends.
+    private func expire() {
+        let id = localId
+        runOnDedicatedThread(name: "gg.sloga.e2ee.attachment-upload-expiry") {
+            dispatchPrecondition(condition: .notOnQueue(.main))
+            try? E2eeRuntime.shared.engine().attachmentUploadCancel(localId: id)
+        }
+        _ = returned.wait(timeout: .now() + Self.expiryWait)
+        end()
+    }
+
+    /// The upload's engine call returned, or never started. Ends the task;
+    /// every call after the first does nothing to it.
+    func end() {
+        lock.lock()
+        let id = identifier
+        identifier = .invalid
+        ended = true
+        lock.unlock()
+        // Releases a waiting expiry too.
+        returned.signal()
         if id != .invalid {
             UIApplication.shared.endBackgroundTask(id)
         }

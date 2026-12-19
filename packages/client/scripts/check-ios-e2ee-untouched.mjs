@@ -7,6 +7,16 @@
  * whose ATS keys and SlogaAutumnOrigin live there) nor the one-shot
  * transfer's own origin pin (AttachmentTransfer.swift) may move with it.
  *
+ * One line is the exception (Phase 4 send side): the one-shot
+ * fetch's ciphertext cap in AttachmentTransfer.swift, line 252, goes from
+ * 21 MiB to 90_001_388 bytes, AE2A(90_000_000). A DM file of up to 90 MB now
+ * travels on the one-shot route, and a phone that advertises it can receive
+ * one must be able to fetch it; the cap stays a fixed ceiling, the core
+ * checks the exact length. That line is pinned by its content on both
+ * sides: the file must equal the base with exactly that one line replaced,
+ * so any other change to the file, its upload or its origin pin, still
+ * fails, and Info.plist must not move at all.
+ *
  * The base is a literal commit, never HEAD: a check against HEAD would pass
  * on any change once it is committed.
  *
@@ -17,8 +27,9 @@
  * read; --repo (default: --root) is the checkout `git show` reads the base
  * from; --prefix (default packages/client/) is the client dir's path inside
  * that repo. So a test can point --root at a changed copy.
- * Exit 0 = every file identical. 1 = a file differs, one line each:
- * `G8-untouched <file> <what>`. 2 = a file or the base could not be read.
+ * Exit 0 = every file as pinned. 1 = a file differs, one line each:
+ * `G8-untouched <file> <what>`. 2 = a file or the base could not be read, or
+ * the base does not hold the line the one allowed change replaces.
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -36,6 +47,19 @@ const FILES = [
   // The one-shot upload/fetch and its own pinned origin.
   "ios/App/SlogaE2ee/Sources/SlogaE2ee/AttachmentTransfer.swift",
 ];
+
+/**
+ * The one allowed change per file (none for a file not listed): the base's
+ * line `line` must be exactly `from`, found nowhere else in the base, and
+ * the file must be the base with that line replaced by `to`.
+ */
+const EDITS = {
+  "ios/App/SlogaE2ee/Sources/SlogaE2ee/AttachmentTransfer.swift": {
+    line: 252,
+    from: "    private static let fetchCiphertextCap = 21 * 1024 * 1024",
+    to: "    private static let fetchCiphertextCap = 90_001_388",
+  },
+};
 
 class InputError extends Error {}
 
@@ -72,12 +96,39 @@ function baseBytes(opts, rel) {
   return shown.stdout;
 }
 
+/** The bytes `rel` must have: the base, with its one allowed edit if any. */
+function expectedBytes(rel, base) {
+  const edit = EDITS[rel];
+  if (!edit) return base;
+  const lines = base.toString("latin1").split("\n");
+  const at = lines.flatMap((text, i) => (text === edit.from ? [i + 1] : []));
+  if (at.length !== 1 || at[0] !== edit.line) {
+    throw new InputError(
+      `${rel} at ${BASE.slice(0, 8)}: expected \`${edit.from.trim()}\` once, at line ${edit.line} (found at [${at.join(", ")}])`,
+    );
+  }
+  lines[edit.line - 1] = edit.to;
+  return Buffer.from(lines.join("\n"), "latin1");
+}
+
+/** 1-based numbers of the lines where `got` and `want` differ (first few). */
+function differingLines(got, want, most = 5) {
+  const a = got.toString("latin1").split("\n");
+  const b = want.toString("latin1").split("\n");
+  const out = [];
+  for (let i = 0; i < Math.max(a.length, b.length) && out.length < most; i++) {
+    if (a[i] !== b[i]) out.push(i + 1);
+  }
+  return out;
+}
+
 function main() {
   const violations = [];
   try {
     const opts = parseArgs(process.argv.slice(2));
     for (const rel of FILES) {
-      const want = baseBytes(opts, rel);
+      const base = baseBytes(opts, rel);
+      const want = expectedBytes(rel, base);
       let got;
       try {
         got = readFileSync(join(opts.root, rel));
@@ -85,8 +136,11 @@ function main() {
         throw new InputError(`cannot read ${rel} under ${opts.root}`);
       }
       if (!got.equals(want)) {
+        const edit = EDITS[rel];
         violations.push(
-          `G8-untouched ${rel} differs from ${BASE.slice(0, 8)} (sha256 ${sha256(got)}, base ${sha256(want)})`,
+          edit
+            ? `G8-untouched ${rel} differs from ${BASE.slice(0, 8)} other than by its one allowed line (line ${edit.line} \`${edit.to.trim()}\`); differing lines [${differingLines(got, want).join(", ")}] (sha256 ${sha256(got)}, expected ${sha256(want)})`
+            : `G8-untouched ${rel} differs from ${BASE.slice(0, 8)} (sha256 ${sha256(got)}, base ${sha256(want)})`,
         );
       }
     }
@@ -101,7 +155,10 @@ function main() {
     console.error(`${violations.length} violation(s)`);
     process.exit(1);
   }
-  console.log(`ok: ${FILES.length} files identical to ${BASE.slice(0, 8)}`);
+  const edited = FILES.filter((rel) => EDITS[rel]).length;
+  console.log(
+    `ok: ${FILES.length - edited} file(s) identical to ${BASE.slice(0, 8)}, ${edited} identical but for its one allowed line`,
+  );
 }
 
 main();

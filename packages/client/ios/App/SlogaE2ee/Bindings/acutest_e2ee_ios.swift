@@ -538,17 +538,20 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 
 
 /**
- * Swift-implemented progress sink of ONE chunked attachment fetch or
- * streamed save, passed per call to
+ * Swift-implemented progress sink of ONE chunked attachment fetch,
+ * streamed save or upload, passed per call to
  * [`E2eeEngine::attachment_fetch_chunked`] /
  * [`E2eeEngine::channel_attachment_fetch_chunked`] /
- * [`E2eeEngine::attachment_save_to_dir`]. Core has already
+ * [`E2eeEngine::attachment_save_to_dir`] /
+ * [`E2eeEngine::attachment_upload`] /
+ * [`E2eeEngine::channel_attachment_upload`]. Core has already
  * throttled the events (at most one per 250 ms, plus every phase change
- * and the last one): Swift emits each as the `e2ee-attachment-progress`
- * event `{ local_id, done, total, phase }` as it is, with no throttle and
- * no field of its own. `phase` is core's word (`rehash`, `fetch`,
- * `verify` or, for a save, `save`). No URL, token, path or file byte is
- * ever passed here.
+ * and the last one): Swift emits each as it is, with no throttle and no
+ * field of its own: a fetch or save as the `e2ee-attachment-progress`
+ * event, an upload as the upload progress event, both
+ * `{ local_id, done, total, phase }`. `phase` is core's word (`rehash`,
+ * `fetch`, `verify`; `save` for a save; `hash` then `upload` for an
+ * upload). No URL, token, path or file byte is ever passed here.
  *
  * Called on a thread core starts for the job (the last event on the
  * thread that called the fetch), never the main thread. Swift returns at
@@ -567,17 +570,20 @@ public protocol AttachmentProgressSink: AnyObject, Sendable {
     
 }
 /**
- * Swift-implemented progress sink of ONE chunked attachment fetch or
- * streamed save, passed per call to
+ * Swift-implemented progress sink of ONE chunked attachment fetch,
+ * streamed save or upload, passed per call to
  * [`E2eeEngine::attachment_fetch_chunked`] /
  * [`E2eeEngine::channel_attachment_fetch_chunked`] /
- * [`E2eeEngine::attachment_save_to_dir`]. Core has already
+ * [`E2eeEngine::attachment_save_to_dir`] /
+ * [`E2eeEngine::attachment_upload`] /
+ * [`E2eeEngine::channel_attachment_upload`]. Core has already
  * throttled the events (at most one per 250 ms, plus every phase change
- * and the last one): Swift emits each as the `e2ee-attachment-progress`
- * event `{ local_id, done, total, phase }` as it is, with no throttle and
- * no field of its own. `phase` is core's word (`rehash`, `fetch`,
- * `verify` or, for a save, `save`). No URL, token, path or file byte is
- * ever passed here.
+ * and the last one): Swift emits each as it is, with no throttle and no
+ * field of its own: a fetch or save as the `e2ee-attachment-progress`
+ * event, an upload as the upload progress event, both
+ * `{ local_id, done, total, phase }`. `phase` is core's word (`rehash`,
+ * `fetch`, `verify`; `save` for a save; `hash` then `upload` for an
+ * upload). No URL, token, path or file byte is ever passed here.
  *
  * Called on a thread core starts for the job (the last event on the
  * thread that called the fetch), never the main thread. Swift returns at
@@ -874,6 +880,13 @@ public protocol E2eeEngineProtocol: AnyObject, Sendable {
     func attachmentMarkUnavailable(localId: String, expired: Bool) throws 
     
     /**
+     * Send every owed upload abort and blob delete and return how many the
+     * server settled. Swift runs it beside `attachment_ack_flush`. `0`
+     * while an upload runs and with no store.
+     */
+    func attachmentOwedFlush(autumnBase: String, sessionToken: String) throws  -> UInt32
+    
+    /**
      * Encrypt one file for sending; JSON `PreparedAttachment` (local id +
      * ciphertext digest/size, no key material). The per-file key is
      * generated in core and never crosses.
@@ -948,11 +961,106 @@ public protocol E2eeEngineProtocol: AnyObject, Sendable {
     func attachmentSaveToDir(messageId: String, idx: UInt32, dir: String, progress: AttachmentProgressSink) throws  -> String
     
     /**
+     * Whether a message of `conversation` carrying the outbound files
+     * `local_ids` may be sent as far as file sizes go, with
+     * `self_user_id` recorded as this account first:
+     * `recipients_lack_large_files` when a target device has not proved it
+     * can receive a file above 20 MiB, `transfer_failed` `{too_large}` for
+     * a channel file with no server route.
+     */
+    func attachmentSendCheck(selfUserId: String, localIds: [String], conversation: String) throws 
+    
+    /**
+     * The sender check of [`Self::attachment_send_check`] for files of
+     * `sizes` plaintext bytes that are not streamed yet, so a refused send
+     * costs no stream. Swift calls it before the first stream begin of any
+     * file above 20 MiB.
+     */
+    func attachmentSendPrecheck(selfUserId: String, conversation: String, sizes: [UInt64]) throws 
+    
+    /**
      * Store fetched ciphertext for a pending inbound attachment; core
      * verifies the envelope-authenticated digest before persisting.
      * Swift-internal; must never be routed from the webview (G8b).
      */
     func attachmentStore(localId: String, bytes: Data) throws 
+    
+    /**
+     * Abandon an open DM stream (its temp file deleted, its key wiped).
+     */
+    func attachmentStreamAbort(localId: String) throws 
+    
+    /**
+     * Begin streaming one DM-table file of `total` plaintext bytes to
+     * `peer_user_id`; returns its local id. Refuses 0 and anything above
+     * the DM streamed ceiling; a file above the legacy 20 MiB cap without
+     * room on the volume is `transfer_paused` `{disk}`.
+     */
+    func attachmentStreamBegin(peerUserId: String, name: String, mime: String, total: UInt64) throws  -> String
+    
+    /**
+     * Finish an open DM stream once exactly the declared total was pushed;
+     * JSON `PreparedAttachment`, as `attachment_prepare` answers.
+     */
+    func attachmentStreamFinish(localId: String) throws  -> String
+    
+    /**
+     * Feed the next plaintext `bytes` of an open DM stream at `offset`,
+     * which must equal the bytes accepted so far (`invalid_argument`
+     * `{offset}` otherwise). Any error ends the stream; begin again.
+     */
+    func attachmentStreamPush(localId: String, offset: UInt64, bytes: Data) throws 
+    
+    /**
+     * Upload the unsent outbound DM-table file `local_id` (above the
+     * legacy 20 MiB cap) from its finished ciphertext file and return its
+     * blob id. `self_user_id` is recorded as this account first. Core
+     * computes the recipients and checks every target device can receive
+     * the file before anything is sent. `allow_direct`: Swift passes `true`
+     * only for a JSON `true`. `progress` receives this upload's events
+     * (`hash`, then `upload`).
+     *
+     * Errors (core's JSON): `transfer_busy` while another upload or an
+     * owed flush runs; `transfer_failed` (`bad_base`, `digest`, `refused`
+     * after which the file is discarded); `transfer_paused` (the session
+     * stays on the row and the next call resumes; `feature_off` while the
+     * server's `max_bytes` is at most 20,000,000, before any upload
+     * request; `cancelled` after [`Self::attachment_upload_cancel`], a
+     * discard or a wipe); `recipients_lack_large_files`;
+     * `invalid_argument` `{local_id}` for a row the engine does not
+     * upload. BLOCKS for the whole upload.
+     */
+    func attachmentUpload(selfUserId: String, localId: String, autumnBase: String, sessionToken: String, allowDirect: Bool, progress: AttachmentProgressSink) throws  -> String
+    
+    /**
+     * Cancel the running upload of `local_id`, if any: it stops within
+     * about two seconds with `transfer_paused` `{cancelled}`, its session
+     * kept. Anything else is a no-op. Never blocks on the upload.
+     */
+    func attachmentUploadCancel(localId: String) 
+    
+    /**
+     * The user's Discard of the unsent outbound file `local_id` of
+     * `channel_id` (`nil`: the DM table): its running upload is cancelled
+     * and waited for, the row and its file go with the server's cleanup
+     * owed, and that cleanup is sent at once when it can be (the network
+     * never fails this call).
+     */
+    func attachmentUploadDiscard(channelId: String?, localId: String, autumnBase: String, sessionToken: String) throws 
+    
+    /**
+     * The largest file the server takes from this account at
+     * `autumn_base` (its `max_bytes`), or 20,000,000 when it names none or
+     * the read fails; uploads stay off at that value.
+     */
+    func attachmentUploadLimits(autumnBase: String, sessionToken: String) throws  -> UInt64
+    
+    /**
+     * JSON array of every unsent outbound file above the legacy cap that
+     * has no blob yet (`PendingUpload`): what the outbox offers to resume
+     * or discard.
+     */
+    func attachmentUploadsPending() throws  -> String
     
     /**
      * Forget the LOCAL backup bookkeeping. Idempotent. Also drops a held
@@ -1192,6 +1300,35 @@ public protocol E2eeEngineProtocol: AnyObject, Sendable {
      * events carry the local id only.
      */
     func channelAttachmentFetchChunked(channelId: String, localId: String, autumnBase: String, sessionToken: String, allowDirect: Bool, confirmed: Bool, progress: AttachmentProgressSink) throws  -> String
+    
+    /**
+     * [`Self::attachment_stream_abort`] for a stream of `channel_id`.
+     */
+    func channelAttachmentStreamAbort(channelId: String, localId: String) throws 
+    
+    /**
+     * [`Self::attachment_stream_begin`] for a protected-channel file of
+     * `channel_id`.
+     */
+    func channelAttachmentStreamBegin(channelId: String, name: String, mime: String, total: UInt64) throws  -> String
+    
+    /**
+     * [`Self::attachment_stream_finish`] for a stream of `channel_id`;
+     * JSON `ChannelPrepared`.
+     */
+    func channelAttachmentStreamFinish(channelId: String, localId: String) throws  -> String
+    
+    /**
+     * [`Self::attachment_stream_push`] for a stream of `channel_id`.
+     */
+    func channelAttachmentStreamPush(channelId: String, localId: String, offset: UInt64, bytes: Data) throws 
+    
+    /**
+     * [`Self::attachment_upload`] for a protected-channel file of
+     * `channel_id` (only a file above the 90 MB chunked floor has a server
+     * route).
+     */
+    func channelAttachmentUpload(selfUserId: String, channelId: String, localId: String, autumnBase: String, sessionToken: String, allowDirect: Bool, progress: AttachmentProgressSink) throws  -> String
     
     /**
      * Resolve a peer's downgrade prompt. With `accept == true` this BLOCKS
@@ -1873,6 +2010,20 @@ open func attachmentMarkUnavailable(localId: String, expired: Bool)throws   {try
 }
     
     /**
+     * Send every owed upload abort and blob delete and return how many the
+     * server settled. Swift runs it beside `attachment_ack_flush`. `0`
+     * while an upload runs and with no store.
+     */
+open func attachmentOwedFlush(autumnBase: String, sessionToken: String)throws  -> UInt32  {
+    return try  FfiConverterUInt32.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_owed_flush(self.uniffiClonePointer(),
+        FfiConverterString.lower(autumnBase),
+        FfiConverterString.lower(sessionToken),$0
+    )
+})
+}
+    
+    /**
      * Encrypt one file for sending; JSON `PreparedAttachment` (local id +
      * ciphertext digest/size, no key material). The per-file key is
      * generated in core and never crosses.
@@ -1993,6 +2144,38 @@ open func attachmentSaveToDir(messageId: String, idx: UInt32, dir: String, progr
 }
     
     /**
+     * Whether a message of `conversation` carrying the outbound files
+     * `local_ids` may be sent as far as file sizes go, with
+     * `self_user_id` recorded as this account first:
+     * `recipients_lack_large_files` when a target device has not proved it
+     * can receive a file above 20 MiB, `transfer_failed` `{too_large}` for
+     * a channel file with no server route.
+     */
+open func attachmentSendCheck(selfUserId: String, localIds: [String], conversation: String)throws   {try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_send_check(self.uniffiClonePointer(),
+        FfiConverterString.lower(selfUserId),
+        FfiConverterSequenceString.lower(localIds),
+        FfiConverterString.lower(conversation),$0
+    )
+}
+}
+    
+    /**
+     * The sender check of [`Self::attachment_send_check`] for files of
+     * `sizes` plaintext bytes that are not streamed yet, so a refused send
+     * costs no stream. Swift calls it before the first stream begin of any
+     * file above 20 MiB.
+     */
+open func attachmentSendPrecheck(selfUserId: String, conversation: String, sizes: [UInt64])throws   {try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_send_precheck(self.uniffiClonePointer(),
+        FfiConverterString.lower(selfUserId),
+        FfiConverterString.lower(conversation),
+        FfiConverterSequenceUInt64.lower(sizes),$0
+    )
+}
+}
+    
+    /**
      * Store fetched ciphertext for a pending inbound attachment; core
      * verifies the envelope-authenticated digest before persisting.
      * Swift-internal; must never be routed from the webview (G8b).
@@ -2003,6 +2186,146 @@ open func attachmentStore(localId: String, bytes: Data)throws   {try rustCallWit
         FfiConverterData.lower(bytes),$0
     )
 }
+}
+    
+    /**
+     * Abandon an open DM stream (its temp file deleted, its key wiped).
+     */
+open func attachmentStreamAbort(localId: String)throws   {try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_stream_abort(self.uniffiClonePointer(),
+        FfiConverterString.lower(localId),$0
+    )
+}
+}
+    
+    /**
+     * Begin streaming one DM-table file of `total` plaintext bytes to
+     * `peer_user_id`; returns its local id. Refuses 0 and anything above
+     * the DM streamed ceiling; a file above the legacy 20 MiB cap without
+     * room on the volume is `transfer_paused` `{disk}`.
+     */
+open func attachmentStreamBegin(peerUserId: String, name: String, mime: String, total: UInt64)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_stream_begin(self.uniffiClonePointer(),
+        FfiConverterString.lower(peerUserId),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(mime),
+        FfiConverterUInt64.lower(total),$0
+    )
+})
+}
+    
+    /**
+     * Finish an open DM stream once exactly the declared total was pushed;
+     * JSON `PreparedAttachment`, as `attachment_prepare` answers.
+     */
+open func attachmentStreamFinish(localId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_stream_finish(self.uniffiClonePointer(),
+        FfiConverterString.lower(localId),$0
+    )
+})
+}
+    
+    /**
+     * Feed the next plaintext `bytes` of an open DM stream at `offset`,
+     * which must equal the bytes accepted so far (`invalid_argument`
+     * `{offset}` otherwise). Any error ends the stream; begin again.
+     */
+open func attachmentStreamPush(localId: String, offset: UInt64, bytes: Data)throws   {try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_stream_push(self.uniffiClonePointer(),
+        FfiConverterString.lower(localId),
+        FfiConverterUInt64.lower(offset),
+        FfiConverterData.lower(bytes),$0
+    )
+}
+}
+    
+    /**
+     * Upload the unsent outbound DM-table file `local_id` (above the
+     * legacy 20 MiB cap) from its finished ciphertext file and return its
+     * blob id. `self_user_id` is recorded as this account first. Core
+     * computes the recipients and checks every target device can receive
+     * the file before anything is sent. `allow_direct`: Swift passes `true`
+     * only for a JSON `true`. `progress` receives this upload's events
+     * (`hash`, then `upload`).
+     *
+     * Errors (core's JSON): `transfer_busy` while another upload or an
+     * owed flush runs; `transfer_failed` (`bad_base`, `digest`, `refused`
+     * after which the file is discarded); `transfer_paused` (the session
+     * stays on the row and the next call resumes; `feature_off` while the
+     * server's `max_bytes` is at most 20,000,000, before any upload
+     * request; `cancelled` after [`Self::attachment_upload_cancel`], a
+     * discard or a wipe); `recipients_lack_large_files`;
+     * `invalid_argument` `{local_id}` for a row the engine does not
+     * upload. BLOCKS for the whole upload.
+     */
+open func attachmentUpload(selfUserId: String, localId: String, autumnBase: String, sessionToken: String, allowDirect: Bool, progress: AttachmentProgressSink)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_upload(self.uniffiClonePointer(),
+        FfiConverterString.lower(selfUserId),
+        FfiConverterString.lower(localId),
+        FfiConverterString.lower(autumnBase),
+        FfiConverterString.lower(sessionToken),
+        FfiConverterBool.lower(allowDirect),
+        FfiConverterTypeAttachmentProgressSink_lower(progress),$0
+    )
+})
+}
+    
+    /**
+     * Cancel the running upload of `local_id`, if any: it stops within
+     * about two seconds with `transfer_paused` `{cancelled}`, its session
+     * kept. Anything else is a no-op. Never blocks on the upload.
+     */
+open func attachmentUploadCancel(localId: String)  {try! rustCall() {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_upload_cancel(self.uniffiClonePointer(),
+        FfiConverterString.lower(localId),$0
+    )
+}
+}
+    
+    /**
+     * The user's Discard of the unsent outbound file `local_id` of
+     * `channel_id` (`nil`: the DM table): its running upload is cancelled
+     * and waited for, the row and its file go with the server's cleanup
+     * owed, and that cleanup is sent at once when it can be (the network
+     * never fails this call).
+     */
+open func attachmentUploadDiscard(channelId: String?, localId: String, autumnBase: String, sessionToken: String)throws   {try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_upload_discard(self.uniffiClonePointer(),
+        FfiConverterOptionString.lower(channelId),
+        FfiConverterString.lower(localId),
+        FfiConverterString.lower(autumnBase),
+        FfiConverterString.lower(sessionToken),$0
+    )
+}
+}
+    
+    /**
+     * The largest file the server takes from this account at
+     * `autumn_base` (its `max_bytes`), or 20,000,000 when it names none or
+     * the read fails; uploads stay off at that value.
+     */
+open func attachmentUploadLimits(autumnBase: String, sessionToken: String)throws  -> UInt64  {
+    return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_upload_limits(self.uniffiClonePointer(),
+        FfiConverterString.lower(autumnBase),
+        FfiConverterString.lower(sessionToken),$0
+    )
+})
+}
+    
+    /**
+     * JSON array of every unsent outbound file above the legacy cap that
+     * has no blob yet (`PendingUpload`): what the outbox offers to resume
+     * or discard.
+     */
+open func attachmentUploadsPending()throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_attachment_uploads_pending(self.uniffiClonePointer(),$0
+    )
+})
 }
     
     /**
@@ -2408,6 +2731,77 @@ open func channelAttachmentFetchChunked(channelId: String, localId: String, autu
         FfiConverterString.lower(sessionToken),
         FfiConverterBool.lower(allowDirect),
         FfiConverterBool.lower(confirmed),
+        FfiConverterTypeAttachmentProgressSink_lower(progress),$0
+    )
+})
+}
+    
+    /**
+     * [`Self::attachment_stream_abort`] for a stream of `channel_id`.
+     */
+open func channelAttachmentStreamAbort(channelId: String, localId: String)throws   {try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_channel_attachment_stream_abort(self.uniffiClonePointer(),
+        FfiConverterString.lower(channelId),
+        FfiConverterString.lower(localId),$0
+    )
+}
+}
+    
+    /**
+     * [`Self::attachment_stream_begin`] for a protected-channel file of
+     * `channel_id`.
+     */
+open func channelAttachmentStreamBegin(channelId: String, name: String, mime: String, total: UInt64)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_channel_attachment_stream_begin(self.uniffiClonePointer(),
+        FfiConverterString.lower(channelId),
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(mime),
+        FfiConverterUInt64.lower(total),$0
+    )
+})
+}
+    
+    /**
+     * [`Self::attachment_stream_finish`] for a stream of `channel_id`;
+     * JSON `ChannelPrepared`.
+     */
+open func channelAttachmentStreamFinish(channelId: String, localId: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_channel_attachment_stream_finish(self.uniffiClonePointer(),
+        FfiConverterString.lower(channelId),
+        FfiConverterString.lower(localId),$0
+    )
+})
+}
+    
+    /**
+     * [`Self::attachment_stream_push`] for a stream of `channel_id`.
+     */
+open func channelAttachmentStreamPush(channelId: String, localId: String, offset: UInt64, bytes: Data)throws   {try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_channel_attachment_stream_push(self.uniffiClonePointer(),
+        FfiConverterString.lower(channelId),
+        FfiConverterString.lower(localId),
+        FfiConverterUInt64.lower(offset),
+        FfiConverterData.lower(bytes),$0
+    )
+}
+}
+    
+    /**
+     * [`Self::attachment_upload`] for a protected-channel file of
+     * `channel_id` (only a file above the 90 MB chunked floor has a server
+     * route).
+     */
+open func channelAttachmentUpload(selfUserId: String, channelId: String, localId: String, autumnBase: String, sessionToken: String, allowDirect: Bool, progress: AttachmentProgressSink)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeE2eeError_lift) {
+    uniffi_acutest_e2ee_ios_fn_method_e2eeengine_channel_attachment_upload(self.uniffiClonePointer(),
+        FfiConverterString.lower(selfUserId),
+        FfiConverterString.lower(channelId),
+        FfiConverterString.lower(localId),
+        FfiConverterString.lower(autumnBase),
+        FfiConverterString.lower(sessionToken),
+        FfiConverterBool.lower(allowDirect),
         FfiConverterTypeAttachmentProgressSink_lower(progress),$0
     )
 })
@@ -4392,6 +4786,31 @@ fileprivate struct FfiConverterOptionDictionaryStringString: FfiConverterRustBuf
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceUInt64: FfiConverterRustBuffer {
+    typealias SwiftType = [UInt64]
+
+    public static func write(_ value: [UInt64], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterUInt64.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [UInt64] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [UInt64]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterUInt64.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
     typealias SwiftType = [String]
 
@@ -4491,6 +4910,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_mark_unavailable() != 27231) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_owed_flush() != 25260) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_prepare() != 12541) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4509,7 +4931,40 @@ private let initializationResult: InitializationResult = {
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_save_to_dir() != 60968) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_send_check() != 57218) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_send_precheck() != 14542) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_store() != 4969) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_stream_abort() != 56992) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_stream_begin() != 59323) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_stream_finish() != 19998) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_stream_push() != 16766) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_upload() != 49007) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_upload_cancel() != 32620) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_upload_discard() != 58414) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_upload_limits() != 65260) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_attachment_uploads_pending() != 33494) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_backup_forget_local() != 49705) {
@@ -4591,6 +5046,21 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_channel_attachment_fetch_chunked() != 61571) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_channel_attachment_stream_abort() != 17244) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_channel_attachment_stream_begin() != 58770) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_channel_attachment_stream_finish() != 60997) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_channel_attachment_stream_push() != 26199) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_channel_attachment_upload() != 63994) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_acutest_e2ee_ios_checksum_method_e2eeengine_confirm_peer_downgrade() != 17608) {

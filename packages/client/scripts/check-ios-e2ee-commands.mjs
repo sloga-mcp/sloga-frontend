@@ -616,6 +616,51 @@
  *                      regular files named like a save temp (SAVE_SWEEP_LOOP,
  *                      the name filter and the regular-file guard), and
  *                      ChunkedSave.swift removes a file nowhere else
+ * Phase 4 send side, sending large files. "On" means the bindings export all
+ * seventeen methods (UPLOAD_TARGETS); "off" means none (the bindings before
+ * the regeneration). Some but not all exported fails (G6-upload-binding).
+ *   G6-upload-route    on: the eleven LARGE_SEND names are `.largeSend`
+ *                      lines, the two ENGINE_UPLOAD names `.engineUpload`,
+ *                      the cancel `.engineUploadCancel` and the three
+ *                      UPLOAD_UPKEEP names `.uploadUpkeep`; no other name is
+ *                      any of them; each `static let <route>Count` matches
+ *                      its lines and the contract. Off: each of the 17 is
+ *                      absent or `.out` and no line has any of the four routes
+ *   G6-upload-case     on: each route's mux (runLargeSend, runUpload,
+ *                      runUploadCancel, runUploadUpkeep) switches on exactly
+ *                      its route's names (as G6-generic-case)
+ *   G6-upload-binding  on: each name's method (UPLOAD_TARGETS: the channel
+ *                      twins are channelAttachment*) is an E2eeEngine export
+ *   G6-upload-arm      each arm calls exactly its own engine method
+ *   G6-upload-args     each arm is exactly its pinned text (UPLOAD_ARMS): the
+ *                      Tauri argument names, required strings, total/offset
+ *                      through args.byteCount and sizes through
+ *                      args.byteCounts (Int64, negatives refused, then
+ *                      UInt64), a push's bytes only through
+ *                      args.pushBody("plaintextBase64") with our copy zeroed,
+ *                      the uploads' `allowDirect: false` literally (the
+ *                      page's key is never read) inside an UploadTask begun
+ *                      after the arguments are read and ended by `defer`.
+ *                      The muxes have their pinned heads; pushBody,
+ *                      maxPushBase64, byteCount, byteCounts and sizeEntry of
+ *                      E2eeCallArgs are pinned whole (READERS: the base64
+ *                      length is checked before anything is decoded); and
+ *                      the `.largeSend` arm of E2eePlugin.call is exactly
+ *                      LARGE_SEND_CALL_ARM (a bounded submit, transfer_busy
+ *                      when it is refused) with largeSendWaiting pinned
+ *   G7-upload-worker   on: each mux is called once, from its own worker's
+ *                      submit closure, and each worker is declared once, in
+ *                      E2eePlugin, as `private static let <w> =
+ *                      WorkerPool(name: "<q>", threads: 1)` with its own
+ *                      queue name: never the engine, call or fetch worker
+ *   G8b-upload-task    on: UploadTask (Support.swift) is pinned whole
+ *                      (UPLOAD_TASK: its expiry hands the engine's upload
+ *                      cancel to a thread of its own, waits at most 2 s for
+ *                      the upload to return and ends the task; the task ends
+ *                      once) and is built only in the two runUpload arms
+ *   G8b-progress-sink  on: the relay is built a third time, for
+ *                      `.engineUpload` (an upload's onProgress runs inside the
+ *                      upload, which holds the upload slot a wipe waits for)
  *
  * The G8b call graph (conservative: it may report a path that cannot run,
  * it must not miss one that can):
@@ -999,6 +1044,207 @@ const PROGRESS = {
    */
   forbidden:
     /\b(?:E2eeEngine|E2eeEngineProtocol|E2eeRuntime|engine|wipe\w*|restore\w*|recovery\w*|RecoverySheet|AttachmentTransfer|ChunkedSave|NativeConfirmPresenter|KeysChangedRelay|settle|submit|sync|asyncAndWait|wait|DispatchSemaphore|DispatchGroup|NSCondition|NSLock|Thread|sleep|usleep)\b/g,
+};
+
+/**
+ * Phase 4 send side: the large-send and upload commands → the E2eeEngine
+ * method each arm must call. The channel twins' methods are
+ * channelAttachment*, so these are pinned here rather than derived from
+ * the name. Routed only while the bindings export all seventeen.
+ */
+const LARGE_SEND = {
+  e2ee_attachment_stream_begin: "attachmentStreamBegin",
+  e2ee_attachment_stream_push: "attachmentStreamPush",
+  e2ee_attachment_stream_finish: "attachmentStreamFinish",
+  e2ee_attachment_stream_abort: "attachmentStreamAbort",
+  e2ee_text_attachment_stream_begin: "channelAttachmentStreamBegin",
+  e2ee_text_attachment_stream_push: "channelAttachmentStreamPush",
+  e2ee_text_attachment_stream_finish: "channelAttachmentStreamFinish",
+  e2ee_text_attachment_stream_abort: "channelAttachmentStreamAbort",
+  e2ee_attachment_send_check: "attachmentSendCheck",
+  e2ee_attachment_send_precheck: "attachmentSendPrecheck",
+  e2ee_attachment_uploads_pending: "attachmentUploadsPending",
+};
+const ENGINE_UPLOAD = {
+  e2ee_attachment_upload: "attachmentUpload",
+  e2ee_text_attachment_upload: "channelAttachmentUpload",
+};
+const ENGINE_UPLOAD_CANCEL = {
+  e2ee_attachment_upload_cancel: "attachmentUploadCancel",
+};
+const UPLOAD_UPKEEP = {
+  e2ee_attachment_upload_discard: "attachmentUploadDiscard",
+  e2ee_attachment_upload_limits: "attachmentUploadLimits",
+  e2ee_attachment_owed_flush: "attachmentOwedFlush",
+};
+const UPLOAD_TARGETS = {
+  ...LARGE_SEND,
+  ...ENGINE_UPLOAD,
+  ...ENGINE_UPLOAD_CANCEL,
+  ...UPLOAD_UPKEEP,
+};
+/** The four send routes: table route → its mux, worker and count pin. */
+const UPLOAD_ROUTES = {
+  largeSend: {
+    names: LARGE_SEND,
+    count: 11,
+    fn: "runLargeSend",
+    worker: "largeSendWorker",
+    queue: "gg.sloga.e2ee.large-send",
+    head: "funcrunLargeSend(_name:String,_args:E2eeCallArgs)throws->String",
+  },
+  engineUpload: {
+    names: ENGINE_UPLOAD,
+    count: 2,
+    fn: "runUpload",
+    worker: "uploadWorker",
+    queue: "gg.sloga.e2ee.upload",
+    head: "funcrunUpload(_name:String,_args:E2eeCallArgs,_progress:AttachmentProgressRelay)throws->String",
+  },
+  engineUploadCancel: {
+    names: ENGINE_UPLOAD_CANCEL,
+    count: 1,
+    fn: "runUploadCancel",
+    worker: "uploadCancelWorker",
+    queue: "gg.sloga.e2ee.upload-cancel",
+    head: "funcrunUploadCancel(_name:String,_args:E2eeCallArgs)throws->String",
+  },
+  uploadUpkeep: {
+    names: UPLOAD_UPKEEP,
+    count: 3,
+    fn: "runUploadUpkeep",
+    worker: "uploadUpkeepWorker",
+    queue: "gg.sloga.e2ee.upload-upkeep",
+    head: "funcrunUploadUpkeep(_name:String,_args:E2eeCallArgs)throws->String",
+  },
+};
+/**
+ * Each send arm's whole body, whitespace and comments dropped
+ * (G6-upload-args): the Tauri argument names, ids, the base and the token
+ * required strings, sizes through byteCount/byteCounts, a push's bytes
+ * through pushBody (zeroed after), and each upload with the literal
+ * `allowDirect: false` inside its own UploadTask (whatever the page
+ * sends, direct uploads stay off in this build).
+ */
+const UPLOAD_ARMS = {
+  e2ee_attachment_stream_begin:
+    'returntryjsonQuote(engine.attachmentStreamBegin(peerUserId:args.string("peerUserId"),name:args.string("name"),mime:args.string("mime"),total:args.byteCount("total")))',
+  e2ee_attachment_stream_push:
+    'letlocalId=tryargs.string("localId")letoffset=tryargs.byteCount("offset")varplaintext=tryargs.pushBody("plaintextBase64")defer{zeroize(&plaintext)}tryengine.attachmentStreamPush(localId:localId,offset:offset,bytes:plaintext)return"null"',
+  e2ee_attachment_stream_finish:
+    'returntryengine.attachmentStreamFinish(localId:args.string("localId"))',
+  e2ee_attachment_stream_abort:
+    'tryengine.attachmentStreamAbort(localId:args.string("localId"))return"null"',
+  e2ee_text_attachment_stream_begin:
+    'returntryjsonQuote(engine.channelAttachmentStreamBegin(channelId:args.string("channelId"),name:args.string("name"),mime:args.string("mime"),total:args.byteCount("total")))',
+  e2ee_text_attachment_stream_push:
+    'letchannelId=tryargs.string("channelId")letlocalId=tryargs.string("localId")letoffset=tryargs.byteCount("offset")varplaintext=tryargs.pushBody("plaintextBase64")defer{zeroize(&plaintext)}tryengine.channelAttachmentStreamPush(channelId:channelId,localId:localId,offset:offset,bytes:plaintext)return"null"',
+  e2ee_text_attachment_stream_finish:
+    'returntryengine.channelAttachmentStreamFinish(channelId:args.string("channelId"),localId:args.string("localId"))',
+  e2ee_text_attachment_stream_abort:
+    'tryengine.channelAttachmentStreamAbort(channelId:args.string("channelId"),localId:args.string("localId"))return"null"',
+  e2ee_attachment_send_check:
+    'tryengine.attachmentSendCheck(selfUserId:args.string("selfUserId"),localIds:args.strings("localIds"),conversation:args.string("conversation"))return"null"',
+  e2ee_attachment_send_precheck:
+    'tryengine.attachmentSendPrecheck(selfUserId:args.string("selfUserId"),conversation:args.string("conversation"),sizes:args.byteCounts("sizes"))return"null"',
+  e2ee_attachment_uploads_pending: "returntryengine.attachmentUploadsPending()",
+  e2ee_attachment_upload:
+    'letselfUserId=tryargs.string("selfUserId")letlocalId=tryargs.string("localId")letautumnBase=tryargs.string("autumnBase")letsessionToken=tryargs.string("sessionToken")lettask=UploadTask(cancelling:localId)defer{task.end()}returntryjsonQuote(engine.attachmentUpload(selfUserId:selfUserId,localId:localId,autumnBase:autumnBase,sessionToken:sessionToken,allowDirect:false,progress:progress))',
+  e2ee_text_attachment_upload:
+    'letselfUserId=tryargs.string("selfUserId")letchannelId=tryargs.string("channelId")letlocalId=tryargs.string("localId")letautumnBase=tryargs.string("autumnBase")letsessionToken=tryargs.string("sessionToken")lettask=UploadTask(cancelling:localId)defer{task.end()}returntryjsonQuote(engine.channelAttachmentUpload(selfUserId:selfUserId,channelId:channelId,localId:localId,autumnBase:autumnBase,sessionToken:sessionToken,allowDirect:false,progress:progress))',
+  e2ee_attachment_upload_cancel:
+    'tryengine.attachmentUploadCancel(localId:args.string("localId"))return"null"',
+  e2ee_attachment_upload_discard:
+    'tryengine.attachmentUploadDiscard(channelId:args.optionalString("channelId"),localId:args.string("localId"),autumnBase:args.string("autumnBase"),sessionToken:args.string("sessionToken"))return"null"',
+  e2ee_attachment_upload_limits:
+    'returntryString(engine.attachmentUploadLimits(autumnBase:args.string("autumnBase"),sessionToken:args.string("sessionToken")))',
+  e2ee_attachment_owed_flush:
+    'returntryString(engine.attachmentOwedFlush(autumnBase:args.string("autumnBase"),sessionToken:args.string("sessionToken")))',
+};
+/**
+ * The readers of E2eeCallArgs the send arms use, each pinned whole (head
+ * and body, whitespace and comments dropped): pushBody checks the base64
+ * LENGTH before anything is decoded (at most 1,398,104
+ * characters, 1 MiB of plaintext); byteCount and byteCounts read 64-bit
+ * sizes as an Int64, refuse a negative, then give a UInt64.
+ */
+const READERS = [
+  {
+    name: "pushBody",
+    text:
+      "funcpushBody(_key:String)throws->Data{lettext=trystring(key)" +
+      "guardtext.utf8.count<=Self.maxPushBase64else{throwinvalid(key)}" +
+      "guardletdata=Data(base64Encoded:text)else{throwinvalid(key)}returndata}",
+  },
+  {
+    name: "byteCount",
+    text:
+      "funcbyteCount(_key:String)throws->UInt64{letsigned=tryint64(key)" +
+      "guardsigned>=0else{throwinvalid(key)}returnUInt64(signed)}",
+  },
+  {
+    name: "byteCounts",
+    text:
+      "funcbyteCounts(_key:String)throws->[UInt64]{guardletraw=value(key)else{throwinvalid(key)}" +
+      "guardletitems=rawas?[Any]else{throwinvalid(key)}" +
+      "varcounts:[UInt64]=[]counts.reserveCapacity(items.count)" +
+      "foriteminitems{guardletcount=Self.sizeEntry(item)else{throwinvalid(key)}counts.append(count)}returncounts}",
+  },
+  {
+    name: "sizeEntry",
+    text:
+      "funcsizeEntry(_item:Any)->UInt64?{guardletnumber=itemas?NSNumber,CFGetTypeID(number)!=CFBooleanGetTypeID()else{returnnil}" +
+      "letsigned:Int64?switchString(cString:number.objCType){" +
+      'case"c","s","i","l","q":signed=number.int64Value' +
+      'case"C","S","I","L","Q":signed=Int64(exactly:number.uint64Value)' +
+      'case"f","d":signed=Int64(exactly:number.doubleValue)' +
+      "default:signed=nil}" +
+      "guardletentry=signed,entry>=0else{returnnil}returnUInt64(entry)}",
+  },
+];
+/** What each send mux runs before its `switch name`. */
+const UPLOAD_PROLOGUE =
+  "dispatchPrecondition(condition:.notOnQueue(.main))letengine=tryE2eeRuntime.shared.engine()";
+/** The push cap, declared once in E2eeCallArgs. */
+const MAX_PUSH_BASE64 = "staticletmaxPushBase64=1_398_104";
+/**
+ * The `.largeSend` arm of E2eePlugin.call (G6-upload-args): a BOUNDED
+ * submit, the call refused transfer_busy when the worker is full, so a page
+ * that does not await its pushes cannot pile file bytes up natively.
+ */
+const LARGE_SEND_CALL_ARM =
+  "letqueued=Self.largeSendWorker.submit(waitingAtMost:Self.largeSendWaiting){" +
+  "dispatchPrecondition(condition:.notOnQueue(.main))Self.settle(call){" +
+  'letjson=tryE2eeRuntime.shared.withBackgroundTask("gg.sloga.e2ee.large-send"){trySelf.runLargeSend(name,E2eeCallArgs(call))}' +
+  "return.json(json)}}if!queued{call.reject(E2eeReject.transferBusy.json)}";
+/** How many calls the large-send worker holds waiting. */
+const LARGE_SEND_WAITING = "privatestaticletlargeSendWaiting=4";
+/**
+ * G8b-upload-task: one upload's background task, its whole text (from
+ * `class` to its closing brace, whitespace and comments dropped). The expiry
+ * runs on main: it hands the engine's upload cancel to a thread of its own
+ * (no engine call on main), waits at most expiryWait for the upload's engine
+ * call to return, then ends the task; the task ends exactly once.
+ */
+const UPLOAD_TASK = {
+  type: "UploadTask",
+  file: "Support.swift",
+  build: "UploadTask(cancelling:localId)",
+  builds: 2,
+  text:
+    "classUploadTask:@uncheckedSendable{privatestaticletexpiryWait:TimeInterval=2" +
+    "privateletlocalId:Stringprivateletreturned=DispatchSemaphore(value:0)privateletlock=NSLock()" +
+    "privatevaridentifier:UIBackgroundTaskIdentifier=.invalidprivatevarended=false" +
+    "init(cancellinglocalId:String){self.localId=localId" +
+    'letid=UIApplication.shared.beginBackgroundTask(withName:"gg.sloga.e2ee.attachment-upload-engine"){[weakself]inself?.expire()}' +
+    "lock.lock()letendNow=endedif!endNow{identifier=id}lock.unlock()" +
+    "ifendNow,id!=.invalid{UIApplication.shared.endBackgroundTask(id)}}" +
+    "privatefuncexpire(){letid=localId" +
+    'runOnDedicatedThread(name:"gg.sloga.e2ee.attachment-upload-expiry"){' +
+    "dispatchPrecondition(condition:.notOnQueue(.main))try?E2eeRuntime.shared.engine().attachmentUploadCancel(localId:id)}" +
+    "_=returned.wait(timeout:.now()+Self.expiryWait)end()}" +
+    "funcend(){lock.lock()letid=identifieridentifier=.invalidended=truelock.unlock()" +
+    "returned.signal()ifid!=.invalid{UIApplication.shared.endBackgroundTask(id)}}}",
 };
 
 /**
@@ -2319,7 +2565,7 @@ function arrayLines(file, { open, close }) {
 function parseCommands(file, add) {
   const entries = [];
   const shape =
-    /^\s*\(\s*"\s*"\s*,\s*\.(generic|native|call|out|chunkedFetchCancel|chunkedFetch|chunkedSave|networkMetered|dedicated\s*\(\s*"\s*"\s*\))\s*\)\s*,\s*$/;
+    /^\s*\(\s*"\s*"\s*,\s*\.(generic|native|call|out|chunkedFetchCancel|chunkedFetch|chunkedSave|networkMetered|largeSend|engineUploadCancel|engineUpload|uploadUpkeep|dedicated\s*\(\s*"\s*"\s*\))\s*\)\s*,\s*$/;
   const table = arrayLiteral(
     file,
     /\bstatic\s+let\s+table\s*:[^=]*=\s*\[/,
@@ -2332,7 +2578,7 @@ function parseCommands(file, add) {
     const bad = (why) => add("G6-table-shape", file, p, `${why}: ${raw}`);
     if (!m) {
       bad(
-        'table line is not `("e2ee_x", .generic|.native|.call|.out|.chunkedFetch|.chunkedFetchCancel|.chunkedSave|.networkMetered|.dedicated("m")),`',
+        'table line is not `("e2ee_x", .generic|.native|.call|.out|.chunkedFetch|.chunkedFetchCancel|.chunkedSave|.networkMetered|.largeSend|.engineUpload|.engineUploadCancel|.uploadUpkeep|.dedicated("m")),`',
       );
       continue;
     }
@@ -2386,8 +2632,13 @@ function parseCommands(file, add) {
   }
   // The fetch routes (Phase 4 slice 4) pin their counts apart from ROUTES:
   // neither exists while the bindings predate the fetch methods.
-  // So do the R1 routes (the save and the metered query).
-  for (const k of [...Object.keys(FETCH_ROUTES), ...Object.keys(SAVE_ROUTES)]) {
+  // So do the R1 routes (the save and the metered query), and the four
+  // send routes (Phase 4 send side).
+  for (const k of [
+    ...Object.keys(FETCH_ROUTES),
+    ...Object.keys(SAVE_ROUTES),
+    ...Object.keys(UPLOAD_ROUTES),
+  ]) {
     const m = new RegExp(
       `\\bstatic\\s+let\\s+${k}Count\\s*=\\s*(\\d+)\\b`,
     ).exec(file.code);
@@ -3573,6 +3824,19 @@ function buildGraph(ctx) {
         let targets;
         const dotted = /\.\s*$/.test(before);
         const receiver = /([A-Za-z_]\w*)\s*[?!]?\s*\.\s*$/.exec(before)?.[1];
+        // Phase 4 send side: `engine.attachmentUpload(` in a send arm is the
+        // engine's method, not the plugin's older one-shot method of the
+        // same name. Only there: those arms are pinned whole and their
+        // mux's `engine` is pinned to E2eeRuntime's engine.
+        if (
+          n.file === plugin &&
+          dotted &&
+          /\bengine\s*\.\s*$/.test(before) &&
+          Object.values(UPLOAD_TARGETS).includes(name) &&
+          (ctx.uploadArms ?? []).some(([a2, b2]) => a2 <= m.index && m.index < b2)
+        ) {
+          continue;
+        }
         if (dotted && receiver === "super") {
           // Only a superclass declared in these sources has code here; an
           // SDK superclass's own method is not ours (no fallback).
@@ -4346,8 +4610,10 @@ function checkRawFfi(swift, add) {
  * would deadlock or re-enter the core: no engine call and none of those
  * names, the type's whole text pinned, built once, in E2eePlugin.call.
  */
-function checkProgressSink(swift, plugin, calls, fetchOn, add) {
+function checkProgressSink(swift, plugin, calls, fetchOn, add, uploadOn = false) {
   const P = PROGRESS;
+  // Phase 4 send side: a third build, for the `.engineUpload` route.
+  const wantBuilds = P.builds + (uploadOn ? 1 : 0);
   const conforms = new RegExp(`:[^{]*\\b${P.protocol}\\b`);
   const sinks = [];
   for (const f of swift) {
@@ -4424,12 +4690,69 @@ function checkProgressSink(swift, plugin, calls, fetchOn, add) {
       );
     }
   }
-  if (fetchOn && builds.length !== P.builds) {
+  if ((fetchOn || uploadOn) && builds.length !== wantBuilds) {
     add(
       "G8b-progress-sink",
       plugin,
       null,
-      `${P.type} must be built exactly ${P.builds} times, in E2eePlugin.call: one per progress route, .chunkedFetch and .chunkedSave (found ${builds.length})`,
+      `${P.type} must be built exactly ${wantBuilds} times, in E2eePlugin.call: one per progress route, .chunkedFetch and .chunkedSave${uploadOn ? " and .engineUpload" : ""} (found ${builds.length})`,
+    );
+  }
+}
+
+/**
+ * G8b-upload-task (Phase 4 send side): one upload's background task. Its
+ * whole text is pinned (UPLOAD_TASK: the expiry cancels the upload from a
+ * thread of its own, waits a bounded time, ends the task once), and it is
+ * built only in runUpload's two arms, as `UploadTask(cancelling: localId)`.
+ */
+function checkUploadTask(swift, plugin, uploadSwitch, add) {
+  const U = UPLOAD_TASK;
+  const types = swift.flatMap((f) =>
+    f.frames
+      .filter((t) => t.kind === "type" && t.name === U.type)
+      .map((t) => ({ f, t })),
+  );
+  const home = types.length === 1 ? types[0] : null;
+  if (
+    !home ||
+    home.f.rel !== U.file ||
+    !/\bfinal\s+$/.test(home.f.code.slice(Math.max(0, home.t.declPos - 12), home.t.declPos)) ||
+    normalized(home.f, home.t.declPos, home.t.close + 1) !== U.text
+  ) {
+    add(
+      "G8b-upload-task",
+      home?.f ?? null,
+      home?.t.declPos ?? null,
+      `expected one final ${U.type} in ${U.file}, exactly \`${U.text}\` (found ${types.length})`,
+    );
+  }
+  const builds = swift.flatMap((f) =>
+    [...f.code.matchAll(new RegExp(`\\b${U.type}\\s*(?:\\.\\s*init\\s*)?\\(`, "g"))].map(
+      (m) => ({ f, p: m.index, open: m.index + m[0].length - 1 }),
+    ),
+  );
+  for (const b of builds) {
+    const inArm =
+      b.f === plugin &&
+      !!uploadSwitch &&
+      [...uploadSwitch.named.values()].some((a) => a.body <= b.p && b.p < a.end) &&
+      normalized(b.f, b.p, b.f.match.get(b.open) + 1) === U.build;
+    if (!inArm) {
+      add(
+        "G8b-upload-task",
+        b.f,
+        b.p,
+        `${U.type} is built only in runUpload's arms, as ${U.build}`,
+      );
+    }
+  }
+  if (builds.length !== U.builds) {
+    add(
+      "G8b-upload-task",
+      plugin,
+      null,
+      `${U.type} must be built exactly ${U.builds} times, one per upload arm (found ${builds.length})`,
     );
   }
 }
@@ -7023,6 +7346,10 @@ function check(opts) {
   const fetchTargetNames = Object.values(FETCH_TARGETS);
   const fetchExported = fetchTargetNames.filter((name) => methods.has(name));
   const fetchOn = fetchExported.length === fetchTargetNames.length;
+  // Phase 4 send side: which of the seventeen send methods they export.
+  const uploadTargetNames = Object.values(UPLOAD_TARGETS);
+  const uploadExported = uploadTargetNames.filter((name) => methods.has(name));
+  const uploadOn = uploadExported.length === uploadTargetNames.length;
   const pinOn = methods.has(PIN.method);
   for (const m of methods.values()) {
     const known =
@@ -7032,6 +7359,7 @@ function check(opts) {
       has(NATIVE_ONLY, m.name) ||
       has(TRANSFER_SHARED, m.name) ||
       fetchTargetNames.includes(m.name) ||
+      uploadTargetNames.includes(m.name) ||
       m.name === PIN.method;
     if (!known && !OUT_EXPORT_NAME.test(m.name)) {
       add(
@@ -7155,6 +7483,61 @@ function check(opts) {
       );
     }
     if (fetchOn && rows.length !== spec.count) {
+      add(
+        "G6-count",
+        commands,
+        null,
+        `the table has ${rows.length} .${route} lines; the contract pins ${spec.count}`,
+      );
+    }
+  }
+  // G6-upload-route / G6-upload-binding (Phase 4 send side): the seventeen
+  // rows follow the bindings, all or nothing, with the four count pins.
+  if (uploadExported.length && !uploadOn) {
+    add(
+      "G6-upload-binding",
+      bindings,
+      null,
+      `the bindings export [${uploadExported.join(", ")}] but not [${uploadTargetNames.filter((n) => !uploadExported.includes(n)).join(", ")}]: the send methods come all seventeen or none`,
+    );
+  }
+  for (const [route, spec] of Object.entries(UPLOAD_ROUTES)) {
+    for (const [name, method] of Object.entries(spec.names)) {
+      const e = table.get(name);
+      const ok = uploadOn ? e?.route === route : !e || e.route === "out";
+      if (!ok) {
+        add(
+          "G6-upload-route",
+          commands,
+          e ? e.p : null,
+          `${name} must be ${uploadOn ? `.${route}` : "absent or .out"} (the bindings ${uploadOn ? "export" : "do not export"} E2eeEngine.${method}), is ${e ? `.${e.route}` : "missing"}`,
+        );
+      }
+    }
+    const rows = parsed.entries.filter((e) => e.route === route);
+    for (const e of rows) {
+      if (uploadOn && has(spec.names, e.name)) continue;
+      add(
+        "G6-upload-route",
+        commands,
+        e.p,
+        uploadOn
+          ? `${e.name} is .${route}; only [${Object.keys(spec.names).join(", ")}] are`
+          : `${e.name} is .${route}, but the bindings export no send method`,
+      );
+    }
+    const stat = parsed.counts[route];
+    if (uploadOn && !stat) {
+      add("G6-count", commands, null, `static let ${route}Count not found`);
+    } else if (stat && stat.value !== rows.length) {
+      add(
+        "G6-count",
+        commands,
+        stat.p,
+        `${route}Count = ${stat.value} but the table has ${rows.length} .${route} lines`,
+      );
+    }
+    if (uploadOn && rows.length !== spec.count) {
       add(
         "G6-count",
         commands,
@@ -7340,8 +7723,39 @@ function check(opts) {
       );
     }
   }
+  // G6-upload-case (Phase 4 send side): each send route's own switch,
+  // while the bindings export the send methods.
+  const uploadSwitches = new Map();
+  if (uploadExported.length) {
+    for (const [route, spec] of Object.entries(UPLOAD_ROUTES)) {
+      const found = plugin.frames.filter(
+        (f) => f.kind === "func" && f.name === spec.fn,
+      );
+      if (found.length !== 1) {
+        add(
+          "G6-upload-case",
+          plugin,
+          null,
+          `expected one func ${spec.fn} (the .${route} mux), found ${found.length}`,
+        );
+        continue;
+      }
+      const entries = parsed.entries.filter((e) => e.route === route);
+      uploadSwitches.set(
+        route,
+        dispatcherSwitch(spec.fn, route, entries, "G6-upload-case"),
+      );
+    }
+  }
   const fetchArmOf = (p) => {
     for (const { sw, named } of fetchSwitches.values()) {
+      if (!(sw.open < p && p < sw.close)) continue;
+      for (const [name, a] of named) if (a.body <= p && p < a.end) return name;
+    }
+    return null;
+  };
+  const uploadArmOf = (p) => {
+    for (const { sw, named } of uploadSwitches.values()) {
       if (!(sw.open < p && p < sw.close)) continue;
       for (const [name, a] of named) if (a.body <= p && p < a.end) return name;
     }
@@ -7594,7 +8008,8 @@ function check(opts) {
     }
   }
   for (const c of calls.get(plugin.rel)) {
-    const arm = armOf(c.p) ?? callArmOf(c.p) ?? fetchArmOf(c.p);
+    const arm =
+      armOf(c.p) ?? callArmOf(c.p) ?? fetchArmOf(c.p) ?? uploadArmOf(c.p);
     if (arm) continue;
     if (has(GATED, c.member) && objcOf(plugin, c.p) === GATED[c.member]) {
       continue;
@@ -7765,6 +8180,144 @@ function check(opts) {
     }
   }
 
+  // Phase 4 send side: the send arms. Each calls exactly its own method
+  // (G6-upload-arm) and is its pinned text (G6-upload-args); the muxes have
+  // their pinned heads; the readers they use, the push cap and the bounded
+  // `.largeSend` arm of `call` are pinned.
+  for (const [route, { fn, sw, named }] of uploadSwitches) {
+    const spec = UPLOAD_ROUTES[route];
+    // The mux's prologue: off main, and `engine` is the runtime's engine
+    // (what lets the call graph read `engine.<method>` in an arm as the
+    // engine's own method).
+    if (normalized(plugin, fn.open + 1, sw.declPos) !== UPLOAD_PROLOGUE) {
+      add(
+        "G6-upload-args",
+        plugin,
+        fn.declPos,
+        `${spec.fn} must open with exactly \`${UPLOAD_PROLOGUE}\` before its \`switch name\``,
+      );
+    }
+    if (
+      !/\bstatic\s+$/.test(plugin.code.slice(Math.max(0, fn.declPos - 12), fn.declPos)) ||
+      normalized(plugin, fn.declPos, fn.open) !== spec.head
+    ) {
+      add(
+        "G6-upload-args",
+        plugin,
+        fn.declPos,
+        `${spec.fn} must be declared static ${spec.head.replace(/^func/, "func ")}`,
+      );
+    }
+    for (const [name, a] of named) {
+      const target = UPLOAD_TARGETS[name];
+      if (!target) continue;
+      const members = new Set(
+        calls
+          .get(plugin.rel)
+          .filter((c) => a.body <= c.p && c.p < a.end)
+          .map((c) => c.member),
+      );
+      if (!members.has(target) || members.size !== 1) {
+        add(
+          "G6-upload-arm",
+          plugin,
+          a.p,
+          `case "${name}" calls engine [${[...members].join(", ")}]; it must call exactly ${target}`,
+        );
+      }
+      if (normalized(plugin, a.body, a.end) !== UPLOAD_ARMS[name]) {
+        add(
+          "G6-upload-args",
+          plugin,
+          a.p,
+          `case "${name}" must be exactly \`${UPLOAD_ARMS[name]}\` (whitespace and comments aside): the Tauri argument names, required strings, sizes through byteCount/byteCounts, a push only through pushBody, an upload with allowDirect: false inside its UploadTask, nothing else`,
+        );
+      }
+    }
+  }
+  if (uploadOn) {
+    const argsType = (fr) =>
+      frameAt(plugin, fr.declPos, (t) => t.kind === "type")?.name === "E2eeCallArgs";
+    for (const { name, text } of READERS) {
+      const found = plugin.frames.filter(
+        (f) => f.kind === "func" && f.name === name && argsType(f),
+      );
+      const others = swift.flatMap((f) =>
+        f.frames.filter(
+          (fr) => fr.kind === "func" && fr.name === name && !(f === plugin && argsType(fr)),
+        ),
+      );
+      const r = found.length === 1 ? found[0] : null;
+      if (!r || others.length || normalized(plugin, r.declPos, r.close + 1) !== text) {
+        add(
+          "G6-upload-args",
+          plugin,
+          r?.declPos ?? null,
+          `E2eeCallArgs.${name} must be declared once (and no other func ${name} anywhere), exactly \`${text}\``,
+        );
+      }
+    }
+    const caps = swift.flatMap((f) =>
+      [...f.code.matchAll(/\bmaxPushBase64\s*(?::[^=]*)?=(?!=)/g)].map((m) => ({ f, p: m.index })),
+    );
+    const cap = caps.length === 1 && caps[0].f === plugin ? caps[0] : null;
+    const capStart = cap ? plugin.code.lastIndexOf("static", cap.p) : -1;
+    const capEnd = cap ? plugin.code.indexOf("\n", cap.p) : -1;
+    if (
+      !cap ||
+      frameAt(plugin, cap.p, (t) => t.kind === "type")?.name !== "E2eeCallArgs" ||
+      normalized(plugin, capStart, capEnd) !== MAX_PUSH_BASE64
+    ) {
+      add(
+        "G6-upload-args",
+        cap?.f ?? plugin,
+        cap?.p ?? null,
+        `E2eeCallArgs.maxPushBase64 must be declared once, exactly \`${MAX_PUSH_BASE64}\` (1 MiB of plaintext as base64; found ${caps.length})`,
+      );
+    }
+    const callFrame = objc.get("call")?.frame;
+    const sw = callFrame
+      ? switchOn(
+          plugin,
+          callFrame,
+          "E2eeCommands\\s*\\.\\s*route\\s*\\(\\s*for\\s*:\\s*name\\s*\\)",
+        )
+      : null;
+    const arms = sw
+      ? caseArms(plugin, sw).filter(
+          (a) =>
+            a.kind === "case" &&
+            plugin.code.slice(a.p + "case".length, a.body - 1).trim() === ".largeSend",
+        )
+      : [];
+    if (
+      arms.length !== 1 ||
+      normalized(plugin, arms[0].body, arms[0].end) !== LARGE_SEND_CALL_ARM
+    ) {
+      add(
+        "G6-upload-args",
+        plugin,
+        arms[0]?.p ?? callFrame?.declPos ?? null,
+        `E2eePlugin.call must have one \`case .largeSend:\`, exactly \`${LARGE_SEND_CALL_ARM}\` (a bounded submit; a refused call is transfer_busy)`,
+      );
+    }
+    const waiting = [...plugin.code.matchAll(/\blargeSendWaiting\s*(?::[^=]*)?=(?!=)/g)];
+    const waitStart = waiting.length === 1 ? plugin.code.lastIndexOf("private", waiting[0].index) : -1;
+    const waitEnd = waiting.length === 1 ? plugin.code.indexOf("\n", waiting[0].index) : -1;
+    if (
+      waiting.length !== 1 ||
+      frameAt(plugin, waiting[0].index, (fr) => fr.kind !== "control")?.name !== "E2eePlugin" ||
+      normalized(plugin, waitStart, waitEnd) !== LARGE_SEND_WAITING
+    ) {
+      add(
+        "G6-upload-args",
+        plugin,
+        waiting[0]?.index ?? null,
+        `E2eePlugin.largeSendWaiting must be declared once, exactly \`${LARGE_SEND_WAITING}\``,
+      );
+    }
+  }
+
   // G7-dedicated-thread / G7-generic-worker.
   for (const name of DEDICATED_METHODS) {
     const fr = objc.get(name)?.frame;
@@ -7918,6 +8471,43 @@ function check(opts) {
     if (!ok) {
       add(
         "G7-fetch-worker",
+        d?.f ?? decls[0]?.f ?? plugin,
+        d?.p ?? decls[0]?.p ?? null,
+        `E2eePlugin.${spec.worker} must be declared once, as private static let ${spec.worker} = WorkerPool(name: "${spec.queue}", threads: 1)`,
+      );
+    }
+  }
+  // G7-upload-worker (Phase 4 send side): each send mux on its own serial
+  // worker, declared in E2eePlugin, never the engine, call or fetch worker.
+  for (const spec of uploadOn ? Object.values(UPLOAD_ROUTES) : []) {
+    workerSite(
+      spec.fn,
+      spec.worker,
+      "G7-upload-worker",
+      `${spec.fn} must be called once, from a ${spec.worker}.submit closure`,
+    );
+    const decls = swift.flatMap((f) =>
+      [...f.code.matchAll(new RegExp(`\\b(?:let|var)\\s+${spec.worker}\\b`, "g"))].map(
+        (m) => ({ f, p: m.index }),
+      ),
+    );
+    const d = decls.length === 1 && decls[0].f === plugin ? decls[0] : null;
+    const m = d
+      ? /^let\s+\w+\s*(?::\s*WorkerPool\s*)?=\s*WorkerPool\s*\(\s*name\s*:\s*(?=")/.exec(
+          plugin.code.slice(d.p),
+        )
+      : null;
+    const lit = m ? plugin.strings.get(d.p + m[0].length) : null;
+    const ok =
+      !!lit &&
+      !lit.interpolated &&
+      lit.value === spec.queue &&
+      /^\s*,\s*threads\s*:\s*1\s*\)/.test(plugin.code.slice(lit.end)) &&
+      /\bprivate\s+static\s+$/.test(plugin.code.slice(Math.max(0, d.p - 20), d.p)) &&
+      frameAt(plugin, d.p, (fr) => fr.kind !== "control")?.name === "E2eePlugin";
+    if (!ok) {
+      add(
+        "G7-upload-worker",
         d?.f ?? decls[0]?.f ?? plugin,
         d?.p ?? decls[0]?.p ?? null,
         `E2eePlugin.${spec.worker} must be declared once, as private static let ${spec.worker} = WorkerPool(name: "${spec.queue}", threads: 1)`,
@@ -8178,7 +8768,10 @@ function check(opts) {
       }
     }
   }
-  checkProgressSink(swift, plugin, calls, fetchOn, add);
+  checkProgressSink(swift, plugin, calls, fetchOn, add, uploadOn);
+  if (uploadOn) {
+    checkUploadTask(swift, plugin, uploadSwitches.get("engineUpload") ?? null, add);
+  }
   checkEvents(swift, plugin, add, fetchOn);
   checkRawFfi(swift, add);
   checkPluginClassSet(swift, add);
@@ -8211,6 +8804,11 @@ function check(opts) {
       pinOn,
       runSave: saveSwitch?.fn ?? null,
       saveArmNames: saveSwitch?.named ?? new Map(),
+      // Phase 4 send side: the send arms, each pinned whole (G6-upload-args)
+      // in a mux whose `engine` is pinned to the runtime's engine.
+      uploadArms: [...uploadSwitches.values()].flatMap(({ named }) =>
+        [...named.values()].map((a) => [a.body, a.end]),
+      ),
     },
     add,
   );
@@ -8434,7 +9032,14 @@ function check(opts) {
     networkMetered: parsed.entries
       .filter((e) => e.route === "networkMetered")
       .map((e) => e.name),
+    ...Object.fromEntries(
+      Object.keys(UPLOAD_ROUTES).map((route) => [
+        route,
+        parsed.entries.filter((e) => e.route === route).map((e) => e.name),
+      ]),
+    ),
     fetchOn,
+    uploadOn,
     pinOn,
     exports: methods.size,
     feNames: new Set(feNames.map((s) => s.value)).size,
@@ -8473,6 +9078,9 @@ function main() {
       (summary.fetchOn
         ? `chunked fetch ${summary.chunkedFetch.length} + cancel ${summary.chunkedFetchCancel.length} + save ${summary.chunkedSave.length}, metered ${summary.networkMetered.length}, autumn base ${summary.pinOn ? "pinned once at engine construction" : "pin not exported"}; `
         : "chunked fetch off (the bindings predate it); ") +
+      (summary.uploadOn
+        ? `large send ${summary.largeSend.length}, upload ${summary.engineUpload.length} + cancel ${summary.engineUploadCancel.length} + upkeep ${summary.uploadUpkeep.length}; `
+        : "large send off (the bindings predate it); ") +
       `bindings export ${summary.exports} E2eeEngine methods; e2ee.ts ${summary.feNames} e2ee_ names, ${summary.invokeSites} #invoke sites; ` +
       `${summary.engineCalls} engine calls in ${summary.bodies} preconditioned bodies across ${summary.files} Swift files; ` +
       `call graph ${summary.reach.nodes} nodes, ${summary.reach.roots} roots, ${summary.reach.reaches} native-only callers; ` +
@@ -8483,6 +9091,7 @@ function main() {
       ...ROUTES,
       ...Object.keys(FETCH_ROUTES),
       ...Object.keys(SAVE_ROUTES),
+      ...Object.keys(UPLOAD_ROUTES),
     ]) {
       console.log(`${k} (${summary[k].length}): ${summary[k].join(" ")}`);
     }

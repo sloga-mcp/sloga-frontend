@@ -25,6 +25,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import uniffi.acutest_e2ee.E2eeException
 
 /**
  * Host tests for the split and restore wiring of [E2eePlugin].
@@ -770,7 +771,12 @@ class E2eeGenericCallTest {
         val cap = 20 * 1024 * 1024
         assertEquals((cap + 2) / 3 * 4, MAX_PROTECTED_BASE64)
         // AE2A: 12 byte header, 16 byte tag per started 1 MiB chunk
-        assertEquals(cap + 12 + 16 * 20, MAX_PROTECTED_CIPHERTEXT)
+        assertEquals(cap + 12 + 16 * 20, LEGACY_ONE_SHOT_CIPHERTEXT)
+        // Phase 4 send side: the fetch ceiling is the AE2A length of the core's
+        // 90,000,000-byte one-shot cap (86 started MiB chunks).
+        val oneShot = 90_000_000
+        assertEquals(oneShot + 12 + 16 * ((oneShot + 1_048_575) / 1_048_576), MAX_PROTECTED_CIPHERTEXT)
+        assertEquals(90_001_388, MAX_PROTECTED_CIPHERTEXT)
         assertEquals(64 * 1024, MAX_PROTECTED_ANSWER)
     }
 
@@ -778,7 +784,10 @@ class E2eeGenericCallTest {
     fun aHeldFileBodySerializesAsNothing() {
         assertEquals("", HeldFileBody("QUJD").toString())
         val call = code.substring(body("fun call(call: PluginCall)"))
-        val held = call.indexOf("if (name == \"e2ee_text_attachment_prepare\") holdFileBody(call)")
+        val held =
+            call.indexOf(
+                "if (name == \"e2ee_text_attachment_prepare\" || name == \"e2ee_attachment_prepare\") holdFileBody(call)",
+            )
         assertTrue("the file body is not held", held >= 0)
         assertTrue("it must be held before the dispatch", held < call.indexOf("run(call) {"))
         val hold = code.substring(body("private fun holdFileBody(call: PluginCall)"))
@@ -1013,8 +1022,10 @@ class E2eeGenericCallTest {
 
     @Test
     fun transferLimitsAreFarAboveASlowLink() {
-        // 20 MiB (with its framing) at 1 Mbit/s
-        val slow = MAX_PROTECTED_CIPHERTEXT * 8L / 1000
+        // 20 MiB (with its framing) at 1 Mbit/s: the largest file a channel's
+        // one-shot route stores (a larger channel file is chunked, and
+        // MAX_PROTECTED_CIPHERTEXT is only the fetch buffer's ceiling)
+        val slow = LEGACY_ONE_SHOT_CIPHERTEXT * 8L / 1000
         assertTrue(slow in 160_000L..180_000L)
         for (total in listOf(PROTECTED_UPLOAD_TOTAL_MS, PROTECTED_FETCH_TOTAL_MS)) assertTrue(total >= 3 * slow)
         val server = 10 * 60_000L
@@ -1499,7 +1510,7 @@ class E2eeGenericCallTest {
 
     @Test
     fun anUploadNobodyReadsIsCut() {
-        val bytes = ByteArray(MAX_PROTECTED_CIPHERTEXT)
+        val bytes = ByteArray(LEGACY_ONE_SHOT_CIPHERTEXT)
         val reads: (Socket) -> Unit = { Thread.sleep(20_000) }
         Peer(reads).use { server ->
             val answer = within(5_000) { postProtectedBlob(server.connection(), bytes, TransferLimits(never, 400, 50)) }
@@ -1552,5 +1563,257 @@ class E2eeGenericCallTest {
             Thread.sleep(20)
         }
         assertEquals("a tick of a finished transfer is still queued", 0, left)
+    }
+
+    // ---- Phase 4 send side: large sends ----
+
+    /** Each large-send method and the one runner it must use. Typed by hand. */
+    private val largeSendMethods =
+        listOf(
+            "attachmentStreamBegin" to "runBounded(call, largeSends) {",
+            "attachmentStreamPush" to "runBounded(call, largeSends) {",
+            "attachmentStreamFinish" to "runBounded(call, largeSends) {",
+            "attachmentStreamAbort" to "runBounded(call, largeSends) {",
+            "textAttachmentStreamBegin" to "runBounded(call, largeSends) {",
+            "textAttachmentStreamPush" to "runBounded(call, largeSends) {",
+            "textAttachmentStreamFinish" to "runBounded(call, largeSends) {",
+            "textAttachmentStreamAbort" to "runBounded(call, largeSends) {",
+            "attachmentUploadLarge" to "runBounded(call, engineUploads) {",
+            "textAttachmentUploadLarge" to "runBounded(call, engineUploads) {",
+            "attachmentUploadCancel" to "run(call) {",
+            "attachmentUploadDiscard" to "runTransfer(call, uploadUpkeep) {",
+            "attachmentUploadLimits" to "runTransfer(call, uploadUpkeep) {",
+            "attachmentOwedFlush" to "runTransfer(call, uploadUpkeep) {",
+            "attachmentUploadsPending" to "run(call) {",
+            "attachmentSendCheck" to "run(call) {",
+            "attachmentSendPrecheck" to "run(call) {",
+        )
+
+    /** What the core answers for a refused [field]. */
+    private fun refusal(field: String) = "{\"type\":\"invalid_argument\",\"field\":\"$field\"}"
+
+    /** The core's refusal [block] throws, or a failure naming [what]. */
+    private fun refused(what: String, block: () -> Unit): E2eeException {
+        try {
+            block()
+        } catch (error: E2eeException) {
+            return error
+        }
+        throw AssertionError("$what was not refused")
+    }
+
+    /**
+     * By calling the reader: a push's base64 is measured BEFORE it is decoded. On the host JVM
+     * `android.util.Base64.decode` is the android.jar stub, which throws a plain RuntimeException
+     * when reached: so a string one character over the limit must come back as the core's
+     * refusal (the decode never ran), and one at the limit must reach the decode.
+     */
+    @Test
+    fun aPushIsMeasuredBeforeItIsDecoded() {
+        assertEquals("4 x ceil(1 MiB / 3)", 4 * ((1_048_576 + 2) / 3), MAX_PUSH_BASE64)
+        val over = JSObject()
+        over.put("plaintextBase64", "A".repeat(MAX_PUSH_BASE64 + 1))
+        assertEquals(refusal("plaintextBase64"), refused("an overlong push") { pushBodyArg(over) }.message)
+        for (bad in listOf<Any?>(null, 5, true, JSObject())) {
+            val data = JSObject()
+            if (bad != null) data.put("plaintextBase64", bad)
+            assertEquals(refusal("plaintextBase64"), refused("plaintextBase64 = $bad") { pushBodyArg(data) }.message)
+        }
+        val atLimit = JSObject()
+        atLimit.put("plaintextBase64", "A".repeat(MAX_PUSH_BASE64))
+        try {
+            pushBodyArg(atLimit)
+            fail("the host JVM's Base64 stub answered")
+        } catch (error: E2eeException) {
+            fail("a push at the limit was refused before its decode: ${error.message}")
+        } catch (error: RuntimeException) {
+            assertTrue("not the android.jar stub: ${error.message}", error.message.orEmpty().contains("not mocked"))
+        }
+        // Both push methods read their bytes through the reader only.
+        val reader = code.substring(body("internal fun pushBodyArg(data: JSObject): ByteArray"))
+        assertTrue(reader.indexOf("base64.length > MAX_PUSH_BASE64") in 0 until reader.indexOf("Base64.decode("))
+        for (name in listOf("attachmentStreamPush", "textAttachmentStreamPush")) {
+            val method = code.substring(body("fun $name(call: PluginCall)"))
+            assertEquals(name, 1, count(method, "val bytes = pushBodyArg(call.data)"))
+            assertFalse(name, method.contains("Base64"))
+            assertTrue("$name keeps the decoded bytes", Regex("\\} finally \\{\\s+bytes\\.fill\\(0\\)").containsMatchIn(method))
+        }
+    }
+
+    @Test
+    fun theDmPrepareIsMeasuredBeforeItIsDecodedAndWaitsForThePreparePool() {
+        val prepare = code.substring(body("private fun attachmentPrepare(engine: E2eeEngine, call: PluginCall): String"))
+        val limit = prepare.indexOf("if (held.base64.length > MAX_PROTECTED_BASE64) {")
+        val decode = prepare.indexOf("Base64.decode(")
+        assertTrue("no length check", limit >= 0)
+        assertTrue("the length must be checked before the decode", limit < decode)
+        assertTrue(decode < prepare.indexOf("engine.attachmentPrepare("))
+        assertTrue(prepare.contains("call.data.remove(\"plaintextBase64\") as? HeldFileBody"))
+        // The arm hands the held body to the helper; nothing else decodes a DM prepare.
+        assertTrue(arm("e2ee_attachment_prepare").contains("resolveJson(call, attachmentPrepare(engine, call))"))
+        assertFalse(arm("e2ee_attachment_prepare").contains("Base64"))
+        assertEquals("the two prepares and the push decode", 3, count(code, "Base64.decode("))
+    }
+
+    /**
+     * By calling the reader on Capacitor's own argument object: a size or offset is a JSON integer
+     * from 0 to Long.MAX_VALUE, as the core's u64; 5 GB and offsets past 4 GiB pass whole.
+     */
+    @Test
+    fun byteCountsAreNonNegativeJsonIntegersOnly() {
+        val data =
+            JSObject(
+                "{\"zero\":0,\"small\":7,\"five\":5000000000,\"top\":9223372036854775807," +
+                    "\"neg\":-1,\"negBig\":-5000000000,\"frac\":1.5,\"whole\":2.0,\"word\":\"5\"," +
+                    "\"yes\":true,\"nil\":null,\"over\":9223372036854775808,\"list\":[1],\"object\":{}}",
+            )
+        val call = PluginCall(null, "E2ee", "1", "attachmentStreamBegin", data)
+        assertEquals(0UL, byteCountArg(call.data, "zero"))
+        assertEquals(7UL, byteCountArg(call.data, "small"))
+        assertEquals(5_000_000_000UL, byteCountArg(call.data, "five"))
+        assertEquals(Long.MAX_VALUE.toULong(), byteCountArg(call.data, "top"))
+        for (key in listOf("neg", "negBig", "frac", "whole", "word", "yes", "nil", "over", "list", "object", "absent")) {
+            assertEquals(key, refusal(key), refused(key) { byteCountArg(call.data, key) }.message)
+        }
+        val sizes = JSObject("{\"ok\":[0,25000000,5000000000],\"one\":[1,-1],\"mixed\":[1,\"2\"],\"flat\":5}")
+        assertEquals(listOf(0UL, 25_000_000UL, 5_000_000_000UL), byteCountsArg(sizes, "ok"))
+        for (key in listOf("one", "mixed", "flat", "absent")) {
+            assertEquals(key, refusal(key), refused(key) { byteCountsArg(sizes, key) }.message)
+        }
+        // Every size and offset of the large sends goes through the readers.
+        for ((name, _) in largeSendMethods) {
+            val method = code.substring(body("fun $name(call: PluginCall)"))
+            for (key in listOf("total", "offset", "sizes")) {
+                if (!method.contains("\"$key\"")) continue
+                val reader = if (key == "sizes") "byteCountsArg(call.data, \"$key\")" else "byteCountArg(call.data, \"$key\")"
+                assertEquals("$name reads $key", 1, count(method, "\"$key\""))
+                assertTrue("$name reads $key through its reader", method.contains(reader))
+            }
+        }
+    }
+
+    /**
+     * The real process-wide pools: one thread each, a short bounded queue, and a full queue
+     * refused at once (`transfer_busy`) instead of growing or blocking the plugin thread.
+     */
+    @Test
+    fun aFullLargeSendQueueIsRefusedBusy() {
+        assertEquals("{\"type\":\"transfer_busy\"}", TRANSFER_BUSY)
+        for ((name, queue) in listOf("largeSends" to LARGE_SEND_QUEUE, "engineUploads" to ENGINE_UPLOAD_QUEUE)) {
+            val p = pool(name)
+            assertEquals(name, 1, p.corePoolSize)
+            assertEquals(name, 1, p.maximumPoolSize)
+            assertEquals(name, queue, p.queue.size + p.queue.remainingCapacity())
+        }
+        assertEquals(4, LARGE_SEND_QUEUE)
+        assertEquals(2, ENGINE_UPLOAD_QUEUE)
+        assertEquals(2, pool("uploadUpkeep").maximumPoolSize)
+
+        val sends = pool("largeSends")
+        val hold = CountDownLatch(1)
+        val started = CountDownLatch(1)
+        val ran = java.util.concurrent.atomic.AtomicInteger(0)
+        assertTrue(executeOrRefuse(sends, Runnable { started.countDown(); hold.await() }))
+        assertTrue("the worker never started", started.await(5, TimeUnit.SECONDS))
+        try {
+            repeat(LARGE_SEND_QUEUE) { assertTrue("queued $it", executeOrRefuse(sends, Runnable { ran.incrementAndGet() })) }
+            assertFalse("a full queue took one more", executeOrRefuse(sends, Runnable { ran.incrementAndGet() }))
+        } finally {
+            hold.countDown()
+        }
+        for (attempt in 1..250) {
+            if (ran.get() == LARGE_SEND_QUEUE) break
+            Thread.sleep(20)
+        }
+        assertEquals("the queued ones run, the refused one never", LARGE_SEND_QUEUE, ran.get())
+
+        val bounded = code.substring(body("private fun runBounded(call: PluginCall, pool: ExecutorService, body: () -> Unit)"))
+        assertTrue(bounded.contains("if (!executeOrRefuse(pool, task)) call.reject(TRANSFER_BUSY)"))
+        assertEquals("largeSends serves the eight stream steps only", 9, count(code, "largeSends"))
+        assertEquals("engineUploads serves the two uploads only", 3, count(code, "engineUploads"))
+    }
+
+    /** The direct store transport stays off in this build: whatever the page sends, never read. */
+    @Test
+    fun uploadsNeverReadAllowDirect() {
+        assertEquals("the literal appears only in the reader", 1, count(code, "\"allowDirect\""))
+        for (name in listOf("attachmentUploadLarge", "textAttachmentUploadLarge")) {
+            val method = code.substring(body("fun $name(call: PluginCall)"))
+            assertEquals("$name passes false", 1, count(method, "allowDirect = false,"))
+            assertEquals("$name names allowDirect once", 1, Regex("\\ballowDirect").findAll(method).count())
+            assertFalse(method.contains("call.data"))
+            assertEquals("$name reports progress", 1, count(method, "progress = AttachmentProgressRelay(),"))
+        }
+    }
+
+    @Test
+    fun largeSendsArePluginMethodsOffTheMainThread() {
+        val methods = Regex("@PluginMethod\\s+fun\\s+([A-Za-z0-9_]+)\\s*\\(").findAll(code).map { it.groupValues[1] }.toSet()
+        val guard = "if (!MessageHandler.usingWebMessageListener) {"
+        for ((name, runner) in largeSendMethods) {
+            assertTrue("$name is not a @PluginMethod", name in methods)
+            val method = code.substring(body("fun $name(call: PluginCall)"))
+            assertEquals("$name runs on $runner", 1, count(method, runner))
+            val before = method.substring(0, method.indexOf(runner))
+            assertFalse("$name works before it leaves the plugin thread", Regex("engine\\(\\)|requireString|call\\.data").containsMatchIn(before))
+            if (name.startsWith("text")) {
+                val at = method.indexOf(guard)
+                assertTrue("$name does not open with the legacy-bridge refusal", at >= 0 && method.substring(1, at).isBlank())
+            }
+            assertFalse("$name blocks main", Regex("runOnUiThread|executeOnMainThread").containsMatchIn(method))
+        }
+        // No generic arm for any of them.
+        val call = code.substring(body("fun call(call: PluginCall)"))
+        for (command in listOf("stream_begin", "stream_push", "stream_finish", "stream_abort", "attachment_upload\"",
+            "upload_cancel", "upload_discard", "upload_limits", "owed_flush", "uploads_pending", "send_check", "send_precheck")) {
+            assertFalse("call() names $command", call.contains(command))
+        }
+        // A channel file's discard is refused on the legacy bridge before the core is asked.
+        val discard = code.substring(body("fun attachmentUploadDiscard(call: PluginCall)"))
+        val refusal = discard.indexOf("if (channelId != null && !MessageHandler.usingWebMessageListener) {")
+        assertTrue(refusal in 0 until discard.indexOf("engine()"))
+    }
+
+    /**
+     * By calling it: a fetch body with a declared length is read into one buffer of exactly that
+     * length; a longer body, or a declared length above the bound, is the core's `oversized`
+     * refusal, and one that ends early is a network failure (the row stays pending).
+     */
+    @Test
+    fun aBoundedReadAllocatesTheDeclaredLengthOnce() {
+        val oversized = "{\"type\":\"attachment_unavailable\",\"state\":\"oversized\"}"
+        val bytes = ByteArray(1000) { it.toByte() }
+        assertArrayEquals(bytes, readBounded(ByteArrayInputStream(bytes), 1000, 1000))
+        assertArrayEquals(bytes, readBounded(ByteArrayInputStream(bytes), 5000))
+        assertArrayEquals(ByteArray(0), readBounded(ByteArrayInputStream(ByteArray(0)), 10, 0))
+        val untouched =
+            object : InputStream() {
+                override fun read(): Int = throw AssertionError("read before the length was checked")
+            }
+        assertEquals(oversized, refused("a declared length over the bound") { readBounded(untouched, 999, 1000) }.message)
+        assertEquals(oversized, refused("a body longer than declared") { readBounded(ByteArrayInputStream(bytes), 5000, 999) }.message)
+        assertEquals(oversized, refused("an undeclared body over the bound") { readBounded(ByteArrayInputStream(bytes), 999) }.message)
+        try {
+            readBounded(ByteArrayInputStream(bytes), 5000, 1001)
+            fail("a body shorter than declared was taken")
+        } catch (error: java.io.IOException) {
+            // the network failure the fetch turns into `pending`
+        }
+        val ceiling = Class.forName("com.acutest.app.e2ee.E2eePluginKt").getDeclaredField("MAX_ATTACHMENT_CIPHERTEXT")
+        ceiling.isAccessible = true
+        assertEquals("the DM one-shot fetch ceiling", 90_001_388L, ceiling.get(null))
+        val fetch = code.substring(body("fun attachmentFetch(call: PluginCall)"))
+        assertTrue(fetch.contains("readBounded(it, MAX_ATTACHMENT_CIPHERTEXT, connection.contentLengthLong)"))
+        // At most 2 one-shot fetches hold a file at once, whatever the page asks for.
+        assertEquals(1, count(fetch, "runTransfer(call, oneShotFetches) {"))
+        assertFalse(Regex("\\brun\\(call\\)").containsMatchIn(fetch))
+        assertEquals(2, pool("oneShotFetches").maximumPoolSize)
+        assertEquals("oneShotFetches serves the one-shot fetch only", 2, count(code, "oneShotFetches"))
+        val reader = code.substring(body("internal fun readBounded(input: InputStream, max: Long, length: Long = -1L): ByteArray"))
+        assertTrue("the declared length is allocated once", reader.contains("val buffer = ByteArray(length.toInt())"))
+        // The whole-buffer DM upload stays at the legacy cap, checked before anything is opened.
+        val upload = code.substring(body("fun attachmentUpload(call: PluginCall)"))
+        val cap = upload.indexOf("if (ciphertext.size > LEGACY_ONE_SHOT_CIPHERTEXT) {")
+        assertTrue(cap in 0 until upload.indexOf("openAutumn("))
     }
 }

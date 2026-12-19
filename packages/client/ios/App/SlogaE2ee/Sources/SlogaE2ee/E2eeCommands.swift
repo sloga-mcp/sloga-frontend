@@ -112,6 +112,30 @@
 // 134 = 47 generic + 2 native + 22 call + 8 dedicated + 3 chunkedFetch +
 // 1 chunkedFetchCancel + 1 chunkedSave + 1 networkMetered + 49 out.
 //
+// Sending large encrypted files (Phase 4 send side) adds 17 names, the
+// commands Tauri and Electron serve; the engine exports every one, the
+// channel twins included (their engine methods are channelAttachment*,
+// named in the mux, not derived). Four routes, each on a worker of its own:
+//   - `.largeSend` (11): the stream begin/push/finish/abort of a DM file and
+//     their e2ee_text_ twins, the two sender checks and the pending-upload
+//     list. Short engine steps (a push carries at most 1 MiB of plaintext,
+//     its base64 length checked before it is decoded) on the serial
+//     large-send worker, which holds at most a few waiting calls: the next
+//     one is transfer_busy, so a page cannot queue file bytes without bound;
+//   - `.engineUpload` (2): the DM upload and its channel twin, on the serial
+//     UPLOAD worker (an upload blocks for its whole length), each inside a
+//     background task whose expiry cancels it (it then pauses, its session
+//     kept). `allowDirect` is never read from the page: false in this build;
+//   - `.engineUploadCancel` (1): on a worker of its own, so a cancel never
+//     waits behind the upload it stops;
+//   - `.uploadUpkeep` (3): the discard, the limits read and the owed flush,
+//     on a worker of their own: each uses the network or waits for an upload
+//     to stop, and none may wait behind a running upload.
+// No FE file sends them yet, so the grep above does not find them.
+// 151 = 47 generic + 2 native + 22 call + 8 dedicated + 3 chunkedFetch +
+// 1 chunkedFetchCancel + 1 chunkedSave + 1 networkMetered + 11 largeSend +
+// 2 engineUpload + 1 engineUploadCancel + 3 uploadUpkeep + 49 out.
+//
 // e2ee_recovery_* (context/create/rotate/restore/finish) are NOT here: no FE
 // file sends them (only the desktop recovery window does). They are unknown
 // names, so `route(for:)` answers `.out` for them anyway.
@@ -138,6 +162,16 @@ enum E2eeRoute: Equatable {
     /// `call` mux, answered natively without the engine: whether the
     /// current network is metered.
     case networkMetered
+    /// `call` mux on the bounded LARGE-SEND worker: a stream step of an
+    /// outbound file, a sender check or the pending-upload list.
+    case largeSend
+    /// `call` mux on the UPLOAD worker: an engine upload of a finished file,
+    /// with ids, the autumn base and the session token value only.
+    case engineUpload
+    /// `call` mux on the upload CANCEL worker, never behind a running upload.
+    case engineUploadCancel
+    /// `call` mux on the upload UPKEEP worker: discard, limits, owed flush.
+    case uploadUpkeep
     /// Not on iOS: `call` rejects `invalid_argument{field:"name"}`.
     case out
 }
@@ -277,6 +311,32 @@ enum E2eeCommands {
         // Metered (1): `call` mux, answered natively.
         ("e2ee_network_metered", .networkMetered),
 
+        // Large send (11): `call` mux on the bounded large-send worker.
+        ("e2ee_attachment_stream_begin", .largeSend),
+        ("e2ee_attachment_stream_push", .largeSend),
+        ("e2ee_attachment_stream_finish", .largeSend),
+        ("e2ee_attachment_stream_abort", .largeSend),
+        ("e2ee_text_attachment_stream_begin", .largeSend),
+        ("e2ee_text_attachment_stream_push", .largeSend),
+        ("e2ee_text_attachment_stream_finish", .largeSend),
+        ("e2ee_text_attachment_stream_abort", .largeSend),
+        ("e2ee_attachment_send_check", .largeSend),
+        ("e2ee_attachment_send_precheck", .largeSend),
+        ("e2ee_attachment_uploads_pending", .largeSend),
+
+        // Upload (2): `call` mux on the upload worker. The engine checks the
+        // autumn base against the one load() pinned.
+        ("e2ee_attachment_upload", .engineUpload),
+        ("e2ee_text_attachment_upload", .engineUpload),
+
+        // Upload cancel (1): `call` mux on the upload cancel worker.
+        ("e2ee_attachment_upload_cancel", .engineUploadCancel),
+
+        // Upload upkeep (3): `call` mux on the upload upkeep worker.
+        ("e2ee_attachment_upload_discard", .uploadUpkeep),
+        ("e2ee_attachment_upload_limits", .uploadUpkeep),
+        ("e2ee_attachment_owed_flush", .uploadUpkeep),
+
         // Out (49): desktop-only. `call` rejects invalid_argument{field:"name"}.
         // Desktop binary attachment path (iOS moves ciphertext natively)
         ("e2ee_attachment_ciphertext", .out),
@@ -364,6 +424,10 @@ enum E2eeCommands {
     static let chunkedFetchCancelCount = 1
     static let chunkedSaveCount = 1
     static let networkMeteredCount = 1
+    static let largeSendCount = 11
+    static let engineUploadCount = 2
+    static let engineUploadCancelCount = 1
+    static let uploadUpkeepCount = 3
     /// Desktop-only FE names in the table; tests pin it with the others.
     static let outCount = 49
 

@@ -60,13 +60,29 @@
  *  9. `networkMetered` answers the platform's reading, and unknown (no
  *     service, a failed query) is metered.
  *  7. Every AndroidManifest.xml and network security config under
- *     android/app/src, and the one-shot `attachmentFetch` with the helpers it
- *     runs on (MAX_ATTACHMENT_CIPHERTEXT, openAutumn, readBounded), are
+ *     android/app/src, and the one-shot download's `openAutumn`, are
  *     byte-identical to BASELINE_COMMIT (origin/main when this slice began).
  *     Read with `git show <commit>:<path>` when that commit is in the
  *     checkout; a shallow checkout (CI) does not have it, and then the
  *     SHA-256 values pinned in BASELINE_SHA256 are used. When git can read the
  *     commit, the pinned values must equal it too (the test checks the same).
+ *     The one-shot `attachmentFetch`, its ceiling MAX_ATTACHMENT_CIPHERTEXT
+ *     and `readBounded` were changed on purpose by the Phase 4 send side
+ *     (the DM one-shot raise to 90 MB, plan S8 / M4: ceiling 21 MiB ->
+ *     90_001_388, the declared length allocated once, at most 2 fetches
+ *     at once on their own pool): they are pinned to
+ *     their new text in REPINNED_SHA256 instead, in both modes.
+ * 10. Large sends (Phase 4 send side): one `@PluginMethod` per desktop
+ *     command (LARGE_SEND_METHODS), each leaving the plugin thread on its
+ *     runner before it reads anything: the stream steps on `largeSends` and
+ *     the uploads on `engineUploads` (one thread each, short bounded queues,
+ *     a full queue refused `transfer_busy`), the discard, limits and flush on
+ *     `uploadUpkeep`, the rest on the plugin executor; channel ones refused
+ *     on the legacy bridge; no `call()` arm for any of them. A push's base64
+ *     is measured (<= 1_398_104 characters) before it is decoded, through
+ *     `pushBodyArg` only; the DM whole-buffer prepare is held for the bounded
+ *     prepare pool and measured before it is decoded; an upload passes the
+ *     literal `allowDirect = false` and never reads the page's value.
  *
  *   node check-android-e2ee-fetch.mjs [--root <client-root>] [--repo <repo-root>]
  *                                     [--no-git]
@@ -121,21 +137,56 @@ export const BASELINE_SHA256 = {
     "f641137187d635483f4790d44361e0bb859c794a44d7818e8da33040187fb99f",
   "android/app/src/sideload/AndroidManifest.xml":
     "4e598375a228e50ae6ceabfa69f3befeffa7e0032c6fbbeacce9595c1a5ab781",
-  "piece:attachmentFetch": "231a080c5e3c377cdadae1ebfb29e89e753ab03a711c0f5a0db68daf43f08c93",
-  "piece:MAX_ATTACHMENT_CIPHERTEXT": "855665fd2b8655191fc941d4079107e9f08a71d8484584af5f74ff6aab0d318f",
   "piece:openAutumn": "8bbd558e1d4741311d715f2f87a88d5302e0c3ce00b6ef11f5df3ef9694a0b11",
-  "piece:readBounded": "2dbf13f26c5a05bcf9e346ff9d09a94b31f80e4501546c2e091b63a99b84ab4c",
 };
 
 /** The baseline files: every manifest and network security config. */
 export const BASELINE_FILES = Object.keys(BASELINE_SHA256).filter((k) => !k.startsWith("piece:"));
 
-/** Each one-shot piece: the declaration it starts at, and whether it has a body. */
+/** Each one-shot piece kept from the baseline: its declaration, and whether it has a body. */
 export const PIECES = {
+  openAutumn: { start: "    private fun openAutumn(url: String): HttpURLConnection {", body: true },
+};
+
+/**
+ * The one-shot pieces the Phase 4 send side changed on purpose (rule 7), and
+ * the SHA-256 of their new text. At BASELINE_COMMIT they were
+ * attachmentFetch 231a080c…, MAX_ATTACHMENT_CIPHERTEXT 855665fd… (21 MiB) and
+ * readBounded 2dbf13f2… (a member that grew its buffer).
+ */
+export const REPINNED = {
   attachmentFetch: { start: "    @PluginMethod\n    fun attachmentFetch(call: PluginCall) {", body: true },
   MAX_ATTACHMENT_CIPHERTEXT: { start: "private const val MAX_ATTACHMENT_CIPHERTEXT: Long =", body: false },
-  openAutumn: { start: "    private fun openAutumn(url: String): HttpURLConnection {", body: true },
-  readBounded: { start: "    private fun readBounded(input: java.io.InputStream, max: Long): ByteArray {", body: true },
+  readBounded: {
+    start: "internal fun readBounded(input: InputStream, max: Long, length: Long = -1L): ByteArray {",
+    body: true,
+  },
+};
+export const REPINNED_SHA256 = {
+  attachmentFetch: "1806efdfba2d1792fd2576b335c3de601a70d74ebbf24de10ebb8310e03da28d",
+  MAX_ATTACHMENT_CIPHERTEXT: "f82a87afbc3badfb76f55cad2aabeda639708ef6a9036e0ae2d416f8f7536edf",
+  readBounded: "4aec0ac8d22b390fe2bcfd4978db811f13b82282112d99af34c73619d54e25cf",
+};
+
+/** Each large-send method (rule 10), the runner it must use, and its desktop command. */
+export const LARGE_SEND_METHODS = {
+  attachmentStreamBegin: ["runBounded(call, largeSends) {", "e2ee_attachment_stream_begin"],
+  attachmentStreamPush: ["runBounded(call, largeSends) {", "e2ee_attachment_stream_push"],
+  attachmentStreamFinish: ["runBounded(call, largeSends) {", "e2ee_attachment_stream_finish"],
+  attachmentStreamAbort: ["runBounded(call, largeSends) {", "e2ee_attachment_stream_abort"],
+  textAttachmentStreamBegin: ["runBounded(call, largeSends) {", "e2ee_text_attachment_stream_begin"],
+  textAttachmentStreamPush: ["runBounded(call, largeSends) {", "e2ee_text_attachment_stream_push"],
+  textAttachmentStreamFinish: ["runBounded(call, largeSends) {", "e2ee_text_attachment_stream_finish"],
+  textAttachmentStreamAbort: ["runBounded(call, largeSends) {", "e2ee_text_attachment_stream_abort"],
+  attachmentUploadLarge: ["runBounded(call, engineUploads) {", "e2ee_attachment_upload"],
+  textAttachmentUploadLarge: ["runBounded(call, engineUploads) {", "e2ee_text_attachment_upload"],
+  attachmentUploadCancel: ["run(call) {", "e2ee_attachment_upload_cancel"],
+  attachmentUploadDiscard: ["runTransfer(call, uploadUpkeep) {", "e2ee_attachment_upload_discard"],
+  attachmentUploadLimits: ["runTransfer(call, uploadUpkeep) {", "e2ee_attachment_upload_limits"],
+  attachmentOwedFlush: ["runTransfer(call, uploadUpkeep) {", "e2ee_attachment_owed_flush"],
+  attachmentUploadsPending: ["run(call) {", "e2ee_attachment_uploads_pending"],
+  attachmentSendCheck: ["run(call) {", "e2ee_attachment_send_check"],
+  attachmentSendPrecheck: ["run(call) {", "e2ee_attachment_send_precheck"],
 };
 
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
@@ -220,10 +271,10 @@ function pluginModel(source) {
 }
 
 /** Each one-shot piece's exact text in `source`, or a reason it is missing. */
-export function extractPieces(source) {
+export function extractPieces(source, table = PIECES) {
   const masked = lex(source, true);
   const pieces = {};
-  for (const [name, { start, body }] of Object.entries(PIECES)) {
+  for (const [name, { start, body }] of Object.entries(table)) {
     const at = source.indexOf(start);
     if (at < 0 || source.indexOf(start, at + 1) >= 0) {
       pieces[name] = { error: `${name}: its declaration is missing or not unique` };
@@ -357,6 +408,9 @@ export function checkAndroidE2eeFetch(root, { repo = null, useGit = true } = {})
   // ---- 9. metered: unknown is metered ----
   checkMetered(plugin, fail);
 
+  // ---- 10. large sends ----
+  checkLargeSends(plugin, fail);
+
   // ---- 7. byte-identical to the baseline ----
   checkBaseline(root, plugin.source, { repo, useGit }, fail, notes);
 
@@ -452,15 +506,18 @@ function checkSink(plugin, fail) {
   if (count(code, "AttachmentProgressSink") !== 2) {
     fail("sink", "AttachmentProgressSink is implemented somewhere other than AttachmentProgressRelay");
   }
-  // Built only as the sink of the two downloads and the two saves.
+  // Built only as the sink of the two downloads, the two saves and the two
+  // large-file uploads.
   const builders = [
     "fun attachmentFetchChunked(call: PluginCall)",
     "fun textAttachmentFetchChunked(call: PluginCall)",
     "private fun saveToDocument(",
+    "fun attachmentUploadLarge(call: PluginCall)",
+    "fun textAttachmentUploadLarge(call: PluginCall)",
   ].map((s) => plugin.body(s));
   const inBuilders = builders.reduce((n, b) => n + (b.error ? 0 : count(b.text, "AttachmentProgressRelay()")), 0);
-  if (count(code, "AttachmentProgressRelay()") !== 4 || inBuilders !== 4) {
-    fail("sink", "AttachmentProgressRelay is built somewhere other than the two downloads and the two saves");
+  if (count(code, "AttachmentProgressRelay()") !== 6 || inBuilders !== 6) {
+    fail("sink", "AttachmentProgressRelay is built somewhere other than the two downloads, the two saves and the two uploads");
   }
   // The page that gets the events: set by load(), cleared by handleOnDestroy.
   const assigned = [...code.matchAll(/\bprogressPlugin\s*=[^=]/g)].length;
@@ -910,6 +967,119 @@ function checkMetered(plugin, fail) {
   }
 }
 
+/** 10. Large sends: the methods, their threads, the push and prepare bounds, allowDirect. */
+function checkLargeSends(plugin, fail) {
+  const { code } = plugin;
+  const need = (text, label) => {
+    if (count(code, text) !== 1) fail("large-sends", `${label} is not exactly once: ${JSON.stringify(text.trim())}`);
+  };
+  // The pools: one thread each and a short bounded queue for the stream
+  // steps and the uploads; the upkeep pool of 2.
+  need(
+    "private val largeSends: ExecutorService =\n    ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(LARGE_SEND_QUEUE))\n",
+    "largeSends as one thread with a bounded queue",
+  );
+  need(
+    "private val engineUploads: ExecutorService =\n    ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(ENGINE_UPLOAD_QUEUE))\n",
+    "engineUploads as one thread with a bounded queue",
+  );
+  need("internal const val LARGE_SEND_QUEUE: Int = 4\n", "the stream queue of 4");
+  need("internal const val ENGINE_UPLOAD_QUEUE: Int = 2\n", "the upload queue of 2");
+  need("private val uploadUpkeep: ExecutorService = Executors.newFixedThreadPool(2)\n", "uploadUpkeep as a pool of 2");
+  need('internal const val TRANSFER_BUSY = "{\\"type\\":\\"transfer_busy\\"}"\n', "TRANSFER_BUSY as the core's transfer_busy");
+  need("internal const val MAX_PUSH_BASE64: Int = 1_398_104\n", "MAX_PUSH_BASE64 of 1_398_104");
+  for (const [pool, uses] of [
+    ["largeSends", 9],
+    ["engineUploads", 3],
+    ["uploadUpkeep", 4],
+  ]) {
+    const n = (code.match(new RegExp(`\\b${pool}\\b`, "g")) ?? []).length;
+    if (n !== uses) fail("large-sends", `${pool} is named ${n} times (must be ${uses}: its declaration and its methods)`);
+  }
+  const bounded = plugin.body("private fun runBounded(call: PluginCall, pool: ExecutorService, body: () -> Unit)");
+  if (bounded.error) fail("large-sends", bounded.error);
+  else if (count(bounded.text, "if (!executeOrRefuse(pool, task)) call.reject(TRANSFER_BUSY)") !== 1) {
+    fail("large-sends", "runBounded does not refuse a full queue with transfer_busy");
+  }
+  const refuse = declText(code, "internal fun executeOrRefuse(pool: ExecutorService, task: Runnable): Boolean =");
+  if (
+    refuse === null ||
+    refuse.replace(/\s+/g, " ").trim() !==
+      "internal fun executeOrRefuse(pool: ExecutorService, task: Runnable): Boolean = try { pool.execute(task) true } catch (error: RejectedExecutionException) { false }"
+  ) {
+    fail("large-sends", "executeOrRefuse does more than hand the task over and answer whether the pool took it");
+  }
+
+  // Each method: a @PluginMethod that leaves the plugin thread on its runner
+  // before it reads anything; channel ones refused on the legacy bridge.
+  const guard = "if (!MessageHandler.usingWebMessageListener) {";
+  for (const [name, [runner]] of Object.entries(LARGE_SEND_METHODS)) {
+    const m = plugin.body(`fun ${name}(call: PluginCall)`);
+    if (m.error) {
+      fail("large-sends", m.error);
+      continue;
+    }
+    if (!plugin.annotated(m.at)) fail("large-sends", `${name} is not a @PluginMethod`);
+    if (count(m.text, runner) !== 1) {
+      fail("large-sends", `${name} does not run on '${runner}'`);
+      continue;
+    }
+    const before = m.text.slice(0, m.text.indexOf(runner));
+    if (/engine\(\)|requireString|call\.data|call\.get/.test(before)) {
+      fail("large-sends", `${name} does work before it leaves the plugin thread`);
+    }
+    if (/runOnUiThread|executeOnMainThread/.test(m.text)) fail("large-sends", `${name} runs something on main`);
+    if (name.startsWith("text")) {
+      const g = m.text.indexOf(guard);
+      if (g < 0 || m.text.slice(1, g).trim() !== "") fail("large-sends", `${name} does not open with the legacy-bridge refusal`);
+    }
+  }
+  const call = plugin.body("fun call(call: PluginCall)");
+  if (!call.error) {
+    const arms = new Set([...call.text.matchAll(/\n\s*"([a-z0-9_]+)"\s*(->|,)/g)].map((m) => m[1]));
+    for (const [, command] of Object.values(LARGE_SEND_METHODS)) {
+      if (arms.has(command)) fail("large-sends", `call() has an arm "${command}"`);
+    }
+  }
+
+  // Pushes: through pushBodyArg only, measured before the decode.
+  const reader = plugin.body("internal fun pushBodyArg(data: JSObject): ByteArray");
+  if (reader.error) fail("large-sends", reader.error);
+  else {
+    const at = positions(reader.text, ["if (base64.length > MAX_PUSH_BASE64) throw invalidArgument(", "Base64.decode("]);
+    if (!ascending(at) || count(reader.text, "Base64.decode(") !== 1) {
+      fail("large-sends", "pushBodyArg does not refuse an overlong base64 before it decodes it");
+    }
+  }
+  for (const name of ["attachmentStreamPush", "textAttachmentStreamPush"]) {
+    const m = plugin.body(`fun ${name}(call: PluginCall)`);
+    if (m.error) continue;
+    if (count(m.text, "val bytes = pushBodyArg(call.data)") !== 1 || m.text.includes("Base64")) {
+      fail("large-sends", `${name} does not read its bytes through pushBodyArg only`);
+    }
+  }
+  // The DM whole-buffer prepare: held (bounded pool), measured, then decoded.
+  const callText = call.error ? "" : call.text;
+  if (count(callText, 'if (name == "e2ee_text_attachment_prepare" || name == "e2ee_attachment_prepare") holdFileBody(call)') !== 1) {
+    fail("large-sends", "the DM prepare's body is not held for the bounded prepare pool");
+  }
+  const prepare = plugin.body("private fun attachmentPrepare(engine: E2eeEngine, call: PluginCall): String");
+  if (prepare.error) fail("large-sends", prepare.error);
+  else if (!ascending(positions(prepare.text, ["if (held.base64.length > MAX_PROTECTED_BASE64) {", "Base64.decode(", "engine.attachmentPrepare("]))) {
+    fail("large-sends", "the DM prepare does not refuse an overlong base64 before it decodes it");
+  }
+  if (count(code, "Base64.decode(") !== 3) fail("large-sends", "something other than the two prepares and the push decodes base64");
+
+  // Uploads: the literal false, never the page's value.
+  for (const name of ["attachmentUploadLarge", "textAttachmentUploadLarge"]) {
+    const m = plugin.body(`fun ${name}(call: PluginCall)`);
+    if (m.error) continue;
+    if (count(m.text, "allowDirect = false,") !== 1 || (m.text.match(/\ballowDirect/g) ?? []).length !== 1) {
+      fail("large-sends", `${name} must pass the literal allowDirect = false and nothing else`);
+    }
+  }
+}
+
 function checkBaseline(root, pluginSource, { repo, useGit }, fail, notes) {
   let gitRoot = repo;
   if (useGit && !gitRoot) {
@@ -944,6 +1114,16 @@ function checkBaseline(root, pluginSource, { repo, useGit }, fail, notes) {
       if (sha256(was) !== BASELINE_SHA256[rel]) fail("baseline", `the pinned SHA-256 of ${rel} is not the baseline's`);
     } else if (sha256(bytes) !== BASELINE_SHA256[rel]) {
       fail("baseline", `${rel} differs from its pinned SHA-256`);
+    }
+  }
+
+  // The pieces the Phase 4 send side changed: their new text, in both modes.
+  const repinned = extractPieces(pluginSource, REPINNED);
+  for (const name of Object.keys(REPINNED)) {
+    const piece = repinned[name];
+    if (piece.error) fail("baseline", `one-shot ${piece.error}`);
+    else if (sha256(piece.text) !== REPINNED_SHA256[name]) {
+      fail("baseline", `one-shot ${name} differs from its Phase 4 send pin (REPINNED_SHA256)`);
     }
   }
 
@@ -1002,7 +1182,7 @@ function main(argv) {
     console.error(`${TAG} FAILED: ${failures.length} check(s)`);
     process.exit(1);
   }
-  console.log(`${TAG} OK: pin, allowDirect, confirmed, progress sink, threads, saves, metered and baseline files`);
+  console.log(`${TAG} OK: pin, allowDirect, confirmed, progress sink, threads, saves, metered, large sends and baseline files`);
 }
 
 // Run only as a CLI; the test imports the checks.

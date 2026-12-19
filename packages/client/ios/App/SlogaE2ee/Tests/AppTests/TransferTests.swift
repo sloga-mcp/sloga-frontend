@@ -21,8 +21,14 @@ private let t7Header = "X-Session-Token"
 private let t7Value = "t7-session-value"
 private let t7RedirectHost = "t7-redirect.invalid"
 private let t7MiB = 1024 * 1024
-/// Chunks of the oversized stream: 32 MiB against the 21 MiB fetch cap.
-private let t7StreamChunks = 32
+/// AttachmentTransfer's one-shot fetch cap (its private
+/// `fetchCiphertextCap`), AE2A(90_000_000) bytes. The sizes below derive
+/// from it; a cap change must change this line too.
+private let t7FetchCap = 90_001_388
+/// Whole MiB chunks that fit under the cap; the cut comes with the next.
+private let t7ChunksUnderCap = t7FetchCap / t7MiB
+/// Chunks of the oversized stream: ten MiB past the cap.
+private let t7StreamChunks = t7ChunksUnderCap + 10
 
 // MARK: - Scripted URLProtocol
 
@@ -118,6 +124,39 @@ private final class T7ResultBox<Value>: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return stored
+    }
+}
+
+/// A plain session's delegate that counts the body's bytes and drops them.
+private final class T7ByteCounter: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    let finished = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var count = 0
+    private var error: Error?
+
+    var received: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+
+    var failure: Error? {
+        lock.lock()
+        defer { lock.unlock() }
+        return error
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        count += data.count
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        self.error = error
+        lock.unlock()
+        finished.signal()
     }
 }
 
@@ -537,19 +576,33 @@ final class TransferTests: XCTestCase {
 
     func testFetchStopsReadingAStreamedBodyOverTheCap() {
         T7Log.shared.script("app.sloga.gg", .stream(chunks: t7StreamChunks, declaredLength: nil))
-        assertResolved(fetch(t7Pin + "/e2ee/T7big"), "pending", "streamed 32 MiB body")
+        assertResolved(fetch(t7Pin + "/e2ee/T7big"), "pending", "streamed body past the cap")
         XCTAssertEqual(T7Log.shared.requests.count, 1)
         let delivered = T7Log.shared.chunksDelivered
         XCTAssertLessThan(delivered, t7StreamChunks, "the transfer read the whole oversized body")
-        // 21 whole MiB fit under the cap, so the cut comes with the 22nd.
-        XCTAssertGreaterThanOrEqual(delivered, 22, "the transfer stopped before 21 MiB had arrived")
+        // Every whole MiB under the cap is taken; the cut comes with the next.
+        XCTAssertGreaterThan(delivered, t7ChunksUnderCap, "the transfer stopped before the cap was reached")
     }
 
     func testFetchRefusesADeclaredOversizeBodyAtTheHeaders() {
-        T7Log.shared.script("app.sloga.gg", .stream(chunks: t7StreamChunks, declaredLength: t7StreamChunks * t7MiB))
-        assertResolved(fetch(t7Pin + "/e2ee/T7declared"), "pending", "declared 32 MiB body")
+        // One byte over the cap is refused before any of the body is read.
+        T7Log.shared.script("app.sloga.gg", .stream(chunks: t7StreamChunks, declaredLength: t7FetchCap + 1))
+        assertResolved(fetch(t7Pin + "/e2ee/T7declared"), "pending", "declared cap + 1 body")
         XCTAssertEqual(T7Log.shared.requests.count, 1)
         XCTAssertLessThanOrEqual(T7Log.shared.chunksDelivered, 2, "a declared oversize body was read")
+    }
+
+    func testFetchAcceptsADeclaredLengthAtTheCap() {
+        // Exactly the cap is in range: the headers pass and the body is read
+        // up to the cap. The stream then sends more than it declared, so the
+        // streamed cut stops it (pending, and the engine is never asked to
+        // store anything).
+        T7Log.shared.script("app.sloga.gg", .stream(chunks: t7StreamChunks, declaredLength: t7FetchCap))
+        assertResolved(fetch(t7Pin + "/e2ee/T7declaredAtCap"), "pending", "declared cap body")
+        XCTAssertEqual(T7Log.shared.requests.count, 1)
+        let delivered = T7Log.shared.chunksDelivered
+        XCTAssertGreaterThan(delivered, t7ChunksUnderCap, "a body declared at exactly the cap was refused early")
+        XCTAssertLessThan(delivered, t7StreamChunks, "the transfer read past the cap")
     }
 
     // MARK: Harness controls (prove the scripted protocol can show the bad case)
@@ -574,17 +627,15 @@ final class TransferTests: XCTestCase {
 
     func testHarnessControlAPlainSessionReadsTheWholeOversizedStream() throws {
         T7Log.shared.script("app.sloga.gg", .stream(chunks: t7StreamChunks, declaredLength: nil))
-        let session = URLSession(configuration: plainConfiguration())
+        // Counts the bytes as they arrive rather than keeping the body.
+        let counter = T7ByteCounter()
+        let session = URLSession(configuration: plainConfiguration(), delegate: counter, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        let received = T7ResultBox<Int>()
-        let done = expectation(description: "plain session finished")
-        session.dataTask(with: try XCTUnwrap(URL(string: t7Pin + "/e2ee/T7plainBig"))) { data, _, _ in
-            received.store(data?.count ?? -1)
-            done.fulfill()
-        }.resume()
-        wait(for: [done], timeout: 30)
+        session.dataTask(with: try XCTUnwrap(URL(string: t7Pin + "/e2ee/T7plainBig"))).resume()
+        XCTAssertEqual(counter.finished.wait(timeout: .now() + 30), .success, "plain session did not finish")
 
-        XCTAssertEqual(received.load(), t7StreamChunks * t7MiB)
+        XCTAssertNil(counter.failure, "plain session failed")
+        XCTAssertEqual(counter.received, t7StreamChunks * t7MiB)
         XCTAssertEqual(T7Log.shared.chunksDelivered, t7StreamChunks)
     }
 

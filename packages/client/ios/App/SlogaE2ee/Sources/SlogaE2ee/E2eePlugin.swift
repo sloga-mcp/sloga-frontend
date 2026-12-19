@@ -32,6 +32,20 @@
 //     "saved" or "dismissed", never a path;
 //   - networkMetered: `call` answers from the current network path
 //     (NetworkMeter, Support.swift) without the engine; unknown is metered;
+//   - largeSend: `call` runs a stream step of a large outbound file, a
+//     sender check or the pending-upload list (Phase 4 send side) on the
+//     serial LARGE-SEND worker, `largeSendWorker`, which takes at most
+//     `largeSendWaiting` waiting calls (the next is transfer_busy). A push's
+//     base64 is length-checked before it is decoded;
+//   - engineUpload: `call` runs an engine upload on the serial UPLOAD
+//     worker, `uploadWorker` (an upload blocks for its whole length), inside
+//     an UploadTask (Support.swift) whose expiry cancels it; its progress
+//     goes out like a download's, phases "hash" then "upload". The page's
+//     `allowDirect` is not read: the engine gets false in this build;
+//   - engineUploadCancel: `call` runs the cancel on `uploadCancelWorker`, so
+//     it never waits behind the upload it stops;
+//   - uploadUpkeep: `call` runs the discard, the limits read and the owed
+//     flush on `uploadUpkeepWorker`, never behind a running upload;
 //   - out: refused as an unknown command.
 // The autumn base the engine may send the session token to is pinned once,
 // where the engine is built (E2eeRuntime.engine(), Support.swift), from
@@ -102,8 +116,32 @@ public final class E2eePlugin: CAPPlugin, CAPBridgedPlugin {
     /// download it stops. The cancel only sets the running fetch's flag.
     private static let fetchCancelWorker = WorkerPool(name: "gg.sloga.e2ee.fetch-cancel", threads: 1)
 
-    /// Progress of a chunked download: `{local_id, done, total, phase}`,
-    /// counts and the core's phase word only (AttachmentProgressRelay).
+    /// The serial worker the stream steps, the sender checks and the
+    /// pending-upload list run on (Phase 4 send side): short engine calls,
+    /// kept off the engine worker so a file's pushes never stall decrypts.
+    private static let largeSendWorker = WorkerPool(name: "gg.sloga.e2ee.large-send", threads: 1)
+
+    /// The most calls `largeSendWorker` holds waiting; the next one is
+    /// refused transfer_busy. The page awaits each push before the next, so
+    /// this bounds only a page that does not.
+    private static let largeSendWaiting = 4
+
+    /// The serial worker engine uploads run on. Not the engine worker: an
+    /// upload blocks for its whole length.
+    private static let uploadWorker = WorkerPool(name: "gg.sloga.e2ee.upload", threads: 1)
+
+    /// The worker an upload cancel runs on, so it never queues behind the
+    /// upload it stops. The cancel only sets the running upload's flag.
+    private static let uploadCancelWorker = WorkerPool(name: "gg.sloga.e2ee.upload-cancel", threads: 1)
+
+    /// The worker the discard, the limits read and the owed flush run on:
+    /// each uses the network or waits for an upload to stop, so none may
+    /// queue behind a running upload or hold the engine worker.
+    private static let uploadUpkeepWorker = WorkerPool(name: "gg.sloga.e2ee.upload-upkeep", threads: 1)
+
+    /// Progress of a chunked download or an engine upload: `{local_id, done,
+    /// total, phase}`, counts and the core's phase word only
+    /// (AttachmentProgressRelay).
     static let attachmentProgressEvent = "e2ee-attachment-progress"
 
     /// Tells the page that a recovery sheet which outlived its page kept a
@@ -236,6 +274,50 @@ public final class E2eePlugin: CAPPlugin, CAPBridgedPlugin {
         case .networkMetered:
             // No engine call and nothing that blocks: answered here.
             call.resolve(["json": NetworkMeter.shared.isMetered() ? "true" : "false"])
+        case .largeSend:
+            // In order, one at a time; a full queue refuses the call here, so
+            // a page that does not await its pushes cannot pile file bytes
+            // up in this worker.
+            let queued = Self.largeSendWorker.submit(waitingAtMost: Self.largeSendWaiting) {
+                dispatchPrecondition(condition: .notOnQueue(.main))
+                Self.settle(call) {
+                    let json = try E2eeRuntime.shared.withBackgroundTask("gg.sloga.e2ee.large-send") {
+                        try Self.runLargeSend(name, E2eeCallArgs(call))
+                    }
+                    return .json(json)
+                }
+            }
+            if !queued {
+                call.reject(E2eeReject.transferBusy.json)
+            }
+        case .engineUpload:
+            // One upload at a time, in order; its background task is begun
+            // in its arm, and its progress goes to this plugin instance's
+            // listeners.
+            let progress = AttachmentProgressRelay(self)
+            Self.uploadWorker.submit {
+                dispatchPrecondition(condition: .notOnQueue(.main))
+                Self.settle(call) {
+                    return .json(try Self.runUpload(name, E2eeCallArgs(call), progress))
+                }
+            }
+        case .engineUploadCancel:
+            Self.uploadCancelWorker.submit {
+                dispatchPrecondition(condition: .notOnQueue(.main))
+                Self.settle(call) {
+                    return .json(try Self.runUploadCancel(name, E2eeCallArgs(call)))
+                }
+            }
+        case .uploadUpkeep:
+            Self.uploadUpkeepWorker.submit {
+                dispatchPrecondition(condition: .notOnQueue(.main))
+                Self.settle(call) {
+                    let json = try E2eeRuntime.shared.withBackgroundTask("gg.sloga.e2ee.upload-upkeep") {
+                        try Self.runUploadUpkeep(name, E2eeCallArgs(call))
+                    }
+                    return .json(json)
+                }
+            }
         case .dedicated, .out:
             // A dedicated command sent through `call` would skip its own
             // method and thread: refuse it exactly like an unknown one.
@@ -1097,10 +1179,197 @@ private extension E2eePlugin {
             throw E2eeReject.invalidArgument("name")
         }
     }
+
+    /// The stream steps of a large outbound file, the sender checks and the
+    /// pending-upload list (Phase 4 send side), on the large-send worker.
+    /// The case labels are exactly the `.largeSend` names of E2eeCommands;
+    /// the argument names are the Tauri commands' (a push's bytes arrive as
+    /// `plaintextBase64`, the name e2ee_attachment_prepare uses). `total`,
+    /// `offset` and every `sizes` entry are 64-bit: read as an Int64, a
+    /// negative refused, then passed as a UInt64. A push's base64 is
+    /// refused above 1 MiB of plaintext before anything is decoded, and our
+    /// copy of the bytes does not outlive the call. The channel twins call
+    /// the engine's channelAttachment* methods. A begin resolves the local
+    /// id as a JSON string, a finish and the pending list the core's JSON,
+    /// the rest `null`; errors are the core's JSON.
+    static func runLargeSend(_ name: String, _ args: E2eeCallArgs) throws -> String {
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        let engine = try E2eeRuntime.shared.engine()
+        switch name {
+        case "e2ee_attachment_stream_begin":
+            return try jsonQuote(engine.attachmentStreamBegin(
+                peerUserId: args.string("peerUserId"),
+                name: args.string("name"),
+                mime: args.string("mime"),
+                total: args.byteCount("total")
+            ))
+        case "e2ee_attachment_stream_push":
+            let localId = try args.string("localId")
+            let offset = try args.byteCount("offset")
+            var plaintext = try args.pushBody("plaintextBase64")
+            defer { zeroize(&plaintext) }
+            try engine.attachmentStreamPush(localId: localId, offset: offset, bytes: plaintext)
+            return "null"
+        case "e2ee_attachment_stream_finish":
+            return try engine.attachmentStreamFinish(localId: args.string("localId"))
+        case "e2ee_attachment_stream_abort":
+            try engine.attachmentStreamAbort(localId: args.string("localId"))
+            return "null"
+        case "e2ee_text_attachment_stream_begin":
+            return try jsonQuote(engine.channelAttachmentStreamBegin(
+                channelId: args.string("channelId"),
+                name: args.string("name"),
+                mime: args.string("mime"),
+                total: args.byteCount("total")
+            ))
+        case "e2ee_text_attachment_stream_push":
+            let channelId = try args.string("channelId")
+            let localId = try args.string("localId")
+            let offset = try args.byteCount("offset")
+            var plaintext = try args.pushBody("plaintextBase64")
+            defer { zeroize(&plaintext) }
+            try engine.channelAttachmentStreamPush(channelId: channelId, localId: localId, offset: offset, bytes: plaintext)
+            return "null"
+        case "e2ee_text_attachment_stream_finish":
+            return try engine.channelAttachmentStreamFinish(
+                channelId: args.string("channelId"),
+                localId: args.string("localId")
+            )
+        case "e2ee_text_attachment_stream_abort":
+            try engine.channelAttachmentStreamAbort(
+                channelId: args.string("channelId"),
+                localId: args.string("localId")
+            )
+            return "null"
+        case "e2ee_attachment_send_check":
+            try engine.attachmentSendCheck(
+                selfUserId: args.string("selfUserId"),
+                localIds: args.strings("localIds"),
+                conversation: args.string("conversation")
+            )
+            return "null"
+        case "e2ee_attachment_send_precheck":
+            try engine.attachmentSendPrecheck(
+                selfUserId: args.string("selfUserId"),
+                conversation: args.string("conversation"),
+                sizes: args.byteCounts("sizes")
+            )
+            return "null"
+        case "e2ee_attachment_uploads_pending":
+            return try engine.attachmentUploadsPending()
+        default:
+            throw E2eeReject.invalidArgument("name")
+        }
+    }
+
+    /// Engine uploads (Phase 4 send side), on the upload worker. The case
+    /// labels are exactly the `.engineUpload` names of E2eeCommands. The
+    /// arguments are ids, the autumn base and the session token VALUE, under
+    /// the Tauri names; the engine computes the recipients, builds every
+    /// request and refuses any base but the pinned one before sending
+    /// anything. `allowDirect` is the literal false (direct uploads stay off
+    /// in this build, whatever the page sends; the key is not read). Each
+    /// upload runs inside its own UploadTask, begun after the arguments are
+    /// read: an expiry cancels the upload, which then pauses. Resolves the
+    /// blob id as a JSON string; errors are the core's JSON. Neither the
+    /// token nor any other argument or result is logged.
+    static func runUpload(_ name: String, _ args: E2eeCallArgs, _ progress: AttachmentProgressRelay) throws -> String {
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        let engine = try E2eeRuntime.shared.engine()
+        switch name {
+        case "e2ee_attachment_upload":
+            let selfUserId = try args.string("selfUserId")
+            let localId = try args.string("localId")
+            let autumnBase = try args.string("autumnBase")
+            let sessionToken = try args.string("sessionToken")
+            let task = UploadTask(cancelling: localId)
+            defer { task.end() }
+            return try jsonQuote(engine.attachmentUpload(
+                selfUserId: selfUserId,
+                localId: localId,
+                autumnBase: autumnBase,
+                sessionToken: sessionToken,
+                allowDirect: false,
+                progress: progress
+            ))
+        case "e2ee_text_attachment_upload":
+            let selfUserId = try args.string("selfUserId")
+            let channelId = try args.string("channelId")
+            let localId = try args.string("localId")
+            let autumnBase = try args.string("autumnBase")
+            let sessionToken = try args.string("sessionToken")
+            let task = UploadTask(cancelling: localId)
+            defer { task.end() }
+            return try jsonQuote(engine.channelAttachmentUpload(
+                selfUserId: selfUserId,
+                channelId: channelId,
+                localId: localId,
+                autumnBase: autumnBase,
+                sessionToken: sessionToken,
+                allowDirect: false,
+                progress: progress
+            ))
+        default:
+            throw E2eeReject.invalidArgument("name")
+        }
+    }
+
+    /// The upload cancel, on the upload cancel worker: sets the running
+    /// upload's flag (it then answers `transfer_paused{cancelled}` and
+    /// keeps its session). A no-op when no upload of that id runs,
+    /// including one still waiting on the upload worker.
+    static func runUploadCancel(_ name: String, _ args: E2eeCallArgs) throws -> String {
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        let engine = try E2eeRuntime.shared.engine()
+        switch name {
+        case "e2ee_attachment_upload_cancel":
+            try engine.attachmentUploadCancel(localId: args.string("localId"))
+            return "null"
+        default:
+            throw E2eeReject.invalidArgument("name")
+        }
+    }
+
+    /// The discard, the limits read and the owed flush, on the upload
+    /// upkeep worker. The case labels are exactly the `.uploadUpkeep` names
+    /// of E2eeCommands; the arguments are the Tauri names (`channelId` of a
+    /// discard is a string, or absent/null for the DM table). The limits
+    /// read resolves the server's `max_bytes` (20000000 when unknown) and
+    /// the flush the number it settled, each as a bare JSON number; the
+    /// discard `null`.
+    static func runUploadUpkeep(_ name: String, _ args: E2eeCallArgs) throws -> String {
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        let engine = try E2eeRuntime.shared.engine()
+        switch name {
+        case "e2ee_attachment_upload_discard":
+            try engine.attachmentUploadDiscard(
+                channelId: args.optionalString("channelId"),
+                localId: args.string("localId"),
+                autumnBase: args.string("autumnBase"),
+                sessionToken: args.string("sessionToken")
+            )
+            return "null"
+        case "e2ee_attachment_upload_limits":
+            return try String(engine.attachmentUploadLimits(
+                autumnBase: args.string("autumnBase"),
+                sessionToken: args.string("sessionToken")
+            ))
+        case "e2ee_attachment_owed_flush":
+            return try String(engine.attachmentOwedFlush(
+                autumnBase: args.string("autumnBase"),
+                sessionToken: args.string("sessionToken")
+            ))
+        default:
+            throw E2eeReject.invalidArgument("name")
+        }
+    }
 }
 
-/// The progress sink of ONE chunked download (Phase 4 slice 4), handed to
-/// the engine with the call. The core has already throttled the events
+/// The progress sink of ONE chunked download (Phase 4 slice 4), streamed
+/// save or engine upload (Phase 4 send side: phases "hash", then
+/// "upload"), handed to the engine with the call. An upload holds the
+/// engine's upload slot instead of the fetch slot; the same rules hold.
+/// The core has already throttled the events
 /// (250 ms, every phase change, the last one); each goes to the page as it
 /// is, as `e2ee-attachment-progress` with exactly `{local_id, done, total,
 /// phase}`. No URL, token or file byte ever reaches it.
@@ -1178,6 +1447,24 @@ struct E2eeCallArgs {
     /// Strict base64 (no whitespace, no unknown characters).
     func base64(_ key: String) throws -> Data {
         guard let data = Data(base64Encoded: try string(key)) else {
+            throw invalid(key)
+        }
+        return data
+    }
+
+    /// The most base64 characters one stream push carries: 1 MiB of
+    /// plaintext (4 x ceil(1_048_576 / 3)).
+    static let maxPushBase64 = 1_398_104
+
+    /// A stream push's bytes: strict base64 of at most `maxPushBase64`
+    /// characters. The length is checked BEFORE anything is decoded, so an
+    /// oversized string never becomes a buffer here.
+    func pushBody(_ key: String) throws -> Data {
+        let text = try string(key)
+        guard text.utf8.count <= Self.maxPushBase64 else {
+            throw invalid(key)
+        }
+        guard let data = Data(base64Encoded: text) else {
             throw invalid(key)
         }
         return data
@@ -1383,6 +1670,61 @@ struct E2eeCallArgs {
         case nil:
             throw invalid(key)
         }
+    }
+
+    /// A byte size or offset (`total`, `offset`), 64-bit on every bridge:
+    /// read as an Int64 (`int64`), a negative refused, then a UInt64. -1,
+    /// 1.5, NaN, a value above Int64.max and a boolean are
+    /// `invalid_argument`, never a trap or a wrap.
+    func byteCount(_ key: String) throws -> UInt64 {
+        let signed = try int64(key)
+        guard signed >= 0 else {
+            throw invalid(key)
+        }
+        return UInt64(signed)
+    }
+
+    /// A required list of byte sizes (`sizes`), each entry read as
+    /// `byteCount` reads a value; one bad entry refuses the whole list.
+    func byteCounts(_ key: String) throws -> [UInt64] {
+        guard let raw = value(key) else {
+            throw invalid(key)
+        }
+        guard let items = raw as? [Any] else {
+            throw invalid(key)
+        }
+        var counts: [UInt64] = []
+        counts.reserveCapacity(items.count)
+        for item in items {
+            guard let count = Self.sizeEntry(item) else {
+                throw invalid(key)
+            }
+            counts.append(count)
+        }
+        return counts
+    }
+
+    /// One `sizes` entry: a JSON number (not a boolean) with no fractional
+    /// part, from 0 to Int64.max, as a UInt64; anything else is nil.
+    private static func sizeEntry(_ item: Any) -> UInt64? {
+        guard let number = item as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
+            return nil
+        }
+        let signed: Int64?
+        switch String(cString: number.objCType) {
+        case "c", "s", "i", "l", "q":
+            signed = number.int64Value
+        case "C", "S", "I", "L", "Q":
+            signed = Int64(exactly: number.uint64Value)
+        case "f", "d":
+            signed = Int64(exactly: number.doubleValue)
+        default:
+            signed = nil
+        }
+        guard let entry = signed, entry >= 0 else {
+            return nil
+        }
+        return UInt64(entry)
     }
 
     /// u32 (`idx`).
