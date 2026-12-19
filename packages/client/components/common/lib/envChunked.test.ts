@@ -162,7 +162,13 @@ describe("E2EE size constants", () => {
     const reexport =
       /^export \{\s*E2EE_CHUNKED_THRESHOLD,\s*E2EE_CONFIRM_MAX_DESKTOP,\s*E2EE_CONFIRM_MAX_MOBILE,\s*E2EE_STREAMED_CEILING,\s*isChunkedSize,\s*\} from "\.\/e2eeSizes\.ts";$/gm;
     assert.equal([...ENV_SOURCE.matchAll(reexport)].length, 1, "re-export");
-    assert.equal(ENV_SOURCE.split("e2eeSizes").length - 1, 2, "one source");
+    // The comment, the re-export, and the one import of the send cap's
+    // parser (checked in e2eeSendLimit.test.ts)
+    assert.equal(ENV_SOURCE.split("e2eeSizes").length - 1, 3, "one source");
+    assert.match(
+      ENV_SOURCE,
+      /^import \{ E2EE_SEND_FALLBACK_MAX, parseSendClamp \} from "\.\/e2eeSizes\.ts";$/m,
+    );
     for (const name of NAMES) {
       assert.doesNotMatch(
         ENV_SOURCE,

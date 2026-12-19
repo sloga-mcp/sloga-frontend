@@ -10,6 +10,8 @@
  */
 import { ulid } from "ulid";
 
+import { ONE_SHOT_MAX } from "../common/lib/e2eeSizes.ts";
+
 /** Shortest and longest timer the core takes, in seconds. */
 export const EPH_TTL_MIN_S = 5;
 export const EPH_TTL_MAX_S = 3600;
@@ -736,6 +738,14 @@ export type SendRefusal =
   | "attachments_changed"
   /** A retry asked for a longer timer than the message has left. */
   | "ttl_changed"
+  /**
+   * A file above 20 MiB, and a device in the chat (the other person's, or
+   * another of this account's) that has not shown it can receive one. Not
+   * `peer_lacks`: that is about timers.
+   */
+  | "recipients_lack_large_files"
+  /** A timed message with a file above 90 MB (`timedFileRefusal`). */
+  | "timed_file_too_large"
   /** Anything else the core refused for good. */
   | "rejected";
 
@@ -772,6 +782,9 @@ export function sendRefusalOf(
   if (isUnknownCommand(command, error)) return "shell_lacks";
   if (typeof error === "string") return "rejected";
   if (!isTypedError(error)) return null;
+  if (error.type === "recipients_lack_large_files") {
+    return "recipients_lack_large_files";
+  }
   if (error.type === "peer_lacks_capability") return "peer_lacks";
   if (error.type === "attachment_unavailable") {
     const state = (error as { state?: unknown }).state;
@@ -804,6 +817,25 @@ export function sendRefusalOf(
     default:
       return "rejected";
   }
+}
+
+/**
+ * Whether a send must be refused for carrying a file a timed message may
+ * not carry: with a timer, a file above 90 MB (`ONE_SHOT_MAX`), or one
+ * whose size is not a number, is refused. Without a timer, never.
+ * @param ttlS The send's timer in seconds; undefined for none
+ * @param sizes The plaintext sizes of the files it carries, where known
+ */
+export function timedFileRefusal(
+  ttlS: number | undefined,
+  sizes: readonly number[],
+): SendRefusal | null {
+  if (ttlS === undefined) return null;
+  return sizes.every(
+    (size) => typeof size === "number" && size >= 0 && size <= ONE_SHOT_MAX,
+  )
+    ? null
+    : "timed_file_too_large";
 }
 
 /**

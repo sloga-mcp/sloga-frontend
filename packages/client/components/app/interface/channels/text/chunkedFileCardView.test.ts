@@ -36,6 +36,10 @@ import { registerHooks } from "node:module";
 import { test } from "node:test";
 
 import type { ChunkedTarget, ChunkedView } from "../../../../client/e2ee.ts";
+import {
+  TRANSFER_FAIL_REASONS,
+  TRANSFER_PAUSE_REASONS,
+} from "../../../../client/protectedTextTypes.ts";
 
 const MACRO_STUB = "chunkedfilecardview-test:lingui-macro";
 
@@ -99,6 +103,7 @@ const PAUSES = [
   "disk",
   "cancelled",
   "confirm",
+  "sessions",
 ] as const;
 const FAILS = [
   "auth",
@@ -108,6 +113,7 @@ const FAILS = [
   "too_large",
   "store_io",
   "protocol",
+  "refused",
 ] as const;
 const UNAVAILABLE = [
   "no_shell",
@@ -226,7 +232,8 @@ test("V1: percent is whole, clamped, and 0 without a usable total", () => {
 });
 
 test("V1: paused names its reason; Retry only where a press can help", () => {
-  // frozen and feature_off too: native refuses again if they still hold
+  // frozen and feature_off too: native refuses again if they still hold;
+  // sessions: the server's upload cap frees as other uploads finish
   const retry = new Set([
     "rate",
     "network",
@@ -234,6 +241,7 @@ test("V1: paused names its reason; Retry only where a press can help", () => {
     "cancelled",
     "frozen",
     "feature_off",
+    "sessions",
   ]);
   for (const reason of PAUSES) {
     const view: ChunkedView = { status: "paused", reason, retryAfterSecs: 0 };
@@ -346,6 +354,23 @@ test("V1: failed names its reason; digest is the tamper line and never retried",
     assert.equal(m.tone, reason === "digest" ? "error" : "problem", reason);
     assert.equal(lineOf(view), transferFailCopy(reason), reason);
   }
+});
+
+test("V1: the reason lists are native's; sessions is retried, refused never", () => {
+  // A word native adds must be decided here, not fall to a default.
+  assert.deepEqual([...PAUSES], [...TRANSFER_PAUSE_REASONS]);
+  assert.deepEqual([...FAILS], [...TRANSFER_FAIL_REASONS]);
+  const paused = model({
+    status: "paused",
+    reason: "sessions",
+    retryAfterSecs: 30,
+  });
+  assert.deepEqual(paused.actions, ["retry"]);
+  assert.equal(paused.tone, "quiet");
+  // The server turned this sender or these recipients away: no press helps.
+  const refused = model({ status: "failed", reason: "refused" });
+  assert.deepEqual(refused.actions, []);
+  assert.equal(refused.tone, "problem");
 });
 
 test("V1: unavailable names why and offers nothing", () => {

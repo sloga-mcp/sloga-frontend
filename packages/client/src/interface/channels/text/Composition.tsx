@@ -8,6 +8,7 @@ import {
   createMemo,
   createResource,
   createSignal,
+  from,
   on,
   onCleanup,
   onMount,
@@ -57,7 +58,11 @@ import {
   loadEphemeralDmFlag,
 } from "@revolt/client/ephemeralDmFlag";
 import { guestSendBlock, isGuestUser } from "@revolt/client/guestPolicy";
-import { canAttach } from "@revolt/client/protectedAttachmentPolicy";
+import {
+  type CanAttachResult,
+  canAttach,
+  protectedSendSizeRefusal,
+} from "@revolt/client/protectedAttachmentPolicy";
 import {
   attachRefusalCopy,
   composerCopy,
@@ -95,6 +100,16 @@ import {
 } from "@revolt/client/useProtectedChannel";
 import { MAIN_CTX, useWindowCtx } from "@revolt/client/windowCtx";
 import { CONFIGURATION, debounce, useDevice } from "@revolt/common";
+import {
+  encryptedLimit,
+  refreshSendLimitIfStale,
+  subscribeSendLimit,
+} from "@revolt/common/lib/e2eeSendLimit";
+import {
+  E2EE_CHUNKED_THRESHOLD,
+  LEGACY_ONE_SHOT,
+  isChunkedSize,
+} from "@revolt/common/lib/e2eeSizes";
 import { pickUploadLimit } from "@revolt/common/lib/uploadLimit";
 import { useError, useTime } from "@revolt/i18n";
 import { Keybind, KeybindAction, createKeybind } from "@revolt/keybinds";
@@ -392,6 +407,21 @@ export function MessageComposition(props: Props) {
     });
   });
 
+  /**
+   * A DM or group whose native send mode is not read yet, on a device that
+   * is opted in or whose own E2EE status is not read yet either. The first
+   * send may still go encrypted, so files are held to the encrypted limit
+   * too until the mode is known.
+   */
+  const e2eeModeUnloaded = () => {
+    const conv = conversationId();
+    if (!conv || !e2ee || e2ee.sendModes.get(conv) !== undefined) return false;
+    return selfE2EEEnabled() || !e2ee.status.get("state");
+  };
+
+  /** The encrypted send limit, following each new engine answer */
+  const sendLimit = from(subscribeSendLimit, encryptedLimit());
+
   /** Material symbol for the current indicator state */
   const e2eeIcon = () => {
     switch (e2eeMode()) {
@@ -498,6 +528,31 @@ export function MessageComposition(props: Props) {
   });
 
   /**
+   * Whether this shell has the channel stream commands, which a channel file
+   * above 20 MiB needs; null = not read yet. A bridge without the probe,
+   * an error and any answer but true are all "no".
+   */
+  const [channelStreams, setChannelStreams] = createSignal<boolean | null>(
+    null,
+  );
+
+  createEffect(() => {
+    if (!protectedCapable() || !e2ee) return;
+    if (!("channelStreamsAvailable" in e2ee)) return;
+    const probe = e2ee.channelStreamsAvailable;
+    if (typeof probe !== "function") return;
+
+    let current = true;
+    onCleanup(() => (current = false));
+    untrack(
+      () => new Promise<unknown>((answer) => answer(probe.call(e2ee))),
+    ).then(
+      (available) => current && setChannelStreams(available === true),
+      () => current && setChannelStreams(false),
+    );
+  });
+
+  /**
    * S3: whether files may be attached here now, and the limits. Only for a
    * protected channel.
    * @param files The whole list the message would carry; absent for the
@@ -513,6 +568,8 @@ export function MessageComposition(props: Props) {
       // Only for a list of files: a full channel keeps its attach control,
       // so the refusal can be shown and asked about again
       allowance: files && storageAllowance(props.channel.id),
+      channelStreams: channelStreams(),
+      encryptedLimit: sendLimit(),
     });
 
   /**
@@ -558,11 +615,39 @@ export function MessageComposition(props: Props) {
     const decision = attachDecision(files);
     if (!decision.ok) {
       storageCalledFull(props.channel.id, { code: decision.reason });
-      return attachRefusalCopy(decision);
+      return protectedRefusalText(decision, files);
     }
     return props.channel.havePermission("UploadFiles")
       ? undefined
       : noticeCopy("files_not_permitted");
+  }
+
+  /**
+   * A protected refusal in words. A file above 20 MiB and at most the
+   * chunked threshold has no channel route, so it is refused even when the
+   * channel takes larger files: that refusal names the band, never the
+   * channel's limit, which the file is under.
+   * @param decision The policy's refusal
+   * @param files The list it was asked about, in the same order
+   * @returns Copy
+   */
+  function protectedRefusalText(
+    decision: Extract<CanAttachResult, { ok: false }>,
+    files?: readonly { size: number }[],
+  ): string {
+    const first = files?.find(
+      (file) => protectedSendSizeRefusal(file.size, decision.maxSize) !== null,
+    );
+    if (
+      decision.reason === "too_big" &&
+      first !== undefined &&
+      first.size <= decision.maxSize
+    ) {
+      const low = humanFileSize(LEGACY_ONE_SHOT);
+      const high = humanFileSize(E2EE_CHUNKED_THRESHOLD);
+      return t`Files larger than ${low} and up to ${high} can't be sent in this channel.`;
+    }
+    return attachRefusalCopy(decision);
   }
 
   /**
@@ -2064,6 +2149,19 @@ export function MessageComposition(props: Props) {
       return;
     }
 
+    // Nor a file above the chunked threshold: the timer may have been picked
+    // after the file was added. Nothing is taken from the draft.
+    if (chosenTimer !== null) {
+      const refused = timedFileRefusal([
+        ...heldFiles(props.channel.id),
+        ...state.draft.attachingFiles(props.channel.id),
+      ]);
+      if (refused !== undefined) {
+        openModal({ type: "error2", error: new Error(refused) });
+        return;
+      }
+    }
+
     stopTyping();
     sound.playSound("messageSent");
     props.onMessageSend?.();
@@ -2337,13 +2435,15 @@ export function MessageComposition(props: Props) {
   /**
    * Largest attachment this conversation will accept right now.
    *
-   * E2EE conversations must clamp small: native encrypt/decrypt is one-shot
-   * and whole-buffer, capped at 20 MiB in e2ee-core (mirrored just under by
-   * E2EE_MAX_ATTACHMENT_SIZE), and chunked uploads are plaintext-only for
-   * now. The server's E2EE blob route is not the binding limit.
-   * Fail closed: "pending"/"blocked"/"peer_downgraded"/"unconfirmed" can
-   * still resolve to an encrypted send, so they get the small cap too — only
-   * a definitively-plaintext conversation may admit large files.
+   * An encrypted file is held to the encrypted send limit (`sendLimit`):
+   * the engine's answer from the server, or 20 MB whenever there is none.
+   * The plaintext upload limits never apply to it, larger or smaller: an
+   * "encrypt" or "blocked" conversation takes exactly that limit.
+   * "pending", "peer_downgraded" and "unconfirmed" may still send either
+   * way, and so may a DM or group whose mode is not read yet while this
+   * device is (or may be) opted in: they take the smaller of the two.
+   * Only a conversation known to send in plaintext reads the plaintext
+   * limit alone.
    *
    * Plaintext conversations clamp to the server limit that applies to this
    * account (the upload perk, the new-account tier, or the default): files
@@ -2371,16 +2471,27 @@ export function MessageComposition(props: Props) {
         ) ?? CONFIGURATION.MAX_FILE_SIZE)
       : CONFIGURATION.MAX_FILE_SIZE;
 
-    const maybeEncrypted =
-      e2eeMode() === "encrypt" ||
-      e2eeMode() === "blocked" ||
-      e2eeMode() === "pending" ||
-      e2eeMode() === "peer_downgraded" ||
-      e2eeMode() === "unconfirmed";
-
-    return maybeEncrypted
-      ? Math.min(serverLimit, CONFIGURATION.E2EE_MAX_ATTACHMENT_SIZE)
-      : serverLimit;
+    const mode = e2eeMode();
+    switch (mode) {
+      case "encrypt":
+      case "blocked":
+        return sendLimit();
+      case "pending":
+      case "peer_downgraded":
+      case "unconfirmed":
+        return Math.min(sendLimit(), serverLimit);
+      case "unencrypted":
+      case undefined:
+        return e2eeModeUnloaded()
+          ? Math.min(sendLimit(), serverLimit)
+          : serverLimit;
+      default: {
+        // A new mode must be placed here, not read as plaintext
+        const exhaustive: never = mode;
+        void exhaustive;
+        return Math.min(sendLimit(), serverLimit);
+      }
+    }
   }
 
   /**
@@ -2397,15 +2508,24 @@ export function MessageComposition(props: Props) {
 
     const rejectedFiles: File[] = [];
     const validFiles: File[] = [];
+    const timedRejected: File[] = [];
     const maxSize = target?.maxBytes ?? attachmentSizeLimit();
+    const timed = state.draft.draftTimer(channelId) !== null;
 
     for (const file of files) {
       if (file.size > maxSize) {
         console.log("File too large:", file);
         rejectedFiles.push(file);
+      } else if (timed && timedFileRefusal([file]) !== undefined) {
+        timedRejected.push(file);
       } else {
         validFiles.push(file);
       }
+    }
+
+    const timedRefusal = timedFileRefusal(timedRejected);
+    if (timedRefusal !== undefined) {
+      openModal({ type: "error2", error: new Error(timedRefusal) });
     }
 
     if (rejectedFiles.length > 0) {
@@ -2480,17 +2600,20 @@ export function MessageComposition(props: Props) {
       channelId === props.channel.id
         ? { state: protectedShield()?.state, capability: attachCapability() }
         : gesture;
+    const all = [
+      ...heldFiles(channelId),
+      ...state.draft.attachingFiles(channelId),
+      ...files,
+    ];
     const decision = canAttach({
       channelState: read?.state,
       capability: read?.capability,
       flag: e2ee?.protectedFlag(),
       flagStripped: client().isProtectedFlagStripped(channelId),
-      files: [
-        ...heldFiles(channelId),
-        ...state.draft.attachingFiles(channelId),
-        ...files,
-      ],
+      files: all,
       allowance: storageAllowance(channelId),
+      channelStreams: channelStreams(),
+      encryptedLimit: sendLimit(),
     });
     if (decision.ok) {
       // For the next files; a recent reading is not asked for again
@@ -2500,9 +2623,24 @@ export function MessageComposition(props: Props) {
     storageCalledFull(channelId, { code: decision.reason });
     openModal({
       type: "error2",
-      error: new Error(attachRefusalCopy(decision)),
+      error: new Error(protectedRefusalText(decision, all)),
     });
     return null;
+  }
+
+  /**
+   * A disappearing message carries no file above the chunked threshold:
+   * such a file can take hours to upload, and the timer and the file's own
+   * lifetime do not wait for that. The native core refuses it as well.
+   * @param files Every file the message would carry
+   * @returns Copy for the refusal, or undefined when they may go
+   */
+  function timedFileRefusal(
+    files: readonly { size: number }[],
+  ): string | undefined {
+    if (!files.some((file) => isChunkedSize(file.size))) return undefined;
+    const max = humanFileSize(E2EE_CHUNKED_THRESHOLD);
+    return t`Disappearing messages can't include files larger than ${max}. Turn off the timer or remove the file.`;
   }
 
   /**
@@ -2526,6 +2664,21 @@ export function MessageComposition(props: Props) {
   }
 
   /**
+   * Ask the engine for the encrypted send limit again when a file picker
+   * opens and the last answer is missing or old, so the pick is measured
+   * against a current one. Only where a file may go encrypted, and only
+   * through the bridge's own call: a bridge without it keeps the limit it
+   * has, which is 20 MB without an answer.
+   */
+  function refreshSendLimit() {
+    if (!conversationId() && !protectedChannel()) return;
+    if (!e2ee || !("fetchUploadLimits" in e2ee)) return;
+    const fetchUploadLimits = e2ee.fetchUploadLimits;
+    if (typeof fetchUploadLimits !== "function") return;
+    void refreshSendLimitIfStale(() => fetchUploadLimits.call(e2ee));
+  }
+
+  /**
    * Add a file to the message
    */
   function addFile() {
@@ -2535,6 +2688,7 @@ export function MessageComposition(props: Props) {
     // own, even if the composer has moved on by then
     const target = protectedChannel() ? zipTarget() : undefined;
     if (target) void storageReadingsOf(client()).load(props.channel.id);
+    refreshSendLimit();
 
     // In a chat window the picker must open over that window, so the input
     // lives in its document
@@ -2573,6 +2727,7 @@ export function MessageComposition(props: Props) {
    */
   function addFolder() {
     if (refuseProtectedFiles()) return;
+    refreshSendLimit();
 
     // Taken now: the folder belongs to this channel even if the composer
     // has moved on by the time it is zipped

@@ -77,6 +77,8 @@ import type {
 import {
   TRANSFER_FAIL_REASONS,
   TRANSFER_PAUSE_REASONS,
+  UPLOAD_ONLY_FAIL_REASONS,
+  UPLOAD_ONLY_PAUSE_REASONS,
   parseTransferError,
 } from "./protectedTextTypes.ts";
 
@@ -136,6 +138,7 @@ const {
   reasonEmptyCopy,
   reasonProblemCopy,
   reasonTooLongCopy,
+  recipientsLackLargeFilesCopy,
   removalReasonHintCopy,
   retryAfterCopy,
   rowNoteCopy,
@@ -147,6 +150,12 @@ const {
   transferErrorCopy,
   transferFailCopy,
   transferPauseCopy,
+  uploadBusyCopy,
+  uploadErrorCopy,
+  uploadFailCopy,
+  uploadPauseCopy,
+  uploadPausedCopy,
+  uploadResumableCopy,
 }: typeof import("./protectedCopy.ts") = await import(COPY_URL);
 
 const AUTHORITY_NEEDS_V2 =
@@ -1854,6 +1863,8 @@ const PAUSES: Record<TransferPauseReason, string> = {
   disk: "There isn't enough free space on this device to download this file.",
   cancelled: "Download canceled.",
   confirm: "This file is large, so it isn't downloaded automatically.",
+  // Upload only: a download that got one fails closed to the generic line
+  sessions: FILE_NOTICES.file_load_failed,
 };
 
 const FAILS: Record<TransferFailReason, string> = {
@@ -1864,7 +1875,15 @@ const FAILS: Record<TransferFailReason, string> = {
   too_large: FILE_STATES.too_large as string,
   store_io: "This file couldn't be stored on this device.",
   protocol: FILE_NOTICES.file_load_failed,
+  // Upload only, as above
+  refused: FILE_NOTICES.file_load_failed,
 };
+
+/** The send side's words: native gives them to an upload only. */
+const uploadOnly = new Set<string>([
+  ...UPLOAD_ONLY_PAUSE_REASONS,
+  ...UPLOAD_ONLY_FAIL_REASONS,
+]);
 
 const BUSY =
   "Another download is in progress. This one starts when it finishes.";
@@ -1884,6 +1903,13 @@ test("P4 transfer pauses: every reason has its own text", () => {
   assert.equal(new Set(texts).size, texts.length);
   // `cancelled`: US spelling.
   assert.doesNotMatch(PAUSES.cancelled, /cancelled/);
+  // An upload-only word on a download card fails closed.
+  for (const reason of UPLOAD_ONLY_PAUSE_REASONS) {
+    assert.equal(
+      transferPauseCopy(reason, 0, NOW),
+      FILE_NOTICES.file_load_failed,
+    );
+  }
 });
 
 test("P4 budget: native's wait when it knows one, else the wait to the next UTC day", () => {
@@ -1928,8 +1954,16 @@ test("P4 transfer failures: every reason has its text; digest reads as a changed
   for (const reason of TRANSFER_FAIL_REASONS) {
     assert.equal(transferFailCopy(reason), FAILS[reason], reason);
   }
-  const texts = Object.values(FAILS);
+  // Every reason a download can get has its own text. The upload-only
+  // `refused` is not one: it shares the generic line on purpose.
+  const texts = TRANSFER_FAIL_REASONS.filter((r) => !uploadOnly.has(r)).map(
+    (r) => FAILS[r],
+  );
+  assert.equal(texts.length, TRANSFER_FAIL_REASONS.length - 1);
   assert.equal(new Set(texts).size, texts.length);
+  for (const reason of UPLOAD_ONLY_FAIL_REASONS) {
+    assert.equal(transferFailCopy(reason), FILE_NOTICES.file_load_failed);
+  }
   // D9: shown after the one retry, so never "try again".
   assert.doesNotMatch(FAILS.digest, /try again/i);
   assert.match(FAILS.bad_base, /available on this server/);
@@ -1977,4 +2011,122 @@ test("P4 transfer copy: plain ASCII, no placeholder or id; an unknown reason fai
   assert.equal(transferPauseCopy("later" as never, 0, NOW), failed);
   assert.equal(transferFailCopy("later" as never), failed);
   assert.equal(transferErrorCopy({ tag: "later" } as never), failed);
+});
+
+// ---------------------------------------------------------------------------
+// Phase 4 send side: uploads and the send check
+// ---------------------------------------------------------------------------
+
+const RECIPIENTS_LACK =
+  "Someone in this chat (or one of your other devices) needs to update Sloga before it can receive files this large.";
+const UPLOAD_FAILED = "This file couldn't be sent.";
+
+const UPLOAD_PAUSES: Record<TransferPauseReason, string> = {
+  budget: "You've reached the upload limit for now. Try again later.",
+  rate: "Too many requests. Try again later.",
+  network: "The server can't be reached. Check your connection and try again.",
+  frozen: "Files can't be sent while this channel is frozen.",
+  feature_off: "Large encrypted files aren't available right now.",
+  disk: "There isn't enough free space on this device to send this file.",
+  cancelled: "Upload canceled.",
+  // A download word native never gives an upload
+  confirm: UPLOAD_FAILED,
+  sessions: "Too many uploads are in progress. Try again shortly.",
+};
+
+const UPLOAD_FAILS: Record<TransferFailReason, string> = {
+  auth: "Your session has ended. Sign in again to send this file.",
+  bad_base: "Files can't be sent to this server.",
+  gone: "This upload expired. Attach the file again to send it.",
+  digest:
+    "This file couldn't be read back correctly, so it wasn't sent. Attach it again.",
+  too_large: "This file is too large to send here.",
+  store_io: "This file couldn't be read on this device.",
+  protocol: UPLOAD_FAILED,
+  refused:
+    "The server didn't accept this file for this chat, so it wasn't sent.",
+};
+
+const UPLOAD_BUSY = "Another file is uploading. Try again when it's done.";
+
+test("P4 send: a device that can't receive large files has its own line", () => {
+  assert.equal(recipientsLackLargeFilesCopy(), RECIPIENTS_LACK);
+  // It names both kinds of device and the fix, and no jargon.
+  assert.match(RECIPIENTS_LACK, /your other devices/);
+  assert.match(RECIPIENTS_LACK, /update Sloga/);
+  assert.doesNotMatch(RECIPIENTS_LACK, /E2EE|encrypt|capab|device id/i);
+});
+
+test("P4 upload paused: the label, the day it can be resumed in, and every reason", () => {
+  assert.equal(uploadPausedCopy(), "Upload paused");
+  assert.equal(uploadResumableCopy(), "You can resume it within a day.");
+  for (const reason of TRANSFER_PAUSE_REASONS) {
+    assert.equal(uploadPauseCopy(reason), UPLOAD_PAUSES[reason], reason);
+  }
+  // Every reason an upload can get has its own text.
+  const texts = TRANSFER_PAUSE_REASONS.filter((r) => r !== "confirm").map(
+    uploadPauseCopy,
+  );
+  assert.equal(new Set(texts).size, texts.length);
+  assert.ok(!texts.includes(UPLOAD_FAILED));
+  // The three the plan names, in its words.
+  assert.match(UPLOAD_PAUSES.sessions, /Too many uploads.*shortly/);
+  assert.match(UPLOAD_PAUSES.feature_off, /^Large encrypted files aren't/);
+  assert.match(UPLOAD_PAUSES.network, /can't be reached/);
+  // Space on send: never the download line.
+  assert.notEqual(UPLOAD_PAUSES.disk, PAUSES.disk);
+  assert.match(UPLOAD_PAUSES.disk, /send this file/);
+  assert.doesNotMatch(UPLOAD_PAUSES.cancelled, /cancelled/);
+});
+
+test("P4 upload failures: every reason has its text; refused and digest say it wasn't sent", () => {
+  for (const reason of TRANSFER_FAIL_REASONS) {
+    assert.equal(uploadFailCopy(reason), UPLOAD_FAILS[reason], reason);
+  }
+  const texts = TRANSFER_FAIL_REASONS.map(uploadFailCopy);
+  assert.equal(new Set(texts).size, texts.length);
+  for (const reason of ["refused", "digest"] as const) {
+    assert.match(UPLOAD_FAILS[reason], /wasn't sent/, reason);
+    // Resuming does not fix either.
+    assert.doesNotMatch(UPLOAD_FAILS[reason], /try again|resume/i, reason);
+  }
+  assert.equal(uploadBusyCopy(), UPLOAD_BUSY);
+});
+
+test("P4 upload errors: every native shape reads its line through parseTransferError", () => {
+  for (const reason of TRANSFER_PAUSE_REASONS) {
+    const raw = { type: "transfer_paused", reason, retry_after_secs: 60 };
+    const parsed = parseTransferError(raw);
+    assert.ok(parsed, reason);
+    assert.equal(uploadErrorCopy(parsed), UPLOAD_PAUSES[reason], reason);
+  }
+  for (const reason of TRANSFER_FAIL_REASONS) {
+    const parsed = parseTransferError({ type: "transfer_failed", reason });
+    assert.ok(parsed, reason);
+    assert.equal(uploadErrorCopy(parsed), UPLOAD_FAILS[reason], reason);
+  }
+  const busy = parseTransferError({ type: "transfer_busy" });
+  assert.ok(busy);
+  assert.equal(uploadErrorCopy(busy), UPLOAD_BUSY);
+});
+
+test("P4 upload copy: plain ASCII, no placeholder, number or download word; an unknown reason fails closed", () => {
+  const all = [
+    RECIPIENTS_LACK,
+    UPLOAD_BUSY,
+    uploadPausedCopy(),
+    uploadResumableCopy(),
+    ...Object.values(UPLOAD_PAUSES),
+    ...Object.values(UPLOAD_FAILS),
+  ];
+  for (const text of all) {
+    assert.match(text, /^[\x20-\x7e]+$/, text);
+    assert.doesNotMatch(text, /[{}$!]|undefined|null|NaN|\[object/, text);
+    assert.doesNotMatch(text, /\d/, text);
+    assert.doesNotMatch(text, /download/i, text);
+    assert.equal(text, text.trim());
+  }
+  assert.equal(uploadPauseCopy("later" as never), UPLOAD_FAILED);
+  assert.equal(uploadFailCopy("later" as never), UPLOAD_FAILED);
+  assert.equal(uploadErrorCopy({ tag: "later" } as never), UPLOAD_FAILED);
 });

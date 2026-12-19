@@ -1,3 +1,5 @@
+import { E2EE_SEND_FALLBACK_MAX, parseSendClamp } from "./e2eeSizes.ts";
+
 const DEFAULT_API_URL =
   (import.meta.env.DEV ? import.meta.env.VITE_DEV_API_URL : undefined) ??
   (import.meta.env.VITE_API_URL as string) ??
@@ -123,17 +125,25 @@ export default {
   CHUNKED_UPLOAD_THRESHOLD:
     (import.meta.env.VITE_CFG_CHUNKED_UPLOAD_THRESHOLD as number) ?? 90_000_000,
   /**
-   * Client-side cap for attachments in E2EE conversations. The binding limit
-   * is native: e2ee-core encrypts and decrypts one-shot, whole-buffer, and
-   * rejects plaintext above `MAX_ATTACHMENT_PLAINTEXT` (20 MiB = 20_971_520).
-   * Autumn's E2EE blob route is NOT the constraint (it accepts ciphertext up
-   * to `MAX_E2EE_BLOB_SIZE` = 91_000_000). 20_000_000 sits just under the
-   * native 20 MiB so the picker refuses before the core would. Chunked
-   * uploads do NOT apply to this path yet. Raise this only together with
-   * the native constant and autumn's ceiling, never alone.
+   * Optional cap on encrypted attachments, for an emergency only. Unset
+   * means no cap from the build: the limit is the engine's (`encryptedLimit`
+   * in `e2eeSendLimit.ts`; pass this to its `setSendClamp`). Set to anything
+   * that is not a positive whole number, it reads as 20_000_000, never as a
+   * larger cap and never as none.
+   */
+  E2EE_SEND_CLAMP: parseSendClamp(
+    import.meta.env.VITE_CFG_E2EE_MAX_ATTACHMENT_SIZE,
+  ),
+  /**
+   * The encrypted attachment cap from before large encrypted sends: the
+   * build setting when it is valid, else 20_000_000 (just under the
+   * engine's 20 MiB whole-file cap). Read by callers not yet moved to
+   * `encryptedLimit`; never larger than the setting, never NaN.
+   * @deprecated Use `encryptedLimit` from `e2eeSendLimit.ts`
    */
   E2EE_MAX_ATTACHMENT_SIZE:
-    (import.meta.env.VITE_CFG_E2EE_MAX_ATTACHMENT_SIZE as number) ?? 20_000_000,
+    parseSendClamp(import.meta.env.VITE_CFG_E2EE_MAX_ATTACHMENT_SIZE) ??
+    E2EE_SEND_FALLBACK_MAX,
   /**
    * RNNoise worklet asset base. Blank ⇒ the self-hosted copy under
    * `${BASE_URL}rnnoise/` (see the DenoiseTrackProcessor call site in

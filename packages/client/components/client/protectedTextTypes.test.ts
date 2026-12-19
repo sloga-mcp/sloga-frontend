@@ -26,6 +26,12 @@
 // unreadable source fails it. `parseTransferError` is run on every tag and
 // reason and on the shapes it must refuse.
 //
+// Phase 4 send side: `SEND_NATIVE_ERROR_TAGS`, the appended `sessions` /
+// `refused` reasons and the `recipients_lack_large_files` fields are pinned
+// against the fixture's `send` block, and that block against `error.rs` at
+// desktop 115edeb (override `SEND_NATIVE_REPO`), never skipped the same way.
+// `parseSendError` is run on its tag and on the shapes it must refuse.
+//
 // S2 D40 / OR-6 / design 7.5: `textApi`, `onEvent` and
 // `joinIntentSignedFields` (e2ee.ts) are lifted out of the source with their
 // types stripped and RUN against stubs (e2ee.ts cannot load under Node), to
@@ -62,6 +68,7 @@ import {
   type HistoryStop,
   type PreHistorySetting,
   type SeatListRejection,
+  type SendError,
   type TextApiHeaders,
   type TextApiResponse,
   type TextAttachmentCommand,
@@ -81,6 +88,7 @@ import {
   type _TextCommandArgsAlwaysSent,
   type _TextCommandArgsComplete,
   NATIVE_ERROR_TAGS,
+  SEND_NATIVE_ERROR_TAGS,
   TEXT_ATTACHMENT_COMMANDS,
   TEXT_COMMANDS,
   TEXT_LEFT_REASONS,
@@ -88,6 +96,9 @@ import {
   TRANSFER_FAIL_REASONS,
   TRANSFER_NATIVE_ERROR_TAGS,
   TRANSFER_PAUSE_REASONS,
+  UPLOAD_ONLY_FAIL_REASONS,
+  UPLOAD_ONLY_PAUSE_REASONS,
+  parseSendError,
   parseTransferError,
 } from "./protectedTextTypes.ts";
 
@@ -171,6 +182,16 @@ const ERRORS = fixture<{
     tags: string[];
     pause_reasons: string[];
     fail_reasons: string[];
+  };
+  send: {
+    source_file: string;
+    source_repo: string;
+    source_commit: string;
+    source_sha256: string;
+    tags: string[];
+    recipients_lack_large_files_fields: [string, string][];
+    pause_reasons_appended: string[];
+    fail_reasons_appended: string[];
   };
 }>("native-error-tags.json");
 
@@ -653,6 +674,7 @@ const PAUSE_REASONS: Record<TransferPauseReason, true> = {
   disk: true,
   cancelled: true,
   confirm: true,
+  sessions: true,
 };
 const FAIL_REASONS: Record<TransferFailReason, true> = {
   auth: true,
@@ -662,19 +684,31 @@ const FAIL_REASONS: Record<TransferFailReason, true> = {
   too_large: true,
   store_io: true,
   protocol: true,
+  refused: true,
 };
 
+const SEND = ERRORS.send;
+/** Native's reason enums now: the transfer block's, then the send side's. */
+const ALL_PAUSE_REASONS = [
+  ...TRANSFER.pause_reasons,
+  ...SEND.pause_reasons_appended,
+];
+const ALL_FAIL_REASONS = [
+  ...TRANSFER.fail_reasons,
+  ...SEND.fail_reasons_appended,
+];
+
+// The tables follow native's enums, which the send side (desktop 115edeb)
+// appended to; the transfer block stays pinned to 1f90d4f, so the tables
+// equal its lists followed by the send block's appended words.
 test("transfer: the reason tables equal the fixture, in native order", () => {
-  assert.deepEqual([...TRANSFER_PAUSE_REASONS], TRANSFER.pause_reasons);
-  assert.deepEqual([...TRANSFER_FAIL_REASONS], TRANSFER.fail_reasons);
+  assert.deepEqual([...TRANSFER_PAUSE_REASONS], ALL_PAUSE_REASONS);
+  assert.deepEqual([...TRANSFER_FAIL_REASONS], ALL_FAIL_REASONS);
   assert.deepEqual(
     sorted(Object.keys(PAUSE_REASONS)),
-    sorted(TRANSFER.pause_reasons),
+    sorted(ALL_PAUSE_REASONS),
   );
-  assert.deepEqual(
-    sorted(Object.keys(FAIL_REASONS)),
-    sorted(TRANSFER.fail_reasons),
-  );
+  assert.deepEqual(sorted(Object.keys(FAIL_REASONS)), sorted(ALL_FAIL_REASONS));
   // The pause word is `confirm`, never the argument's name `confirmed`.
   assert.equal(TRANSFER.pause_reasons.at(-1), "confirm");
   assert.equal(
@@ -871,6 +905,249 @@ test("parseTransferError: an unknown tag, reason or wait is null, never a guess"
     { reason: "budget", retry_after_secs: 0 },
   ]) {
     assert.equal(parseTransferError(raw), null, JSON.stringify(raw));
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Phase 4 send side (desktop 115edeb)
+// ---------------------------------------------------------------------------
+
+test("send: the tag is a table of its own; the upload-only words are the appended ones", () => {
+  assert.deepEqual(SEND.tags, ["recipients_lack_large_files"]);
+  assert.deepEqual([...SEND_NATIVE_ERROR_TAGS], SEND.tags);
+  for (const t of SEND_NATIVE_ERROR_TAGS) {
+    assert.equal(has(NATIVE_ERROR_TAGS, t), false, t);
+    assert.equal(has(TEXT_NATIVE_ERROR_TAGS, t), false, t);
+    assert.equal(has(TRANSFER_NATIVE_ERROR_TAGS, t), false, t);
+  }
+  // Its own refusal, never the timed-message capability error.
+  assert.equal(has(SEND.tags, "peer_lacks_capability"), false);
+  assert.deepEqual(SEND.pause_reasons_appended, ["sessions"]);
+  assert.deepEqual(SEND.fail_reasons_appended, ["refused"]);
+  assert.deepEqual([...UPLOAD_ONLY_PAUSE_REASONS], SEND.pause_reasons_appended);
+  assert.deepEqual([...UPLOAD_ONLY_FAIL_REASONS], SEND.fail_reasons_appended);
+  // Appended, never inserted: the transfer block's words keep their places.
+  assert.deepEqual(
+    TRANSFER_PAUSE_REASONS.slice(0, TRANSFER.pause_reasons.length),
+    TRANSFER.pause_reasons,
+  );
+  assert.deepEqual(
+    TRANSFER_FAIL_REASONS.slice(0, TRANSFER.fail_reasons.length),
+    TRANSFER.fail_reasons,
+  );
+  assert.equal(
+    SEND.source_commit,
+    "115edebf543f3ac849b5818cabb658ed0403a45f",
+    "desktop 115edeb (P4 send side)",
+  );
+  assert.match(SEND.source_sha256, /^[0-9a-f]{64}$/);
+  assert.equal(SEND.source_file, ERROR_RS_PATH);
+});
+
+const SEND_REPO = process.env.SEND_NATIVE_REPO ?? SEND.source_repo;
+const SEND_ERROR_SRC = (() => {
+  try {
+    return execFileSync(
+      "git",
+      ["-C", SEND_REPO, "show", `${SEND.source_commit}:${SEND.source_file}`],
+      { stdio: ["ignore", "pipe", "ignore"] },
+    );
+  } catch {
+    return null;
+  }
+})();
+
+// No `skip`: a missing source is a failure here, never a pass.
+test("send: the fixture block matches error.rs at its pinned commit", () => {
+  assert.ok(
+    SEND_ERROR_SRC,
+    `desktop ${SEND.source_commit} not readable in ${SEND_REPO} ` +
+      "(set SEND_NATIVE_REPO to a clone that has it)",
+  );
+  const src = SEND_ERROR_SRC;
+  assert.equal(sha256(src), SEND.source_sha256);
+  const text = src.toString("utf8").replace(/\r\n/g, "\n");
+  assert.match(
+    text,
+    /#\[serde\(tag = "type", rename_all = "snake_case"\)\]\npub enum Error \{/,
+  );
+
+  // The new tag closes the enum, after the three transfer errors and S3's.
+  const body = enumBody(text, "Error");
+  const all = variants(body).map(snake);
+  const n = SEND.tags.length;
+  assert.deepEqual(all.slice(-n), SEND.tags);
+  assert.deepEqual(all.slice(-n - 3, -n), TRANSFER.tags);
+  assert.deepEqual(
+    all.slice(-n - 3 - ERRORS.s3_appended.length, -n - 3),
+    ERRORS.s3_appended,
+  );
+
+  // Its fields, as they cross IPC.
+  const lacking = variantBody(body, "RecipientsLackLargeFiles");
+  assert.deepEqual(
+    [...lacking.matchAll(/^ {8}([a-z_]+): ([A-Za-z0-9<>]+),$/gm)].map((m) => [
+      m[1],
+      m[2],
+    ]),
+    SEND.recipients_lack_large_files_fields,
+  );
+  assert.deepEqual(SEND.recipients_lack_large_files_fields, [
+    ["peer_device_ids", "Vec<String>"],
+    ["own_device_ids", "Vec<String>"],
+  ]);
+
+  // The reason enums: the transfer block's words, then the appended ones.
+  const pause = variants(enumBody(text, "TransferPause")).map(snake);
+  assert.deepEqual(pause, ALL_PAUSE_REASONS);
+  const fail = variants(enumBody(text, "TransferFail")).map(snake);
+  assert.deepEqual(fail, ALL_FAIL_REASONS);
+});
+
+test("parseTransferError: the send side's reasons parse; neither crosses into the other set", () => {
+  for (const reason of SEND.pause_reasons_appended) {
+    assert.deepEqual(
+      parseTransferError({
+        type: "transfer_paused",
+        reason,
+        retry_after_secs: 30,
+      }),
+      { tag: "transfer_paused", reason, retryAfterSecs: 30 },
+      reason,
+    );
+    assert.equal(
+      parseTransferError({ type: "transfer_failed", reason }),
+      null,
+      `fail ${reason}`,
+    );
+  }
+  for (const reason of SEND.fail_reasons_appended) {
+    assert.deepEqual(parseTransferError({ type: "transfer_failed", reason }), {
+      tag: "transfer_failed",
+      reason,
+    });
+    assert.equal(
+      parseTransferError({
+        type: "transfer_paused",
+        reason,
+        retry_after_secs: 0,
+      }),
+      null,
+      `pause ${reason}`,
+    );
+  }
+  // Near misses are still unknown words.
+  for (const bad of ["Sessions", "session", "Refused", "refuse"]) {
+    assert.equal(
+      parseTransferError({
+        type: "transfer_paused",
+        reason: bad,
+        retry_after_secs: 0,
+      }),
+      null,
+      bad,
+    );
+    assert.equal(
+      parseTransferError({ type: "transfer_failed", reason: bad }),
+      null,
+      bad,
+    );
+  }
+});
+
+test("parseSendError: the tag with both device lists, copied", () => {
+  const peer = ["PD1", "PD2"];
+  const own = ["OD1"];
+  const raw = {
+    type: "recipients_lack_large_files",
+    peer_device_ids: peer,
+    own_device_ids: own,
+  };
+  const parsed = parseSendError(raw);
+  const want: SendError = {
+    tag: "recipients_lack_large_files",
+    peerDeviceIds: ["PD1", "PD2"],
+    ownDeviceIds: ["OD1"],
+  };
+  assert.deepEqual(parsed, want);
+  // A later change to the wire object does not reach the parsed one.
+  peer.push("PD3");
+  own.length = 0;
+  assert.deepEqual(parsed, want);
+  // Either list may be empty: own devices only, or peers only.
+  for (const [p, o] of [
+    [[], ["OD1"]],
+    [["PD1"], []],
+    [[], []],
+  ]) {
+    assert.deepEqual(
+      parseSendError({
+        type: "recipients_lack_large_files",
+        peer_device_ids: p,
+        own_device_ids: o,
+      }),
+      {
+        tag: "recipients_lack_large_files",
+        peerDeviceIds: p,
+        ownDeviceIds: o,
+      },
+    );
+  }
+  // The other parser does not take it, nor this one a transfer error.
+  assert.equal(parseTransferError(raw), null);
+  assert.equal(
+    parseSendError({ type: "transfer_failed", reason: "refused" }),
+    null,
+  );
+});
+
+test("parseSendError: another tag or a malformed list is null, never a guess", () => {
+  const ok = { peer_device_ids: ["PD1"], own_device_ids: ["OD1"] };
+  for (const raw of [
+    null,
+    undefined,
+    "recipients_lack_large_files",
+    ["recipients_lack_large_files"],
+    42,
+    {},
+    { ...ok },
+    { ...ok, type: "peer_lacks_capability" },
+    { ...ok, type: "RecipientsLackLargeFiles" },
+    { ...ok, type: "recipientsLackLargeFiles" },
+    { ...ok, type: "recipients_lack_large_file" },
+    { type: "peer_lacks_capability", device_ids: ["PD1"] },
+    { type: "recipients_lack_large_files" },
+    { type: "recipients_lack_large_files", peer_device_ids: ["PD1"] },
+    { type: "recipients_lack_large_files", own_device_ids: ["OD1"] },
+  ]) {
+    assert.equal(parseSendError(raw), null, JSON.stringify(raw));
+  }
+  for (const bad of [
+    null,
+    "PD1",
+    { 0: "PD1" },
+    [1],
+    ["PD1", null],
+    [["PD1"]],
+  ]) {
+    assert.equal(
+      parseSendError({
+        type: "recipients_lack_large_files",
+        peer_device_ids: bad,
+        own_device_ids: ["OD1"],
+      }),
+      null,
+      `peer ${JSON.stringify(bad)}`,
+    );
+    assert.equal(
+      parseSendError({
+        type: "recipients_lack_large_files",
+        peer_device_ids: ["PD1"],
+        own_device_ids: bad,
+      }),
+      null,
+      `own ${JSON.stringify(bad)}`,
+    );
   }
 });
 

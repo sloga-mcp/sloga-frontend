@@ -16,9 +16,10 @@
  * - Command arguments follow Tauri's mapping: top-level argument names in
  *   camelCase, nested structs snake_case. An optional native parameter is
  *   `T | null` and always sent; never an omitted key.
- * - Type-only apart from the `as const` tables and `parseTransferError`; no
- *   runtime imports. Loadable by `node --test --conditions=browser` (the
- *   spec pins the tables against the native sources).
+ * - Type-only apart from the `as const` tables, `parseTransferError` and
+ *   `parseSendError`; no runtime imports. Loadable by
+ *   `node --test --conditions=browser` (the spec pins the tables against
+ *   the native sources).
  * - Nothing here holds key material. Logs carry ids only (plan D16).
  */
 import type {
@@ -1363,14 +1364,15 @@ export type _TextNativeErrorTagsComplete = Assert<
 >;
 
 // ---------------------------------------------------------------------------
-// Chunked file transfers (Phase 4; e2ee-core `error.rs` at desktop 1f90d4f)
+// Chunked file transfers (Phase 4; e2ee-core `error.rs` at desktop 1f90d4f,
+// the send side's appended reasons at desktop 115edeb)
 // ---------------------------------------------------------------------------
 
 /**
- * The three transfer errors, last in native's `Error` enum. Kept out of
- * `NATIVE_ERROR_TAGS` and `TEXT_NATIVE_ERROR_TAGS`: they concern one file
- * download, never the channel's state, and they are read only through
- * `parseTransferError`.
+ * The three transfer errors, after S3's tags in native's `Error` enum. Kept
+ * out of `NATIVE_ERROR_TAGS` and `TEXT_NATIVE_ERROR_TAGS`: they concern one
+ * file download or upload, never the channel's state, and they are read
+ * only through `parseTransferError`.
  */
 export const TRANSFER_NATIVE_ERROR_TAGS = [
   "transfer_paused",
@@ -1381,7 +1383,10 @@ export const TRANSFER_NATIVE_ERROR_TAGS = [
 export type TransferNativeErrorTag =
   (typeof TRANSFER_NATIVE_ERROR_TAGS)[number];
 
-/** Native `TransferPause`, in enum order. The job keeps its part file. */
+/**
+ * Native `TransferPause`, in enum order. A download keeps its part file, an
+ * upload its session.
+ */
 export const TRANSFER_PAUSE_REASONS = [
   "budget",
   "rate",
@@ -1391,6 +1396,8 @@ export const TRANSFER_PAUSE_REASONS = [
   "disk",
   "cancelled",
   "confirm",
+  // Send side, upload only: the server's open upload session cap
+  "sessions",
 ] as const;
 
 export type TransferPauseReason = (typeof TRANSFER_PAUSE_REASONS)[number];
@@ -1404,9 +1411,21 @@ export const TRANSFER_FAIL_REASONS = [
   "too_large",
   "store_io",
   "protocol",
+  // Send side, upload only: the server refused this sender or recipient list
+  "refused",
 ] as const;
 
 export type TransferFailReason = (typeof TRANSFER_FAIL_REASONS)[number];
+
+/** The pause reasons native gives an upload only, never a download. */
+export const UPLOAD_ONLY_PAUSE_REASONS = [
+  "sessions",
+] as const satisfies readonly TransferPauseReason[];
+
+/** The fail reasons native gives an upload only, never a download. */
+export const UPLOAD_ONLY_FAIL_REASONS = [
+  "refused",
+] as const satisfies readonly TransferFailReason[];
 
 /** A transfer error as it crosses IPC, field for field. */
 export type TransferNativeError =
@@ -1462,6 +1481,66 @@ export function parseTransferError(raw: unknown): TransferError | null {
     default:
       return null;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Large encrypted sends (Phase 4 send side; `error.rs` at desktop 115edeb)
+// ---------------------------------------------------------------------------
+
+/**
+ * The send-side error, last in native's `Error` enum (after the transfer
+ * errors). Kept out of every other table: it concerns one message send,
+ * and it is read only through `parseSendError`.
+ */
+export const SEND_NATIVE_ERROR_TAGS = ["recipients_lack_large_files"] as const;
+
+export type SendNativeErrorTag = (typeof SEND_NATIVE_ERROR_TAGS)[number];
+
+/** A send-side error as it crosses IPC, field for field. */
+export type SendNativeError = {
+  /**
+   * A file above 20 MiB and at least one target device that has not shown
+   * it can receive it. Nothing was sent. Device ids only.
+   */
+  type: "recipients_lack_large_files";
+  /** The other people's devices that lack it. */
+  peer_device_ids: string[];
+  /** This account's other devices that lack it. */
+  own_device_ids: string[];
+};
+
+export type _SendNativeErrorTagsComplete = Assert<
+  Equal<SendNativeError["type"], SendNativeErrorTag>
+>;
+
+/** A send-side error as the renderer reads it. */
+export type SendError = {
+  tag: "recipients_lack_large_files";
+  peerDeviceIds: string[];
+  ownDeviceIds: string[];
+};
+
+/** A copy of `v` when it is an array of strings, else null. */
+function stringList(v: unknown): string[] | null {
+  if (!Array.isArray(v)) return null;
+  return v.every((x) => typeof x === "string") ? [...(v as string[])] : null;
+}
+
+/**
+ * A rejected native call as a send-side error, or null when it is not one.
+ * A known tag with a missing or malformed list is null too, never a guess:
+ * the caller's fail-closed path takes it, and nothing is sent either way.
+ */
+export function parseSendError(raw: unknown): SendError | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return null;
+  }
+  const e = raw as Record<string, unknown>;
+  if (e.type !== "recipients_lack_large_files") return null;
+  const peerDeviceIds = stringList(e.peer_device_ids);
+  const ownDeviceIds = stringList(e.own_device_ids);
+  if (peerDeviceIds === null || ownDeviceIds === null) return null;
+  return { tag: "recipients_lack_large_files", peerDeviceIds, ownDeviceIds };
 }
 
 // ---------------------------------------------------------------------------

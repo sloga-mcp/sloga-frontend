@@ -162,9 +162,12 @@ test("the channel export saves a chunked file streamed, by coordinates", () => {
 test("I2: the receive code never reads the overridable upload threshold", () => {
   assert.equal(count(code, "CHUNKED_UPLOAD_THRESHOLD"), 0);
   assert.equal(count(queue, "CHUNKED_UPLOAD_THRESHOLD"), 0);
+  // P4 send (R-B) adds the send-side names to the same pure import: the
+  // fallback and legacy one-shot sizes and the clamp parser. Still no
+  // upload threshold (counted 0 above).
   assert.match(
     code,
-    /import \{\s*E2EE_CONFIRM_MAX_DESKTOP,\s*E2EE_CONFIRM_MAX_MOBILE,\s*isChunkedSize,\s*\} from "\.\.\/common\/lib\/e2eeSizes\.ts";/,
+    /import \{\s*E2EE_CONFIRM_MAX_DESKTOP,\s*E2EE_CONFIRM_MAX_MOBILE,\s*E2EE_SEND_FALLBACK_MAX,\s*isChunkedSize,\s*LEGACY_ONE_SHOT,\s*parseSendClamp,\s*\} from "\.\.\/common\/lib\/e2eeSizes\.ts";/,
   );
   // The pure module only: env.ts reads `import.meta.env` at load, which a
   // bundle of e2ee.ts outside Vite does not fill
@@ -303,8 +306,42 @@ test("the four bridge methods have the pinned signatures", () => {
 
 test("D4: allowDirect is always a literal false", () => {
   const all = [...code.matchAll(/allowDirect\b(\s*:\s*([^,\s}]+))?/g)];
-  assert.equal(all.length, 2, "the two fetches name it");
+  // The two fetches, and (P4 send) the large-file upload
+  assert.equal(all.length, 3, "the two fetches and the upload name it");
   for (const m of all) assert.equal(m[2], "false", m[0]);
+  assert.match(
+    member("#largeUploadNow"),
+    /"e2ee_attachment_upload",\s*\{[^}]*allowDirect: false,\s*\}/,
+    "the upload's own argument",
+  );
+});
+
+test("P4 send: every file is routed by its size before any byte is read", () => {
+  const body = member("prepareDraftAttachments");
+  const route = body.indexOf(
+    'items.map(({ file }) => routeFor(file.size, "dm"))',
+  );
+  assert.notEqual(route, -1, "routed by size");
+  const firstRead = body.search(/\.arrayBuffer\(\)/);
+  assert.ok(route < firstRead, "the route comes before every read");
+  // The whole read only below the large branch, which always continues
+  assert.equal(count(body, ".arrayBuffer()"), 1, "one whole read");
+  assert.match(
+    body,
+    /if \(routes\[index\] !== "whole"\) \{[^]*?\n {8}continue;\n {6}\}\n\n {6}const plaintext = new Uint8Array\(await file\.arrayBuffer\(\)\);/,
+  );
+  // A large file is read a slice at a time, never whole
+  const stream = member("#largeStream");
+  assert.doesNotMatch(stream, /file\.arrayBuffer\(\)/);
+  assert.match(stream, /await file\.slice\(offset, end\)\.arrayBuffer\(\)/);
+  // The webview sends ids only: no recipients or address to the upload
+  assert.doesNotMatch(member("#largeUploadNow"), /recipients|url\s*:/i);
+  // A protected channel stays at the whole-file ceiling on this page
+  assert.match(
+    member("#protectedRequireAttach"),
+    /channelStreams: false,\s*encryptedLimit: encryptedLimit\(\),/,
+  );
+  assert.match(member("channelStreamsAvailable"), /\{\s*return false;\s*\}/);
 });
 
 test("confirmed: only the queue's press record decides; e2ee.ts never says true", () => {

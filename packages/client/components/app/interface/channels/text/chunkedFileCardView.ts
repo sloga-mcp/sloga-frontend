@@ -78,8 +78,9 @@ export function chunkedPercent(done: unknown, total: unknown): number {
 
 /**
  * Pauses a press can end: the cause may have gone away by then. `frozen`
- * and `feature_off` too: native refuses again if they still hold. A spent
- * `budget` only once its wait is over.
+ * and `feature_off` too: native refuses again if they still hold, and
+ * `sessions` (the server's open upload cap, which frees as others finish).
+ * A spent `budget` only once its wait is over.
  */
 const RETRYABLE_PAUSES: ReadonlySet<string> = new Set([
   "rate",
@@ -88,12 +89,14 @@ const RETRYABLE_PAUSES: ReadonlySet<string> = new Set([
   "cancelled",
   "frozen",
   "feature_off",
+  "sessions",
 ]);
 
 /**
  * Failures a press may get past. Never `digest` (the one automatic retry
- * has run; the same bytes would fail the same way), `gone`, `too_large` or
- * `bad_base`, which no press changes.
+ * has run; the same bytes would fail the same way), `gone`, `too_large`,
+ * `bad_base` or `refused` (the server turned this sender or these
+ * recipients away), which no press changes.
  */
 const RETRYABLE_FAILS: ReadonlySet<string> = new Set([
   "auth",

@@ -1,4 +1,4 @@
-import { Trans } from "@lingui-solid/solid/macro";
+import { Trans, useLingui } from "@lingui-solid/solid/macro";
 import { Show } from "solid-js";
 import type { Channel } from "stoat.js";
 
@@ -10,13 +10,23 @@ import {
   latchVersion,
   latchedForClient,
 } from "@revolt/client/encryptedOnlyLatch";
-import { canAttach } from "@revolt/client/protectedAttachmentPolicy";
+import {
+  type CanAttachResult,
+  canAttach,
+  protectedSendSizeRefusal,
+} from "@revolt/client/protectedAttachmentPolicy";
 import { attachRefusalCopy, noticeCopy } from "@revolt/client/protectedCopy";
 import { storageReadingsOf } from "@revolt/client/protectedStorageMeter";
 import { useProtectedShield } from "@revolt/client/useProtectedChannel";
+import { encryptedLimit } from "@revolt/common/lib/e2eeSendLimit";
+import {
+  E2EE_CHUNKED_THRESHOLD,
+  LEGACY_ONE_SHOT,
+} from "@revolt/common/lib/e2eeSizes";
 import { useModals } from "@revolt/modal";
 import { useState } from "@revolt/state";
 import type { UnsentMessage } from "@revolt/state/stores/Draft";
+import { humanFileSize } from "@revolt/ui";
 
 import MdClose from "@material-design-icons/svg/outlined/close.svg?component-solid";
 import MdContentCopy from "@material-design-icons/svg/outlined/content_copy.svg?component-solid";
@@ -25,6 +35,7 @@ import MdRefresh from "@material-design-icons/svg/outlined/refresh.svg?component
 import MdSend from "@material-design-icons/svg/outlined/send.svg?component-solid";
 
 import { failedRowSend } from "../../../src/interface/channels/text/encryptedOnlyComposer";
+import { largeIdsOf } from "../interface/channels/text/draftUploadView";
 
 import {
   ContextMenu,
@@ -41,6 +52,7 @@ interface Props {
  * Context menu for draft messages
  */
 export function DraftMessageContextMenu(props: Props) {
+  const { t } = useLingui();
   const state = useState();
   const client = useClient();
   const e2ee = useE2EE();
@@ -89,19 +101,65 @@ export function DraftMessageContextMenu(props: Props) {
     const channelState = protectedShield()?.state;
     const capability =
       (await e2ee?.protectedAttachmentsAvailable().catch(() => false)) === true;
+    const channelStreams = await channelStreamsAvailable();
+    const files = entries.map((entry) => entry.file);
 
     const decision = canAttach({
       channelState,
       capability,
       flag: e2ee?.protectedFlag(),
       flagStripped: client().isProtectedFlagStripped(channel.id),
-      files: entries.map((entry) => entry.file),
+      files,
       allowance: tried ? null : storageReadingsOf(client()).fresh(channel.id),
+      channelStreams,
+      encryptedLimit: encryptedLimit(),
     });
-    if (!decision.ok) return attachRefusalCopy(decision);
+    if (!decision.ok) return refusalText(decision, files);
     return channel.havePermission("UploadFiles")
       ? undefined
       : noticeCopy("files_not_permitted");
+  }
+
+  /**
+   * Whether this shell has the channel stream commands, as the composer
+   * asks it. A bridge without the probe, an error and any answer but true
+   * are all "no".
+   */
+  async function channelStreamsAvailable(): Promise<boolean> {
+    if (!e2ee || !("channelStreamsAvailable" in e2ee)) return false;
+    const probe = e2ee.channelStreamsAvailable;
+    if (typeof probe !== "function") return false;
+    const available = await new Promise<unknown>((answer) =>
+      answer(probe.call(e2ee)),
+    ).catch(() => false);
+    return available === true;
+  }
+
+  /**
+   * A refusal in the composer's words. A file above 20 MiB and at most the
+   * chunked threshold has no channel route, so its refusal names that band,
+   * never the channel's limit, which the file is under.
+   * @param decision The policy's refusal
+   * @param files The files it was asked about
+   * @returns Copy
+   */
+  function refusalText(
+    decision: Extract<CanAttachResult, { ok: false }>,
+    files: readonly { size: number }[],
+  ): string {
+    const first = files.find(
+      (file) => protectedSendSizeRefusal(file.size, decision.maxSize) !== null,
+    );
+    if (
+      decision.reason === "too_big" &&
+      first !== undefined &&
+      first.size <= decision.maxSize
+    ) {
+      const low = humanFileSize(LEGACY_ONE_SHOT);
+      const high = humanFileSize(E2EE_CHUNKED_THRESHOLD);
+      return t`Files larger than ${low} and up to ${high} can't be sent in this channel.`;
+    }
+    return attachRefusalCopy(decision);
   }
 
   /**
@@ -171,9 +229,25 @@ export function DraftMessageContextMenu(props: Props) {
   }
 
   /**
-   * Delete the draft message
+   * Delete the draft message. One with large encrypted files (uploading,
+   * paused, or failed with their ids) is discarded: the engine drops each
+   * file and ends its upload first, and a file it could not drop keeps the
+   * message, said in a dialog.
    */
   function deleteMessage() {
+    const mid = props.draft.mid;
+    if (
+      mid &&
+      (largeUpload() || largeIdsOf(props.draft.largeLocalIds).length > 0)
+    ) {
+      state.draft.discardUpload(mid).catch(() =>
+        openModal({
+          type: "error2",
+          error: new Error(t`This upload couldn't be discarded. Try again.`),
+        }),
+      );
+      return;
+    }
     state.draft.cancelSend(props.channel, props.draft.idempotencyKey);
   }
 
@@ -185,12 +259,35 @@ export function DraftMessageContextMenu(props: Props) {
     props.draft.status === "sending" &&
     state.draft.isUploading(props.draft.idempotencyKey);
 
+  /**
+   * A message whose large encrypted files are uploading, or paused: Cancel,
+   * Resume and Discard are on the row; here its text, and Delete, which
+   * discards
+   */
+  const largeUpload = () =>
+    props.draft.status === "uploading" || props.draft.status === "paused";
+
   return (
     <Show when={props.draft.status !== "sending" || uploading()}>
       <ContextMenu>
         <Show when={uploading()}>
           <ContextMenuButton icon={MdClose} onClick={deleteMessage} destructive>
             <Trans>Cancel message</Trans>
+          </ContextMenuButton>
+        </Show>
+        <Show when={largeUpload()}>
+          <Show when={props.draft.content}>
+            <ContextMenuButton icon={MdContentCopy} onClick={copyText}>
+              <Trans>Copy text</Trans>
+            </ContextMenuButton>
+            <ContextMenuDivider />
+          </Show>
+          <ContextMenuButton
+            icon={MdDelete}
+            onClick={deleteMessage}
+            destructive
+          >
+            <Trans>Delete message</Trans>
           </ContextMenuButton>
         </Show>
         <Show

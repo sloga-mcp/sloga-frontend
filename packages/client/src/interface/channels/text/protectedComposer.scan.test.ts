@@ -38,6 +38,13 @@
 //      offered only on F1 `reviewOffered === true` (OR-10); Review opens
 //      the D41 owner-review modal and the composer never calls
 //      `confirmOwnerChange` itself.
+//  R2  the encrypted send limit: `attachmentSizeLimit` per send mode (the
+//      engine's limit for encrypt/blocked, the smaller of the two for the
+//      modes that may go either way and an unread mode on an opted-in
+//      device); `sendLimit` follows `subscribeSendLimit`; a picker open asks
+//      again only when stale, only through the bridge's `fetchUploadLimits`;
+//      a timed message carries no file above 90 MB; a protected file in the
+//      band with no channel route is refused in its own words.
 //
 // Run: node --test --conditions=browser \
 //   src/interface/channels/text/protectedComposer.scan.test.ts
@@ -57,11 +64,15 @@ import {
   createEffect,
   createRoot,
   createSignal,
+  from,
   onCleanup,
   untrack,
 } from "solid-js";
 
-import { canAttach } from "../../../../components/client/protectedAttachmentPolicy.ts";
+import {
+  canAttach,
+  protectedSendSizeRefusal,
+} from "../../../../components/client/protectedAttachmentPolicy.ts";
 import {
   type ProtectedComposerMode,
   type ProtectedNoticeKind,
@@ -80,6 +91,19 @@ import type {
   ProtectedChannelView,
   TextChannelState,
 } from "../../../../components/client/protectedTextTypes.ts";
+import {
+  encryptedLimit,
+  primeSendLimit,
+  refreshSendLimitIfStale,
+  resetSendLimit,
+  SEND_LIMIT_MAX_AGE_MS,
+  subscribeSendLimit,
+} from "../../../../components/common/lib/e2eeSendLimit.ts";
+import {
+  E2EE_CHUNKED_THRESHOLD,
+  isChunkedSize,
+  LEGACY_ONE_SHOT,
+} from "../../../../components/common/lib/e2eeSizes.ts";
 
 const COMPOSITION = readFileSync(
   process.env.PROTECTED_COMPOSER_TSX ||
@@ -715,6 +739,8 @@ interface Policy {
   zipTarget(): { owner: object; maxBytes?: number };
   onFiles(files: File[], target?: object): void;
   storageCalledFull(channelId: string, refusal: unknown): void;
+  timedFileRefusal(files: readonly { size: number }[]): string | undefined;
+  refreshSendLimit(): void;
 }
 
 /** The composer's own functions over stand-ins, with the real policy. */
@@ -725,6 +751,8 @@ function policyOver(env: {
   capability?: boolean | null;
   flag?: object;
   stripped?: boolean;
+  channelStreams?: boolean | null;
+  sendLimit?: number;
 }) {
   const world = {
     channel: { id: "P", permitted: true, ...env.channel },
@@ -733,6 +761,25 @@ function policyOver(env: {
     capability: env.capability === undefined ? true : env.capability,
     flag: env.flag ?? { attachments: true },
     stripped: env.stripped ?? false,
+    /** The channel stream probe's answer; null = not read */
+    channelStreams: env.channelStreams ?? null,
+    /** `sendLimit()`, the encrypted send limit */
+    sendLimit: env.sendLimit ?? 20_000_000,
+    /** The account's plaintext upload limit */
+    plainLimit: PLAIN_LIMIT,
+    /** `e2eeMode()` */
+    mode: undefined as string | undefined,
+    /** The DM or group on screen; undefined for a server channel */
+    conv: undefined as string | undefined,
+    /** The native send modes read so far, by conversation */
+    sendModes: new Map<string, string>(),
+    /** This device's E2EE status; undefined = not read yet */
+    status: { enabled: true, published: true } as object | undefined,
+    selfEnabled: false,
+    /** The bridge's `fetchUploadLimits`, when it has one */
+    fetchUploadLimits: undefined as (() => Promise<number>) | undefined,
+    /** The disappearing timer picked, by channel */
+    timers: new Map<string, number>(),
     held: [] as number[],
     /** Still being read into P's draft. */
     attaching: [] as number[],
@@ -763,17 +810,21 @@ function policyOver(env: {
         "protectedHides",
         "attachDecision",
         "attachOpen",
+        "e2eeModeUnloaded",
       ].map(constSource),
       ...[
         "function zipOwnerFor(",
         "function storageAllowance(",
         "function storageCalledFull(",
         "function attachRefusal(",
+        "function protectedRefusalText(",
         "function attachmentSizeLimit(",
         "function onFiles(",
         "function heldFiles(",
         "function admitProtectedFiles(",
+        "function timedFileRefusal(",
         "function refuseProtectedFiles(",
+        "function refreshSendLimit(",
       ].map((header) => functionSource(header)),
     ].join("\n"),
     { mode: "strip" },
@@ -781,6 +832,15 @@ function policyOver(env: {
   const deps: Record<string, unknown> = {
     createMemo: (fn: unknown) => fn,
     canAttach,
+    protectedSendSizeRefusal,
+    LEGACY_ONE_SHOT,
+    E2EE_CHUNKED_THRESHOLD,
+    isChunkedSize,
+    refreshSendLimitIfStale,
+    sendLimit: () => world.sendLimit,
+    channelStreams: () => world.channelStreams,
+    conversationId: () => world.conv,
+    selfE2EEEnabled: () => world.selfEnabled,
     isStorageRefusal,
     storageReadingsOf: () => readings,
     protectedActionsBlocked,
@@ -809,9 +869,26 @@ function policyOver(env: {
         : null,
     attachCapability: () =>
       world.protectedIds.includes(world.channel.id) ? world.capability : null,
-    e2ee: { protectedFlag: () => world.flag },
-    e2eeMode: () => undefined,
-    pickUploadLimit: () => PLAIN_LIMIT,
+    // `fetchUploadLimits` is there only while the world has one, for `in`
+    e2ee: new Proxy(
+      {
+        protectedFlag: () => world.flag,
+        sendModes: { get: (conv: string) => world.sendModes.get(conv) },
+        status: {
+          get: (key: string) => (key === "state" ? world.status : undefined),
+        },
+      } as Record<string | symbol, unknown>,
+      {
+        has: (bridge, key) =>
+          key === "fetchUploadLimits"
+            ? world.fetchUploadLimits !== undefined
+            : key in bridge,
+        get: (bridge, key) =>
+          key === "fetchUploadLimits" ? world.fetchUploadLimits : bridge[key],
+      },
+    ),
+    e2eeMode: () => world.mode,
+    pickUploadLimit: () => world.plainLimit,
     CONFIGURATION: { MAX_FILE_SIZE: 1, E2EE_MAX_ATTACHMENT_SIZE: 2 },
     humanFileSize: String,
     openModal: (m: { error: Error }) => modals.push(m.error.message),
@@ -829,6 +906,7 @@ function policyOver(env: {
           id === "P" ? world.attaching.map((size) => ({ size })) : [],
         addFile: (channelId: string, file: File, admitted: unknown) =>
           added.push({ channelId, name: file.name, admitted }),
+        draftTimer: (id: string) => world.timers.get(id) ?? null,
       },
     },
     console: { log: () => {} },
@@ -836,7 +914,8 @@ function policyOver(env: {
   const make = new Function(
     ...Object.keys(deps),
     `${js}\nreturn { attachmentSizeLimit, attachOpen, attachRefusal, ` +
-      "protectedHides, zipTarget, onFiles, storageCalledFull };",
+      "protectedHides, zipTarget, onFiles, storageCalledFull, " +
+      "timedFileRefusal, refreshSendLimit };",
   );
   const policy = make(...Object.values(deps)) as Policy;
   return { policy, world, added, modals, asked, readings };
@@ -1224,6 +1303,328 @@ test("F1m the carousel's divider is the advert's count on a protected channel", 
   assert.ok(carousel.includes("<Entry ignored={index() >= limit()}>"));
 });
 
+// ---- R2: the encrypted send limit in the composer ---------------------------
+
+/** A DM on screen, not a protected channel, with these stand-ins. */
+function dmOver(env: { sendLimit?: number; plainLimit?: number } = {}) {
+  const over = policyOver({
+    channel: { id: "D" },
+    protectedIds: [],
+    sendLimit: env.sendLimit,
+  });
+  over.world.conv = "D";
+  over.world.plainLimit = env.plainLimit ?? PLAIN_LIMIT;
+  return over;
+}
+
+test("R2 the limit per mode: encrypted takes the engine's limit, never the plaintext one", () => {
+  type Row = [
+    name: string,
+    mode: string | undefined,
+    read: string | undefined,
+    self: boolean,
+    status: boolean,
+    small: number,
+    large: number,
+  ];
+  // small: engine 20 MB, plaintext 9 GB; large: engine 5 GB, plaintext 100 MB
+  const E = 20_000_000;
+  const P = PLAIN_LIMIT;
+  const rows: Row[] = [
+    ["encrypt", "encrypt", "encrypt", true, true, E, 5e9],
+    ["blocked", "blocked", "blocked", true, true, E, 5e9],
+    ["pending", "pending", "plaintext", true, true, E, 1e8],
+    ["downgraded", "peer_downgraded", "peer_downgraded", true, true, E, 1e8],
+    ["unconfirmed", "unconfirmed", "unconfirmed", true, true, E, 1e8],
+    ["unencrypted", "unencrypted", "plaintext", true, true, P, 1e8],
+    ["plaintext, self off", undefined, "plaintext", false, true, P, 1e8],
+    ["unloaded, opted in", undefined, undefined, true, true, E, 1e8],
+    ["unloaded, status unread", undefined, undefined, false, false, E, 1e8],
+    ["unloaded, opted out", undefined, undefined, false, true, P, 1e8],
+    ["a mode not known yet", "future", "future", true, true, E, 1e8],
+  ];
+  for (const [name, mode, read, self, status, small, large] of rows) {
+    for (const [sendLimit, plainLimit, want] of [
+      [E, PLAIN_LIMIT, small],
+      [5e9, 1e8, large],
+    ]) {
+      const { policy, world } = dmOver({ sendLimit, plainLimit });
+      world.mode = mode;
+      if (read !== undefined) world.sendModes.set("D", read);
+      world.selfEnabled = self;
+      world.status = status ? { enabled: self, published: self } : undefined;
+      assert.equal(policy.attachmentSizeLimit(), want, `${name} @${sendLimit}`);
+      assert.equal(policy.zipTarget().maxBytes, want, `${name} zip`);
+    }
+  }
+  // a server channel is plaintext whatever this device is
+  const server = policyOver({ channel: { id: "S" }, protectedIds: [] });
+  server.world.selfEnabled = true;
+  server.world.status = undefined;
+  assert.equal(server.policy.attachmentSizeLimit(), PLAIN_LIMIT);
+  // the picker holds an encrypted DM to it
+  const { policy, world, added, modals } = dmOver();
+  world.mode = "encrypt";
+  world.sendModes.set("D", "encrypt");
+  policy.onFiles([fileOf("over", E + 1), fileOf("at", E)]);
+  assert.deepEqual(
+    added.map((a) => a.name),
+    ["at"],
+  );
+  assert.equal(modals.length, 1);
+  // the old build-time cap is not read
+  const limit = code(
+    functionBody(COMPOSITION, "function attachmentSizeLimit("),
+  );
+  assert.doesNotMatch(limit, /E2EE_MAX_ATTACHMENT_SIZE|CONFIGURATION\.E2EE/);
+  assert.doesNotMatch(code(COMPOSITION), /E2EE_MAX_ATTACHMENT_SIZE/);
+});
+
+test("R2 the limit follows the engine's answers (subscribeSendLimit through from)", async () => {
+  const all = code(COMPOSITION);
+  const line = "const sendLimit = from(subscribeSendLimit, encryptedLimit());";
+  assert.ok(all.includes(line), "sendLimit is fed by subscribeSendLimit");
+  assert.equal((all.match(/\bencryptedLimit\(\)/g) ?? []).length, 1);
+  // run the line over the real solid-js and the real limit module
+  resetSendLimit();
+  await createRoot(async (dispose) => {
+    const sendLimit = new Function(
+      "from",
+      "subscribeSendLimit",
+      "encryptedLimit",
+      `${line}\nreturn sendLimit;`,
+    )(from, subscribeSendLimit, encryptedLimit) as () => number;
+    assert.equal(sendLimit(), 20_000_000);
+    await primeSendLimit(async () => 5_000_000_000);
+    assert.equal(sendLimit(), 5_000_000_000);
+    await primeSendLimit(async () => "nonsense");
+    assert.equal(sendLimit(), 20_000_000, "a bad answer falls back");
+    dispose();
+  });
+  resetSendLimit();
+});
+
+test("R2 a picker open asks again only when the answer is old, only through fetchUploadLimits", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  resetSendLimit();
+  const { policy, world } = dmOver();
+  let asked = 0;
+  const fetchUploadLimits = async () => {
+    asked++;
+    return 5_000_000_000;
+  };
+  // no method, or something that is not one: nothing asked, nothing thrown
+  policy.refreshSendLimit();
+  world.fetchUploadLimits = 5 as never;
+  policy.refreshSendLimit();
+  assert.equal(asked, 0);
+  world.fetchUploadLimits = fetchUploadLimits;
+  policy.refreshSendLimit();
+  assert.equal(asked, 1);
+  await answered();
+  policy.refreshSendLimit();
+  assert.equal(asked, 1, "a fresh answer is not asked again");
+  t.mock.timers.tick(SEND_LIMIT_MAX_AGE_MS);
+  policy.refreshSendLimit();
+  assert.equal(asked, 2, "an old one is");
+  await answered();
+  // a server channel sends no file encrypted: not asked
+  resetSendLimit();
+  const server = policyOver({ channel: { id: "S" }, protectedIds: [] });
+  server.world.fetchUploadLimits = fetchUploadLimits;
+  server.policy.refreshSendLimit();
+  assert.equal(asked, 2);
+  // a protected channel is asked
+  const prot = policyOver({});
+  prot.world.fetchUploadLimits = fetchUploadLimits;
+  prot.policy.refreshSendLimit();
+  assert.equal(asked, 3);
+  await answered();
+  resetSendLimit();
+  // both pickers ask, after their refusal; nothing else in the composer does
+  const all = code(COMPOSITION);
+  for (const header of ["function addFile() {", "function addFolder() {"]) {
+    const body = code(functionBody(COMPOSITION, header));
+    assert.ok(body.startsWith("if (refuseProtectedFiles()) return;"), header);
+    assert.equal((body.match(/\brefreshSendLimit\(\);/g) ?? []).length, 1);
+  }
+  assert.equal((all.match(/\brefreshSendLimit\(\)/g) ?? []).length, 3);
+  const refresh = code(functionBody(COMPOSITION, "function refreshSendLimit("));
+  for (const name of [
+    /\brefreshSendLimitIfStale\(/g,
+    /\bfetchUploadLimits\b/g,
+  ]) {
+    const inside = (refresh.match(name) ?? []).length;
+    assert.ok(inside > 0, String(name));
+    assert.equal((all.match(name) ?? []).length, inside, `${name} elsewhere`);
+  }
+  assert.doesNotMatch(all, /\bprimeSendLimit\(/);
+});
+
+test("R2 a disappearing message carries no file above 90 MB", () => {
+  const { policy, world, added, modals } = dmOver({ sendLimit: 5e9 });
+  world.mode = "encrypt";
+  world.sendModes.set("D", "encrypt");
+  assert.equal(policy.timedFileRefusal([fileOf("a", 90_000_000)]), undefined);
+  assert.equal(policy.timedFileRefusal([]), undefined);
+  const refused =
+    "Disappearing messages can't include files larger than _. " +
+    "Turn off the timer or remove the file.";
+  assert.equal(policy.timedFileRefusal([fileOf("b", 90_000_001)]), refused);
+  assert.equal(
+    policy.timedFileRefusal([fileOf("a", 1), fileOf("b", 90_000_001)]),
+    refused,
+  );
+  // picked with a timer on: the large one is refused, the rest go
+  world.timers.set("D", 3600);
+  policy.onFiles([fileOf("big", 90_000_001), fileOf("small", 90_000_000)]);
+  assert.deepEqual(
+    added.map((a) => a.name),
+    ["small"],
+  );
+  assert.deepEqual(modals, [refused]);
+  // without one both go
+  world.timers.clear();
+  policy.onFiles([fileOf("big", 90_000_001)]);
+  assert.deepEqual(
+    added.map((a) => a.name),
+    ["small", "big"],
+  );
+  // sending: the timer may come after the file, so the send asks again,
+  // over every file of the draft, before anything is taken from it
+  const send = code(functionBody(COMPOSITION, "async function sendMessage("));
+  const ask =
+    "if (chosenTimer !== null) { const refused = timedFileRefusal([ " +
+    "...heldFiles(props.channel.id), " +
+    "...state.draft.attachingFiles(props.channel.id), ]); " +
+    "if (refused !== undefined) { " +
+    'openModal({ type: "error2", error: new Error(refused) }); return; } }';
+  const at = send.indexOf(ask);
+  assert.ok(at >= 0, "the send asks");
+  assert.ok(
+    at > send.indexOf("const chosenTimer = state.draft.draftTimer("),
+    "after the timer is read",
+  );
+  assert.ok(at < send.indexOf("stopTyping();"), "before the send starts");
+  assert.ok(at < send.indexOf("state.draft.sendDraft("));
+});
+
+test("R2 protected: a file in the band without a channel route is refused in its own words", () => {
+  const raised = {
+    attachments: true,
+    attachmentStreamedMaxSize: 1_000_000_000,
+  };
+  const band = "Files larger than _ and up to _ can't be sent in this channel.";
+  const { policy, added, modals } = policyOver({
+    flag: raised,
+    channelStreams: true,
+    sendLimit: 5e9,
+  });
+  assert.equal(policy.attachmentSizeLimit(), 1_000_000_000);
+  policy.onFiles([fileOf("band", 50_000_000)]);
+  assert.equal(added.length, 0);
+  assert.deepEqual(modals, [band]);
+  assert.equal(policy.attachRefusal([fileOf("band", 50_000_000)]), band);
+  // the first refused file decides, as in the policy
+  assert.equal(
+    policy.attachRefusal([fileOf("big", 2e9), fileOf("band", 50_000_000)]),
+    "refused:too_big",
+  );
+  assert.equal(
+    policy.attachRefusal([fileOf("a", 1), fileOf("band", 50_000_000)]),
+    band,
+  );
+  policy.onFiles([fileOf("chunked", 100_000_000)]);
+  assert.deepEqual(
+    added.map((a) => a.name),
+    ["chunked"],
+  );
+  // not raised without the probe's yes or an engine answer: 20 MiB, and the
+  // band is simply over it
+  for (const env of [
+    { channelStreams: null, sendLimit: 5e9 },
+    { channelStreams: false, sendLimit: 5e9 },
+    { channelStreams: true, sendLimit: 20_000_000 },
+  ]) {
+    const flat = policyOver({ flag: raised, ...env });
+    assert.equal(flat.policy.attachmentSizeLimit(), DEFAULT_MAX);
+    flat.policy.onFiles([fileOf("band", 50_000_000)]);
+    assert.deepEqual(flat.added, []);
+    assert.notEqual(flat.modals[0], band);
+  }
+  // both policy calls carry the probe and the limit
+  const all = code(COMPOSITION);
+  assert.equal(
+    (
+      all.match(
+        /channelStreams: channelStreams\(\), encryptedLimit: sendLimit\(\), \}\)/g,
+      ) ?? []
+    ).length,
+    2,
+  );
+});
+
+test("R2 the channel stream probe: only a literal true is yes; a bridge without it is never asked", async () => {
+  const at = COMPOSITION.indexOf("const [channelStreams, setChannelStreams]");
+  assert.ok(at >= 0);
+  const open = COMPOSITION.indexOf("createEffect(", at) + "createEffect".length;
+  const effect = COMPOSITION.slice(at, matchPair(COMPOSITION, open, "(", ")"));
+  const js = stripTypeScriptTypes(`${effect};`);
+  const run = async (bridge: object | undefined) => {
+    const [capable, setCapable] = createSignal(false);
+    return createRoot(async (dispose) => {
+      const probe = new Function(
+        "createSignal",
+        "createEffect",
+        "onCleanup",
+        "untrack",
+        "protectedCapable",
+        "e2ee",
+        `${js}\nreturn channelStreams;`,
+      )(createSignal, createEffect, onCleanup, untrack, capable, bridge);
+      await answered();
+      const before = probe();
+      setCapable(true);
+      await answered();
+      await answered();
+      const after = probe();
+      dispose();
+      return [before, after];
+    });
+  };
+  const answering = (answer: () => Promise<unknown>) => {
+    let asked = 0;
+    return {
+      bridge: {
+        channelStreamsAvailable: () => {
+          asked++;
+          return answer();
+        },
+      },
+      asked: () => asked,
+    };
+  };
+  const yes = answering(async () => true);
+  assert.deepEqual(await run(yes.bridge), [null, true]);
+  assert.equal(yes.asked(), 1);
+  for (const answer of [async () => 1, async () => "true", async () => false]) {
+    assert.deepEqual(await run(answering(answer).bridge), [null, false]);
+  }
+  const thrown = answering(async () => {
+    throw new Error("unavailable");
+  });
+  assert.deepEqual(await run(thrown.bridge), [null, false]);
+  const sync = {
+    channelStreamsAvailable: () => {
+      throw new Error("unavailable");
+    },
+  };
+  assert.deepEqual(await run(sync), [null, false]);
+  assert.deepEqual(await run({}), [null, null]);
+  assert.deepEqual(await run({ channelStreamsAvailable: true }), [null, null]);
+  assert.deepEqual(await run(undefined), [null, null]);
+});
+
 // ---- FR-C: the menu of a failed or uploading message ------------------------
 
 /** The menu's own functions over stand-ins, with the real policy. */
@@ -1245,6 +1646,8 @@ function menuOver(env: {
   const js = stripTypeScriptTypes(
     [
       functionSource("async function uploadRefusal(", MENU),
+      functionSource("async function channelStreamsAvailable(", MENU),
+      functionSource("function refusalText(", MENU),
       functionSource("function retrySend(", MENU),
       functionSource("function sendAgain(", MENU),
       functionSource("function deleteMessage(", MENU),
@@ -1258,6 +1661,14 @@ function menuOver(env: {
   const sizes = env.sizes ?? [1];
   const deps: Record<string, unknown> = {
     canAttach,
+    protectedSendSizeRefusal,
+    encryptedLimit: () => 20_000_000,
+    humanFileSize: (n: number) => `${n}`,
+    LEGACY_ONE_SHOT,
+    E2EE_CHUNKED_THRESHOLD,
+    t: (parts: TemplateStringsArray, ...values: unknown[]) =>
+      parts.reduce((all, part, i) => all + values[i - 1] + part),
+    largeIdsOf: () => [],
     attachRefusalCopy: (r: { reason: string }) => `refused:${r.reason}`,
     noticeCopy: (kind: string) => `notice:${kind}`,
     storageReadingsOf: () => ({ fresh: () => env.storage ?? null }),

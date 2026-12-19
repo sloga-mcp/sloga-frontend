@@ -15,6 +15,7 @@ import type {
   CanAttachInput,
   ProtectedAttachRefusal,
   ProtectedFileState,
+  ProtectedSendCeilingInput,
   ProtectedStorageReading,
 } from "./protectedAttachmentPolicy.ts";
 import {
@@ -24,6 +25,8 @@ import {
   canAttach,
   fileSizeRefusal,
   protectedFileState,
+  protectedSendCeiling,
+  protectedSendSizeRefusal,
 } from "./protectedAttachmentPolicy.ts";
 import { parseProtectedChannelsFeature } from "./protectedChannelsFlag.ts";
 import type { ProtectedShieldState } from "./protectedShield.ts";
@@ -366,8 +369,213 @@ test("pure: no Solid, SDK, lingui or app import", () => {
     "utf8",
   );
   const runtime = [...src.matchAll(/^import (?!type)[^;]*from "([^"]+)";/gm)];
+  // `e2eeSizes.ts` is plain literals and imports nothing
   assert.deepEqual(
     runtime.map((m) => m[1]),
-    ["./protectedChannelsFlag.ts"],
+    ["../common/lib/e2eeSizes.ts", "./protectedChannelsFlag.ts"],
+  );
+});
+
+// ---- The send ceiling: 20 MiB unless probe, advert and limit all agree ----
+
+const BIG = 5_000_000_000;
+const LIMIT = 10_000_000_000;
+const CHUNKED_FLOOR = 90_000_000;
+const STREAMED = 256_000_000_000;
+const BIG_FLAG = parseProtectedChannelsFeature({
+  ...ADVERT,
+  attachment_max_size: BIG,
+});
+const ceil = (over: Partial<ProtectedSendCeilingInput> = {}): number =>
+  protectedSendCeiling({
+    flag: BIG_FLAG,
+    channelStreams: true,
+    encryptedLimit: LIMIT,
+    ...over,
+  });
+
+test("send ceiling: 20 MiB by default", () => {
+  for (const flag of [null, undefined, {}, FLAG_ON]) {
+    assert.equal(
+      protectedSendCeiling({
+        flag,
+        channelStreams: undefined,
+        encryptedLimit: undefined,
+      }),
+      MIB20,
+    );
+  }
+  // today's server: probe and limit both fine, the advert says 20 MiB
+  assert.equal(ceil({ flag: FLAG_ON }), MIB20);
+});
+
+test("send ceiling: the probe alone raises nothing", () => {
+  for (const advert of [MIB20, MIB20 - 1, 1000, undefined]) {
+    const flag = parseProtectedChannelsFeature({
+      ...ADVERT,
+      attachment_max_size: advert,
+    });
+    assert.equal(ceil({ flag }), Math.min(advert ?? MIB20, MIB20));
+  }
+  // files off: a big size with them is still nothing
+  const off = parseProtectedChannelsFeature({
+    ...ADVERT,
+    attachments: false,
+    attachment_max_size: BIG,
+  });
+  assert.equal(ceil({ flag: off }), MIB20);
+});
+
+test("send ceiling: the advert alone raises nothing", () => {
+  for (const channelStreams of [false, null, undefined, "true", 1, {}]) {
+    assert.equal(
+      ceil({ channelStreams: channelStreams as boolean }),
+      MIB20,
+      String(channelStreams),
+    );
+  }
+  // probe and advert, but no known encrypted limit
+  for (const encryptedLimit of [
+    undefined,
+    null,
+    Number.NaN,
+    Infinity,
+    1.5e10 + 0.5,
+    "10000000000",
+  ]) {
+    assert.equal(
+      ceil({ encryptedLimit: encryptedLimit as number }),
+      MIB20,
+      String(encryptedLimit),
+    );
+  }
+});
+
+test("send ceiling: probe and advert raise it, to the smallest bound", () => {
+  assert.equal(ceil(), BIG);
+  assert.equal(ceil({ encryptedLimit: 1_000_000_000 }), 1_000_000_000);
+  assert.equal(
+    ceil({
+      flag: parseProtectedChannelsFeature({
+        ...ADVERT,
+        attachment_max_size: Number.MAX_SAFE_INTEGER,
+      }),
+      encryptedLimit: Number.MAX_SAFE_INTEGER,
+    }),
+    STREAMED,
+  );
+  // a bound with no room for a chunked file leaves the whole-file ceiling
+  assert.equal(ceil({ encryptedLimit: CHUNKED_FLOOR }), MIB20);
+  assert.equal(ceil({ encryptedLimit: CHUNKED_FLOOR + 1 }), CHUNKED_FLOOR + 1);
+  assert.equal(ceil({ encryptedLimit: 20_000_001 }), MIB20);
+  assert.equal(ceil({ encryptedLimit: 0 }), MIB20);
+  assert.equal(ceil({ encryptedLimit: -1 }), MIB20);
+  const mid = parseProtectedChannelsFeature({
+    ...ADVERT,
+    attachment_max_size: 50_000_000,
+  });
+  assert.equal(ceil({ flag: mid }), MIB20);
+});
+
+test("send ceiling: a malformed advert is 20 MiB", () => {
+  for (const v of [
+    "5000000000",
+    BIG + 0.5,
+    2 ** 53,
+    -BIG,
+    Number.NaN,
+    Infinity,
+    {},
+    [BIG],
+    true,
+  ]) {
+    const flag = parseProtectedChannelsFeature({
+      ...ADVERT,
+      attachment_max_size: v,
+    });
+    assert.equal(ceil({ flag }), MIB20, String(v));
+  }
+  // a whole advert that is malformed is off, whatever its size says
+  const broken = parseProtectedChannelsFeature({
+    ...ADVERT,
+    enabled: "yes",
+    attachment_max_size: BIG,
+  });
+  assert.equal(ceil({ flag: broken }), MIB20);
+  // a stored flag is untrusted too
+  for (const stored of [
+    { attachments: true, attachmentStreamedMaxSize: "5000000000" },
+    { attachments: true, attachmentStreamedMaxSize: MIB20 },
+    { attachments: true, attachmentStreamedMaxSize: 2 ** 53 },
+    { attachments: "true", attachmentStreamedMaxSize: BIG },
+    { attachments: true, attachment_max_size: BIG },
+  ]) {
+    assert.equal(ceil({ flag: stored }), MIB20, JSON.stringify(stored));
+  }
+  assert.equal(
+    ceil({ flag: { attachments: true, attachmentStreamedMaxSize: BIG } }),
+    BIG,
+  );
+});
+
+test("send sizes: the channel mid band has no route", () => {
+  const raised: [number, string][] = [
+    [0, "empty"],
+    [1, "ok"],
+    [MIB20, "ok"],
+    [MIB20 + 1, "too_big"],
+    [CHUNKED_FLOOR, "too_big"],
+    [CHUNKED_FLOOR + 1, "ok"],
+    [BIG, "ok"],
+    [BIG + 1, "too_big"],
+    [Number.NaN, "too_big"],
+  ];
+  for (const [size, want] of raised) {
+    assert.equal(
+      protectedSendSizeRefusal(size, BIG) ?? "ok",
+      want,
+      String(size),
+    );
+  }
+  for (const [size, want] of [
+    [MIB20, "ok"],
+    [MIB20 + 1, "too_big"],
+    [CHUNKED_FLOOR + 1, "too_big"],
+  ] as [number, string][]) {
+    assert.equal(protectedSendSizeRefusal(size, MIB20) ?? "ok", want);
+  }
+});
+
+test("canAttach: the ceiling and the mid band, only with probe and limit", () => {
+  const raised = {
+    flag: BIG_FLAG,
+    channelStreams: true,
+    encryptedLimit: LIMIT,
+  };
+  assert.equal(canAttach(good(raised)).maxSize, BIG);
+  assert.equal(why({ ...raised, files: [{ size: MIB20 }] }), "ok");
+  assert.equal(why({ ...raised, files: [{ size: 50_000_000 }] }), "too_big");
+  assert.equal(why({ ...raised, files: [{ size: CHUNKED_FLOOR + 1 }] }), "ok");
+  assert.equal(why({ ...raised, files: [{ size: BIG + 1 }] }), "too_big");
+  // without either input the same advert is today's 20 MiB
+  for (const over of [
+    { flag: BIG_FLAG },
+    { flag: BIG_FLAG, channelStreams: true },
+    { flag: BIG_FLAG, encryptedLimit: LIMIT },
+  ]) {
+    assert.equal(canAttach(good(over)).maxSize, MIB20);
+    assert.equal(
+      why({ ...over, files: [{ size: CHUNKED_FLOOR + 1 }] }),
+      "too_big",
+    );
+  }
+  // the storage still refuses what the ceiling allows
+  assert.equal(
+    why({
+      ...raised,
+      files: [{ size: CHUNKED_FLOOR + 1 }],
+      allowance: { used: 0, reserved: 0, allowance: CHUNKED_FLOOR },
+    }),
+    "storage_full",
   );
 });

@@ -159,10 +159,17 @@ const GROUP_SEND = `async handleGroupMessageSend(
     channel: Channel,
     data: E2EEDataMessageSend,
   ): Promise<Message | null> {`;
+// P4 send (R-B, the wave 6 interface pin) adds the large-file options; the
+// return is unchanged
 const PREPARE = `async prepareDraftAttachments(
     channel: Channel,
     items: E2EEDraftFile[],
-    options?: { textWentPlain?: boolean },
+    options?: {
+      textWentPlain?: boolean;
+      largeLocalIds?: (string | undefined)[];
+      onLargeLocalId?: (index: number, localId: string) => void;
+      signal?: AbortSignal;
+    },
   ): Promise<string[] | null> {`;
 const WILL_SPLIT = `willSplitFirstSend(
     channel: Channel,

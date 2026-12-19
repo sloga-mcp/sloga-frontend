@@ -1270,6 +1270,103 @@ test("S3 protectedAttachmentsFlagOf: a stored flag, read as strictly", () => {
   );
 });
 
+test("S5 attachmentStreamedMaxSize: only an advert above 20 MiB, kept apart", () => {
+  const streamed = (v: unknown) =>
+    parseProtectedChannelsFeature({ ...FILES_ON, attachment_max_size: v })
+      .attachmentStreamedMaxSize;
+  for (const [v, want] of [
+    [20_971_521, 20_971_521],
+    [90_000_001, 90_000_001],
+    [5_000_000_000, 5_000_000_000],
+    [256_000_000_000, 256_000_000_000],
+    [256_000_000_001, 256_000_000_000],
+    [Number.MAX_SAFE_INTEGER, 256_000_000_000],
+  ] as [number, number][]) {
+    const got = parseProtectedChannelsFeature({
+      ...FILES_ON,
+      attachment_max_size: v,
+    });
+    assert.equal(got.attachmentStreamedMaxSize, want, String(v));
+    // the whole-file limit is unmoved, and nothing turns on
+    assert.equal(got.attachmentMaxSize, 20_971_520, String(v));
+    assert.equal(
+      parseProtectedChannelsFeature({
+        ...FILES_ON,
+        attachments: false,
+        attachment_max_size: v,
+      }).attachments,
+      false,
+    );
+  }
+  // at most 20 MiB, or malformed: no key at all, so the flag is as before
+  for (const v of [
+    undefined,
+    null,
+    1,
+    20_971_520,
+    -5_000_000_000,
+    5_000_000_000.5,
+    2 ** 53,
+    Infinity,
+    Number.NaN,
+    "5000000000",
+    5n,
+    {},
+    [5_000_000_000],
+  ]) {
+    const got = parseProtectedChannelsFeature({
+      ...FILES_ON,
+      attachment_max_size: v,
+    });
+    assert.equal("attachmentStreamedMaxSize" in got, false, String(v));
+    assert.equal(streamed(v), undefined, String(v));
+  }
+  // camelCase on the wire is not read
+  assert.equal(
+    parseProtectedChannelsFeature({
+      ...FILES_ON,
+      attachmentStreamedMaxSize: 5_000_000_000,
+    }).attachmentStreamedMaxSize,
+    undefined,
+  );
+  // a malformed advert is off whatever its size says
+  assert.deepEqual(
+    parseProtectedChannelsFeature({
+      ...FILES_ON,
+      enabled: "true",
+      attachment_max_size: 5_000_000_000,
+    }),
+    OFF,
+  );
+});
+
+test("S5 protectedAttachmentsFlagOf: the streamed size, read as strictly", () => {
+  const stored = parseProtectedChannelsFeature({
+    ...FILES_ON,
+    attachment_max_size: 5_000_000_000,
+  });
+  assert.deepEqual(protectedAttachmentsFlagOf(stored), {
+    ...NO_FILES,
+    attachments: true,
+    attachmentStreamedMaxSize: 5_000_000_000,
+  });
+  for (const v of ["5000000000", 20_971_520, 2 ** 53, -1, null, {}]) {
+    assert.deepEqual(
+      protectedAttachmentsFlagOf({
+        attachments: true,
+        attachmentStreamedMaxSize: v,
+      }),
+      { ...NO_FILES, attachments: true },
+      String(v),
+    );
+  }
+  assert.equal(
+    protectedAttachmentsFlagOf({ attachmentStreamedMaxSize: 9e12 })
+      .attachmentStreamedMaxSize,
+    256_000_000_000,
+  );
+});
+
 test("S3 fetch: attachments is read at the advert's path; a failure is off", async () => {
   const on = fakeClient(async () => root({ ...FILES_ON, enabled: false }));
   const got = await fetchProtectedChannelsFlag(on.client);

@@ -1,21 +1,33 @@
-import { For, Match, Show, Switch } from "solid-js";
+import { For, Match, Show, Switch, createSignal } from "solid-js";
 
 import { Trans, useLingui } from "@lingui-solid/solid/macro";
 import type { Channel } from "stoat.js";
+import { css } from "styled-system/css";
 import { styled } from "styled-system/jsx";
 
 import { useClient, useUser } from "@revolt/client";
+import { uploadProgressOf } from "@revolt/client/e2ee";
 import { refusedReasonOf } from "@revolt/client/e2eeEphemeral";
 import { refusalErrorOf } from "@revolt/client/encryptedOnlyChat";
-import { noticeCopy } from "@revolt/client/protectedCopy";
+import {
+  noticeCopy,
+  uploadFailCopy,
+  uploadPauseCopy,
+  uploadPausedCopy,
+  uploadResumableCopy,
+} from "@revolt/client/protectedCopy";
+import { LEGACY_ONE_SHOT } from "@revolt/common/lib/e2eeSizes";
 import { useError } from "@revolt/i18n";
 import { Markdown } from "@revolt/markdown";
 import { userInformation } from "@revolt/markdown/users";
+import { useModals } from "@revolt/modal";
 import { useState } from "@revolt/state";
 import {
   type UnsentMessage,
   DRAFT_DELETED_SEND_ERROR,
   DRAFT_NOT_RETRYABLE_SEND_ERROR,
+  LARGE_UPLOAD_LOST_SEND_ERROR,
+  LargeUploadResumeError,
   TIMED_DRAFT_EXPIRED_SEND_ERROR,
   TIMER_NOT_HONORED_SEND_ERROR,
   TIMER_NOT_HONORED_UNDELETED_SEND_ERROR,
@@ -36,6 +48,13 @@ import {
 import { DisplayName } from "@revolt/ui/components/features/DisplayName";
 
 import { DraftMessageContextMenu } from "../../../menus/DraftMessageContextMenu";
+
+import {
+  type LargeItemProgress,
+  draftUploadView,
+  largeIdsOf,
+  pauseReasonOf,
+} from "./draftUploadView";
 
 interface Props {
   draft: UnsentMessage;
@@ -84,6 +103,8 @@ export function DraftMessage(props: Props) {
     if (stored === DRAFT_NOT_RETRYABLE_SEND_ERROR) {
       return t`This message can't be sent again as it is.`;
     }
+    // A large file the engine no longer has: its upload can't resume
+    if (stored === LARGE_UPLOAD_LOST_SEND_ERROR) return uploadFailCopy("gone");
 
     // A timed message the server sent without its timer: deleted at once,
     // or every delete failed. The composer's modal says the same words.
@@ -113,6 +134,118 @@ export function DraftMessage(props: Props) {
     }
   }
 
+  const { openModal } = useModals();
+
+  /** Its large encrypted files are uploading; it is not sent until done */
+  const uploading = () => props.draft.status === "uploading";
+
+  /** That upload stopped; it can be resumed or discarded */
+  const paused = () => props.draft.status === "paused";
+
+  /** A Cancel or Discard is running; the row's buttons wait for it */
+  const [busy, setBusy] = createSignal(false);
+
+  /**
+   * Each large file's figures, by its place in `files`: native's while its
+   * upload reports, else the file's own (streamed before native gave it an
+   * id, or an upload that ended). Smaller files take no part.
+   */
+  function largeItems(): (LargeItemProgress | undefined)[] {
+    const ids = props.draft.largeLocalIds ?? [];
+    const files = props.draft.files ?? [];
+    const items: (LargeItemProgress | undefined)[] = [];
+    for (let index = 0; index < Math.max(ids.length, files.length); index++) {
+      const id = largeIdsOf([ids[index]])[0];
+      const fileId = files[index];
+      const file =
+        fileId === undefined ? undefined : state.draft.getFile(fileId);
+      const size = file?.file.size ?? 0;
+      if (id === undefined && size <= LEGACY_ONE_SHOT) continue;
+
+      const native = id === undefined ? undefined : uploadProgressOf(id);
+      if (native) items.push(native);
+      else if (file && size > 0) {
+        items.push({
+          done: size * file.uploadProgress[0](),
+          total: size,
+          phase: null,
+        });
+      } else items.push(undefined);
+    }
+    return items;
+  }
+
+  /** The upload's phase, with how far it is once anything has reported */
+  const uploadText = () => {
+    const { phase, percent } = draftUploadView(largeItems());
+    if (phase === "uploading") {
+      return percent === null ? t`Uploading…` : t`Uploading… ${percent}%`;
+    }
+    return percent === null ? t`Preparing…` : t`Preparing… ${percent}%`;
+  };
+
+  /**
+   * Run Cancel or Discard once at a time; a failure is said in a dialog,
+   * the entry staying as the store left it
+   * @param action The store's action
+   * @param failed Words for its failure
+   */
+  async function uploadAction(
+    action: (mid: string) => Promise<void>,
+    failed: () => string,
+  ) {
+    const mid = props.draft.mid;
+    if (!mid || busy()) return;
+    setBusy(true);
+    try {
+      await action(mid);
+    } catch {
+      openModal({ type: "error2", error: new Error(failed()) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** Stop the upload: the entry pauses, nothing is sent */
+  const cancelUpload = () =>
+    uploadAction(
+      (mid) => state.draft.cancelUpload(mid),
+      () => t`The upload couldn't be stopped. Discard it to stop it.`,
+    );
+
+  /** Drop the upload and the message */
+  const discardUpload = () =>
+    uploadAction(
+      (mid) => state.draft.discardUpload(mid),
+      () => t`This upload couldn't be discarded. Try again.`,
+    );
+
+  /**
+   * Upload the rest and send. Not held as busy: it runs for the whole
+   * upload, and Cancel must stay pressable. A failure the entry shows
+   * (failed, or files gone) needs no dialog; one that left it paused does.
+   */
+  function resumeUpload() {
+    const mid = props.draft.mid;
+    if (!mid) return;
+    const channelId = props.channel.id;
+    state.draft.resumeUpload(mid).catch((error: unknown) => {
+      const entry = state.draft
+        .getPendingMessages(channelId)
+        .find((other) => other.mid === mid);
+      if (entry?.status !== "paused") return;
+      openModal({
+        type: "error2",
+        error: new Error(
+          error instanceof LargeUploadResumeError &&
+            error.reason === "unavailable"
+            ? t`This upload can't be resumed here.`
+            : t`This upload couldn't be resumed. Try again.`,
+        ),
+      });
+    });
+  }
+
   return (
     <MessageContainer
       tail={
@@ -120,7 +253,7 @@ export function DraftMessage(props: Props) {
       }
       avatar={<Avatar src={userInfo().avatar} size={36} />}
       timestamp={
-        props.draft.status === "sending" ? (
+        props.draft.status === "sending" || uploading() ? (
           <Trans>Sending...</Trans>
         ) : props.draft.status === "failed" ? (
           <Trans>Failed to send</Trans>
@@ -128,7 +261,11 @@ export function DraftMessage(props: Props) {
           <Trans>Unsent message</Trans>
         )
       }
-      sendStatus={props.draft.status === "sending" ? "sending" : "failed"}
+      sendStatus={
+        props.draft.status === "sending" || uploading() || paused()
+          ? "sending"
+          : "failed"
+      }
       username={
         <span class={typography({ class: "label", size: "large" })}>
           <DisplayName
@@ -188,17 +325,23 @@ export function DraftMessage(props: Props) {
               {/* Not wrapped in <Trans> on purpose: the catalogs can't be
                   resynced right now and a missing msgid renders as a raw
                   hash. */}
-              <Text class="label">
-                {props.draft.status !== "sending"
-                  ? file.protectedFor
-                    ? protectedText()
-                    : file.autumnId
-                      ? `\`${file.file.name}\` uploaded`
-                      : `\`${file.file.name}\` was not uploaded`
-                  : file.uploadProcessing[0]()
-                    ? `Processing \`${file.file.name}\` on the server...`
-                    : progressText()}
-              </Text>
+              {/* A large upload is said once, for the whole message */}
+              <Show
+                when={!uploading() && !paused()}
+                fallback={<Text class="label">{`\`${file.file.name}\``}</Text>}
+              >
+                <Text class="label">
+                  {props.draft.status !== "sending"
+                    ? file.protectedFor
+                      ? protectedText()
+                      : file.autumnId
+                        ? `\`${file.file.name}\` uploaded`
+                        : `\`${file.file.name}\` was not uploaded`
+                    : file.uploadProcessing[0]()
+                      ? `Processing \`${file.file.name}\` on the server...`
+                      : progressText()}
+                </Text>
+              </Show>
               <Switch>
                 <Match when={file.dimensions}>
                   <SizedContent
@@ -213,6 +356,51 @@ export function DraftMessage(props: Props) {
           );
         }}
       </For>
+      <Show when={uploading()}>
+        <div class={uploadRow}>
+          <Text class="label">{uploadText()}</Text>
+          <Show when={props.draft.mid}>
+            <button
+              type="button"
+              class={uploadButton}
+              disabled={busy()}
+              onClick={cancelUpload}
+            >
+              <Trans>Cancel</Trans>
+            </button>
+          </Show>
+        </div>
+      </Show>
+      <Show when={paused()}>
+        <div class={uploadPausedBox}>
+          <Text class="label">{uploadPausedCopy()}</Text>
+          {/* No reason after a reload: paused is all it says then */}
+          <Show when={pauseReasonOf(props.draft.pauseReason)}>
+            {(reason) => <Text class="label">{uploadPauseCopy(reason())}</Text>}
+          </Show>
+          <Text class="label">{uploadResumableCopy()}</Text>
+          <Show when={props.draft.mid}>
+            <div class={uploadRow}>
+              <button
+                type="button"
+                class={uploadButton}
+                disabled={busy()}
+                onClick={resumeUpload}
+              >
+                <Trans>Resume</Trans>
+              </button>
+              <button
+                type="button"
+                class={uploadButton}
+                disabled={busy()}
+                onClick={discardUpload}
+              >
+                <Trans>Discard</Trans>
+              </button>
+            </div>
+          </Show>
+        </div>
+      </Show>
       {/* A protected message whose files a reload lost: without this a row
           of files alone is blank */}
       <Show when={props.draft.hadFiles && !props.draft.files?.length}>
@@ -253,6 +441,49 @@ const SendError = styled("div", {
     color: "var(--md-sys-color-error)",
     fontSize: "0.875em",
     wordBreak: "break-word",
+  },
+});
+
+/** A large upload's line: its words, then its buttons */
+const uploadRow = css({
+  display: "flex",
+  flexWrap: "wrap",
+  alignItems: "center",
+  gap: "var(--gap-sm)",
+});
+
+/** A paused upload: what happened, why, and what can be done */
+const uploadPausedBox = css({
+  display: "flex",
+  flexDirection: "column",
+  alignItems: "flex-start",
+  gap: "var(--gap-xs)",
+});
+
+/** Cancel, Resume and Discard on a large upload */
+const uploadButton = css({
+  appearance: "none",
+  border: "1px solid var(--md-sys-color-outline)",
+  display: "inline-flex",
+  alignItems: "center",
+  cursor: "pointer",
+  padding: "var(--gap-xs) var(--gap-md)",
+  borderRadius: "var(--borderRadius-full)",
+  fontSize: "13px",
+  fontWeight: 600,
+  background: "transparent",
+  color: "var(--md-sys-color-primary)",
+  "&:hover": {
+    background:
+      "color-mix(in srgb, var(--md-sys-color-primary) 8%, transparent)",
+  },
+  "&:focus-visible": {
+    outline: "2px solid var(--md-sys-color-primary)",
+    outlineOffset: "2px",
+  },
+  "&:disabled": {
+    cursor: "default",
+    opacity: 0.5,
   },
 });
 

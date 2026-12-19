@@ -7,7 +7,8 @@
 // (the known-bad controls).
 //
 // Run: node --test --conditions=browser components/client/e2eeEphemeralBridge.test.ts
-// Declared test count: 73 (Slice 3 lane F7 added the last 25).
+// Declared test count: 75 (Slice 3 lane F7 added 25; P4 send lane R-B added
+// 1 to the 74 there were, which this line had as 73).
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -1895,6 +1896,45 @@ test("an own timed message's file goes when its time is up, and only then", asyn
   assert.deepEqual(
     deletes().map((r) => r.path),
     ["/e2ee/b1"],
+  );
+});
+
+test("a file above 20 MiB is native's to release: expiry and delete for everyone leave it", async () => {
+  // P4 send: the page releases one-shot files only (`#blobIdsOf`)
+  const sized = (id: string, size: number) => ({
+    local_id: `l-${id}`,
+    idx: 0,
+    name: "a",
+    mime: "video/mp4",
+    size,
+    state: "ready",
+    blob_id: id,
+  });
+  for (const id of ["edge", "edge2"]) {
+    routes.set(`DELETE /e2ee/${id}`, () => new Response(null, { status: 204 }));
+  }
+  const { bridge } = await shown([
+    ownRow(1, {
+      eph: true,
+      expires_at: T0 + 20_000,
+      // Exactly 20 MiB is still the page's; one byte more is not
+      attachments: [sized("edge", 20_971_520), sized("big", 20_971_521)],
+    }),
+    ownRow(2, {
+      attachments: [sized("edge2", 20_971_520), sized("huge", 5_000_000_000)],
+    }),
+  ]);
+  await tick(80_000);
+  assert.deepEqual(
+    deletes().map((r) => r.path),
+    ["/e2ee/edge"],
+  );
+  requests = [];
+  assert.deepEqual(await bridge.deleteForEveryone(DM, [rid(2)]), { ok: true });
+  await settle();
+  assert.deepEqual(
+    deletes().map((r) => r.path),
+    ["/e2ee/edge2"],
   );
 });
 

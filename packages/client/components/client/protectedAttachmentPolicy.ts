@@ -8,6 +8,12 @@
  *   never a reason to send the files any other way.
  * - `maxSize` and `maxCount` come from the server's advert only (design
  *   7.7.9). The plaintext upload limit is never read here.
+ * - `protectedSendCeiling`: the largest file the composer may offer. 20 MiB
+ *   (or a smaller advert) unless the native probe says the channel stream
+ *   commands exist, the advert names more than 20 MiB and the encrypted send
+ *   limit allows a chunked file; then the smallest of the three. Files
+ *   between 20 MiB and the chunked floor have no channel route and are
+ *   refused (`protectedSendSizeRefusal`).
  * - `protectedFileState`: what a received file shows, from the decrypt
  *   result's `FileMeta` and nothing else.
  *
@@ -15,7 +21,14 @@
  *
  * Pure: no Solid, SDK or lingui imports, loadable by `node --test`.
  */
-import { protectedAttachmentsFlagOf } from "./protectedChannelsFlag.ts";
+import {
+  E2EE_CHUNKED_THRESHOLD,
+  E2EE_STREAMED_CEILING,
+} from "../common/lib/e2eeSizes.ts";
+import {
+  PROTECTED_ATTACHMENT_SIZE_CEILING,
+  protectedAttachmentsFlagOf,
+} from "./protectedChannelsFlag.ts";
 import type { ProtectedShieldState } from "./protectedShield";
 import type { FileMeta } from "./protectedTextTypes";
 
@@ -83,6 +96,70 @@ export interface CanAttachInput {
    * plus the new ones. Absent checks the channel and the device only.
    */
   files?: readonly { size: number }[];
+  /** As `protectedSendCeiling`'s; absent keeps the 20 MiB ceiling. */
+  channelStreams?: boolean | null;
+  /** As `protectedSendCeiling`'s; absent keeps the 20 MiB ceiling. */
+  encryptedLimit?: number | null;
+}
+
+export interface ProtectedSendCeilingInput {
+  /** `protectedFlag()`; a flag without the S3 fields is off. */
+  flag: object | null | undefined;
+  /**
+   * The native probe: this shell has the channel stream commands
+   * (`e2ee_text_attachment_stream_begin`, Android
+   * `textAttachmentStreamBegin`). Anything but a literal true is "no".
+   */
+  channelStreams: boolean | null | undefined;
+  /**
+   * The encrypted send limit, from native `upload_limits` only. Anything but
+   * a safe integer is unknown, which raises nothing.
+   */
+  encryptedLimit: number | null | undefined;
+}
+
+/**
+ * The largest channel file this device may send. The advert's size (20 MiB
+ * when absent, never more on the whole-file path) unless all of: the advert
+ * turns files on and names more than 20 MiB, the native probe answered a
+ * literal true, and the encrypted limit is known. Then the smallest of the
+ * advert, the encrypted limit and the streamed ceiling, if that leaves room
+ * for a chunked file; else the advert's size again. Nothing a channel member
+ * can set is read here.
+ */
+export function protectedSendCeiling(i: ProtectedSendCeilingInput): number {
+  const flag = protectedAttachmentsFlagOf(i.flag);
+  const whole = flag.attachmentMaxSize;
+  const advert = flag.attachmentStreamedMaxSize;
+  const limit = i.encryptedLimit;
+  if (
+    !flag.attachments ||
+    i.channelStreams !== true ||
+    advert === undefined ||
+    typeof limit !== "number" ||
+    !Number.isSafeInteger(limit)
+  ) {
+    return whole;
+  }
+  const raised = Math.min(advert, limit, E2EE_STREAMED_CEILING);
+  return raised > E2EE_CHUNKED_THRESHOLD ? raised : whole;
+}
+
+/**
+ * One file against a `protectedSendCeiling` answer. A file above 20 MiB and
+ * at most the chunked floor is too big whatever the ceiling: a channel has
+ * no one-shot route for it.
+ */
+export function protectedSendSizeRefusal(
+  size: number,
+  ceiling: number,
+): "empty" | "too_big" | null {
+  const reason = fileSizeRefusal(size, ceiling);
+  if (reason !== null) return reason;
+  return size > PROTECTED_ATTACHMENT_SIZE_CEILING &&
+    size <= E2EE_CHUNKED_THRESHOLD
+    ? "too_big"
+    : null;
 }
 
 /** Both arms carry the limits, so a refusal can name them. */
@@ -154,7 +231,11 @@ export function fileSizeRefusal(
 /** Whether this device may attach files to this protected channel now. */
 export function canAttach(i: CanAttachInput): CanAttachResult {
   const flag = protectedAttachmentsFlagOf(i.flag);
-  const maxSize = flag.attachmentMaxSize;
+  const maxSize = protectedSendCeiling({
+    flag: i.flag,
+    channelStreams: i.channelStreams,
+    encryptedLimit: i.encryptedLimit,
+  });
   const maxCount = flag.attachmentsPerMessage;
   const refuse = (reason: ProtectedAttachRefusal): CanAttachResult => ({
     ok: false,
@@ -179,7 +260,7 @@ export function canAttach(i: CanAttachInput): CanAttachResult {
   if (files.length > maxCount) return refuse("too_many");
   let incoming = 0;
   for (const file of files) {
-    const reason = fileSizeRefusal(file.size, maxSize);
+    const reason = protectedSendSizeRefusal(file.size, maxSize);
     if (reason !== null) return refuse(reason);
     incoming += file.size;
   }

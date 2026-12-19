@@ -28,6 +28,7 @@ import { ProtectedAttachmentRefused } from "../../client/protectedAttachmentBrid
 import { isProtectedSendError } from "../../client/protectedSendError.ts";
 import type { ProtectedNoticeKind } from "../../client/protectedShield.ts";
 import { protectedNoticeForError } from "../../client/protectedShield.ts";
+import { LEGACY_ONE_SHOT } from "../../common/lib/e2eeSizes.ts";
 
 import { AbstractStore } from ".";
 import { LAYOUT_SECTIONS } from "./Layout";
@@ -102,9 +103,33 @@ export type UnsentMessage = {
   idempotencyKey: string;
 
   /**
-   * Status
+   * Status. `uploading`: its large encrypted files are being streamed or
+   * uploaded (or wait their turn); it is not sent until every one is
+   * uploaded. `paused`: that upload stopped and can be resumed
+   * (`resumeUpload`) or discarded (`discardUpload`); it is not failed.
    */
-  status: "sending" | "unsent" | "failed";
+  status: "sending" | "unsent" | "failed" | "uploading" | "paused";
+
+  /**
+   * Encrypted files above `LEGACY_ONE_SHOT`, by their place in `files`:
+   * each one's native local id once the engine has it, null before then
+   * and for a smaller file. Set while the message has such a file, and
+   * kept across retries and a reload (ids only, never bytes or tokens): a
+   * retry or Resume uploads the same file under its id, never a new one.
+   */
+  largeLocalIds?: (string | null)[];
+
+  /**
+   * Every large file is uploaded. Until then the message is not sent and
+   * its disappearing timer does not run.
+   */
+  largeUploaded?: true;
+
+  /**
+   * Why the upload paused (native `TransferPause` reason). None after a
+   * reload: the row then says only that it is paused.
+   */
+  pauseReason?: string;
 
   /**
    * Why the last send attempt failed, shown on the failed message
@@ -266,6 +291,107 @@ export class DraftNotRetryableError extends Error {
     this.name = "DraftNotRetryableError";
     this.reason = reason;
   }
+}
+
+/**
+ * Outbox entry `error` of a message whose large encrypted files can't be
+ * uploaded from what this device still holds: a reload lost their bytes
+ * and the engine no longer has every one of them (it keeps an unsent one
+ * about a day). The message is never sent without them. Like the ones
+ * above, the row swaps it for translated copy by this constant.
+ */
+export const LARGE_UPLOAD_LOST_SEND_ERROR =
+  "This upload can't be resumed any more. Attach the file again to send it.";
+
+/**
+ * Thrown by a resumed upload that can't go on: its files are gone
+ * (`lost`, the entry now says so), or this shell has no way to resume
+ * them (`unavailable`, the entry stays paused)
+ */
+export class LargeUploadResumeError extends Error {
+  readonly reason: "lost" | "unavailable";
+
+  constructor(reason: "lost" | "unavailable") {
+    super(
+      reason === "lost"
+        ? LARGE_UPLOAD_LOST_SEND_ERROR
+        : "This upload can't be resumed here.",
+    );
+    this.name = "LargeUploadResumeError";
+    this.reason = reason;
+  }
+}
+
+/**
+ * Whether a value is a native local id (a ULID)
+ * @param value Value
+ */
+function isLocalId(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9A-HJKMNP-TV-Z]{26}$/.test(value);
+}
+
+/**
+ * Whether an entry's large encrypted files are not all uploaded yet: it is
+ * not sent, and its disappearing timer does not run. One refused for good
+ * waits for nothing: its timer runs.
+ * @param entry Outbox entry, or what storage holds for one
+ */
+export function awaitsLargeUpload(entry: {
+  largeLocalIds?: unknown;
+  largeUploaded?: unknown;
+  permanent?: unknown;
+}): boolean {
+  return (
+    Array.isArray(entry.largeLocalIds) &&
+    entry.largeUploaded !== true &&
+    entry.permanent !== true
+  );
+}
+
+/**
+ * Stored large-file ids, checked
+ * @param value As read from storage
+ * @returns The ids, or null when they are not usable as stored
+ */
+function restoredLargeIds(value: unknown): (string | null)[] | null {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 100) {
+    return null;
+  }
+  return value.every((id) => id === null || isLocalId(id))
+    ? (value as (string | null)[]).slice()
+    : null;
+}
+
+/**
+ * The bridge's paused upload (`E2EEUploadPausedError`), read by shape:
+ * importing it from @revolt/client would cycle
+ * @param error Thrown value
+ * @returns Its reason (none when unreadable), or null for anything else
+ */
+function uploadPauseOf(error: unknown): { reason?: string } | null {
+  const { name, reason } = (error ?? {}) as {
+    name?: unknown;
+    reason?: unknown;
+  };
+  if (name !== "E2EEUploadPausedError") return null;
+  return typeof reason === "string" && /^[a-z_]{1,32}$/.test(reason)
+    ? { reason }
+    : {};
+}
+
+/**
+ * Local ids the bridge's `pendingLargeUploads()` answer lists
+ * @param answer Its answer: ids, or rows with `local_id` / `localId`
+ */
+function pendingIdsOf(answer: unknown): Set<string> {
+  const ids = new Set<string>();
+  if (!Array.isArray(answer)) return ids;
+  for (const item of answer) {
+    const row = (item ?? {}) as { local_id?: unknown; localId?: unknown };
+    const id = typeof item === "string" ? item : (row.local_id ?? row.localId);
+    if (isLocalId(id)) ids.add(id);
+  }
+  return ids;
 }
 
 /**
@@ -526,11 +652,14 @@ export function restoredTiming(
     kept.createdAt = stored.createdAt;
   }
 
-  // Only a missing key is untimed (a timer is never stored as null)
+  // Only a missing key is untimed (a timer is never stored as null). The
+  // timer of a message whose large files are not uploaded has not started.
   if (stored.ttlS !== undefined) {
     if (!isTtl(stored.ttlS)) return "expired";
     kept.ttlS = stored.ttlS;
-    if (isTimedDraftExpired(kept, now)) return "expired";
+    if (isTimedDraftExpired(kept, now) && !awaitsLargeUpload(stored)) {
+      return "expired";
+    }
   }
 
   return kept;
@@ -585,13 +714,44 @@ type FirstSendAdapter = {
  * Attachment preparation with the bridge's extra option, read structurally
  * like `FirstSendAdapter`. `textWentPlain`: the files follow a text message
  * of the same draft that went out unencrypted, so they are not held back
- * for a text message.
+ * for a text message. `largeLocalIds`: by item, the local id a large file
+ * already has (it is uploaded under it, never streamed in again);
+ * `onLargeLocalId` hands over each one the engine gives a large file.
  */
 type PrepareAttachments = (
   channel: Channel,
   items: E2EEDraftFile[],
-  options?: { textWentPlain?: boolean },
+  options?: {
+    textWentPlain?: boolean;
+    largeLocalIds?: (string | undefined)[];
+    onLargeLocalId?: (index: number, localId: string) => void;
+  },
 ) => Promise<string[] | null>;
+
+/**
+ * The bridge's calls for large encrypted files, read structurally like
+ * `PrepareAttachments`. `resumeLargeUpload` uploads a file the engine
+ * already holds, by its local id, and answers once it is uploaded (at once
+ * for one uploaded before).
+ */
+interface LargeUploadPlane {
+  cancelLargeUpload?(localId: string): unknown;
+  discardLargeUpload?(localId: string): Promise<unknown>;
+  pendingLargeUploads?(): Promise<unknown>;
+  resumeLargeUpload?(localId: string): Promise<unknown>;
+}
+
+/**
+ * What was asked of one large upload while it runs or waits its turn
+ */
+interface LargeRun {
+  /** Stop it and keep the entry paused */
+  cancel?: true;
+  /** Its entry is gone: send nothing, and drop every file it streams */
+  discard?: true;
+  /** Local ids the engine gave its files so far */
+  ids: string[];
+}
 
 /**
  * Whether a send error is one the composer handles itself, so `sendDraft`
@@ -1092,6 +1252,17 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
   private preparedFiles = new Map<string, string[]>();
 
   /**
+   * Tail of the queue that runs one large encrypted upload at a time across
+   * every channel; an entry waiting in it shows as uploading
+   */
+  private largeQueue: Promise<unknown> = Promise.resolve();
+
+  /**
+   * What was asked of each large upload running or queued, by entry `mid`
+   */
+  private largeRuns = new Map<string, LargeRun>();
+
+  /**
    * Disappearing timer picked in each channel's composer, in seconds. Read
    * by `draftTimer()`; plain copy for the send path, signal for readers.
    */
@@ -1193,6 +1364,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
       (entry) =>
         entry.status !== "sending" &&
         !entry.dropped &&
+        !awaitsLargeUpload(entry) &&
         isTimedDraftExpired(entry, now),
     );
     for (const entry of due) {
@@ -1208,7 +1380,10 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
    */
   private armExpiry(channelId: string, entry: UnsentMessage) {
     const deadline = timedDraftDeadline(entry);
-    if (deadline === undefined || entry.dropped) return;
+    // Not while its large files upload: the timer starts once they are up
+    if (deadline === undefined || entry.dropped || awaitsLargeUpload(entry)) {
+      return;
+    }
 
     // Timers are at most an hour; a little late is fine, early is not
     const wait = Math.min(Math.max(deadline - Date.now(), 0) + 50, 3_700_000);
@@ -1383,7 +1558,9 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
           for (const message of entry) {
             if (
               typeof message === "object" &&
-              ["sending", "unsent", "failed"].includes(message.status) &&
+              ["sending", "unsent", "failed", "uploading", "paused"].includes(
+                message.status,
+              ) &&
               typeof message.idempotencyKey === "string" &&
               typeof message.content === "string" // shouldn't be enforced once we support caching files
             ) {
@@ -1443,6 +1620,29 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
                 msg.status = "failed";
                 msg.error = message.error;
                 msg.permanent = true;
+              }
+
+              // A message with large encrypted files keeps their native ids
+              // (its files are gone): paused, for Resume to upload and send
+              // them, once every one has its id. Else, or with ids not
+              // usable as stored, it can never be sent as it was: failed
+              // for good, never sent without them.
+              if (message.largeLocalIds !== undefined) {
+                const ids = restoredLargeIds(message.largeLocalIds);
+                if (ids) msg.largeLocalIds = ids;
+                if (ids && message.largeUploaded === true) {
+                  msg.largeUploaded = true;
+                }
+                if (!msg.permanent) {
+                  if (ids?.every(isLocalId)) {
+                    msg.status = "paused";
+                    delete msg.error;
+                  } else {
+                    msg.status = "failed";
+                    msg.error = LARGE_UPLOAD_LOST_SEND_ERROR;
+                    msg.permanent = true;
+                  }
+                }
               }
 
               messages.push(msg);
@@ -1573,8 +1773,16 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
 
     const draft = existingDraft ?? this.popDraft(channel.id);
 
+    // Large encrypted files whose bytes a reload lost: only their native
+    // ids can send the message, never its text alone
+    const reloaded = retryOf ? this.reloadedLargeIds(draft) : null;
+    if (reloaded && !reloaded.length) {
+      this.markLargeLost(channel.id, retryOf!);
+      throw new LargeUploadResumeError("lost");
+    }
+
     // Check if this is something we can even send
-    if (!draft.content && !draft.files?.length) {
+    if (!reloaded && !draft.content && !draft.files?.length) {
       if (retryOf) this.cancelSend(channel, retryOf);
       return;
     }
@@ -1668,23 +1876,43 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
       e2ee && timing.mid && draft.files?.length
         ? this.preparedFiles.get(timing.mid)
         : undefined;
+    // Large encrypted files are uploaded first, one message at a time across
+    // the store, under an entry shown as uploading: it is not sent, and its
+    // timer does not start, until every one of them is up
+    const large =
+      !kept && (!!reloaded || (!!e2ee && this.hasLargeFiles(channel, draft)));
+    const timerWaited = awaitsLargeUpload({
+      largeLocalIds: (draft as Partial<UnsentMessage>).largeLocalIds ?? [],
+      largeUploaded: (draft as Partial<UnsentMessage>).largeUploaded,
+    });
+    let uploadKey: string | undefined;
     try {
-      e2eeAttachments = kept
-        ? [...kept]
-        : e2ee
-          ? await e2ee.prepareDraftAttachments(
-              channel,
-              (draft.files ?? []).map((fileId) => {
-                const entry = this.getFile(fileId);
-                return {
-                  file: entry.file,
-                  onProgress: (fraction: number) =>
-                    entry.uploadProgress[1](fraction),
-                };
-              }),
-              { textWentPlain: textWent === "plain" },
-            )
-          : null;
+      if (large) {
+        uploadKey = this.queueUpload(channel.id, draft, timing, retryOf);
+        const up = await this.uploadLarge(
+          channel,
+          e2ee,
+          draft,
+          uploadKey,
+          timing.mid!,
+          textWent,
+          reloaded,
+        );
+        // Paused, or its entry deleted: nothing is sent
+        if (!up) return;
+        e2eeAttachments = up.ids;
+        if (e2eeAttachments && timerWaited) timing.createdAt = Date.now();
+      } else {
+        e2eeAttachments = kept
+          ? [...kept]
+          : e2ee
+            ? await e2ee.prepareDraftAttachments(
+                channel,
+                this.prepareItems(draft),
+                { textWentPlain: textWent === "plain" },
+              )
+            : null;
+      }
 
       // The text of this split send went out encrypted, so its files go
       // encrypted or not at all: no plain upload below
@@ -1698,6 +1926,20 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
         );
       }
     } catch (caught) {
+      // An upload's entry exists already: it settles that entry
+      if (uploadKey) {
+        return this.settleUploadFailure(
+          client,
+          channel,
+          draft,
+          uploadKey,
+          caught,
+          timing,
+          existingDraft,
+          retryOf,
+        );
+      }
+
       let error = caught;
 
       // The adapter saw only now that this is a first message with files
@@ -1729,10 +1971,13 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     // send takes a new one (never a timed entry without its timer). Settled
     // and kept on the entry before the send: an attempt that fails after
     // the core stored it still holds the id to these files.
+    // A message resumed after a reload goes out with its files' ids as kept
     const planned = e2eeAttachments ?? [];
-    const send = this.settleMid(timing, planned, kept);
+    const send = this.settleMid(timing, planned, kept ?? reloaded ?? undefined);
 
-    // Add message to the outbox, replacing the entry being retried
+    // Add message to the outbox, replacing the entry being retried (or the
+    // one its upload ran under)
+    const replaced = uploadKey ?? retryOf;
     const idempotencyKey = ulid();
     const queued = {
       ...draft,
@@ -1744,9 +1989,23 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
       midFiles: planned.length,
     } as UnsentMessage;
     if (queued.ttlS === undefined) delete queued.ttlS;
+    if (uploadKey) {
+      // Its large files' ids stay with it until it is sent; a plain send
+      // (the conversation is not encrypted) has none
+      const ids = this.entryOf(channel.id, uploadKey)?.largeLocalIds;
+      delete queued.pauseReason;
+      delete queued.error;
+      if (e2eeAttachments && ids) {
+        queued.largeLocalIds = [...ids];
+        queued.largeUploaded = true;
+      } else {
+        delete queued.largeLocalIds;
+        delete queued.largeUploaded;
+      }
+    }
     this.set("outbox", channel.id, [
       ...this.getPendingMessages(channel.id).filter(
-        (entry) => entry.idempotencyKey !== retryOf,
+        (entry) => entry.idempotencyKey !== replaced,
       ),
       queued,
     ]);
@@ -2026,7 +2285,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
 
     if (entry.dropped) return new DraftNotRetryableError(entry.dropped);
     if (entry.permanent) return new DraftNotRetryableError("permanent");
-    if (isTimedDraftExpired(entry, Date.now())) {
+    if (!awaitsLargeUpload(entry) && isTimedDraftExpired(entry, Date.now())) {
       this.dropEntry(channelId, idempotencyKey, "expired");
       return new DraftNotRetryableError("expired");
     }
@@ -2055,6 +2314,428 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
   ): never {
     if (retryOf) this.markFailed(channelId, retryOf, error);
     else if (!existingDraft) this.restoreUnsentDraft(channelId, draft);
+    throw error;
+  }
+
+  /**
+   * An outbox entry, by key
+   * @param channelId Channel ID
+   * @param idempotencyKey Entry key
+   */
+  private entryOf(
+    channelId: string,
+    idempotencyKey: string,
+  ): UnsentMessage | undefined {
+    return this.getPendingMessages(channelId).find(
+      (entry) => entry.idempotencyKey === idempotencyKey,
+    );
+  }
+
+  /**
+   * Change some fields of an outbox entry (undefined removes one)
+   * @param channelId Channel ID
+   * @param idempotencyKey Entry key
+   * @param patch Fields
+   */
+  private patchEntry(
+    channelId: string,
+    idempotencyKey: string,
+    patch: Partial<UnsentMessage>,
+  ) {
+    this.set(
+      "outbox",
+      channelId,
+      this.getPendingMessages(channelId).map((entry) => {
+        if (entry.idempotencyKey !== idempotencyKey) return entry;
+        const next = { ...entry, ...patch };
+        for (const [field, value] of Object.entries(patch)) {
+          if (value === undefined) delete next[field as keyof UnsentMessage];
+        }
+        return next;
+      }),
+    );
+  }
+
+  /**
+   * Whether a send has encrypted files that take the large route: one
+   * above `LEGACY_ONE_SHOT` in a conversation that may be encrypted, or an
+   * entry that already went that way
+   * @param channel Channel
+   * @param draft Draft or outbox entry
+   */
+  private hasLargeFiles(channel: Channel, draft: DraftData): boolean {
+    if (channel.type !== "DirectMessage" && channel.type !== "Group") {
+      return false;
+    }
+    if (Array.isArray((draft as Partial<UnsentMessage>).largeLocalIds)) {
+      return true;
+    }
+    return (draft.files ?? []).some(
+      (id) => (this.fileCache[id]?.file.size ?? 0) > LEGACY_ONE_SHOT,
+    );
+  }
+
+  /**
+   * A draft's files as the bridge's preparation takes them
+   * @param draft Draft or outbox entry
+   */
+  private prepareItems(draft: DraftData): E2EEDraftFile[] {
+    return (draft.files ?? []).map((fileId) => {
+      const entry = this.getFile(fileId);
+      return {
+        file: entry.file,
+        onProgress: (fraction: number) => entry.uploadProgress[1](fraction),
+      };
+    });
+  }
+
+  /**
+   * The large-file ids of an entry whose files this page no longer holds
+   * (a reload): the only way left to send it
+   * @param draft Outbox entry
+   * @returns Every file's id; empty when one has none (it can never be
+   * sent); null for an entry that holds its files or has no large ones
+   */
+  private reloadedLargeIds(draft: DraftData): string[] | null {
+    const ids = (draft as Partial<UnsentMessage>).largeLocalIds;
+    if (!Array.isArray(ids)) return null;
+    if (draft.files?.length && draft.files.every((id) => this.fileCache[id])) {
+      return null;
+    }
+    return ids.every(isLocalId) ? [...ids] : [];
+  }
+
+  /**
+   * Fail an entry for good whose large files can't be uploaded any more
+   * @param channelId Channel ID
+   * @param idempotencyKey Entry key
+   */
+  private markLargeLost(channelId: string, idempotencyKey: string) {
+    const mid = this.entryOf(channelId, idempotencyKey)?.mid;
+    if (mid) this.preparedFiles.delete(mid);
+    this.patchEntry(channelId, idempotencyKey, {
+      status: "failed",
+      error: LARGE_UPLOAD_LOST_SEND_ERROR,
+      permanent: true,
+      pauseReason: undefined,
+    });
+  }
+
+  /**
+   * Put a send with large files in the outbox as uploading, before any of
+   * them is read. It keeps its key until it is sent, and an id (`mid`)
+   * that its actions name it by.
+   * @param channelId Channel ID
+   * @param draft Draft or outbox entry
+   * @param timing The entry's id and timer; gets an id if it has none
+   * @param retryOf Key of the entry being retried
+   * @returns The entry's key
+   */
+  private queueUpload(
+    channelId: string,
+    draft: DraftData,
+    timing: EntryTiming,
+    retryOf: string | undefined,
+  ): string {
+    const key = retryOf ?? ulid();
+    if (!isMid(timing.mid)) timing.mid = newMid();
+
+    const files = draft.files ?? [];
+    const stored = (draft as Partial<UnsentMessage>).largeLocalIds;
+    const largeLocalIds =
+      Array.isArray(stored) && (!files.length || stored.length === files.length)
+        ? [...stored]
+        : files.map(() => null);
+
+    const entry = {
+      ...draft,
+      idempotencyKey: key,
+      status: "uploading",
+      mid: timing.mid,
+      ttlS: timing.ttlS,
+      createdAt: timing.createdAt,
+      midFiles: timing.midFiles,
+      largeLocalIds,
+    } as UnsentMessage;
+    for (const field of ["ttlS", "midFiles"] as const) {
+      if (entry[field] === undefined) delete entry[field];
+    }
+    delete entry.pauseReason;
+    delete entry.error;
+
+    this.set("outbox", channelId, [
+      ...this.getPendingMessages(channelId).filter(
+        (other) => other.idempotencyKey !== key,
+      ),
+      entry,
+    ]);
+    return key;
+  }
+
+  /**
+   * Upload a send's large files, in turn with every other large upload of
+   * this store. Preparation gets each large file's id where it has one
+   * (uploaded under it, never streamed in again) and hands back each new
+   * one; an entry whose files a reload lost is uploaded by its ids alone.
+   * @param channel Channel
+   * @param e2ee Bridge, if any
+   * @param draft Draft or outbox entry
+   * @param key Entry key (`queueUpload`)
+   * @param mid Entry id
+   * @param textWent How the text of a split send went, if it was split
+   * @param reloaded Ids of an entry whose files a reload lost
+   * @returns The prepared ids (null: the conversation is not encrypted),
+   * or null when nothing is to be sent: paused, or the entry is gone
+   * @throws what preparation or the upload threw, and when the result
+   * would send the message without its large files
+   */
+  private async uploadLarge(
+    channel: Channel,
+    e2ee:
+      | (LargeUploadPlane & { prepareDraftAttachments: PrepareAttachments })
+      | undefined,
+    draft: DraftData,
+    key: string,
+    mid: string,
+    textWent: UnsentMessage["textWent"],
+    reloaded: string[] | null,
+  ): Promise<{ ids: string[] | null } | null> {
+    const run: LargeRun = { ids: [] };
+    this.largeRuns.set(mid, run);
+    // Replaced by a later run for the same entry (Resume after Cancel)
+    const superseded = () => this.largeRuns.get(mid) !== run;
+    const gone = () => run.discard === true || !this.isPending(channel.id, key);
+
+    const job = this.largeQueue.then(async () => {
+      if (run.cancel || gone() || superseded()) return null;
+      if (!e2ee) throw new LargeUploadResumeError("unavailable");
+      if (reloaded) {
+        return { ids: await this.resumeLargeFiles(e2ee, reloaded) };
+      }
+      const stored = this.entryOf(channel.id, key)?.largeLocalIds ?? [];
+      const ids = await e2ee.prepareDraftAttachments(
+        channel,
+        this.prepareItems(draft),
+        {
+          textWentPlain: textWent === "plain",
+          largeLocalIds: stored.map((id) => id ?? undefined),
+          onLargeLocalId: (index, localId) =>
+            this.noteLargeLocalId(channel.id, key, run, e2ee, index, localId),
+        },
+      );
+      return { ids };
+    });
+    // The next one starts once this one has settled, either way
+    this.largeQueue = job.catch(() => {});
+
+    try {
+      let up: { ids: string[] | null } | null;
+      try {
+        up = await job;
+      } catch (error) {
+        if (superseded() || gone()) return null;
+        throw error;
+      }
+      if (!up || superseded()) return null;
+
+      // Deleted meanwhile (`cancelSend`): what it streamed is dropped
+      if (gone()) {
+        if (!run.discard) this.discardIds(e2ee, run.ids);
+        return null;
+      }
+
+      // Cancelled after its files were up: kept paused, never sent. Resume
+      // uploads them again under their ids, which answers at once.
+      if (run.cancel) {
+        this.patchEntry(channel.id, key, {
+          status: "paused",
+          pauseReason: "cancelled",
+        });
+        return null;
+      }
+
+      // Never sent without its large files: not plain, not without one
+      const recorded = (this.entryOf(channel.id, key)?.largeLocalIds ?? [])
+        .filter(isLocalId)
+        .concat(reloaded ?? []);
+      const ids = up.ids;
+      if (
+        ids === null
+          ? recorded.length > 0
+          : !ids.length || recorded.some((id) => !ids.includes(id))
+      ) {
+        throw new Error(
+          "The files were not sent: encryption for this chat could not be confirmed",
+        );
+      }
+      return up;
+    } finally {
+      if (!superseded()) this.largeRuns.delete(mid);
+    }
+  }
+
+  /**
+   * Upload the large files of an entry whose bytes a reload lost, by their
+   * ids. An id the engine no longer lists as waiting must answer as one
+   * uploaded before, or the message can't be sent any more.
+   * @param plane Bridge
+   * @param ids Every file's id
+   * @returns The ids
+   * @throws LargeUploadResumeError, or what the upload threw
+   */
+  private async resumeLargeFiles(
+    plane: LargeUploadPlane,
+    ids: string[],
+  ): Promise<string[]> {
+    if (
+      typeof plane.resumeLargeUpload !== "function" ||
+      typeof plane.pendingLargeUploads !== "function"
+    ) {
+      throw new LargeUploadResumeError("unavailable");
+    }
+    const waiting = pendingIdsOf(await plane.pendingLargeUploads());
+    for (const id of ids) {
+      if (waiting.has(id)) {
+        await plane.resumeLargeUpload(id);
+        continue;
+      }
+      try {
+        await plane.resumeLargeUpload(id);
+      } catch (error) {
+        if (uploadPauseOf(error)) throw error;
+        throw new LargeUploadResumeError("lost");
+      }
+    }
+    return ids;
+  }
+
+  /**
+   * Note the local id the engine gave a large file, at its place in the
+   * entry. A deleted entry's file is dropped at once, and a cancelled
+   * one's upload is stopped.
+   * @param channelId Channel ID
+   * @param key Entry key
+   * @param run The upload
+   * @param plane Bridge
+   * @param index The file's place in the draft
+   * @param localId Its id
+   */
+  private noteLargeLocalId(
+    channelId: string,
+    key: string,
+    run: LargeRun,
+    plane: LargeUploadPlane,
+    index: number,
+    localId: string,
+  ) {
+    if (!isLocalId(localId)) return;
+    run.ids.push(localId);
+
+    const entry = this.entryOf(channelId, key);
+    if (run.discard || !entry) {
+      this.discardIds(plane, [localId]);
+      return;
+    }
+
+    const ids = [...(entry.largeLocalIds ?? [])];
+    if (Number.isInteger(index) && index >= 0 && index < ids.length) {
+      ids[index] = localId;
+      this.patchEntry(channelId, key, { largeLocalIds: ids });
+    }
+
+    if (run.cancel) {
+      Promise.resolve()
+        .then(() => plane.cancelLargeUpload?.(localId))
+        .catch(() => {});
+    }
+  }
+
+  /**
+   * Ask the engine to drop large files, without waiting; one it can't drop
+   * now it drops on its own within a day
+   * @param plane Bridge, if any
+   * @param ids Local ids
+   */
+  private discardIds(plane: LargeUploadPlane | undefined, ids: string[]) {
+    for (const id of ids) {
+      Promise.resolve()
+        .then(() => plane?.discardLargeUpload?.(id))
+        .catch(() => {});
+    }
+  }
+
+  /**
+   * Settle the entry of a send whose large upload threw. A pause keeps it
+   * paused, never failed. A refusal before any large file was streamed in
+   * is a send refused before its entry: the text and files go back to the
+   * composer. Anything else fails the entry, which keeps its ids.
+   * @param client Client
+   * @param channel Channel
+   * @param draft Draft or outbox entry
+   * @param key Entry key
+   * @param caught Thrown value
+   * @param timing The entry's id and timer
+   * @param existingDraft Outbox entry being retried
+   * @param retryOf Key of the entry being retried
+   * @throws the error, unless paused or split
+   */
+  private async settleUploadFailure(
+    client: Client,
+    channel: Channel,
+    draft: DraftData,
+    key: string,
+    caught: unknown,
+    timing: EntryTiming,
+    existingDraft: DraftData | undefined,
+    retryOf: string | undefined,
+  ): Promise<void> {
+    const entry = this.entryOf(channel.id, key);
+    if (!entry) return;
+
+    const pause = uploadPauseOf(caught);
+    if (pause) {
+      this.patchEntry(channel.id, key, {
+        status: "paused",
+        pauseReason: pause.reason,
+      });
+      return;
+    }
+
+    const resume = caught as { name?: unknown; reason?: unknown } | null;
+    if (resume?.name === "LargeUploadResumeError") {
+      if (resume.reason === "lost") this.markLargeLost(channel.id, key);
+      else this.patchEntry(channel.id, key, { status: "paused" });
+      throw caught;
+    }
+
+    // As for any send: the adapter asks for the text to go first
+    let error = caught;
+    const textWent = (draft as Partial<UnsentMessage>).textWent;
+    const refusal = caught as { name?: unknown; kind?: unknown } | null;
+    if (
+      !textWent &&
+      refusal?.name === "E2EESendError" &&
+      refusal.kind === "first_file"
+    ) {
+      if (draft.content) {
+        return this.sendSplitFirst(client, channel, draft, timing, key);
+      }
+      error = new FirstFileNeedsTextError();
+    }
+
+    if (!retryOf && !entry.largeLocalIds?.some(isLocalId)) {
+      this.set(
+        "outbox",
+        channel.id,
+        this.getPendingMessages(channel.id).filter(
+          (other) => other.idempotencyKey !== key,
+        ),
+      );
+      if (!existingDraft) this.restoreUnsentDraft(channel.id, draft);
+      throw error;
+    }
+
+    this.markFailed(channel.id, key, error);
     throw error;
   }
 
@@ -2730,7 +3411,13 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
         (entry) => entry.idempotencyKey === idempotencyKey,
       );
       // TODO: validation?
-      if (!draft || draft.status === "sending") return;
+      if (
+        !draft ||
+        draft.status === "sending" ||
+        draft.status === "uploading"
+      ) {
+        return;
+      }
 
       // Files that wait for a text message: refused again until text is
       // added, so a retry asks nothing and sends nothing. An entry refused
@@ -2806,6 +3493,137 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
         | undefined;
       e2ee?.cancelProtectedSend?.(channel.id, idempotencyKey);
     }
+  }
+
+  /**
+   * The outbox entry with this `mid`, and its channel
+   * @param mid Entry id
+   */
+  private entryByMid(
+    mid: string,
+  ): { channelId: string; entry: UnsentMessage } | null {
+    for (const [channelId, entries] of Object.entries(
+      this.get().outbox ?? {},
+    )) {
+      const entry = (entries ?? []).find((other) => other.mid === mid);
+      if (entry) return { channelId, entry };
+    }
+    return null;
+  }
+
+  /**
+   * The bridge's calls for large files
+   */
+  private largePlane(): LargeUploadPlane | undefined {
+    return (this.boundClient?.e2ee ?? undefined) as
+      | LargeUploadPlane
+      | undefined;
+  }
+
+  /**
+   * Resume a paused upload (Resume on the row): its large files are
+   * uploaded under the ids they have, then the message is sent. After a
+   * reload only those ids can send it; when the engine no longer has every
+   * file the entry fails for good, saying so.
+   * @param mid Entry id
+   * @throws what stopped it; a pause is not thrown (the entry says it)
+   */
+  async resumeUpload(mid: string): Promise<void> {
+    const found = this.entryByMid(mid);
+    if (found?.entry.status !== "paused") return;
+    const { channelId, entry } = found;
+
+    const client = this.boundClient;
+    const channel = client?.channels.get(channelId);
+    if (!client || !channel) throw new LargeUploadResumeError("unavailable");
+
+    // At once, so a second press finds it uploading
+    this.patchEntry(channelId, entry.idempotencyKey, {
+      status: "uploading",
+      pauseReason: undefined,
+    });
+    try {
+      await this.sendDraft(client, channel, entry, entry.idempotencyKey);
+    } finally {
+      // Refused before its upload started: paused again, not stuck
+      if (
+        !this.largeRuns.has(mid) &&
+        this.entryOf(channelId, entry.idempotencyKey)?.status === "uploading"
+      ) {
+        this.patchEntry(channelId, entry.idempotencyKey, { status: "paused" });
+      }
+    }
+  }
+
+  /**
+   * Stop an upload (Cancel on the row): the engine stops it and the entry
+   * is paused, never sent until resumed
+   * @param mid Entry id
+   */
+  async cancelUpload(mid: string): Promise<void> {
+    const found = this.entryByMid(mid);
+    if (found?.entry.status !== "uploading") return;
+    const { channelId, entry } = found;
+
+    const run = this.largeRuns.get(mid);
+    if (run) run.cancel = true;
+    this.patchEntry(channelId, entry.idempotencyKey, {
+      status: "paused",
+      pauseReason: "cancelled",
+    });
+
+    const plane = this.largePlane();
+    for (const id of (entry.largeLocalIds ?? []).filter(isLocalId)) {
+      await plane?.cancelLargeUpload?.(id);
+    }
+  }
+
+  /**
+   * Drop an upload and its message (Discard on the row): the engine drops
+   * each large file, then the entry goes. A file it could not drop keeps
+   * the entry.
+   * @param mid Entry id
+   * @throws what the engine threw
+   */
+  async discardUpload(mid: string): Promise<void> {
+    const found = this.entryByMid(mid);
+    if (!found) return;
+    const { channelId, entry } = found;
+    const key = entry.idempotencyKey;
+
+    const ids = (entry.largeLocalIds ?? []).filter(isLocalId);
+    const plane = this.largePlane();
+    if (ids.length && typeof plane?.discardLargeUpload !== "function") {
+      throw new LargeUploadResumeError("unavailable");
+    }
+
+    const run = this.largeRuns.get(mid);
+    if (run) run.discard = true;
+    try {
+      for (const id of ids) await plane!.discardLargeUpload!(id);
+    } catch (error) {
+      // Kept as it was; one whose upload ended meanwhile is paused
+      if (run) delete run.discard;
+      if (
+        !this.largeRuns.has(mid) &&
+        this.entryOf(channelId, key)?.status === "uploading"
+      ) {
+        this.patchEntry(channelId, key, { status: "paused" });
+      }
+      throw error;
+    }
+
+    this.preparedFiles.delete(mid);
+    for (const fileId of this.entryOf(channelId, key)?.files ?? []) {
+      this.deleteFile(fileId);
+    }
+    this.set(
+      "outbox",
+      channelId,
+      this.getPendingMessages(channelId).filter(
+        (other) => other.idempotencyKey !== key,
+      ),
+    );
   }
 
   /**

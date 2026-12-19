@@ -38,6 +38,7 @@
  *
  * Pure: no Solid / SDK runtime imports, loadable by `node --test`.
  */
+import { E2EE_STREAMED_CEILING } from "../common/lib/e2eeSizes.ts";
 import type { ProtectedChannelsFlag } from "./protectedTextTypes";
 
 /** Largest value the server's `u32` can carry. */
@@ -61,8 +62,9 @@ export interface ProtectedFlagClient {
 export const PROTECTED_ATTACHMENT_DEFAULT_MAX_SIZE = 20_971_520;
 
 /**
- * No advert raises the limit past this. Native refuses more than 20 MiB for
- * a channel file today, and the file is read whole first; S3b raises both.
+ * No advert raises `attachmentMaxSize` past this: it is the whole-file
+ * path's limit. A larger advert is kept apart, in
+ * `attachmentStreamedMaxSize`, for the streamed channel path.
  */
 export const PROTECTED_ATTACHMENT_SIZE_CEILING = 20_971_520;
 
@@ -109,6 +111,13 @@ export interface ProtectedAttachmentsFlag {
   attachmentMaxSize: number;
   /** 1 to 5; 5 when not advertised. */
   attachmentsPerMessage: number;
+  /**
+   * The advertised size when it is above `PROTECTED_ATTACHMENT_SIZE_CEILING`,
+   * at most the streamed ceiling; absent otherwise, so an advert of 20 MiB
+   * or less parses exactly as before. It raises nothing by itself: only
+   * `protectedSendCeiling` reads it, and only with the native probe.
+   */
+  attachmentStreamedMaxSize?: number;
 }
 
 /** What the parser answers: the W4 flag plus the S3 fields. */
@@ -123,6 +132,21 @@ function attachmentMaxSize(v: unknown): number {
   return typeof v === "number" && Number.isSafeInteger(v) && v > 0
     ? Math.min(v, PROTECTED_ATTACHMENT_SIZE_CEILING)
     : PROTECTED_ATTACHMENT_DEFAULT_MAX_SIZE;
+}
+
+/**
+ * The advertised size above the one-shot ceiling, from an untrusted value:
+ * a safe integer above 20 MiB, capped at the streamed ceiling. Anything else
+ * is no key at all.
+ */
+function attachmentStreamedMaxSize(v: unknown): {
+  attachmentStreamedMaxSize?: number;
+} {
+  return typeof v === "number" &&
+    Number.isSafeInteger(v) &&
+    v > PROTECTED_ATTACHMENT_SIZE_CEILING
+    ? { attachmentStreamedMaxSize: Math.min(v, E2EE_STREAMED_CEILING) }
+    : {};
 }
 
 /** The count limit from an untrusted value; out of 1 to 5 is 5. */
@@ -147,6 +171,7 @@ export function protectedAttachmentsFlagOf(
     attachments: f.attachments === true,
     attachmentMaxSize: attachmentMaxSize(f.attachmentMaxSize),
     attachmentsPerMessage: attachmentsPerMessage(f.attachmentsPerMessage),
+    ...attachmentStreamedMaxSize(f.attachmentStreamedMaxSize),
   };
 }
 
@@ -235,6 +260,7 @@ export function parseProtectedChannelsFeature(
     attachments: raw.attachments === true,
     attachmentMaxSize: attachmentMaxSize(raw.attachment_max_size),
     attachmentsPerMessage: attachmentsPerMessage(raw.attachments_per_message),
+    ...attachmentStreamedMaxSize(raw.attachment_max_size),
   };
 }
 

@@ -216,5 +216,19 @@
       "store_io",
       "protocol"
     ]
+  },
+  "send": {
+    "_about": "Phase 4 send side (large encrypted uploads): the Error variant appended after the three transfer errors, its fields as they cross IPC, and the words appended to TransferPause / TransferFail, snake_case, in enum order. The transfer block above stays pinned to its own commit; at source_commit each reason enum is the transfer block's list followed by the appended words here. Read with git show in source_repo; protectedTextTypes.test.ts fails (never skips) when it cannot read them.",
+    "source_file": "acutest-desktop/src-tauri/e2ee-core/src/error.rs",
+    "source_repo": "/home/mcp/sloga-desktop",
+    "source_commit": "115edebf543f3ac849b5818cabb658ed0403a45f",
+    "source_sha256": "5dd98346e70874a5ffe486c7d10c1786b3ef1e890cecd56b2c17358484f6a090",
+    "tags": ["recipients_lack_large_files"],
+    "recipients_lack_large_files_fields": [
+      ["peer_device_ids", "Vec<String>"],
+      ["own_device_ids", "Vec<String>"]
+    ],
+    "pause_reasons_appended": ["sessions"],
+    "fail_reasons_appended": ["refused"]
   }
 }

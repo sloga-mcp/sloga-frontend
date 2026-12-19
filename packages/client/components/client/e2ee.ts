@@ -38,6 +38,7 @@
  * webview storage for this account, since not every shell can list them.
  */
 import { Capacitor, registerPlugin } from "@capacitor/core";
+import { t } from "@lingui/core/macro";
 import { ReactiveMap } from "@solid-primitives/map";
 import type { Accessor } from "solid-js";
 import { ulid } from "ulid";
@@ -58,9 +59,18 @@ import {
 } from "stoat.js";
 
 import {
+  encryptedLimit,
+  primeSendLimit,
+  routeFor,
+  setSendClamp,
+} from "../common/lib/e2eeSendLimit.ts";
+import {
   E2EE_CONFIRM_MAX_DESKTOP,
   E2EE_CONFIRM_MAX_MOBILE,
+  E2EE_SEND_FALLBACK_MAX,
   isChunkedSize,
+  LEGACY_ONE_SHOT,
+  parseSendClamp,
 } from "../common/lib/e2eeSizes.ts";
 import { purgeSensitive } from "../common/lib/translation";
 import type { ResumeCommitRef, ResumePrefetch } from "../rtc/mlsRejoinPolicy";
@@ -123,6 +133,7 @@ import {
   silentAction,
   stringList,
   SWEEP_AFTER,
+  timedFileRefusal,
   timedSendDecision,
   unreadAfterRemoval,
 } from "./e2eeEphemeral.ts";
@@ -293,6 +304,12 @@ import {
   fetchProtectedChannelsFlag,
   FlagRereadGate,
 } from "./protectedChannelsFlag";
+import {
+  recipientsLackLargeFilesCopy,
+  uploadBusyCopy,
+  uploadFailCopy,
+  uploadPauseCopy,
+} from "./protectedCopy";
 import { type OwnListingRequest, OwnListingCache } from "./protectedOwnListing";
 import {
   type AndroidProbe,
@@ -370,6 +387,9 @@ import {
   type TextCommandArgs,
   type TextCommandResult,
   type TimelineMarker,
+  type TransferPauseReason,
+  parseSendError,
+  parseTransferError,
   TEXT_ATTACHMENT_COMMANDS,
   TEXT_CHUNKED_COMMANDS,
   TEXT_COMMANDS,
@@ -810,6 +830,220 @@ export type { ChunkedTarget, ChunkedView };
  */
 const ATTACHMENT_PROGRESS_EVENT = "e2ee-attachment-progress";
 
+// ---- Large encrypted sends (files above 20 MiB) ----
+
+/** Plaintext bytes per stream push on the desktop shells (native takes 16 MiB) */
+const LARGE_PUSH_DESKTOP = 4 * 1024 * 1024;
+
+/**
+ * Plaintext bytes per stream push on Android and iOS: 1 MiB, which is
+ * 1_398_104 base64 characters, the most their plugins decode
+ */
+const LARGE_PUSH_PHONE = 1024 * 1024;
+
+/** The longest one-shot ciphertext a DM file fetch reads (AE2A of 90 MB) */
+const ONE_SHOT_CIPHERTEXT_MAX = 90_001_388;
+
+/** Where an upload of a large file is: native reads it back, then sends it. */
+export type UploadProgress = {
+  done: number;
+  total: number;
+  phase: "hash" | "upload";
+};
+
+/** A large file this device has not finished sending (native's list). */
+export type PendingLargeUpload = {
+  local_id: string;
+  scope: string;
+  channel_id: string | null;
+  size: number;
+  parts_done: number;
+};
+
+/** Upload progress by local id, for the uploads this page started only. */
+const uploadProgress = new ReactiveMap<string, UploadProgress>();
+
+/** The local ids this page is uploading now; progress of others is ignored. */
+const uploadsStarted = new Set<string>();
+
+/**
+ * How far the upload of a large file this page started has got. Reactive.
+ * Undefined before its first progress event and once it ended.
+ * @param localId The file's local id
+ */
+export function uploadProgressOf(localId: string): UploadProgress | undefined {
+  return uploadProgress.get(localId);
+}
+
+/**
+ * Record one `e2ee-attachment-progress` payload if it is an upload this
+ * page started. Downloads share the event: their local ids are not started
+ * here and their phases are not `hash` or `upload`.
+ * @returns The progress recorded, or undefined when it was ignored
+ */
+function noteUploadProgress(payload: unknown): UploadProgress | undefined {
+  if (typeof payload !== "object" || payload === null) return undefined;
+  const {
+    local_id: localId,
+    done,
+    total,
+    phase,
+  } = payload as Record<string, unknown>;
+  if (typeof localId !== "string" || !uploadsStarted.has(localId)) {
+    return undefined;
+  }
+  if (phase !== "hash" && phase !== "upload") return undefined;
+  if (
+    typeof done !== "number" ||
+    typeof total !== "number" ||
+    !Number.isSafeInteger(done) ||
+    !Number.isSafeInteger(total) ||
+    done < 0 ||
+    done > total
+  ) {
+    return undefined;
+  }
+  const progress: UploadProgress = { done, total, phase };
+  uploadProgress.set(localId, progress);
+  return progress;
+}
+
+/** Forget a local id's upload: no more progress is taken for it. */
+function endUploadProgress(localId: string): void {
+  uploadsStarted.delete(localId);
+  uploadProgress.delete(localId);
+}
+
+/** One entry of native's pending upload list, if it is well formed. */
+function isPendingLargeUpload(entry: unknown): entry is PendingLargeUpload {
+  if (typeof entry !== "object" || entry === null) return false;
+  const e = entry as Record<string, unknown>;
+  return (
+    typeof e.local_id === "string" &&
+    typeof e.scope === "string" &&
+    (e.channel_id === null || typeof e.channel_id === "string") &&
+    Number.isSafeInteger(e.size) &&
+    Number.isSafeInteger(e.parts_done)
+  );
+}
+
+/**
+ * The build's cap on encrypted sends: `E2EE_SEND_CLAMP` in `env.ts`, read
+ * the same way here, since env.ts reads `import.meta.env` when it loads and
+ * a bundle of this file outside Vite has none (`translation.ts` does the
+ * same). Where the setting cannot be read at all, the fallback cap.
+ */
+function buildSendClamp(): number | null {
+  try {
+    return parseSendClamp(import.meta.env.VITE_CFG_E2EE_MAX_ATTACHMENT_SIZE);
+  } catch {
+    return E2EE_SEND_FALLBACK_MAX;
+  }
+}
+
+/**
+ * A one-shot file's ciphertext, never more than `cap` bytes in memory. With
+ * a declared length the buffer is made once at that length and the body
+ * must fill it exactly; a declared length above `cap`, or a body longer or
+ * shorter than declared, is refused. Without one the body may grow to
+ * `cap` and no further. Throws on a refusal.
+ * @param response The answer of the file fetch, status checked
+ * @param cap The most bytes read
+ */
+async function readBoundedBody(
+  response: Response,
+  cap: number,
+): Promise<Uint8Array> {
+  const header = response.headers.get("content-length");
+  let declared: number | null = null;
+  if (header !== null) {
+    declared = /^[0-9]+$/.test(header) ? Number(header) : NaN;
+    if (!Number.isSafeInteger(declared) || declared > cap) {
+      throw new Error("length refused");
+    }
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("no body");
+  const limit = declared ?? cap;
+  const whole = declared !== null ? new Uint8Array(declared) : null;
+  const parts: Uint8Array[] = [];
+  let filled = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (filled + value.byteLength > limit) throw new Error("too long");
+      if (whole) whole.set(value, filled);
+      else parts.push(value);
+      filled += value.byteLength;
+    }
+  } catch (error) {
+    void reader.cancel().catch(() => {});
+    throw error;
+  }
+  if (whole) {
+    if (filled !== declared) throw new Error("too short");
+    return whole;
+  }
+  const joined = new Uint8Array(filled);
+  let at = 0;
+  for (const part of parts) {
+    joined.set(part, at);
+    at += part.byteLength;
+  }
+  return joined;
+}
+
+/**
+ * Large encrypted sends on Android: each command has a plugin method of its
+ * own, its camelCase name without `e2ee_`, except the upload, whose name
+ * `attachmentUpload` is taken by the whole-file upload. iOS serves the same
+ * commands through `call`. Channel files are not sent this way yet.
+ */
+const ANDROID_LARGE_SEND_METHODS = {
+  e2ee_attachment_stream_begin: "attachmentStreamBegin",
+  e2ee_attachment_stream_push: "attachmentStreamPush",
+  e2ee_attachment_stream_finish: "attachmentStreamFinish",
+  e2ee_attachment_stream_abort: "attachmentStreamAbort",
+  e2ee_attachment_upload: "attachmentUploadLarge",
+  e2ee_attachment_upload_cancel: "attachmentUploadCancel",
+  e2ee_attachment_upload_discard: "attachmentUploadDiscard",
+  e2ee_attachment_uploads_pending: "attachmentUploadsPending",
+  e2ee_attachment_upload_limits: "attachmentUploadLimits",
+  e2ee_attachment_owed_flush: "attachmentOwedFlush",
+  e2ee_attachment_send_check: "attachmentSendCheck",
+  e2ee_attachment_send_precheck: "attachmentSendPrecheck",
+} as const;
+
+type AndroidLargeSendMethod =
+  (typeof ANDROID_LARGE_SEND_METHODS)[keyof typeof ANDROID_LARGE_SEND_METHODS];
+
+/** The Android method of a large-send command, if it is one. */
+function androidLargeSendMethod(
+  command: string,
+): AndroidLargeSendMethod | undefined {
+  return Object.hasOwn(ANDROID_LARGE_SEND_METHODS, command)
+    ? ANDROID_LARGE_SEND_METHODS[
+        command as keyof typeof ANDROID_LARGE_SEND_METHODS
+      ]
+    : undefined;
+}
+
+/**
+ * The `x-offset` of a stream push as a number: plain decimal digits of a
+ * whole number up to 2^53 - 1. Anything else is refused before a call.
+ */
+function pushOffset(header: string | undefined): number {
+  const offset =
+    typeof header === "string" && /^[0-9]+$/.test(header)
+      ? Number(header)
+      : NaN;
+  if (!Number.isSafeInteger(offset)) {
+    throw { type: "invalid_argument", field: "offset" };
+  }
+  return offset;
+}
+
 type HistoryRow = {
   id: string;
   conversation: string;
@@ -1133,7 +1367,11 @@ export class E2EESendError extends Error {
       /** Files for a chat that a text message has to encrypt first. */
       | "first_file"
       /** Refused as asked (`E2EESendRefusedError`). */
-      | "refused",
+      | "refused"
+      /** A file above what this device sends encrypted. Nothing was sent. */
+      | "too_large"
+      /** A large file's upload stopped; it can resume (`E2EEUploadPausedError`). */
+      | "upload_paused",
   ) {
     super(message);
     this.name = "E2EESendError";
@@ -1142,14 +1380,19 @@ export class E2EESendError extends Error {
 
 /**
  * A send refused because what was asked of it cannot be honored: a timer the
- * other person's app, or this one, does not know, or a message id the core
- * will not send again. Nothing was sent, and nothing was sent without the
+ * other person's app, or this one, does not know, a message id the core
+ * will not send again, or a file above 20 MiB that a device in the chat
+ * cannot receive yet. Nothing was sent, and nothing was sent without the
  * timer. `permanent`: the same entry will be refused again as it stands.
  */
 export class E2EESendRefusedError extends E2EESendError {
   readonly reason: SendRefusal;
   readonly permanent: boolean;
-  /** `peer_lacks` only: the devices that cannot honor it. */
+  /**
+   * `peer_lacks`: the devices that cannot honor it.
+   * `recipients_lack_large_files`: the other people's devices, then this
+   * account's own, that cannot receive the file yet.
+   */
   readonly deviceIds: string[];
 
   constructor(reason: SendRefusal, deviceIds: string[] = []) {
@@ -1158,12 +1401,42 @@ export class E2EESendRefusedError extends E2EESendError {
         ? "This person's app can't receive disappearing messages yet. Nothing was sent."
         : reason === "shell_lacks"
           ? "Update Sloga to send disappearing messages in encrypted chats. Nothing was sent."
-          : "The message could not be encrypted as asked. Nothing was sent.",
+          : reason === "recipients_lack_large_files"
+            ? // A device in the chat (theirs, or another of this account's)
+              // has not shown it can receive a file above 20 MiB
+              recipientsLackLargeFilesCopy()
+            : reason === "timed_file_too_large"
+              ? t`Disappearing messages can't include files larger than 90 MB. Nothing was sent.`
+              : "The message could not be encrypted as asked. Nothing was sent.",
       "refused",
     );
     this.reason = reason;
     this.permanent = reason !== "shell_unknown";
     this.deviceIds = deviceIds;
+  }
+}
+
+/**
+ * The upload of a large file stopped and can resume: native keeps the
+ * encrypted file and its upload session (about a day). Nothing was sent.
+ * Uploading `localId` again resumes it. `reason` is native's; native's
+ * earliest retry is `retryAfterSecs` (0 when it knows none).
+ */
+export class E2EEUploadPausedError extends E2EESendError {
+  readonly localId: string;
+  readonly reason: TransferPauseReason;
+  readonly retryAfterSecs: number;
+
+  constructor(
+    localId: string,
+    reason: TransferPauseReason,
+    retryAfterSecs: number,
+  ) {
+    super(uploadPauseCopy(reason), "upload_paused");
+    this.name = "E2EEUploadPausedError";
+    this.localId = localId;
+    this.reason = reason;
+    this.retryAfterSecs = retryAfterSecs;
   }
 }
 
@@ -2048,6 +2321,13 @@ class ElectronTransport implements NativeTransport {
         };
       } else if (command === "e2ee_attachment_store") {
         payload = { localId: headers["x-local-id"], body: args };
+      } else if (command === "e2ee_attachment_stream_push") {
+        // Typed args and the body together; the offset a u53 number
+        payload = {
+          localId: headers["x-local-id"],
+          offset: pushOffset(headers["x-offset"]),
+          body: args,
+        };
       } else if (command === "e2ee_text_attachment_prepare") {
         payload = { ...prepareArgsOf(headers), body: args };
       } else if (command === "e2ee_text_attachment_store") {
@@ -2189,6 +2469,46 @@ type E2eeCapacitorPlugin = {
     options: Record<string, unknown>,
   ): Promise<{ json: string }>;
   networkMetered(options: Record<string, unknown>): Promise<{ json: string }>;
+  /**
+   * Large encrypted sends (P4 send), Android only: one method per command
+   * (`ANDROID_LARGE_SEND_METHODS`), the same arguments as the desktop.
+   */
+  attachmentStreamBegin(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  attachmentStreamPush(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  attachmentStreamFinish(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  attachmentStreamAbort(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  attachmentUploadLarge(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  attachmentUploadCancel(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  attachmentUploadDiscard(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  attachmentUploadsPending(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  attachmentUploadLimits(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  attachmentOwedFlush(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  attachmentSendCheck(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  attachmentSendPrecheck(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
   /** Native-dialog CREATE: mints + displays the code, returns the bundle */
   backupCreate(options: Record<string, unknown>): Promise<{ json: string }>;
   /** Native-dialog ROTATE: as create, continuing the generation counter */
@@ -2435,6 +2755,20 @@ class CapacitorTransport implements NativeTransport {
         return JSON.parse(json) as T;
       }
 
+      // A large file's stream push (P4 send): the slice as base64 with its
+      // local id and offset, on Android and iOS alike
+      if (
+        command === "e2ee_attachment_stream_push" &&
+        args instanceof Uint8Array
+      ) {
+        const headers = options?.headers ?? {};
+        args = {
+          localId: headers["x-local-id"],
+          offset: pushOffset(headers["x-offset"]),
+          plaintextBase64: bytesToBase64(args),
+        };
+      }
+
       let callArgs: Record<string, unknown>;
       if (args instanceof Uint8Array) {
         // Desktop raw-body convention → base64 + explicit fields. Only
@@ -2451,6 +2785,16 @@ class CapacitorTransport implements NativeTransport {
         };
       } else {
         callArgs = args ?? {};
+      }
+
+      // Android: the large-send commands are methods of their own
+      const method =
+        Capacitor.getPlatform() === "android"
+          ? androidLargeSendMethod(command)
+          : undefined;
+      if (method !== undefined) {
+        const { json } = await this.#plugin[method](callArgs);
+        return JSON.parse(json) as T;
       }
 
       const { json } = await this.#plugin.call({
@@ -2955,6 +3299,20 @@ export class E2EEBridge implements E2EEAdapter {
   #fetchingAttachments = new Set<string>();
 
   /**
+   * Large sends (files above 20 MiB): this page's uploads run one at a time
+   * on their own chain, apart from the chunked download queue.
+   */
+  #uploadTail: Promise<void> = Promise.resolve();
+  /** The progress subscription, once the first upload asked for it. */
+  #uploadProgressSub: Promise<() => void> | null = null;
+  /** The caller's progress callback of each upload running. */
+  #uploadCallbacks = new Map<string, (fraction: number) => void>();
+  /** The plaintext size of each large file prepared on this page. */
+  #largeSizes = new Map<string, number>();
+  /** The limit and the owed cleanup are asked for once per bridge. */
+  #largeSignedIn = false;
+
+  /**
    * Files above the chunked floor (Phase 4): one queue for the page, its
    * progress kept by local id apart from `attachmentMeta` (which every
    * re-inject overwrites). Native downloads, verifies and saves them; the
@@ -3321,6 +3679,8 @@ export class E2EEBridge implements E2EEAdapter {
   constructor(client: Client) {
     this.#client = client;
     this.#transport = createNativeTransport();
+    // The build's cap on encrypted sends, if it sets one
+    setSendClamp(buildSendClamp());
 
     // A deleted account loses its Encrypted-only flag with the account.
     // That is not "turned off": the peer is forgotten instead.
@@ -4294,6 +4654,8 @@ export class E2EEBridge implements E2EEAdapter {
     this.#settleClaim(accepted);
     // Signed in: the DM acks earlier downloads still owe, once per page
     if (accepted) this.#chunkedAckFlushOnce();
+    // and the large-file limit, and the upload cleanup native still owes
+    if (accepted) this.#largeSendsAfterSignIn();
 
     if (!accepted) {
       // Multi-device refusals (plan D4/D8) say why, so neither needs the
@@ -5370,6 +5732,14 @@ export class E2EEBridge implements E2EEAdapter {
     // verdict, so it holds when a first send turns encrypted on the way.
     const options = this.#sendOptionsOf(data);
     this.#refuseStrayServerTimer(data, options);
+    // A timed message carries no file above 90 MB (native refuses it too)
+    const timedRefusal = timedFileRefusal(
+      options.ttlS,
+      (data.e2eeAttachments ?? []).flatMap(
+        (id) => this.#largeSizes.get(id) ?? [],
+      ),
+    );
+    if (timedRefusal) throw new E2EESendRefusedError(timedRefusal);
     const result = await this.#encryptWithBundles(
       peerId,
       content,
@@ -5692,6 +6062,7 @@ export class E2EEBridge implements E2EEAdapter {
     const selfId = this.#client.user!.id;
     const prefetchedMembers: string[] = [];
     let selfPrefetched = false;
+    let largeRetried = false;
     for (const id of new Set([selfId, ...memberIds])) {
       const flagged =
         id === selfId ? this.#selfDevicesUnpinned : this.#bundleNeeded.has(id);
@@ -5759,6 +6130,21 @@ export class E2EEBridge implements E2EEAdapter {
             "This encrypted group is too large to send to (too many member devices).",
             "native",
           );
+        }
+        const lacking = parseSendError(raw);
+        if (lacking) {
+          // As for a direct message: every listing read once, one more try
+          if (!largeRetried) {
+            largeRetried = true;
+            for (const id of new Set([selfId, ...memberIds])) {
+              await this.#reconcileDevices(id).catch(() => null);
+            }
+            continue;
+          }
+          throw new E2EESendRefusedError("recipients_lack_large_files", [
+            ...lacking.peerDeviceIds,
+            ...lacking.ownDeviceIds,
+          ]);
         }
         if (withOptions && isUnknownCommand("e2ee_encrypt_group_with", raw)) {
           throw this.#withCommandUnknown(send);
@@ -7287,6 +7673,7 @@ export class E2EEBridge implements E2EEAdapter {
     let peerBundle: unknown = null;
     let selfBundle: unknown = null;
     let capabilityRetried = false;
+    let largeRetried = false;
 
     // Decided before anything is fetched or encrypted: a timed message on a
     // shell without the command is refused here, for good
@@ -7372,6 +7759,25 @@ export class E2EEBridge implements E2EEAdapter {
           attempt--;
           peerBundle = await this.#freshCapability(peerId, peerBundle);
           continue;
+        }
+
+        const lacking = parseSendError(error);
+        if (lacking) {
+          // A file above 20 MiB that a device here has not shown it can
+          // receive. Their devices, or this account's, may have updated
+          // since this one last looked: read both listings once, try once
+          // more. Never `peer_lacks`, and never sent without the file
+          if (!largeRetried) {
+            largeRetried = true;
+            attempt--;
+            peerBundle = await this.#freshCapability(peerId, peerBundle);
+            await this.#reconcileDevices(selfId).catch(() => null);
+            continue;
+          }
+          throw new E2EESendRefusedError("recipients_lack_large_files", [
+            ...lacking.peerDeviceIds,
+            ...lacking.ownDeviceIds,
+          ]);
         }
 
         if (native.type === "needs_bundle" && attempt < 2) {
@@ -8296,11 +8702,27 @@ export class E2EEBridge implements E2EEAdapter {
    * `textWentPlain`: these files follow a text message of the same draft
    * that just went out unencrypted (see `willSplitFirstSend`), so they are
    * not held back for a text message.
+   *
+   * Each file's route is decided by its size before any byte is read
+   * (`routeFor`): up to 20 MiB it is read whole as before; above that it is
+   * streamed into native a slice at a time and native uploads it (one
+   * upload at a time on this page); above the encrypted limit it is
+   * refused. `largeLocalIds[i]` is the local id of item `i` streamed on an
+   * earlier try: it is not streamed again, only uploaded (native answers a
+   * finished upload's blob id at once). `onLargeLocalId(i, id)` gives the
+   * id of each large file once it is streamed. A paused upload throws
+   * `E2EEUploadPausedError`. `signal`: aborted, streaming stops before its
+   * next slice (native's stream is abandoned) and no upload starts.
    */
   async prepareDraftAttachments(
     channel: Channel,
     items: E2EEDraftFile[],
-    options?: { textWentPlain?: boolean },
+    options?: {
+      textWentPlain?: boolean;
+      largeLocalIds?: (string | undefined)[];
+      onLargeLocalId?: (index: number, localId: string) => void;
+      signal?: AbortSignal;
+    },
   ): Promise<string[] | null> {
     const isGroup = channel.type === "Group";
     if (channel.type !== "DirectMessage" && !isGroup) return null;
@@ -8426,6 +8848,14 @@ export class E2EEBridge implements E2EEAdapter {
 
     // ---- encrypt mode: plaintext bytes never leave the device ----
 
+    // Every file's route by its size alone, before a byte of any is read. A
+    // file above the encrypted limit is refused here, never sent plain
+    const routes = items.map(({ file }) => routeFor(file.size, "dm"));
+    if (routes.includes("refuse")) throw this.#largeTooLarge();
+    const largeSizes = items.flatMap(({ file }, index) =>
+      routes[index] === "whole" ? [] : [file.size],
+    );
+
     // Recipient devices declared on the blob (active pins of every audience
     // member / the peer + our own other devices — mirrors the fan-out)
     const recipients = isGroup
@@ -8445,8 +8875,52 @@ export class E2EEBridge implements E2EEAdapter {
       );
     }
 
+    // A large file streamed on an earlier try is not streamed again
+    const reusedIds = items.map((_, index) => {
+      const earlier = options?.largeLocalIds?.[index];
+      return routes[index] !== "whole" &&
+        typeof earlier === "string" &&
+        earlier !== ""
+        ? earlier
+        : undefined;
+    });
+    if (options?.signal?.aborted && largeSizes.length) {
+      throw this.#largeCancelled();
+    }
+    // Before any file is read or uploaded: can every device of the chat
+    // receive files this large (the sizes of all of them, once)
+    if (
+      routes.some(
+        (route, index) => route !== "whole" && reusedIds[index] === undefined,
+      )
+    ) {
+      await this.#largeChecked(channel, conversationId, isGroup, true, {
+        selfUserId: this.#client.user!.id,
+        conversation: conversationId,
+        sizes: largeSizes,
+      });
+    }
+
     const localIds: string[] = [];
-    for (const { file, onProgress } of items) {
+    const largeIds: string[] = [];
+    for (const [index, { file, onProgress }] of items.entries()) {
+      if (routes[index] !== "whole") {
+        // Above 20 MiB: streamed, then uploaded by native; never read whole
+        const reused = reusedIds[index];
+        if (options?.signal?.aborted) throw this.#largeCancelled();
+        const localId =
+          reused ??
+          (await this.#largeStream(conversationId, file, options?.signal));
+        if (reused === undefined) options?.onLargeLocalId?.(index, localId);
+        this.#largeSizes.set(localId, file.size);
+        // Streamed and reported: the caller can discard it by id
+        if (options?.signal?.aborted) throw this.#largeCancelled();
+        await this.#largeUpload(localId, onProgress);
+        largeIds.push(localId);
+        localIds.push(localId);
+        continue;
+      }
+
       const plaintext = new Uint8Array(await file.arrayBuffer());
 
       const prepared = await this.#invoke<{
@@ -8501,7 +8975,367 @@ export class E2EEBridge implements E2EEAdapter {
       localIds.push(prepared.local_id);
     }
 
+    if (largeIds.length) {
+      // Before the envelope: every device the message goes to can receive
+      // these files
+      await this.#largeChecked(channel, conversationId, isGroup, false, {
+        selfUserId: this.#client.user!.id,
+        localIds: largeIds,
+        conversation: conversationId,
+      });
+    }
+
     return localIds;
+  }
+
+  // ---- Large sends (files above 20 MiB) ----
+
+  /** A file this device does not send encrypted: refused, never sent plain. */
+  #largeTooLarge(): E2EESendError {
+    return new E2EESendError(uploadFailCopy("too_large"), "too_large");
+  }
+
+  /** The caller stopped a large send (`signal`). Nothing was sent. */
+  #largeCancelled(): E2EESendError {
+    return new E2EESendError(uploadPauseCopy("cancelled"), "delivery_failed");
+  }
+
+  /**
+   * What a failed large-send call throws. Never a plaintext fallback: a
+   * shell without the command refuses the file as too large; a refusal
+   * native does not name, or an answer that is not one, fails the send.
+   * @param error What native rejected with
+   * @param command The command that was asked
+   * @param localId The file whose upload this was, so a pause can resume;
+   * absent while the file is still being streamed (nothing to resume)
+   */
+  #largeError(
+    error: unknown,
+    command: string,
+    localId?: string,
+  ): E2EESendError {
+    if (error instanceof E2EESendError) return error;
+    if (isMissingCommandError(error) || isUnknownCommand(command, error)) {
+      return this.#largeTooLarge();
+    }
+    const send = parseSendError(error);
+    if (send) {
+      return new E2EESendRefusedError("recipients_lack_large_files", [
+        ...send.peerDeviceIds,
+        ...send.ownDeviceIds,
+      ]);
+    }
+    const transfer = parseTransferError(error);
+    switch (transfer?.tag) {
+      case "transfer_paused":
+        return localId === undefined
+          ? new E2EESendError(
+              uploadPauseCopy(transfer.reason),
+              "delivery_failed",
+            )
+          : new E2EEUploadPausedError(
+              localId,
+              transfer.reason,
+              transfer.retryAfterSecs,
+            );
+      case "transfer_failed":
+        return new E2EESendError(
+          uploadFailCopy(transfer.reason),
+          "delivery_failed",
+        );
+      case "transfer_busy":
+        return new E2EESendError(uploadBusyCopy(), "delivery_failed");
+      default:
+        return new E2EESendError(
+          "The encrypted attachment could not be uploaded. Nothing was sent unencrypted.",
+          "delivery_failed",
+        );
+    }
+  }
+
+  /**
+   * Ask native whether every device of the chat can receive these large
+   * files: the precheck by sizes before any is streamed, or the check by
+   * local ids before the envelope. Refused once: the device listings are
+   * read again (theirs and this account's) and native asked once more;
+   * refused again, the send is refused.
+   */
+  async #largeChecked(
+    channel: Channel,
+    conversationId: string,
+    isGroup: boolean,
+    precheck: boolean,
+    args: Record<string, unknown>,
+  ): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.#invoke(
+          precheck
+            ? "e2ee_attachment_send_precheck"
+            : "e2ee_attachment_send_check",
+          args,
+        );
+        return;
+      } catch (error) {
+        if (attempt === 0 && parseSendError(error)) {
+          await this.#largeFreshListings(channel, conversationId, isGroup);
+          continue;
+        }
+        throw this.#largeError(
+          error,
+          precheck
+            ? "e2ee_attachment_send_precheck"
+            : "e2ee_attachment_send_check",
+        );
+      }
+    }
+  }
+
+  /** Read the chat's device listings and this account's again. Best effort. */
+  async #largeFreshListings(
+    channel: Channel,
+    conversationId: string,
+    isGroup: boolean,
+  ): Promise<void> {
+    try {
+      if (isGroup) await this.groupReconcile(channel);
+      else await this.#reconcileDevices(conversationId);
+    } catch (error) {
+      console.warn("[e2ee] device listing refresh failed:", errorName(error));
+    }
+    try {
+      await this.#reconcileDevices(this.#client.user!.id);
+    } catch (error) {
+      console.warn("[e2ee] device listing refresh failed:", errorName(error));
+    }
+  }
+
+  /**
+   * Stream one large file into native, one slice in memory at a time (4 MiB
+   * on the desktop shells, 1 MiB on Android and iOS), each at its offset.
+   * Native encrypts it once, to a fixed file. Any failure, or `signal`
+   * aborted before a slice, abandons the stream. Resolves the file's local
+   * id.
+   */
+  async #largeStream(
+    conversationId: string,
+    file: File,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    if (signal?.aborted) throw this.#largeCancelled();
+    let localId: unknown;
+    try {
+      localId = await this.#invoke<unknown>("e2ee_attachment_stream_begin", {
+        peerUserId: conversationId,
+        name: file.name || "attachment",
+        mime: file.type || "application/octet-stream",
+        total: file.size,
+      });
+    } catch (error) {
+      throw this.#largeError(error, "e2ee_attachment_stream_begin");
+    }
+    if (typeof localId !== "string" || localId === "") {
+      throw this.#largeError(null, "e2ee_attachment_stream_begin");
+    }
+    const step = this.#transport.nativeBlobTransfer
+      ? LARGE_PUSH_PHONE
+      : LARGE_PUSH_DESKTOP;
+    let command = "e2ee_attachment_stream_push";
+    try {
+      for (let offset = 0; offset < file.size; offset += step) {
+        if (signal?.aborted) throw this.#largeCancelled();
+        const end = Math.min(offset + step, file.size);
+        const bytes = new Uint8Array(
+          await file.slice(offset, end).arrayBuffer(),
+        );
+        // The file changed under the read
+        if (bytes.byteLength !== end - offset) {
+          throw { type: "transfer_failed", reason: "store_io" };
+        }
+        await this.#invoke("e2ee_attachment_stream_push", bytes, {
+          headers: { "x-local-id": localId, "x-offset": String(offset) },
+        });
+      }
+      command = "e2ee_attachment_stream_finish";
+      const prepared = await this.#invoke<{ local_id?: unknown } | null>(
+        "e2ee_attachment_stream_finish",
+        { localId },
+      );
+      if (prepared?.local_id !== localId) throw null;
+    } catch (error) {
+      void this.#invoke("e2ee_attachment_stream_abort", { localId }).catch(
+        () => {},
+      );
+      throw this.#largeError(error, command);
+    }
+    return localId;
+  }
+
+  /**
+   * Have native upload one streamed file, after every upload this page
+   * started before it. Native computes the recipients and builds every
+   * address; this sends ids, the autumn base and the session token only.
+   */
+  #largeUpload(
+    localId: string,
+    onProgress?: (fraction: number) => void,
+  ): Promise<string> {
+    const run = this.#uploadTail.then(() =>
+      this.#largeUploadNow(localId, onProgress),
+    );
+    this.#uploadTail = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
+  }
+
+  async #largeUploadNow(
+    localId: string,
+    onProgress?: (fraction: number) => void,
+  ): Promise<string> {
+    await this.#watchUploadProgress();
+    uploadsStarted.add(localId);
+    if (onProgress) this.#uploadCallbacks.set(localId, onProgress);
+    let blobId: unknown;
+    try {
+      blobId = await this.#invoke<unknown>("e2ee_attachment_upload", {
+        selfUserId: this.#client.user!.id,
+        localId,
+        ...this.#chunkedAuth(),
+        // The direct store transport stays off in this release
+        allowDirect: false,
+      });
+    } catch (error) {
+      throw this.#largeError(error, "e2ee_attachment_upload", localId);
+    } finally {
+      endUploadProgress(localId);
+      this.#uploadCallbacks.delete(localId);
+    }
+    if (typeof blobId !== "string" || blobId === "") {
+      throw this.#largeError(null, "e2ee_attachment_upload");
+    }
+    onProgress?.(1);
+    return blobId;
+  }
+
+  /** Listen to upload progress, once per bridge; a shell without it: none. */
+  #watchUploadProgress(): Promise<() => void> {
+    this.#uploadProgressSub ??= this.#transport
+      .subscribeAttachmentProgress((payload) => {
+        const progress = noteUploadProgress(payload);
+        if (progress?.phase === "upload" && progress.total > 0) {
+          this.#uploadCallbacks.get(
+            (payload as { local_id: string }).local_id,
+          )?.(progress.done / progress.total);
+        }
+      })
+      .catch(() => () => {});
+    return this.#uploadProgressSub;
+  }
+
+  /** Stop listening to upload progress (dispose). */
+  #stopLargeSends(): void {
+    const subscription = this.#uploadProgressSub;
+    this.#uploadProgressSub = null;
+    void subscription?.then((stop) => stop()).catch(() => {});
+  }
+
+  /**
+   * After an accepted claim, once per bridge: read the large-file limit
+   * (`primeSendLimit`) and send the upload cleanup native still owes.
+   */
+  #largeSendsAfterSignIn(): void {
+    if (!IS_MAIN_WINDOW || !nativeE2EEAvailable() || this.#largeSignedIn) {
+      return;
+    }
+    this.#largeSignedIn = true;
+    void primeSendLimit(() => this.fetchUploadLimits());
+    void this.#owedFlush();
+  }
+
+  /** Native's owed upload aborts and blob deletes. Never rejects. */
+  async #owedFlush(): Promise<void> {
+    try {
+      await this.#invoke("e2ee_attachment_owed_flush", this.#chunkedAuth());
+    } catch {
+      // A shell without the command owes nothing; the next page tries again
+    }
+  }
+
+  /**
+   * The largest file this device sends encrypted, as the server says
+   * (native `upload_limits`; 20_000_000 when the server says none). Rejects
+   * on a failure or an answer that is not a size: `e2eeSendLimit.ts` keeps
+   * its fallback then.
+   */
+  async fetchUploadLimits(): Promise<number> {
+    const answer = await this.#invoke<unknown>(
+      "e2ee_attachment_upload_limits",
+      this.#chunkedAuth(),
+    );
+    if (
+      typeof answer !== "number" ||
+      !Number.isSafeInteger(answer) ||
+      answer <= 0
+    ) {
+      throw { type: "malformed" };
+    }
+    return answer;
+  }
+
+  /**
+   * Upload a large file streamed earlier, by its local id only (Resume,
+   * after a pause or a restart). After this page's other uploads, as
+   * `prepareDraftAttachments` does. Resolves its blob id, at once when it
+   * is uploaded already; rejects as `prepareDraftAttachments` does
+   * (`E2EEUploadPausedError`, `E2EESendError`).
+   */
+  async resumeLargeUpload(localId: string): Promise<unknown> {
+    return this.#largeUpload(localId);
+  }
+
+  /**
+   * Stop the running upload of a large file. It pauses: native keeps its
+   * session, and its `prepareDraftAttachments` rejects with
+   * `E2EEUploadPausedError` (`cancelled`).
+   */
+  async cancelLargeUpload(localId: string): Promise<void> {
+    await this.#invoke("e2ee_attachment_upload_cancel", { localId });
+  }
+
+  /**
+   * Give up a large direct-message file that was not sent: its upload
+   * stops, native deletes its encrypted copy and ends the upload on the
+   * server (now, or once it can).
+   */
+  async discardLargeUpload(localId: string): Promise<void> {
+    endUploadProgress(localId);
+    this.#largeSizes.delete(localId);
+    await this.#invoke("e2ee_attachment_upload_discard", {
+      channelId: null,
+      localId,
+      ...this.#chunkedAuth(),
+    });
+  }
+
+  /** Native's large files that are not sent yet (entries well formed only). */
+  async pendingLargeUploads(): Promise<PendingLargeUpload[]> {
+    const answer = await this.#invoke<unknown>(
+      "e2ee_attachment_uploads_pending",
+    );
+    if (!Array.isArray(answer)) throw { type: "malformed" };
+    return answer.filter(isPendingLargeUpload);
+  }
+
+  /**
+   * Whether a protected channel file above 20 MiB can be streamed from this
+   * page. Not in this release: this page has no channel stream send, so
+   * the answer is false whatever the shell has, and a channel file stays at
+   * the whole-file ceiling (`protectedSendCeiling`).
+   */
+  async channelStreamsAvailable(): Promise<boolean> {
+    return false;
   }
 
   /** Upload one ciphertext blob to Autumn's opaque-blob route */
@@ -8852,7 +9686,9 @@ export class E2EEBridge implements E2EEAdapter {
 
       let state: E2EEAttachmentMeta["state"];
       if (response.ok) {
-        const bytes = new Uint8Array(await response.arrayBuffer());
+        // At most one one-shot ciphertext in memory, at the length declared;
+        // a refused body leaves the file pending, as a network failure does
+        const bytes = await readBoundedBody(response, ONE_SHOT_CIPHERTEXT_MAX);
         try {
           await this.#invoke("e2ee_attachment_store", bytes, {
             headers: { "x-local-id": meta.local_id },
@@ -9497,8 +10333,15 @@ export class E2EEBridge implements E2EEAdapter {
     }
   }
 
+  /**
+   * The files of a row this page releases (`#releaseBlobs`). A file above
+   * 20 MiB is never among them: native releases those itself, on every own
+   * device, and owes the release across a restart.
+   */
   #blobIdsOf(id: string): string[] {
-    return this.attachmentsFor(id).flatMap((meta) => meta.blob_id ?? []);
+    return this.attachmentsFor(id).flatMap((meta) =>
+      meta.blob_id && meta.size <= LEGACY_ONE_SHOT ? [meta.blob_id] : [],
+    );
   }
 
   /** The "deleted" / "expired" marker of a row, if it is one. Reactive. */
@@ -11942,6 +12785,7 @@ export class E2EEBridge implements E2EEAdapter {
     this.#clearClaimRetry();
     this.#stopEphemeral();
     this.#stopReceipts();
+    this.#stopLargeSends();
     if (this.#disposed) return;
     this.#disposed = true;
     this.#claimAccepted = null;
@@ -14328,6 +15172,10 @@ export class E2EEBridge implements E2EEAdapter {
           capability: this.#ptFilesOk,
           flag: this.protectedFlag(),
           flagStripped: this.#client.isProtectedFlagStripped(channelId),
+          // No channel stream send on this page (`channelStreamsAvailable`):
+          // the whole-file ceiling holds
+          channelStreams: false,
+          encryptedLimit: encryptedLimit(),
         }),
       permitted: () =>
         this.#client.channels.get(channelId)?.havePermission("UploadFiles") ===

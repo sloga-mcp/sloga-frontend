@@ -1489,6 +1489,9 @@ export function transferPauseCopy(
       return t`Download canceled.`;
     case "confirm":
       return t`This file is large, so it isn't downloaded automatically.`;
+    // Native gives this to an upload only (`uploadPauseCopy`)
+    case "sessions":
+      return fileLoadFailedCopy();
     default: {
       const _exhaustive: never = reason;
       return fileLoadFailedCopy();
@@ -1515,6 +1518,9 @@ export function transferFailCopy(reason: TransferFailReason): string {
     case "store_io":
       return t`This file couldn't be stored on this device.`;
     case "protocol":
+      return fileLoadFailedCopy();
+    // Native gives this to an upload only (`uploadFailCopy`)
+    case "refused":
       return fileLoadFailedCopy();
     default: {
       const _exhaustive: never = reason;
@@ -1543,6 +1549,112 @@ export function transferErrorCopy(
     default: {
       const _exhaustive: never = error;
       return fileLoadFailedCopy();
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Large encrypted sends: uploads and the send check
+// ---------------------------------------------------------------------------
+
+/** An upload that ended with nothing more specific to say. */
+function uploadFailedCopy(): string {
+  return t`This file couldn't be sent.`;
+}
+
+/**
+ * A file above 20 MiB and a device in the chat (another person's or one of
+ * this account's own) that can't receive it yet. Nothing was sent.
+ */
+export function recipientsLackLargeFilesCopy(): string {
+  return t`Someone in this chat (or one of your other devices) needs to update Sloga before it can receive files this large.`;
+}
+
+/** The label of a paused upload, shown with Resume and Discard. */
+export function uploadPausedCopy(): string {
+  return t`Upload paused`;
+}
+
+/** A paused upload keeps its place on the server for about a day. */
+export function uploadResumableCopy(): string {
+  return t`You can resume it within a day.`;
+}
+
+/**
+ * Why an upload paused, shown under `uploadPausedCopy`. `disk` is also the
+ * answer when a send is refused for space before it starts. `confirm` is a
+ * download word native never gives an upload.
+ */
+export function uploadPauseCopy(reason: TransferPauseReason): string {
+  switch (reason) {
+    case "sessions":
+      return t`Too many uploads are in progress. Try again shortly.`;
+    case "feature_off":
+      return t`Large encrypted files aren't available right now.`;
+    case "network":
+      return t`The server can't be reached. Check your connection and try again.`;
+    case "rate":
+      return t`Too many requests. Try again later.`;
+    case "budget":
+      return t`You've reached the upload limit for now. Try again later.`;
+    case "frozen":
+      return t`Files can't be sent while this channel is frozen.`;
+    case "disk":
+      return t`There isn't enough free space on this device to send this file.`;
+    case "cancelled":
+      return t`Upload canceled.`;
+    case "confirm":
+      return uploadFailedCopy();
+    default: {
+      const _exhaustive: never = reason;
+      return uploadFailedCopy();
+    }
+  }
+}
+
+/** Why an upload failed. None of these is fixed by resuming. */
+export function uploadFailCopy(reason: TransferFailReason): string {
+  switch (reason) {
+    case "refused":
+      return t`The server didn't accept this file for this chat, so it wasn't sent.`;
+    case "digest":
+      return t`This file couldn't be read back correctly, so it wasn't sent. Attach it again.`;
+    case "auth":
+      return t`Your session has ended. Sign in again to send this file.`;
+    case "bad_base":
+      return t`Files can't be sent to this server.`;
+    case "gone":
+      return t`This upload expired. Attach the file again to send it.`;
+    case "too_large":
+      return t`This file is too large to send here.`;
+    case "store_io":
+      return t`This file couldn't be read on this device.`;
+    case "protocol":
+      return uploadFailedCopy();
+    default: {
+      const _exhaustive: never = reason;
+      return uploadFailedCopy();
+    }
+  }
+}
+
+/** Native's upload slots are taken; this upload did not start. */
+export function uploadBusyCopy(): string {
+  return t`Another file is uploading. Try again when it's done.`;
+}
+
+/** Any parsed transfer error (`parseTransferError`) from an upload. */
+export function uploadErrorCopy(error: TransferError): string {
+  switch (error.tag) {
+    case "transfer_paused":
+      return uploadPauseCopy(error.reason);
+    case "transfer_failed":
+      return uploadFailCopy(error.reason);
+    case "transfer_busy":
+      return uploadBusyCopy();
+    default: {
+      const _exhaustive: never = error;
+      return uploadFailedCopy();
     }
   }
 }

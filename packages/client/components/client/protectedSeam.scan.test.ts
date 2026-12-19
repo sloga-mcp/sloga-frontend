@@ -56,6 +56,7 @@ import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
 
+import { encryptedLimit } from "../common/lib/e2eeSendLimit.ts";
 import { isChunkedSize } from "../common/lib/e2eeSizes.ts";
 import * as Bridge from "./protectedAttachmentBridge.ts";
 import { canAttach } from "./protectedAttachmentPolicy.ts";
@@ -185,9 +186,23 @@ const SRC = readFileSync(FILE, "utf8");
  *   a8bdc5bd.
  * The 3 channel ones are reached only through `#protectedChunkedInvoke`
  * (S14). Any other change to the region is still a defect.
+ *
+ * Re-pinned for P4 send (wave 6 lane R-B, large encrypted DM sends), on
+ * purpose: the stream push carries bytes, which each shell takes its own
+ * way. Against 530dc066... (main a95b8d92) it only ADDS lines (71, in 4
+ * hunks; `diff` removes none):
+ * - `ElectronTransport.invoke`: an `e2ee_attachment_stream_push` raw-body
+ *   arm, `{localId, offset, body}` (the shell's typed + binary row);
+ * - `E2eeCapacitorPlugin`: the 12 Android large-send methods (Android
+ *   lane KA's names, `attachmentUploadLarge` for the upload);
+ * - `CapacitorTransport.invoke`: the push turned into `{localId, offset,
+ *   plaintextBase64}` before the raw-body arm, which is unchanged;
+ * - `CapacitorTransport.invoke`: on Android only, those 12 commands go to
+ *   their own methods (`androidLargeSendMethod`, outside the region).
+ * The table, `pushOffset` and the send logic itself sit outside it.
  */
 const TRANSPORT_REGION_SHA256 =
-  "530dc0667b124aa5c2d387c4a497b2e69698663516b8ddce0f4ec7542ad9006a";
+  "ef0b5baa7627072f935296d1f50645b6a0fd00a346c83b2a817660e5b96c1112";
 
 /**
  * S7 D9 / PA-7: the text commands Android signs only after a tap on a native
@@ -2499,6 +2514,7 @@ function fileHarness(
     "protectedFileStates",
     "isChunkedSize",
     "canAttach",
+    "encryptedLimit",
     "computeShieldState",
     "shieldInputsFromView",
     "greenView",
@@ -2526,6 +2542,8 @@ function fileHarness(
     },
     isChunkedSize,
     canAttach,
+    // P4 send: `#protectedRequireAttach` passes it to `canAttach`
+    encryptedLimit,
     computeShieldState,
     shieldInputsFromView,
     greenView,

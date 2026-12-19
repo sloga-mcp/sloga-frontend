@@ -542,7 +542,7 @@ describe("protected Draft source scans", () => {
       : text("../../app/interface/channels/text/DraftMessage.tsx");
     assert.match(
       view,
-      /import \{ noticeCopy \} from "@revolt\/client\/protectedCopy";/,
+      /import \{[^}]*\bnoticeCopy\b[^}]*\} from "@revolt\/client\/protectedCopy";/,
     );
     assert.match(
       view,

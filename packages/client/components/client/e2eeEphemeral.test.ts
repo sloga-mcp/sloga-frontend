@@ -1,7 +1,7 @@
 // Spec for the pure half of timed and deletable encrypted messages. Run from
 // packages/client:
 //   node --conditions=browser --test components/client/e2eeEphemeral.test.ts
-// Declared test count: 25. `E2EE_EPH_TS` points it at another copy of the
+// Declared test count: 27. `E2EE_EPH_TS` points it at another copy of the
 // module (the known-bad controls).
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -163,6 +163,46 @@ test("refusals: a bundle or a pending downgrade is no refusal; a gone file is a 
     }),
     "mid_deleted",
   );
+});
+
+test("refusals: a large file a device cannot receive is its own reason, never peer_lacks", () => {
+  const lacking = {
+    type: "recipients_lack_large_files",
+    peer_device_ids: ["PD"],
+    own_device_ids: ["SD2"],
+  };
+  for (const command of ["e2ee_encrypt_with", "e2ee_encrypt_group_with"]) {
+    assert.equal(
+      m.sendRefusalOf(command, lacking),
+      "recipients_lack_large_files",
+      command,
+    );
+  }
+  // The timer refusal keeps its own reason
+  assert.equal(
+    m.sendRefusalOf("e2ee_encrypt_with", { type: "peer_lacks_capability" }),
+    "peer_lacks",
+  );
+});
+
+test("timed: no file above 90 MB rides a timed message; untimed, any size", () => {
+  assert.equal(m.timedFileRefusal(60, []), null);
+  assert.equal(m.timedFileRefusal(60, [1, 90_000_000]), null);
+  assert.equal(m.timedFileRefusal(60, [1, 90_000_001]), "timed_file_too_large");
+  assert.equal(
+    m.timedFileRefusal(5, [256_000_000_000]),
+    "timed_file_too_large",
+  );
+  // A size that is not one is refused, never let through
+  for (const bad of [NaN, -1, Infinity]) {
+    assert.equal(
+      m.timedFileRefusal(60, [bad]),
+      "timed_file_too_large",
+      `${bad}`,
+    );
+  }
+  // No timer: the size is not this check's business
+  assert.equal(m.timedFileRefusal(undefined, [256_000_000_000]), null);
 });
 
 test("one device of several: named by the refusal, and more than one active", () => {
