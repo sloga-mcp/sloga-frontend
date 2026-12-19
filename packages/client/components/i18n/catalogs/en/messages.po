@@ -194,6 +194,10 @@ msgstr "{0} emoji slots remaining"
 msgid "{0} files exceed the maximum size limit of {maxSizeFormatted} and were not uploaded."
 msgstr "{0} files exceed the maximum size limit of {maxSizeFormatted} and were not uploaded."
 
+#: src/interface/channels/text/Composition.tsx
+msgid "Disappearing messages can't include files larger than {max}. Turn off the timer or remove the file."
+msgstr "Disappearing messages can't include files larger than {max}. Turn off the timer or remove the file."
+
 #. placeholder {0}: count()
 #: src/interface/Home.tsx
 msgid "{0} Founding Streamers seen live in the last few minutes"
@@ -312,6 +316,10 @@ msgstr "{0} renamed the channel"
 #: components/client/NotificationsWorker.tsx
 msgid "{0} reported ({1})"
 msgstr "{0} reported ({1})"
+
+#: components/client/e2ee.ts
+msgid "Disappearing messages can't include files larger than 90 MB. Nothing was sent."
+msgstr "Disappearing messages can't include files larger than 90 MB. Nothing was sent."
 
 #. placeholder {0}: count()
 #: src/interface/Home.tsx
@@ -3425,6 +3433,11 @@ msgstr "Copy the transcript to the clipboard"
 #: components/app/menus/ChannelContextMenu.tsx
 msgid "Copy thread ID"
 msgstr "Copy thread ID"
+
+#: components/app/menus/DraftMessageContextMenu.tsx
+#: src/interface/channels/text/Composition.tsx
+msgid "Files larger than {low} and up to {high} can't be sent in this channel."
+msgstr "Files larger than {low} and up to {high} can't be sent in this channel."
 
 #: components/modal/modals/SoftResExport.tsx
 msgid "Copy to clipboard"
@@ -14905,6 +14918,10 @@ msgid "{name} was not uploaded"
 msgstr "{name} was not uploaded"
 
 #: components/app/interface/channels/text/DraftMessage.tsx
+msgid "Resume"
+msgstr "Resume"
+
+#: components/app/interface/channels/text/DraftMessage.tsx
 msgid "This message has files that can no longer be shown here."
 msgstr "This message has files that can no longer be shown here."
 
@@ -14967,6 +14984,35 @@ msgstr "Upload Sticker"
 #: src/interface/ServerEvents.tsx
 msgid "Uploading…"
 msgstr "Uploading…"
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "Uploading… {percent}%"
+msgstr "Uploading… {percent}%"
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "Preparing…"
+msgstr "Preparing…"
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "Preparing… {percent}%"
+msgstr "Preparing… {percent}%"
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "The upload couldn't be stopped. Discard it to stop it."
+msgstr "The upload couldn't be stopped. Discard it to stop it."
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+#: components/app/menus/DraftMessageContextMenu.tsx
+msgid "This upload couldn't be discarded. Try again."
+msgstr "This upload couldn't be discarded. Try again."
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "This upload can't be resumed here."
+msgstr "This upload can't be resumed here."
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "This upload couldn't be resumed. Try again."
+msgstr "This upload couldn't be resumed. Try again."
 
 #: components/client/protectedCopy.ts
 msgid "Files were deleted from Sloga's servers."
@@ -16217,6 +16263,78 @@ msgstr "Every Cipher gets a numbered badge, and the top tier's badge decrypts li
 #: components/client/protectedCopy.ts
 msgid "Another download is in progress. This one starts when it finishes."
 msgstr "Another download is in progress. This one starts when it finishes."
+
+#: components/client/protectedCopy.ts
+msgid "This file couldn't be sent."
+msgstr "This file couldn't be sent."
+
+#: components/client/protectedCopy.ts
+msgid "Someone in this chat (or one of your other devices) needs to update Sloga before it can receive files this large."
+msgstr "Someone in this chat (or one of your other devices) needs to update Sloga before it can receive files this large."
+
+#: components/client/protectedCopy.ts
+msgid "Upload paused"
+msgstr "Upload paused"
+
+#: components/client/protectedCopy.ts
+msgid "You can resume it within a day."
+msgstr "You can resume it within a day."
+
+#: components/client/protectedCopy.ts
+msgid "Too many uploads are in progress. Try again shortly."
+msgstr "Too many uploads are in progress. Try again shortly."
+
+#: components/client/protectedCopy.ts
+msgid "Large encrypted files aren't available right now."
+msgstr "Large encrypted files aren't available right now."
+
+#: components/client/protectedCopy.ts
+msgid "The server can't be reached. Check your connection and try again."
+msgstr "The server can't be reached. Check your connection and try again."
+
+#: components/client/protectedCopy.ts
+msgid "You've reached the upload limit for now. Try again later."
+msgstr "You've reached the upload limit for now. Try again later."
+
+#: components/client/protectedCopy.ts
+msgid "There isn't enough free space on this device to send this file."
+msgstr "There isn't enough free space on this device to send this file."
+
+#: components/client/protectedCopy.ts
+msgid "Upload canceled."
+msgstr "Upload canceled."
+
+#: components/client/protectedCopy.ts
+msgid "The server didn't accept this file for this chat, so it wasn't sent."
+msgstr "The server didn't accept this file for this chat, so it wasn't sent."
+
+#: components/client/protectedCopy.ts
+msgid "This file couldn't be read back correctly, so it wasn't sent. Attach it again."
+msgstr "This file couldn't be read back correctly, so it wasn't sent. Attach it again."
+
+#: components/client/protectedCopy.ts
+msgid "Your session has ended. Sign in again to send this file."
+msgstr "Your session has ended. Sign in again to send this file."
+
+#: components/client/protectedCopy.ts
+msgid "Files can't be sent to this server."
+msgstr "Files can't be sent to this server."
+
+#: components/client/protectedCopy.ts
+msgid "This upload expired. Attach the file again to send it."
+msgstr "This upload expired. Attach the file again to send it."
+
+#: components/client/protectedCopy.ts
+msgid "This file is too large to send here."
+msgstr "This file is too large to send here."
+
+#: components/client/protectedCopy.ts
+msgid "This file couldn't be read on this device."
+msgstr "This file couldn't be read on this device."
+
+#: components/client/protectedCopy.ts
+msgid "Another file is uploading. Try again when it's done."
+msgstr "Another file is uploading. Try again when it's done."
 
 #: components/app/interface/channels/text/chunkedFileCardView.ts
 msgid "Another file is being saved. Try again when it's done."
