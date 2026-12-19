@@ -1,6 +1,6 @@
-desktop_sha: afa95f75117633e84548edbfc10173a304559e30
+desktop_sha: a19b643268057502acbb59d2202cdf0d784bf3be
 desktop_branch: feat/p4-send
-built_utc: 2026-12-19T03:23:24Z
+built_utc: 2026-12-19T20:27:04Z
 rustc: rustc 1.98.1 (48a229cea 2026-09-01)
 rustc_host: aarch64-apple-darwin
 cargo: cargo 1.98.1 (797e8a9bc 2026-08-05)
@@ -9,11 +9,11 @@ xcode: Xcode 27.3 / Build version 27C47
 iphoneos_deployment_target: 15.0
 lto: fat (cargo rustc --crate-type staticlib)
 slice.aarch64-apple-ios.path: AcutestE2ee.xcframework/ios-arm64/libacutest_e2ee_ios.a
-slice.aarch64-apple-ios.sha256: 0c39aa31d194cf544f1a33f1e2634f293c92ecd567a8418cfc8376c29d568798
-slice.aarch64-apple-ios.bytes: 10646056
+slice.aarch64-apple-ios.sha256: 4458db3d1ba376c2eaa189a7d0faa24bf5d1551b588c7ee31d0ae3fa73d6ea9f
+slice.aarch64-apple-ios.bytes: 10646312
 slice.aarch64-apple-ios-sim.path: AcutestE2ee.xcframework/ios-arm64-simulator/libacutest_e2ee_ios.a
-slice.aarch64-apple-ios-sim.sha256: 51be344485ceff47473d21b31f5bf7f22606d0d5b0fc1c9baa52084838b0837d
-slice.aarch64-apple-ios-sim.bytes: 10666032
+slice.aarch64-apple-ios-sim.sha256: d20b0f42ab0c057826b26aee458c7e8801388bc4e95bc919f4d9415e6d861a01
+slice.aarch64-apple-ios-sim.bytes: 10666296
 bindings.swift.sha256: 90d832b4141dead915bf9ebb720a14dbb3c56147bdc3f2ef7adedb444b9086ed
 bindings.header.sha256: b6c2078c57feac6d9f54d1486374f6dddacda958b7e39db7c5eab14d873a5032
 bindings.modulemap.sha256: 235a03a92c3a35b97da1197a87e91dcdfda1fe34a6c1aee8983443254ecdaa85
