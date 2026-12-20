@@ -1,12 +1,13 @@
 import { For, Show } from "solid-js";
 
-import { Trans } from "@lingui-solid/solid/macro";
+import { Trans, useLingui } from "@lingui-solid/solid/macro";
 import dayjs from "dayjs";
 import { Server } from "stoat.js";
 
 import { parseProtFeature } from "@revolt/app/interface/settings/user/protWallet";
 import { useClient } from "@revolt/client";
 import { isGuestUser } from "@revolt/client/guestPolicy";
+import { pickInviteChannel } from "@revolt/common/lib/inviteChannel";
 import { useModals } from "@revolt/modal";
 import { useState } from "@revolt/state";
 import { Column, Text, Time } from "@revolt/ui";
@@ -43,7 +44,8 @@ import {
 export function ServerContextMenu(props: { server: Server }) {
   const state = useState();
   const client = useClient();
-  const { openModal } = useModals();
+  const { openModal, showError } = useModals();
+  const { t } = useLingui();
 
   /**
    * Mark server as read
@@ -66,14 +68,12 @@ export function ServerContextMenu(props: { server: Server }) {
    * Create a new invite
    */
   function createInvite() {
-    // Find the first channel we can invite people to
-    const channel = props.server.orderedChannels
-      .find((category) =>
-        category.channels.find((channel) =>
-          channel.havePermission("InviteOthers"),
-        ),
-      )!
-      .channels.find((channel) => channel.havePermission("InviteOthers"))!;
+    // A text channel first: servers without the forum fix refuse a forum
+    const channel = pickInviteChannel(props.server);
+    if (!channel) {
+      showError(new Error(t`No channels available to create an invite for.`));
+      return;
+    }
 
     openModal({
       type: "create_invite",
@@ -162,10 +162,7 @@ export function ServerContextMenu(props: { server: Server }) {
   /**
    * Determine whether we can invite others to any channels
    */
-  const permissionInviteOthers = () =>
-    props.server.channels.find((channel) =>
-      channel.havePermission("InviteOthers"),
-    );
+  const permissionInviteOthers = () => !!pickInviteChannel(props.server);
 
   /**
    * Whether the user has any friends to invite

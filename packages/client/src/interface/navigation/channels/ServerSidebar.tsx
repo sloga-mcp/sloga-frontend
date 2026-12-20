@@ -2076,8 +2076,10 @@ function Entry(
     ),
   );
 
+  // The server checks Invite Others on the channel itself, so a channel
+  // override that denies it hides the button
   const canInvite = createMemo(() =>
-    props.channel.server?.havePermission("InviteOthers"),
+    props.channel.havePermission("InviteOthers"),
   );
 
   const alertState = createMemo(
