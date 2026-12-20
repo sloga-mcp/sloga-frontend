@@ -14319,24 +14319,24 @@ msgid "Create a server"
 msgstr "Create a server"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Disappearing messages in direct messages"
-msgstr "Disappearing messages in direct messages"
+msgid "Send encrypted files up to 5 GB"
+msgstr "Send encrypted files up to 5 GB"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Let guests join your server from an invite"
-msgstr "Let guests join your server from an invite"
+msgid "Download big files with pause and resume"
+msgstr "Download big files with pause and resume"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Choose call encryption for each voice channel"
-msgstr "Choose call encryption for each voice channel"
+msgid "A crown on the servers you own"
+msgstr "A crown on the servers you own"
 
 #: src/interface/home/WhatsNewCard.tsx
 msgid "New in v{HIGHLIGHTS_RELEASE}"
 msgstr "New in v{HIGHLIGHTS_RELEASE}"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Disappearing messages, guests and call encryption"
-msgstr "Disappearing messages, guests and call encryption"
+msgid "Send big encrypted files"
+msgstr "Send big encrypted files"
 
 #: src/interface/home/WhatsNewCard.tsx
 msgid "Read the patch notes"

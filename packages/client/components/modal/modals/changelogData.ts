@@ -9,6 +9,31 @@ import type { ChangelogResponse } from "./Changelog";
  */
 export const CHANGELOGS: ChangelogResponse[] = [
   // ==========================================================================
+  // v0.78.0 (written 2026-12-20 by the merge steward, /home/mcp/sweep078/
+  // notes078.md, checked against main b9144a21). Same copy constraints as
+  // below. Large encrypted files are announced because the owner approved
+  // the server switch-on ([features.e2ee_attachments], proxied) as the last
+  // step of this release; protected channels and direct transfer stay dark
+  // and are not announced. The owner crown (main 7dd11df4) and the
+  // forum/thread invite fix (634993b4) are both new since the 0.77 cut.
+  {
+    id: "sloga-2026-12-20",
+    title: "Patch Notes",
+    published_at: "2026-12-20T12:00:00.000Z",
+    web_version: "0.78.0",
+    markdown_content: `## v0.78.0: Send Big Encrypted Files
+
+### 🔐 Encryption
+- **Send encrypted files up to 5 GB** in encrypted DMs and group chats, from the desktop app, Android and iPhone. Big files upload in pieces and show their progress, and Cancel stops them right away. They stay encrypted the whole way, so our servers only ever see scrambled data.
+- **Big files download the same way:** anything over 90 MB shows a card with Download, Cancel and Save. An interrupted download picks up where it left off, and Save writes the file straight to a folder you choose.
+- Everyone in the chat needs this update to send or receive files over 20 MB.
+
+### 🏠 Servers
+- **A gold crown marks the servers you own** in the server list.
+- **Invite links now work in forum channels and threads.** Before, Create Invite failed there.
+`,
+  },
+  // ==========================================================================
   // v0.77.0 (written 2026-12-11 by the merge steward, /home/mcp/sweep077/
   // notes077.md, checked against main 2b193804). Same copy constraints as
   // below. Guest access, the per-channel call encryption setting and

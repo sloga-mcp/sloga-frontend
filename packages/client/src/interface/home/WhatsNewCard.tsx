@@ -9,9 +9,9 @@ import { iconSize } from "@revolt/ui";
 
 import MdArrowForward from "@material-design-icons/svg/filled/arrow_forward.svg?component-solid";
 import MdClose from "@material-design-icons/svg/filled/close.svg?component-solid";
-import MdGroupAdd from "@material-design-icons/svg/filled/group_add.svg?component-solid";
-import MdLock from "@material-design-icons/svg/filled/lock.svg?component-solid";
-import MdTimer from "@material-design-icons/svg/filled/timer.svg?component-solid";
+import MdDownload from "@material-design-icons/svg/filled/download.svg?component-solid";
+import MdUploadFile from "@material-design-icons/svg/filled/upload_file.svg?component-solid";
+import MdWorkspacePremium from "@material-design-icons/svg/filled/workspace_premium.svg?component-solid";
 
 import pkg from "../../../../../package.json";
 
@@ -21,23 +21,23 @@ import { showWhatsNew, WHATS_NEW_KEY } from "./homeHub";
  * The release these highlights were written for. Update it together with
  * HIGHLIGHTS each release; until both are updated the card stays hidden.
  */
-const HIGHLIGHTS_RELEASE = "0.77";
+const HIGHLIGHTS_RELEASE = "0.78";
 
 const ACCENT = "#3BB8ED";
 
 /** Two or three headline changes, short enough for one line each */
 const HIGHLIGHTS: { icon: () => JSX.Element; text: () => JSX.Element }[] = [
   {
-    icon: () => <MdTimer {...iconSize(18)} />,
-    text: () => <Trans>Disappearing messages in direct messages</Trans>,
+    icon: () => <MdUploadFile {...iconSize(18)} />,
+    text: () => <Trans>Send encrypted files up to 5 GB</Trans>,
   },
   {
-    icon: () => <MdGroupAdd {...iconSize(18)} />,
-    text: () => <Trans>Let guests join your server from an invite</Trans>,
+    icon: () => <MdDownload {...iconSize(18)} />,
+    text: () => <Trans>Download big files with pause and resume</Trans>,
   },
   {
-    icon: () => <MdLock {...iconSize(18)} />,
-    text: () => <Trans>Choose call encryption for each voice channel</Trans>,
+    icon: () => <MdWorkspacePremium {...iconSize(18)} />,
+    text: () => <Trans>A crown on the servers you own</Trans>,
   },
 ];
 
@@ -231,7 +231,7 @@ export function WhatsNewCard(props: {
           <Trans>New in v{HIGHLIGHTS_RELEASE}</Trans>
         </Tag>
         <Title id="home-whats-new-title">
-          <Trans>Disappearing messages, guests and call encryption</Trans>
+          <Trans>Send big encrypted files</Trans>
         </Title>
         <List>
           {/* eslint-disable-next-line solid/prefer-for -- HIGHLIGHTS is a
