@@ -3,7 +3,24 @@ import { For, Show, createMemo, createSignal } from "solid-js";
 import { createFormControl, createFormGroup } from "solid-forms";
 
 import { Trans, useLingui } from "@lingui-solid/solid/macro";
+import type { Channel } from "stoat.js";
 
+import { useClient } from "@revolt/client";
+import type { E2EEBridge } from "@revolt/client/e2ee";
+import { noticeCopy } from "@revolt/client/protectedCopy";
+import { staffCopy } from "@revolt/client/protectedStaffCopy";
+import {
+  createFlowProtectOpts,
+  protectAsStaffOwner,
+  staffProtectAllowed,
+  staffProtectDeps,
+} from "@revolt/client/protectedStaffGrant";
+import { staffApiOf } from "@revolt/client/protectedStaffTransport";
+import {
+  protectedUiOf,
+  structuralShellOf,
+  tauriE2eeOffOf,
+} from "@revolt/client/useProtectedChannel";
 import { voiceModeFlagsNow } from "@revolt/client/voiceModeFlags";
 import { useNavigate } from "@revolt/routing";
 import {
@@ -40,11 +57,15 @@ export function CreateChannelModal(
   const { t } = useLingui();
   const navigate = useNavigate();
   const { showError } = useModals();
+  const client = useClient();
 
   const group = createFormGroup({
     name: createFormControl("", { required: true }),
     type: createFormControl("Text"),
     announcement: createFormControl(false),
+    // Staff-owner plan D9: protect the new Text channel right after it is
+    // created (staff owner only; never an announcement channel).
+    staffProtect: createFormControl(false),
     afk: createFormControl(false),
     // Seeded from the server's current idle timeout, not from a constant.
     // Designating a channel without naming a timeout makes the backend KEEP
@@ -97,15 +118,130 @@ export function CreateChannelModal(
    */
   const canDesignateAfk = () => props.server.havePermission("ManageServer");
 
+  /**
+   * Staff-owner plan D11: the "Protected channel (staff)" toggle is shown to
+   * the server's owner when that account is staff, the flag is on and this
+   * device runs the protected text plane. A shell that would run it once
+   * E2EE is on shows the enable-E2EE notice instead. The server decides the
+   * rest (it refuses a staff account that did not create the server).
+   */
+  const protectedUi = () => protectedUiOf(client()?.e2ee);
+  const staffOwner = () =>
+    client()?.user?.privileged === true &&
+    !!client()?.user?.id &&
+    props.server.ownerId === client()?.user?.id;
+  const staffProtectShown = () => {
+    const ui = protectedUi();
+    return staffProtectAllowed({
+      isOwner: staffOwner(),
+      privileged: client()?.user?.privileged === true,
+      platformOpen: ui?.protectedTextCapable() === true,
+      flagOn: ui?.protectedFlag().enabled === true,
+    });
+  };
+  const staffNeedsE2ee = () => {
+    const ui = protectedUi();
+    const bridge = client()?.e2ee as E2EEBridge | undefined;
+    return (
+      staffOwner() &&
+      ui !== null &&
+      ui.protectedFlag().enabled === true &&
+      // The settings page's rule: a structural shell whose E2EE is off or
+      // unpublished, not any other reason the plane is closed
+      tauriE2eeOffOf({
+        tauri: structuralShellOf(ui),
+        bridgePresent: !!bridge,
+        capable: ui.protectedTextCapable() === true,
+        status: bridge?.status.get("state"),
+      })
+    );
+  };
+  /** Whether this create also protects the new channel. */
+  const staffProtectWanted = () =>
+    staffProtectShown() &&
+    group.controls.type.value === "Text" &&
+    !group.controls.announcement.value &&
+    group.controls.staffProtect.value;
+
+  /** The created channel while the protect is running or did not go through. */
+  const [created, setCreated] = createSignal<Channel | null>(null);
+  const [protecting, setProtecting] = createSignal(false);
+  /** D9: the channel exists but is not protected; never a silent state. */
+  const [notProtected, setNotProtected] = createSignal(false);
+
+  /**
+   * Go to the new channel and close. Escape closes the dialog even while
+   * the protect runs (the modal stack pops it): once closed, nothing
+   * navigates, the user has moved on.
+   */
+  function finish(channel: Channel) {
+    if (!props.show) return;
+    if (props.cb) {
+      props.cb(channel);
+    } else {
+      navigate(`/server/${props.server.id}/channel/${channel.id}`);
+    }
+    props.onClose();
+  }
+
+  /**
+   * D9: grant, then protect the new channel with the owner alone. With the
+   * server's history setting on, a message somebody sent in the seconds
+   * between stays as a visible earlier message; with it off the protect is
+   * refused. Either way a failure leaves the channel unprotected and says so.
+   */
+  async function protectCreated(channel: Channel): Promise<boolean> {
+    const ui = protectedUi();
+    if (!ui) return false;
+    try {
+      const done = await protectAsStaffOwner(
+        staffProtectDeps(staffApiOf(client()), ui),
+        channel.id,
+        [],
+        createFlowProtectOpts(ui.protectedFlag().historySetting),
+      );
+      return done.ok;
+    } catch {
+      // ids only
+      console.error("[protected] staff create protect failed", {
+        channelId: channel.id,
+      });
+      return false;
+    }
+  }
+
   const categories = createMemo(() =>
     props.server.orderedChannels.filter(
       (category) => category.id !== "default",
     ),
   );
 
+  /**
+   * The primary action (button and Enter): once a channel was created and
+   * its protect did not go through, Continue goes there; otherwise one
+   * create at a time (a double click or Enter during the request would
+   * create a second channel and run a second protect).
+   */
+  let submitting = false;
+  async function onPrimary() {
+    const done = created();
+    if (done !== null) {
+      if (!protecting()) finish(done);
+      return;
+    }
+    if (submitting) return;
+    submitting = true;
+    try {
+      await onSubmit();
+    } finally {
+      submitting = false;
+    }
+  }
+
   async function onSubmit() {
     // The Create button is disabled for this; Enter in the name field is not.
     if (voiceModeRefused()) return;
+    const protectAfter = staffProtectWanted();
 
     try {
       // 🔴 Parsed, never `Number(...)`: "never" is NaN as a number and would
@@ -171,37 +307,53 @@ export function CreateChannelModal(
         });
       }
 
-      if (props.cb) {
-        props.cb(channel);
-      } else {
-        navigate(`/server/${props.server.id}/channel/${channel.id}`);
+      if (protectAfter) {
+        setCreated(channel);
+        setProtecting(true);
+        const ok = await protectCreated(channel);
+        setProtecting(false);
+        if (!ok) {
+          setNotProtected(true);
+          // Closed meanwhile (Escape): still never a silent partial state
+          if (!props.show)
+            showError(new Error(staffCopy.channelNotProtected()));
+          return;
+        }
       }
 
-      props.onClose();
+      finish(channel);
     } catch (error) {
       showError(error);
     }
   }
 
-  const submit = Form2.useSubmitHandler(group, onSubmit);
+  const submit = Form2.useSubmitHandler(group, onPrimary);
 
   return (
     <Dialog
       show={props.show}
-      onClose={props.onClose}
+      onClose={() => {
+        // A scrim click does not drop a protect half way
+        if (!protecting()) props.onClose();
+      }}
       title={<Trans>Create channel</Trans>}
       actions={[
         { text: <Trans>Close</Trans> },
         {
-          text: <Trans>Create</Trans>,
+          text:
+            created() === null ? (
+              <Trans>Create</Trans>
+            ) : (
+              <Trans>Continue</Trans>
+            ),
           onClick: () => {
-            onSubmit();
+            void onPrimary();
             return false;
           },
           isDisabled: !Form2.canSubmit(group) || voiceModeRefused(),
         },
       ]}
-      isDisabled={group.isPending}
+      isDisabled={group.isPending || protecting()}
     >
       <form onSubmit={submit}>
         <Column>
@@ -233,6 +385,35 @@ export function CreateChannelModal(
             >
               <Trans>Announcement channel</Trans>
             </Form2.Checkbox>
+          </Show>
+
+          <Show
+            when={
+              group.controls.type.value === "Text" &&
+              !group.controls.announcement.value
+            }
+          >
+            <Show when={staffProtectShown()}>
+              <Form2.Checkbox
+                name="staffProtect"
+                control={group.controls.staffProtect}
+              >
+                {staffCopy.createChannelToggle()}
+              </Form2.Checkbox>
+              <Show when={group.controls.staffProtect.value}>
+                <Text>{staffCopy.createChannelHint()}</Text>
+              </Show>
+            </Show>
+            <Show when={staffNeedsE2ee()}>
+              <Text>{noticeCopy("enable_e2ee")}</Text>
+            </Show>
+          </Show>
+
+          <Show when={protecting()}>
+            <Text>{staffCopy.protectingNew()}</Text>
+          </Show>
+          <Show when={notProtected()}>
+            <Text>{staffCopy.channelNotProtected()}</Text>
           </Show>
 
           <Show

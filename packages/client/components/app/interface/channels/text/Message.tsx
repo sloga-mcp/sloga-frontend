@@ -32,6 +32,7 @@ import {
   type RowNote,
   protectedActionsBlocked,
 } from "@revolt/client/protectedShield";
+import { staffCopy } from "@revolt/client/protectedStaffCopy";
 import { useProtectedMessage } from "@revolt/client/useProtectedChannel";
 import { deviceTranslationAvailable } from "@revolt/common/lib/deviceTranslation/bootstrap";
 import { googleTranslateAllowed } from "@revolt/common/lib/translation";
@@ -661,7 +662,18 @@ export function Message(props: Props) {
               </Tooltip>
             </Match>
             <Match when={props.message.author?.privileged}>
-              <Tooltip content={t`Official Communication`} placement="top">
+              {/* Staff-owner plan O4: in a server the staff author owns,
+                  the same badge reads "Sloga staff" (same icon: the icon
+                  font is self-hosted, a new glyph name could render as
+                  text). */}
+              <Tooltip
+                content={
+                  props.message.server?.ownerId === props.message.authorId
+                    ? staffCopy.staffBadge()
+                    : t`Official Communication`
+                }
+                placement="top"
+              >
                 <Symbol size={16}>brightness_alert</Symbol>
               </Tooltip>
             </Match>

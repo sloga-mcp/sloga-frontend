@@ -46,6 +46,16 @@ import {
   type ProtectedErrorUi,
   protectedNoticeForError,
 } from "@revolt/client/protectedShield";
+import { staffCopy } from "@revolt/client/protectedStaffCopy";
+import {
+  type StaffProtectStop,
+  STAFF_GRANT_SLOT_CAP,
+  deviceCapForProtect,
+  paidSource,
+  protectAsStaffOwner,
+  staffProtectDeps,
+} from "@revolt/client/protectedStaffGrant";
+import { staffApiOf } from "@revolt/client/protectedStaffTransport";
 import { proposedOwnerDevices } from "@revolt/client/protectedTextOwner";
 import type {
   ProtectedSeatsResponse,
@@ -246,7 +256,6 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
     return protectReadWanted({
       flagEnabled: flag().enabled,
       capable: capable(),
-      selfPrivileged: selfPrivileged(),
       hasMessages: hasMessages(),
       historySetting: historyFlag(),
     })
@@ -526,8 +535,19 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
     setSaved(false);
     setProtectOutcome(null);
     let outcome: ProtectOutcomeKind | null = null;
+    // Staff owner (plan D4, C5): grant, then the same protect. A stop comes
+    // before anything is signed.
+    let stop: StaffProtectStop | null = null;
     try {
-      if (opts === undefined) {
+      if (a.staff === true) {
+        const done = await protectAsStaffOwner(
+          staffProtectDeps(staffApiOf(client()), api),
+          props.channel.id,
+          ownerFirst(userIds, owner),
+          opts,
+        );
+        stop = done.ok ? null : done.stop;
+      } else if (opts === undefined) {
         await api.protect(
           props.channel.id,
           ownerFirst(userIds, owner),
@@ -552,6 +572,11 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
       }
     } finally {
       setPending(null);
+    }
+    if (stop !== null) {
+      setError(staffCopy.stop(stop));
+      rereadSeats();
+      return;
     }
     // Protected, perhaps with something left out: the tick is used up.
     setDraft(protectDraftStep(draft(), { type: "done" }));
@@ -1057,9 +1082,8 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
         return noticeCopy("enable_e2ee");
       case "flag_off":
         return noticeCopy("protected_channels_unavailable");
-      case "staff_owner":
-        // C16: local msgid, same text as C12's
-        return t`Staff accounts can't be seated.`;
+      case "paid_entitlement":
+        return staffCopy.stop("paid_entitlement");
       case "has_messages":
         // C16: local msgid. Shown while the server's history setting is
         // off (S4, R-W4-9): the block and its text are as before.
@@ -1090,6 +1114,14 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
   const unavailableNotice = () =>
     noticeCopy(tauriE2eeOff() ? "enable_e2ee" : "not_available");
 
+  /** Where the channel's protection comes from (owner only, plan D4). */
+  const sourceLine = () => staffCopy.source(seats()?.entitlement_source);
+  /** "Protect this channel" is offered through the staff one click. */
+  const staffOffered = () => {
+    const a = availability();
+    return a.ok && a.staff === true;
+  };
+
   return (
     <Show
       when={eligible()}
@@ -1097,6 +1129,9 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
     >
       <Page>
         <Description>{settingsCopy.description()}</Description>
+        <Show when={sourceLine()}>
+          {(line) => <Info data-entitlement-source>{line()}</Info>}
+        </Show>
 
         <Switch>
           <Match when={!isProtected()}>
@@ -1178,6 +1213,9 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
                   </Confirm>
                 </Match>
                 <Match when={availability().ok}>
+                  <Show when={staffOffered()}>
+                    <Info data-staff-protect>{staffCopy.protectNote()}</Info>
+                  </Show>
                   <Show when={withHistory()}>
                     <Info data-protect-history>
                       {settingsCopy.protectWithHistory(props.channel.name)}
@@ -1474,34 +1512,26 @@ function capValue(v: unknown): number | null {
   return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null;
 }
 
-/**
- * Device cap for the genesis list: the entitlement's ceiling from the seats
- * read, else the server's advertised default (D13). Never invented: null
- * when neither is known.
- */
-export function deviceCapForProtect(
-  entitlementDeviceCap: unknown,
-  defaultDeviceCap: unknown,
-): number | null {
-  return capValue(entitlementDeviceCap) ?? capValue(defaultDeviceCap);
-}
+// `deviceCapForProtect`, `paidSource` and `STAFF_GRANT_SLOT_CAP` come from
+// `protectedStaffGrant.ts` (pure, one copy; the scan test imports it for
+// this region the same way).
 
 /**
  * Whether the unprotected page needs a seats read (the entitlement). A
  * channel with messages needs it only while the server advertises the
- * history setting (S4): it can't be protected otherwise.
+ * history setting (S4): it can't be protected otherwise. A staff owner
+ * reads it too (plan D4: the source decides whether the one click may
+ * grant).
  */
 export function protectReadWanted(i: {
   flagEnabled: unknown;
   capable: unknown;
-  selfPrivileged: unknown;
   hasMessages: unknown;
   historySetting?: unknown;
 }): boolean {
   return (
     i.flagEnabled === true &&
     i.capable === true &&
-    i.selfPrivileged !== true &&
     (i.hasMessages !== true || i.historySetting === true)
   );
 }
@@ -1510,7 +1540,7 @@ export type ProtectBlock =
   | "not_available"
   | "enable_e2ee"
   | "flag_off"
-  | "staff_owner"
+  | "paid_entitlement"
   | "has_messages"
   | "loading"
   | "load_failed"
@@ -1519,13 +1549,19 @@ export type ProtectBlock =
 
 /**
  * Whether "Protect this channel" is offered, and with which caps. The flag
- * (D13) gates it; so do capability (D3), a staff owner (refused, design
- * 7.2), history and the entitlement (`slot_cap` null = none).
+ * (D13) gates it; so do capability (D3), history and the entitlement
+ * (`slot_cap` null = none).
  *
  * History (S4, R-W4-9): a channel with messages is blocked unless the
  * server advertises the history setting (`historySetting` literally true;
  * not fetched, failed or an older server all block). When it is offered
  * the result carries `withHistory: true`, and only then.
+ *
+ * Staff owner (plan D4, D11; this page is owner-only): the one click grants
+ * the entitlement before it protects, so none is needed yet and the picker
+ * offers the grant's seats. A paid entitlement is never replaced. The
+ * server decides whether this staff account may (it must have created the
+ * server); its refusal shows like any other. Offered with `staff: true`.
  */
 export function protectAvailability(i: {
   flagEnabled: unknown;
@@ -1538,22 +1574,52 @@ export function protectAvailability(i: {
     | null
     | "loading"
     | "failed"
-    | { slot_cap?: unknown; entitlement_device_cap?: unknown };
+    | {
+        slot_cap?: unknown;
+        entitlement_device_cap?: unknown;
+        entitlement_source?: unknown;
+      };
   defaultDeviceCap: unknown;
 }):
-  | { ok: true; slotCap: number; deviceCap: number; withHistory?: true }
+  | {
+      ok: true;
+      slotCap: number;
+      deviceCap: number;
+      withHistory?: true;
+      staff?: true;
+    }
   | { ok: false; block: ProtectBlock } {
   const block = (b: ProtectBlock) => ({ ok: false as const, block: b });
   if (i.capable !== true) {
     return block(i.tauriE2eeOff === true ? "enable_e2ee" : "not_available");
   }
   if (i.flagEnabled !== true) return block("flag_off");
-  if (i.selfPrivileged === true) return block("staff_owner");
   const withHistory = i.hasMessages === true;
   if (withHistory && i.historySetting !== true) return block("has_messages");
   if (i.seats === null || i.seats === "loading") return block("loading");
   if (i.seats === "failed" || typeof i.seats !== "object") {
     return block("load_failed");
+  }
+  if (i.selfPrivileged === true) {
+    if (paidSource(i.seats.entitlement_source)) {
+      return block("paid_entitlement");
+    }
+    const staffCap = deviceCapForProtect(
+      i.seats.entitlement_device_cap,
+      i.defaultDeviceCap,
+    );
+    if (staffCap === null) return block("no_device_cap");
+    const staffSlots = STAFF_GRANT_SLOT_CAP;
+    if (withHistory) {
+      return {
+        ok: true,
+        slotCap: staffSlots,
+        deviceCap: staffCap,
+        withHistory: true,
+        staff: true,
+      };
+    }
+    return { ok: true, slotCap: staffSlots, deviceCap: staffCap, staff: true };
   }
   const slotCap = capValue(i.seats.slot_cap);
   if (slotCap === null) return block("no_entitlement");

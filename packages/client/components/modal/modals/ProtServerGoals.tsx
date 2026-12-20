@@ -44,6 +44,7 @@ import {
   tierDailyCost,
   withdrawOpen,
 } from "@revolt/client/protTank";
+import { staffCopy } from "@revolt/client/protectedStaffCopy";
 import { protectedUiOf } from "@revolt/client/useProtectedChannel";
 import CONFIGURATION from "@revolt/common/lib/env";
 import { useError } from "@revolt/i18n/errors";
@@ -379,6 +380,12 @@ export function ProtServerGoalsModal(
   const list = () => goals() ?? [];
 
   const createOffered = () => createLaunchGoalOffered(gate(), list());
+  /**
+   * Staff-owner plan D5 (O3): a server owned by staff takes no Prot (the
+   * server refuses its goals); the create form stays hidden there.
+   */
+  const staffOwned = () =>
+    client()?.users.get(props.server.ownerId)?.privileged === true;
   const actionsFor = (goal: ProtGoalView) =>
     launchGoalActions(goal, now(), gate(), tankRules().min_contribution);
   const withdrawableFor = (goal: ProtGoalView) =>
@@ -771,7 +778,11 @@ export function ProtServerGoalsModal(
           </Switch>
         </Show>
 
-        <Show when={createOffered() && goals() !== undefined}>
+        <Show when={staffOwned()}>
+          <Description data-staff-owned>{staffCopy.noGoals()}</Description>
+        </Show>
+
+        <Show when={createOffered() && goals() !== undefined && !staffOwned()}>
           <Card>
             <CardTitle>
               <Trans>Open a launch goal</Trans>

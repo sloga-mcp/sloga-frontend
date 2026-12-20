@@ -68,6 +68,7 @@ import { Symbol as MaterialSymbol } from "@revolt/ui/components/utils/Symbol";
 import type { ListBottomCheck } from "@revolt/ui/components/utils/listBottom";
 import { Message } from "./Message";
 import { useMessageCache } from "./MessageCache";
+import { ProtectedStaffOwnerNotice } from "./ProtectedStaffOwnerNotice";
 import {
   type ConversationTrust,
   channelTrust,
@@ -2163,6 +2164,10 @@ export function Messages(props: Props) {
           </EncryptedOnlyNotice>
         )}
       </Show>
+      <ProtectedStaffOwnerNotice
+        channel={props.channel}
+        protected={protectedTranscript()}
+      />
       <ListView2
         fetchTop={caseFetchUpwards}
         fetchBottom={caseFetchDownwards}

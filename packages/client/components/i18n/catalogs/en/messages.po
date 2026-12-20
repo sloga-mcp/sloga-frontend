@@ -8890,6 +8890,75 @@ msgstr "The earlier messages in {channel} were deleted ({count})"
 msgid "{actor} started deleting the earlier messages in {channel}"
 msgstr "{actor} started deleting the earlier messages in {channel}"
 
+#: components/client/protectedStaffCopy.ts
+msgid "As Sloga staff, you can protect channels in servers you created at no cost."
+msgstr "As Sloga staff, you can protect channels in servers you created at no cost."
+
+#: components/client/protectedStaffCopy.ts
+msgid "Couldn't load this channel's protection details. Try again."
+msgstr "Couldn't load this channel's protection details. Try again."
+
+#: components/client/protectedStaffCopy.ts
+msgid "Members pay for this channel's protection with Prot, so a staff grant can't replace it."
+msgstr "Members pay for this channel's protection with Prot, so a staff grant can't replace it."
+
+#: components/client/protectedStaffCopy.ts
+msgid "Sloga staff can protect channels for free only in servers they created."
+msgstr "Sloga staff can protect channels for free only in servers they created."
+
+#: components/client/protectedStaffCopy.ts
+#: components/client/protectedStaffCopy.ts
+msgid "This channel's protection isn't active, so it can't be protected right now."
+msgstr "This channel's protection isn't active, so it can't be protected right now."
+
+#: components/client/protectedStaffCopy.ts
+msgid "This channel's protection is a free grant from Sloga."
+msgstr "This channel's protection is a free grant from Sloga."
+
+#: components/client/protectedStaffCopy.ts
+msgid "This channel's protection is paid with Prot."
+msgstr "This channel's protection is paid with Prot."
+
+#: components/client/protectedStaffCopy.ts
+msgid "Protected channel (staff)"
+msgstr "Protected channel (staff)"
+
+#: components/client/protectedStaffCopy.ts
+msgid "Only members you give a seat can read it. This can't be undone."
+msgstr "Only members you give a seat can read it. This can't be undone."
+
+#: components/client/protectedStaffCopy.ts
+msgid "Protect the first channel (staff)"
+msgstr "Protect the first channel (staff)"
+
+#: components/client/protectedStaffCopy.ts
+msgid "Other channels you add start unprotected."
+msgstr "Other channels you add start unprotected."
+
+#: components/client/protectedStaffCopy.ts
+msgid "Protecting the channel…"
+msgstr "Protecting the channel…"
+
+#: components/client/protectedStaffCopy.ts
+msgid "Channel created; it is not protected yet. Protect it from channel settings."
+msgstr "Channel created; it is not protected yet. Protect it from channel settings."
+
+#: components/client/protectedStaffCopy.ts
+msgid "Server created; its first channel is not protected yet. Protect it from channel settings."
+msgstr "Server created; its first channel is not protected yet. Protect it from channel settings."
+
+#: components/client/protectedStaffCopy.ts
+msgid "This channel's owner is a Sloga staff account. As a member, they can read its messages like anyone else here."
+msgstr "This channel's owner is a Sloga staff account. As a member, they can read its messages like anyone else here."
+
+#: components/client/protectedStaffCopy.ts
+msgid "Sloga staff"
+msgstr "Sloga staff"
+
+#: components/client/protectedStaffCopy.ts
+msgid "Servers owned by Sloga staff don't take Prot contributions."
+msgstr "Servers owned by Sloga staff don't take Prot contributions."
+
 #: components/app/interface/settings/server/bans/ListBans.tsx
 msgid "Pardon User"
 msgstr "Pardon User"

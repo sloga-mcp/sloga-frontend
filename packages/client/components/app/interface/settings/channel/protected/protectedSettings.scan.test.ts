@@ -103,6 +103,18 @@ function componentPart(src: string): string {
 const PAGE_BODY = componentPart(pageSource);
 const LIST_BODY = componentPart(listSource);
 
+/**
+ * The page region's rules from `protectedStaffGrant.ts` (staff-owner plan
+ * C5: one copy, imported by the page outside its region). Point
+ * `PROTECTED_STAFF_GRANT_FILE` at another copy to check that instead.
+ */
+const STAFF_GRANT_FILE =
+  process.env.PROTECTED_STAFF_GRANT_FILE ||
+  join(here, "../../../../../client/protectedStaffGrant.ts");
+const STAFF_GRANT_IMPORTS: Record<string, string> = {
+  page: "deviceCapForProtect, paidSource, STAFF_GRANT_SLOT_CAP",
+};
+
 async function loadRegion<T>(src: string, tag: string): Promise<T> {
   const from = src.indexOf(BEGIN);
   const to = src.indexOf(END);
@@ -112,7 +124,11 @@ async function loadRegion<T>(src: string, tag: string): Promise<T> {
     !/^\s*import\s/m.test(region),
     `${tag}: the region must not import`,
   );
-  const js = stripTypeScriptTypes(region, { mode: "strip" });
+  const shared = STAFF_GRANT_IMPORTS[tag];
+  const js =
+    (shared
+      ? `import { ${shared} } from ${JSON.stringify(pathToFileURL(STAFF_GRANT_FILE).href)};\nexport { deviceCapForProtect };\n`
+      : "") + stripTypeScriptTypes(region, { mode: "strip" });
   const dir = mkdtempSync(join(tmpdir(), "w4c1-C11-"));
   const out = join(dir, `${tag}.mjs`);
   writeFileSync(out, js);
@@ -342,7 +358,61 @@ describe("protected channel settings (C11)", () => {
     assert.equal(block({ flagEnabled: undefined }), "flag_off");
     assert.equal(block({ capable: false }), "not_available");
     assert.equal(block({ capable: false, tauriE2eeOff: true }), "enable_e2ee");
-    assert.equal(block({ selfPrivileged: true }), "staff_owner");
+    // Staff owner (staff-owner plan D4): offered through the one click with
+    // the grant's seats, an entitlement or not; never over a paid one.
+    const STAFF = { ...READY, selfPrivileged: true };
+    assert.deepEqual(r.protectAvailability(STAFF), {
+      ok: true,
+      slotCap: 100,
+      deviceCap: 5,
+      staff: true,
+    });
+    assert.deepEqual(
+      r.protectAvailability({
+        ...STAFF,
+        seats: { slot_cap: null, entitlement_device_cap: null },
+      }),
+      { ok: true, slotCap: 100, deviceCap: 3, staff: true },
+      "no entitlement yet: the grant makes one",
+    );
+    for (const entitlement_source of ["Prot", "Crowdfund"]) {
+      assert.equal(
+        block({
+          selfPrivileged: true,
+          seats: {
+            slot_cap: 10,
+            entitlement_device_cap: 5,
+            entitlement_source,
+          },
+        }),
+        "paid_entitlement",
+      );
+    }
+    assert.equal(
+      block({
+        selfPrivileged: true,
+        seats: { slot_cap: 10, entitlement_source: "AdminGrant" },
+        defaultDeviceCap: null,
+      }),
+      "no_device_cap",
+    );
+    assert.equal(
+      block({ selfPrivileged: true, flagEnabled: false }),
+      "flag_off",
+    );
+    assert.equal(
+      block({ selfPrivileged: true, capable: false }),
+      "not_available",
+    );
+    assert.equal(block({ selfPrivileged: true, seats: null }), "loading");
+    assert.equal(
+      block({ selfPrivileged: true, seats: "failed" }),
+      "load_failed",
+    );
+    assert.equal(
+      block({ selfPrivileged: true, hasMessages: true }),
+      "has_messages",
+    );
     assert.equal(block({ hasMessages: true }), "has_messages");
     assert.equal(block({ seats: null }), "loading");
     assert.equal(block({ seats: "loading" }), "loading");
@@ -359,10 +429,8 @@ describe("protected channel settings (C11)", () => {
     assert.equal(r.protectReadWanted({ ...READY, flagEnabled: false }), false);
     assert.equal(r.protectReadWanted({ ...READY, capable: false }), false);
     assert.equal(r.protectReadWanted({ ...READY, hasMessages: true }), false);
-    assert.equal(
-      r.protectReadWanted({ ...READY, selfPrivileged: true }),
-      false,
-    );
+    // A staff owner reads too: the source decides the one click (D4).
+    assert.equal(r.protectReadWanted({ ...READY, selfPrivileged: true }), true);
     // The button lives only in the offered arm; both openers re-check.
     const offered = PAGE_BODY.indexOf("<Match when={availability().ok}>");
     const button = PAGE_BODY.indexOf("{settingsCopy.protectButton()}");
@@ -657,6 +725,22 @@ describe("protected channel settings (C11)", () => {
     const r = await pageRules;
     const calls = [...PAGE.matchAll(/\.api\.(\w+)\(/g)].map((m) => m[1]);
     assert.deepEqual(calls, ["get"], "only api.get");
+    // Staff-owner plan C5: the staff one click's seats GET and grant PUT are
+    // `protectedStaffGrant.ts`'s, reached from runProtect alone.
+    assert.equal(
+      (PAGE_BODY.match(/\bstaffProtectDeps\(/g) ?? []).length,
+      1,
+      "one staff one click",
+    );
+    assert.match(
+      PAGE_BODY,
+      /if \(a\.staff === true\) \{\s*const done = await protectAsStaffOwner\(\s*staffProtectDeps\(staffApiOf\(client\(\)\), api\),\s*props\.channel\.id,\s*ownerFirst\(userIds, owner\),\s*opts,\s*\);/,
+    );
+    // A stop signs nothing and is the page's error line, never the notice.
+    assert.match(
+      PAGE_BODY,
+      /if \(stop !== null\) \{\s*setError\(staffCopy\.stop\(stop\)\);\s*rereadSeats\(\);\s*return;\s*\}/,
+    );
     assert.match(
       PAGE_BODY,
       /client\(\)\.api\.get\(\s*`\/channels\/\$\{props\.channel\.id as ""\}\/seats` as never,\s*\)/,
@@ -1631,7 +1715,11 @@ describe("protected channel settings (C11)", () => {
     };
     assert.equal(block({ flagEnabled: false }), "flag_off");
     assert.equal(block({ capable: false }), "not_available");
-    assert.equal(block({ selfPrivileged: true }), "staff_owner");
+    assert.deepEqual(
+      r.protectAvailability({ ...on, selfPrivileged: true }),
+      { ok: true, slotCap: 100, deviceCap: 5, withHistory: true, staff: true },
+      "a staff owner protects with history too",
+    );
     assert.equal(block({ seats: null }), "loading");
     assert.equal(block({ seats: "failed" }), "load_failed");
     assert.equal(
@@ -1646,7 +1734,7 @@ describe("protected channel settings (C11)", () => {
       "no_device_cap",
     );
     assert.equal(r.protectReadWanted({ ...on, flagEnabled: false }), false);
-    assert.equal(r.protectReadWanted({ ...on, selfPrivileged: true }), false);
+    assert.equal(r.protectReadWanted({ ...on, selfPrivileged: true }), true);
     // The page feeds both rules the bridge's flag, read as a literal true.
     assert.match(
       PAGE_BODY,
@@ -1903,7 +1991,7 @@ describe("protected channel settings (C11)", () => {
     assert.equal((PAGE_BODY.match(/\bprotectOutcomeKind\(/g) ?? []).length, 1);
     assert.match(
       fn,
-      /let outcome: ProtectOutcomeKind \| null = null;\s*try \{/,
+      /let outcome: ProtectOutcomeKind \| null = null;\s*let stop: StaffProtectStop \| null = null;\s*try \{/,
     );
     // Its one error write sits behind "this was not an outcome", and so
     // does the rejection the picker would show.
@@ -1914,10 +2002,10 @@ describe("protected channel settings (C11)", () => {
       /if \(outcome === null\) \{\s*setError\(errorText\(err\)\);\s*throw err;\s*\}/,
     );
     // Protected either way: the tick is used up, the outcome is kept, the
-    // seats are read again.
+    // seats are read again. A staff stop (nothing signed) keeps the tick.
     assert.match(
       fn,
-      /\} finally \{\s*setPending\(null\);\s*\}\s*setDraft\(protectDraftStep\(draft\(\), \{ type: "done" \}\)\);\s*setProtectOutcome\(outcome\);\s*rereadSeats\(\);\s*$/,
+      /\} finally \{\s*setPending\(null\);\s*\}\s*if \(stop !== null\) \{\s*setError\(staffCopy\.stop\(stop\)\);\s*rereadSeats\(\);\s*return;\s*\}\s*setDraft\(protectDraftStep\(draft\(\), \{ type: "done" \}\)\);\s*setProtectOutcome\(outcome\);\s*rereadSeats\(\);\s*$/,
     );
     // The line: one settingsCopy string per outcome (RB2, RB3: five of
     // them), as a status, outside the error notice.

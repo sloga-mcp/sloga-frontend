@@ -1563,6 +1563,11 @@ export interface ProtectedSeatsResponse {
   entitlement_device_cap: number | null;
   slot_cap: number | null;
   device_cap: number | null;
+  /**
+   * Staff-owner plan C3, owner caller only: where the channel's entitlement
+   * came from. Absent for anyone else, and when there is no entitlement.
+   */
+  entitlement_source?: "AdminGrant" | "Prot" | "Crowdfund";
   seats_used: number;
   seats: {
     user_id: string;
