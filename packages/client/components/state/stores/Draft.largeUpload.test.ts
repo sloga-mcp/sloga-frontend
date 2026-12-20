@@ -244,19 +244,23 @@ function harness(
   } = {},
 ) {
   // Read back by the store that then holds it, as `State.hydrate()` does
-  let store!: { draft: ReturnType<InstanceType<typeof Draft>["default"]> };
-  let setStore!: unknown;
+  const held: {
+    store?: { draft: ReturnType<InstanceType<typeof Draft>["default"]> };
+    setStore?: unknown;
+  } = {};
   const state = {
-    get: (key: "draft") => store[key],
+    get: (key: "draft") => held.store![key],
     set: (...args: unknown[]) =>
-      (setStore as (...args: unknown[]) => void)(...args),
+      (held.setStore as (...args: unknown[]) => void)(...args),
     layout: { getSectionState: () => true },
   };
   const draft = new Draft(state as never);
   const initial = options.stored
     ? draft.clean(options.stored as never)
     : draft.default();
-  [store, setStore] = createStore({ draft: initial });
+  const [store, setStore] = createStore({ draft: initial });
+  held.store = store;
+  held.setStore = setStore;
   draft.hydrate();
 
   const log = {
