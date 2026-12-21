@@ -25,7 +25,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import { type ShareAudioBadge, shareAudioBadge } from "./shareAudioBadge.ts";
+import {
+  type ShareAudioBadge,
+  shareAudioBadge,
+  viewerSilencesShare,
+} from "./shareAudioBadge.ts";
 import {
   bodyFrom,
   closerOf,
@@ -86,6 +90,50 @@ test("shareAudioBadge: no audio publication gives no-audio, even if the viewer m
       `pubMuted=${pubMuted}`,
     );
   }
+});
+
+test("viewerSilencesShare: an explicit mute, a zero effective volume, or deafen", () => {
+  // The three conditions RoomAudioManager turns into the track's `muted`
+  // prop. The tile read only the first, so a share at 0% played nothing with
+  // no badge on its tile (the 12-20 "no sound from the Windows share" report
+  // could not be told apart from a sharer problem by looking at the tile).
+  const base = {
+    muted: false,
+    shareVolume: 1,
+    outputVolume: 1,
+    deafened: false,
+  };
+  assert.equal(viewerSilencesShare(base), false);
+  assert.equal(viewerSilencesShare({ ...base, muted: true }), true);
+  assert.equal(viewerSilencesShare({ ...base, shareVolume: 0 }), true);
+  assert.equal(viewerSilencesShare({ ...base, outputVolume: 0 }), true);
+  assert.equal(viewerSilencesShare({ ...base, deafened: true }), true);
+  // Quiet is not silent: anything above zero plays, boosted or not.
+  assert.equal(viewerSilencesShare({ ...base, shareVolume: 0.01 }), false);
+  assert.equal(viewerSilencesShare({ ...base, shareVolume: 3 }), false);
+  assert.equal(
+    viewerSilencesShare({ ...base, shareVolume: 0.5, outputVolume: 0.5 }),
+    false,
+  );
+});
+
+test("viewerSilencesShare feeds the badge: a 0% share shows user-muted, not none", () => {
+  const userMuted = viewerSilencesShare({
+    muted: false,
+    shareVolume: 0,
+    outputVolume: 1,
+    deafened: false,
+  });
+  assert.equal(
+    shareAudioBadge({ hasAudioPub: true, pubMuted: false, userMuted }),
+    "user-muted",
+  );
+  // And it never outranks "no audio": the slider cannot silence a track that
+  // does not exist.
+  assert.equal(
+    shareAudioBadge({ hasAudioPub: false, pubMuted: false, userMuted }),
+    "no-audio",
+  );
 });
 
 test("shareAudioBadge: the viewer's own mute beats the publisher's mute", () => {
@@ -165,7 +213,10 @@ test("source pin: the tile's badge is computed by shareAudioBadge", () => {
   // badge picked inline in the tile would run untested while every row
   // above stays green.
   assert.equal(
-    rawCount(`import { shareAudioBadge } from "@revolt/rtc/shareAudioBadge";`),
+    rawCount(`import {
+  shareAudioBadge,
+  viewerSilencesShare,
+} from "@revolt/rtc/shareAudioBadge";`),
     1,
   );
   const assertInMemo = wiredAsserter(
@@ -173,14 +224,60 @@ test("source pin: the tile's badge is computed by shareAudioBadge", () => {
     shareAudioMemo(),
   );
   assertInMemo("the badge call", "return shareAudioBadge({");
-  // The per-user mute is keyed by USER id, the key the context menu writes
-  // and RoomAudioManager reads, so the badge matches what is silenced.
+  // The per-user settings are keyed by USER id, the key the context menu
+  // writes and RoomAudioManager reads, so the badge matches what is silenced.
   assertInMemo(
-    "the viewer's own mute",
-    `userMuted: state.voice.getScreenShareMuted(
-      participantUserId(participant.identity),
-    )`,
+    "the sharer's user id",
+    "const sharerId = participantUserId(participant.identity);",
   );
+  // All three silencing conditions, not just the mute: a 0% share showed no
+  // badge while it played nothing.
+  assertInMemo(
+    "the viewer's own silencing",
+    `userMuted: viewerSilencesShare({
+      muted: state.voice.getScreenShareMuted(sharerId),
+      shareVolume: state.voice.getScreenShareVolume(sharerId),
+      outputVolume: state.voice.outputVolume,
+      deafened: voice.deafen(),
+    })`,
+  );
+});
+
+test("source pin: RoomAudioManager mutes share audio on the same three conditions", () => {
+  // viewerSilencesShare is a copy of the player's rule, not a call into it
+  // (RoomAudioManager is Solid JSX and cannot be loaded here). If the player
+  // gains or loses a condition, the badge goes back to lying about it, so pin
+  // the player's `muted` expression and its effective volume.
+  const player = readFileSync(
+    new URL("./components/RoomAudioManager.tsx", import.meta.url),
+    "utf8",
+  );
+  const code = codeOf(player);
+  for (const [what, snippet] of [
+    [
+      "the effective volume",
+      `state.voice.outputVolume *
+            (track().source === Track.Source.ScreenShareAudio
+              ? state.voice.getScreenShareVolume(settingsUserId())
+              : state.voice.getUserVolume(settingsUserId()))`,
+    ],
+    [
+      "the muted rule",
+      `muted={
+                (track().source === Track.Source.ScreenShareAudio
+                  ? state.voice.getScreenShareMuted(settingsUserId())
+                  : state.voice.getUserMuted(settingsUserId())) ||
+                effectiveVolume() === 0 ||
+                voice.deafen()
+              }`,
+    ],
+  ] as const) {
+    assert.equal(
+      countWired(code, snippet),
+      1,
+      `RoomAudioManager.tsx: ${what} changed; update viewerSilencesShare to match`,
+    );
+  }
 });
 
 test("source pin: hasAudioPub comes from getTrackPublication, never a mute observer", () => {

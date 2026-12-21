@@ -64,3 +64,24 @@ export function shareAudioBadge(w: {
   if (w.pubMuted) return "muted";
   return "none";
 }
+
+/**
+ * Whether the local viewer's own settings silence one sharer's screen-share
+ * audio: the `userMuted` input of {@link shareAudioBadge}.
+ *
+ * These are the same three conditions `RoomAudioManager` turns into the
+ * track's `muted` prop: an explicit "Mute Screen Share", an effective volume
+ * of exactly 0 (the sharer's Screen Share Volume slider times the master
+ * output volume), or deafen. The tile used to read only the first, so a
+ * share dragged to 0% (saved per user and kept across sessions) played
+ * nothing while its tile showed no badge at all: a silent share that looked
+ * fine, with nothing pointing at the slider that silenced it.
+ */
+export function viewerSilencesShare(w: {
+  muted: boolean;
+  shareVolume: number;
+  outputVolume: number;
+  deafened: boolean;
+}): boolean {
+  return w.muted || w.outputVolume * w.shareVolume === 0 || w.deafened;
+}

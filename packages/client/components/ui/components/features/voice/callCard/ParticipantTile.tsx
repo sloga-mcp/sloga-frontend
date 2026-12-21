@@ -31,7 +31,10 @@ import { UserContextMenu } from "@revolt/app";
 import { useClient } from "@revolt/client";
 import { useUser } from "@revolt/markdown/users";
 import { useVoice } from "@revolt/rtc";
-import { shareAudioBadge } from "@revolt/rtc/shareAudioBadge";
+import {
+  shareAudioBadge,
+  viewerSilencesShare,
+} from "@revolt/rtc/shareAudioBadge";
 import { useState } from "@revolt/state";
 import { Avatar } from "@revolt/ui/components/design";
 import { Row } from "@revolt/ui/components/layout";
@@ -120,18 +123,25 @@ export function ParticipantTile(props: TileProps) {
    * `sharePubVersion()`, bumped on remote publish and unpublish and on every
    * mute and unmute.
    *
-   * The per-user mute is keyed by USER id, the key the context menu writes and
-   * `RoomAudioManager` reads, so the badge matches what is actually silenced.
+   * The per-user mute and volume are keyed by USER id, the key the context
+   * menu writes and `RoomAudioManager` reads. `viewerSilencesShare` takes the
+   * same three conditions `RoomAudioManager` mutes on (mute, an effective
+   * volume of 0, deafen), so the badge matches what is actually silenced: a
+   * share dragged to 0% shows the red badge instead of looking fine.
    */
   const shareAudio = createMemo(() => {
     void voice.sharePubVersion();
     const pub = participant.getTrackPublication(Track.Source.ScreenShareAudio);
+    const sharerId = participantUserId(participant.identity);
     return shareAudioBadge({
       hasAudioPub: pub !== undefined,
       pubMuted: pub?.isMuted ?? false,
-      userMuted: state.voice.getScreenShareMuted(
-        participantUserId(participant.identity),
-      ),
+      userMuted: viewerSilencesShare({
+        muted: state.voice.getScreenShareMuted(sharerId),
+        shareVolume: state.voice.getScreenShareVolume(sharerId),
+        outputVolume: state.voice.outputVolume,
+        deafened: voice.deafen(),
+      }),
     });
   });
 
