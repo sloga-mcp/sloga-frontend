@@ -14,9 +14,14 @@
  *   device cap).
  * - `grantUsable`: the grant's answer allows a protect only when it is an
  *   `Active` `AdminGrant` (M2: `slot_cap` is set on a row in any state).
+ * - `staffGrantPrecheck`: the one click's first half (seats read, grant),
+ *   also run alone when "Protect this channel" is pressed, so the server's
+ *   "not the creator" refusal comes before the confirm and the seat picker.
  * - `protectAsStaffOwner`: seats read, grant, seats read again, protect. It
  *   stops before any sign when a rule above says no, so a native dialog is
  *   never shown for a channel that can't be protected.
+ * - `staffOwnerNoticeShown`: the members' "owner is Sloga staff" notice
+ *   (D6), never shown to the owner itself.
  * - `deviceCapForProtect`: the genesis list's device cap (one copy; the
  *   settings page imports it).
  * - `staffProtectDeps`: the one click's requests over the client's API and
@@ -158,6 +163,32 @@ export interface StaffProtectDeps {
 }
 
 /**
+ * The one click's first half: seats read, a stop over a paid entitlement,
+ * the grant and its answer. Resolves null when the grant is usable, else
+ * the stop. Only the server knows whether this staff account created the
+ * server, so its refusal is the answer; the settings page asks this before
+ * the confirm and the seat picker (live test 2026-12-21: the refusal came
+ * after both). The grant is an upsert of the same AdminGrant, so the one
+ * click sends it again. Never signs.
+ */
+export async function staffGrantPrecheck(
+  deps: Pick<StaffProtectDeps, "readSeats" | "sendGrant">,
+  channelId: string,
+): Promise<StaffProtectStop | null> {
+  const before = await deps.readSeats(channelId);
+  if (before === null) return "load_failed";
+  if (paidSource(before.entitlement_source)) return "paid_entitlement";
+  let answer: unknown;
+  try {
+    answer = await deps.sendGrant(grantRequest(channelId));
+  } catch (err) {
+    if (grantRefusedAsNotCreator(err)) return "not_creator";
+    throw err;
+  }
+  return grantUsable(answer) ? null : "no_entitlement";
+}
+
+/**
  * Seats read, grant, seats read again, then the ordinary protect with
  * `seats` (`[]` = the owner alone) and `opts` as the caller gives them.
  * Resolves `{ ok: true }` once protected, or the stop that came before any
@@ -170,20 +201,8 @@ export async function protectAsStaffOwner(
   seats: string[],
   opts?: { withHistory: boolean; wipe: boolean },
 ): Promise<{ ok: true } | { ok: false; stop: StaffProtectStop }> {
-  const before = await deps.readSeats(channelId);
-  if (before === null) return { ok: false, stop: "load_failed" };
-  if (paidSource(before.entitlement_source)) {
-    return { ok: false, stop: "paid_entitlement" };
-  }
-  let answer: unknown;
-  try {
-    answer = await deps.sendGrant(grantRequest(channelId));
-  } catch (err) {
-    if (grantRefusedAsNotCreator(err))
-      return { ok: false, stop: "not_creator" };
-    throw err;
-  }
-  if (!grantUsable(answer)) return { ok: false, stop: "no_entitlement" };
+  const stop = await staffGrantPrecheck(deps, channelId);
+  if (stop !== null) return { ok: false, stop };
   // Read after the grant: the cap the server will enforce on the genesis
   const after = await deps.readSeats(channelId);
   if (after === null) return { ok: false, stop: "load_failed" };
@@ -198,6 +217,27 @@ export async function protectAsStaffOwner(
     await deps.protect(channelId, seats, deviceCap, opts);
   }
   return { ok: true };
+}
+
+/**
+ * D6 (O4): the members' notice that the server's owner is a Sloga staff
+ * account. Shown in a protected transcript only, when the owner is known to
+ * be staff, and never to the owner itself (live test 2026-12-21: it is for
+ * the members). Every input must be literal.
+ */
+export function staffOwnerNoticeShown(i: {
+  protectedTranscript: unknown;
+  ownerId: unknown;
+  selfId: unknown;
+  ownerPrivileged: unknown;
+}): boolean {
+  return (
+    i.protectedTranscript === true &&
+    typeof i.ownerId === "string" &&
+    i.ownerId.length > 0 &&
+    i.ownerId !== i.selfId &&
+    i.ownerPrivileged === true
+  );
 }
 
 /** A seats body as the one click reads it: an object, else null. */

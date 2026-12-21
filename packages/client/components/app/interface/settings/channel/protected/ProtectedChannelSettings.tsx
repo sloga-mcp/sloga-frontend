@@ -53,6 +53,7 @@ import {
   deviceCapForProtect,
   paidSource,
   protectAsStaffOwner,
+  staffGrantPrecheck,
   staffProtectDeps,
 } from "@revolt/client/protectedStaffGrant";
 import { staffApiOf } from "@revolt/client/protectedStaffTransport";
@@ -584,8 +585,59 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
     rereadSeats();
   }
 
-  /** "Protect this channel": the form, with the wipe option unticked. */
+  /**
+   * Live test 2026-12-21: the channel whose staff grant the server refused
+   * as "not the creator" (the free note is not offered there again), and
+   * the one whose grant went through (the form opens without asking again).
+   */
+  const [staffRefusedOn, setStaffRefusedOn] = createSignal<string | null>(null);
+  const [staffGrantedOn, setStaffGrantedOn] = createSignal<string | null>(null);
+
+  /**
+   * A staff owner's grant, before the confirm and the seat picker (live
+   * test 2026-12-21): only the server knows whether this account created
+   * the server, and its refusal used to come after both. This is the one
+   * click's own first half (`staffGrantPrecheck`); it signs nothing.
+   */
+  async function staffGrantFirst() {
+    const api = ui();
+    if (!api || busy() || !eligible()) return;
+    const channelId = props.channel.id;
+    setPending("protect");
+    setError(null);
+    let stop: StaffProtectStop | null = "load_failed";
+    try {
+      stop = await staffGrantPrecheck(
+        staffProtectDeps(staffApiOf(client()), api),
+        channelId,
+      );
+    } catch (err) {
+      setError(errorText(err));
+      return;
+    } finally {
+      setPending(null);
+    }
+    if (props.channel.id !== channelId) return;
+    if (stop !== null) {
+      if (stop === "not_creator") setStaffRefusedOn(channelId);
+      setError(staffCopy.stop(stop));
+      rereadSeats();
+      return;
+    }
+    setStaffGrantedOn(channelId);
+    openProtectForm();
+  }
+
+  /**
+   * "Protect this channel": the form, with the wipe option unticked. A
+   * staff owner's grant goes first (`staffGrantFirst`).
+   */
   function openProtectForm() {
+    const a = availability();
+    if (a.ok && a.staff === true && staffGrantedOn() !== props.channel.id) {
+      void staffGrantFirst();
+      return;
+    }
     setDraft(protectDraftStep(draft(), { type: "open" }));
     setConfirming(true);
   }
@@ -1116,10 +1168,13 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
 
   /** Where the channel's protection comes from (owner only, plan D4). */
   const sourceLine = () => staffCopy.source(seats()?.entitlement_source);
-  /** "Protect this channel" is offered through the staff one click. */
+  /**
+   * "Protect this channel" is offered through the staff one click. Not
+   * once the server refused this account's grant here (not the creator).
+   */
   const staffOffered = () => {
     const a = availability();
-    return a.ok && a.staff === true;
+    return a.ok && a.staff === true && staffRefusedOn() !== props.channel.id;
   };
 
   return (

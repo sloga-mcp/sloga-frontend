@@ -303,6 +303,82 @@ test("protectAsStaffOwner: a grant refused for this account stops as not_creator
   );
 });
 
+test("staffGrantPrecheck: seats read and the grant only, never a sign", async () => {
+  const ok = deps({});
+  assert.equal(await m.staffGrantPrecheck(ok.d, CHANNEL), null);
+  assert.deepEqual(ok.calls, [
+    ["read", CHANNEL],
+    ["grant", m.grantRequest(CHANNEL)],
+  ]);
+  for (const type of ["InvalidCredentials", "NotPrivileged"]) {
+    const refused = deps({});
+    refused.d.sendGrant = async (request: unknown) => {
+      refused.calls.push(["grant", request]);
+      throw { source: "server", status: 401, type };
+    };
+    assert.equal(
+      await m.staffGrantPrecheck(refused.d, CHANNEL),
+      "not_creator",
+      type,
+    );
+    assert.deepEqual(
+      refused.calls.map((c) => c[0]),
+      ["read", "grant"],
+      type,
+    );
+  }
+  const paid = deps({ seats: () => ({ entitlement_source: "Prot" }) });
+  assert.equal(await m.staffGrantPrecheck(paid.d, CHANNEL), "paid_entitlement");
+  assert.deepEqual(paid.calls, [["read", CHANNEL]], "no grant over Prot");
+  const unread = deps({ seats: () => null });
+  assert.equal(await m.staffGrantPrecheck(unread.d, CHANNEL), "load_failed");
+  assert.deepEqual(unread.calls, [["read", CHANNEL]]);
+  const frozen = deps({ grant: { ...ACTIVE_GRANT, state: "Frozen" } });
+  assert.equal(await m.staffGrantPrecheck(frozen.d, CHANNEL), "no_entitlement");
+  const other = deps({});
+  other.d.sendGrant = async () => {
+    throw { source: "server", status: 400, type: "InvalidOperation" };
+  };
+  await assert.rejects(
+    m.staffGrantPrecheck(other.d, CHANNEL),
+    (e: unknown) => (e as { type?: unknown }).type === "InvalidOperation",
+  );
+});
+
+test("staffOwnerNoticeShown: members of a staff owner's protected channel, never the owner", () => {
+  const shown = {
+    protectedTranscript: true,
+    ownerId: "OWNER",
+    selfId: "MEMBER",
+    ownerPrivileged: true,
+  };
+  assert.equal(m.staffOwnerNoticeShown(shown), true);
+  assert.equal(
+    m.staffOwnerNoticeShown({ ...shown, selfId: "OWNER" }),
+    false,
+    "the staff owner itself",
+  );
+  assert.equal(
+    m.staffOwnerNoticeShown({ ...shown, selfId: undefined }),
+    true,
+    "a member whose own id is not known yet",
+  );
+  for (const [key, bad] of [
+    ["protectedTranscript", false],
+    ["protectedTranscript", "true"],
+    ["ownerId", ""],
+    ["ownerId", undefined],
+    ["ownerPrivileged", false],
+    ["ownerPrivileged", undefined],
+  ] as const) {
+    assert.equal(
+      m.staffOwnerNoticeShown({ ...shown, [key]: bad }),
+      false,
+      `${key}=${String(bad)}`,
+    );
+  }
+});
+
 /** A fake fetch answering one response; records the request. */
 function fetchOnce(status: number, text: string) {
   const seen: { url: string; init: RequestInit }[] = [];

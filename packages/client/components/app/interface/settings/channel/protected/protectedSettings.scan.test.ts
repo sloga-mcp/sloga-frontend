@@ -729,8 +729,27 @@ describe("protected channel settings (C11)", () => {
     // `protectedStaffGrant.ts`'s, reached from runProtect alone.
     assert.equal(
       (PAGE_BODY.match(/\bstaffProtectDeps\(/g) ?? []).length,
-      1,
-      "one staff one click",
+      2,
+      "the staff one click and its grant before the confirm",
+    );
+    // Live test 2026-12-21: a staff owner's grant goes first, so the
+    // server's "not the creator" refusal comes before the confirm and the
+    // seat picker; the form opens only once it went through.
+    assert.match(
+      pageFn("staffGrantFirst"),
+      /stop = await staffGrantPrecheck\(\s*staffProtectDeps\(staffApiOf\(client\(\)\), api\),\s*channelId,\s*\);/,
+    );
+    assert.match(
+      pageFn("staffGrantFirst"),
+      /if \(stop !== null\) \{\s*if \(stop === "not_creator"\) setStaffRefusedOn\(channelId\);\s*setError\(staffCopy\.stop\(stop\)\);\s*rereadSeats\(\);\s*return;\s*\}\s*setStaffGrantedOn\(channelId\);\s*openProtectForm\(\);\s*$/,
+    );
+    assert.match(
+      pageFn("openProtectForm"),
+      /const a = availability\(\);\s*if \(a\.ok && a\.staff === true && staffGrantedOn\(\) !== props\.channel\.id\) \{\s*void staffGrantFirst\(\);\s*return;\s*\}\s*setDraft\(protectDraftStep\(draft\(\), \{ type: "open" \}\)\);/,
+    );
+    assert.match(
+      PAGE_BODY,
+      /return a\.ok && a\.staff === true && staffRefusedOn\(\) !== props\.channel\.id;/,
     );
     assert.match(
       PAGE_BODY,
