@@ -3420,3 +3420,98 @@ test("logs: no link ciphertext, nonce or signature and no message text reaches t
   }
   m.dispose();
 });
+
+// ---------------------------------------------------------------------------
+// Rows decrypted before this device's Welcome (staff-owner live test
+// 2026-12-21, observation 4): a new device opened the channel while its
+// Add was still on its way, so native held no row for the group and every
+// stored message read "Sent with a key this device never had", for good.
+// ---------------------------------------------------------------------------
+
+/**
+ * A device whose Welcome for G0 has not arrived: native holds no row for
+ * G0, and never one for G1 (`mls_group_not_found`). The Welcome (an
+ * `mls_welcome` envelope at epoch 4) brings G0 from epoch 4 on.
+ */
+function beforeWelcome(env: Env) {
+  const s = { joined: false };
+  const decrypt = env.handlers.e2ee_text_decrypt;
+  assert.ok(decrypt, "default decrypt handler");
+  env.handlers.e2ee_text_decrypt = (a) => {
+    const g = a.encrypted.group_id;
+    if (g === G1 || (g === G0 && !s.joined)) {
+      throw { type: "mls_group_not_found", group_id: g };
+    }
+    return decrypt(a);
+  };
+  env.handlers.e2ee_text_process = (a) => {
+    s.joined = true;
+    env.held.clear();
+    env.held.add(`${G0}:4`);
+    env.oldest.set(G0, 4);
+    env.tops.set(G0, 4);
+    env.state().epoch = 4;
+    return outcome({
+      kind: "welcome_joined",
+      epoch: 4,
+      group_id: a.envelope.group_id,
+    });
+  };
+  return s;
+}
+
+const decryptsOf = (env: Env, id: string) =>
+  env.calls("e2ee_text_decrypt").filter((c) => c.messageId === id);
+
+test("Welcome (live test 12-21, obs. 4): rows shown as a key this device never had are decrypted again once the Welcome brings their group; other groups' are not", async () => {
+  for (const flag of [false, true]) {
+    const label = `history flag ${flag}`;
+    const env = new Env();
+    env.flag = flag;
+    const s = beforeWelcome(env);
+    const m = await ready(env);
+    // R2 and R3 were sent before this device's join epoch, R4 at it; RX
+    // belongs to a group this device never joins; L4 arrives live.
+    m.decryptHistory(CH, [
+      row("R2", 2),
+      row("R3", 3),
+      row("R4", 4),
+      row("RX", 4, G1),
+    ]);
+    m.onMessage(row("L4", 4), true);
+    await env.advance(0);
+    const neverHad = { status: "marker", kind: "unknown_key" };
+    for (const id of ["R2", "R3", "R4", "RX", "L4"]) {
+      assert.deepEqual(env.msgViews.get(id), neverHad, `${label}: ${id}`);
+    }
+
+    m.onEnvelope(envelope("W4", 4, { content_type: "mls_welcome" }));
+    await env.advance(0);
+    await env.advance(30_000);
+    assert.equal(s.joined, true, label);
+    // Before the join epoch: the gray before-join line (no link brings
+    // those keys here), never "a key this device never had".
+    for (const id of ["R2", "R3"]) {
+      assert.deepEqual(
+        env.msgViews.get(id),
+        { status: "marker", kind: "sent_before_join" },
+        `${label}: ${id}`,
+      );
+      assert.equal(decryptsOf(env, id).length >= 2, true, `${label}: ${id}`);
+    }
+    // At the join epoch: readable now, the live row decrypted as live.
+    for (const id of ["R4", "L4"]) {
+      const v = env.msgViews.get(id);
+      assert.equal(v?.status, "ok", `${label}: ${id}`);
+    }
+    assert.deepEqual(
+      decryptsOf(env, "L4").map((c) => c.live),
+      [true, true],
+      label,
+    );
+    // Another group: untouched, not decrypted again.
+    assert.deepEqual(env.msgViews.get("RX"), neverHad, `${label}: RX`);
+    assert.equal(decryptsOf(env, "RX").length, 1, `${label}: RX`);
+    m.dispose();
+  }
+});
