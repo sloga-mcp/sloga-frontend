@@ -554,7 +554,10 @@ const verifiedHistoryOf =
     ) => VerifiedHistory
   >("verifiedHistoryOf");
 const historyVisibleOption = fn<
-  (history: { historyVisible: boolean } | null | undefined) => {
+  (
+    history: { historyVisible: boolean } | null | undefined,
+    historyFlag: unknown,
+  ) => {
     historyVisible?: true;
   }
 >("historyVisibleOption");
@@ -1472,9 +1475,16 @@ describe("S4 verified history state", () => {
   });
 
   it("U3: the history wording follows the verified setting as it is now", () => {
-    assert.deepEqual(historyVisibleOption(shown(nativeState())), {
+    assert.deepEqual(historyVisibleOption(shown(nativeState()), true), {
       historyVisible: true,
     });
+    // Live test 2026-12-21 (owner "Yes, both"): visible, but the server's
+    // history advert is not literally true -> no history claim
+    for (const flag of [false, undefined, null, 1, "true"]) {
+      const opts = historyVisibleOption(shown(nativeState()), flag);
+      assert.deepEqual(opts, {}, String(flag));
+      assert.ok(!("historyVisible" in opts));
+    }
     // Left out, not false: the option is absent on every other state
     for (const history of [
       shown(nativeState({ history_setting: "hidden" })),
@@ -1488,7 +1498,7 @@ describe("S4 verified history state", () => {
       undefined,
       { historyVisible: "true" as unknown as boolean },
     ]) {
-      const opts = historyVisibleOption(history);
+      const opts = historyVisibleOption(history, true);
       assert.deepEqual(opts, {});
       assert.ok(!("historyVisible" in opts));
     }
@@ -1526,7 +1536,15 @@ describe("S4 verified history state", () => {
       row,
       /const history = useVerifiedHistory\(\(\) => props\.marker\.channelId\);/,
     );
-    assert.match(row, /historyVisibleOption\(history\(\)\),\s*\);/);
+    assert.match(
+      row,
+      /historyVisibleOption\(history\(\), historyFlag\),\s*\);/,
+    );
+    // The advert, read as it is now, from the one bridge accessor
+    assert.match(
+      row,
+      /const ui = protectedUiOf\(c\.e2ee\);\s*const historyFlag =\s*typeof ui\?\.protectedFlag === "function"\s*\? ui\.protectedFlag\(\)\.historySetting\s*: false;/,
+    );
     assert.ok(!/historyVisible: true/.test(row));
   });
 });
