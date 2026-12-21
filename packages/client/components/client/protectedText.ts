@@ -3315,6 +3315,8 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     // W4-3: a fresh leaf commits its Update promptly.
     if (out.kind === "welcome_joined") {
       this.#background(this.#commitUpdate(rec, true));
+      // Rows decrypted before this Welcome named a group not held yet.
+      this.#redecryptJoined(rec, out.group_id);
     }
     // D8: refresh after every processed commit.
     if (out.kind !== "duplicate") {
@@ -7860,6 +7862,27 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       if (!got.has(`${e.group_id}:${e.epoch}`)) continue;
       this.#views.delete(id);
       this.#background(this.#decryptOne(row, false, false, batch));
+    }
+  }
+
+  /**
+   * Rows of `rec` shown as `unknown_key` ("Sent with a key this device
+   * never had": native held no row for their group) whose group a Welcome
+   * just brought: decrypt them again. A row from before the join then gets
+   * the before-join line or opens through a walk, and a row sent after the
+   * join opens. Its first decrypt stopped at the group lookup, before any
+   * live-only check, so a live view is decrypted again as live.
+   */
+  #redecryptJoined(rec: ChannelRec, groupId: string): void {
+    const batch = newWalkBatch();
+    for (const [id, view] of [...this.#views]) {
+      if (view.status !== "marker" || view.kind !== "unknown_key") continue;
+      const row = this.#rows.get(id);
+      if (!row || row.channelId !== rec.id) continue;
+      if (row.encrypted?.group_id !== groupId) continue;
+      this.#views.delete(id);
+      const live = this.#viewLive.has(id);
+      this.#background(this.#decryptOne(row, live, false, batch));
     }
   }
 
