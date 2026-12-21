@@ -622,8 +622,9 @@ function historyFloorCopy(stop: HistoryStop): string {
 /**
  * A local timeline line; `name` is the member's display name (a history
  * floor names no one and ignores it). `opts.historyVisible`: the channel's
- * verified history setting is `visible`, so a new device reads earlier
- * messages too (S4, design 9.5); anything but `true` keeps the S1 line.
+ * verified history setting is `visible` and the server's history advert is
+ * on, so a new device reads earlier messages too (S4, design 9.5; the
+ * caller decides both); anything but `true` keeps the S1 line.
  */
 export function timelineCopy(
   m: TimelineMarker,

@@ -578,15 +578,25 @@ function verifiedHistoryOf(
 
 /**
  * Options for `timelineCopy`: "It can read this channel's history." is
- * added only while the verified state says the history is visible now.
+ * added only while the verified state says the history is visible now AND
+ * the server's `history_setting` advert is on. With the advert off no
+ * history link is written or walked, so a new device never gets the keys
+ * of earlier messages (live test 2026-12-21, owner decision "Yes, both").
+ * Copy only (an exception to R-W4-31, which keeps the advert out of every
+ * decision): a hostile server can hide the clause from one member by
+ * showing that member the advert off; the "added a new device" line stays.
  * Anything else leaves the option out.
  * @param history Result of `verifiedHistoryOf`
+ * @param historyFlag `protectedFlag().historySetting`, as it is now
  * @returns Options bag
  */
 function historyVisibleOption(
   history: { historyVisible: boolean } | null | undefined,
+  historyFlag: unknown,
 ): { historyVisible?: true } {
-  return history?.historyVisible === true ? { historyVisible: true } : {};
+  return history?.historyVisible === true && historyFlag === true
+    ? { historyVisible: true }
+    : {};
 }
 
 /**
@@ -2471,6 +2481,11 @@ function ProtectedTimelineRow(props: { marker: TimelineMarker }) {
         ? c.serverMembers.getByKey({ server: serverId, user: userId })
         : undefined;
     const user = userId ? c.users.get(userId) : undefined;
+    const ui = protectedUiOf(c.e2ee);
+    const historyFlag =
+      typeof ui?.protectedFlag === "function"
+        ? ui.protectedFlag().historySetting
+        : false;
 
     return timelineCopy(
       props.marker,
@@ -2479,8 +2494,9 @@ function ProtectedTimelineRow(props: { marker: TimelineMarker }) {
         // C16: local msgid; C0 has no member-name fallback yet
         t`A member`,
       ),
-      // "It can read this channel's history." only from the verified state
-      historyVisibleOption(history()),
+      // "It can read this channel's history." only from the verified
+      // state, and only while the server's history advert is on
+      historyVisibleOption(history(), historyFlag),
     );
   });
 
