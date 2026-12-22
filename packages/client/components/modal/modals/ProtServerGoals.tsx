@@ -691,7 +691,7 @@ export function ProtServerGoalsModal(
   function seatWindowLine(): string | undefined {
     const days = tankRules().launch_seat_window_days;
     if (days <= 0) return undefined;
-    return t`Seat your contributors soon. ${days} days after you protect the channel, anyone who pledged and has no seat gets their Prot back, as far as the channel's balance covers it.`;
+    return t`Seat your contributors soon. ${days} days after you protect the channel, anyone who pledged but never got access to it gets their Prot back, as far as the channel's balance covers it. Anyone who had access and left gets nothing back.`;
   }
 
   function launchOn(id: string) {

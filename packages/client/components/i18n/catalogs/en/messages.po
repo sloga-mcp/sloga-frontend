@@ -11015,8 +11015,8 @@ msgid "Pick an empty text channel to launch on. It becomes a Protected channel o
 msgstr "Pick an empty text channel to launch on. It becomes a Protected channel once you protect it from its settings."
 
 #: components/modal/modals/ProtServerGoals.tsx
-msgid "Seat your contributors soon. {days} days after you protect the channel, anyone who pledged and has no seat gets their Prot back, as far as the channel's balance covers it."
-msgstr "Seat your contributors soon. {days} days after you protect the channel, anyone who pledged and has no seat gets their Prot back, as far as the channel's balance covers it."
+msgid "Seat your contributors soon. {days} days after you protect the channel, anyone who pledged but never got access to it gets their Prot back, as far as the channel's balance covers it. Anyone who had access and left gets nothing back."
+msgstr "Seat your contributors soon. {days} days after you protect the channel, anyone who pledged but never got access to it gets their Prot back, as far as the channel's balance covers it. Anyone who had access and left gets nothing back."
 
 #: components/modal/modals/ProtServerGoals.tsx
 msgid "There's no empty text channel to launch on. Create a new text channel first."

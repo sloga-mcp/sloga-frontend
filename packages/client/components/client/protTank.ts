@@ -70,7 +70,7 @@ export type {
 /** The tank rules in the root advert (`features.prot.tank`) */
 export type ProtTankFeature = NonNullable<ProtFeature["tank"]> & {
   /**
-   * Days after a launch until contributors without a seat get their Prot
+   * Days after a launch until contributors who never had access get their Prot
    * back; 0 while the server does not say (newer than the stoat.js type).
    */
   launch_seat_window_days: number;

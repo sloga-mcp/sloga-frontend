@@ -778,15 +778,15 @@ describe("T7 launch picker", () => {
     );
   });
 
-  // Owner decision 2026-12-22: the owner is told about the return of
-  // unseated contributors' Prot before they launch, with the server's number.
+  // Owner decision 2026-12-22: before a launch the owner is told who gets
+  // their Prot back (never someone who had access), with the server's number.
   it("the launch confirm tells the owner about the seat window", () => {
     const at = GOALS.indexOf("<Show when={seatWindowLine()}>");
     const launch = GOALS.indexOf("void launchGoal(goal)");
     assert.ok(at !== -1 && launch > at, "the line precedes the Launch button");
     assert.match(
       GOALS,
-      /const days = tankRules\(\)\.launch_seat_window_days;\s*if \(days <= 0\) return undefined;\s*return t`Seat your contributors soon\. \$\{days\} days/,
+      /const days = tankRules\(\)\.launch_seat_window_days;\s*if \(days <= 0\) return undefined;\s*return t`Seat your contributors soon\. \$\{days\} days [^`]*never got access[^`]*had access and left gets nothing back\.`/,
     );
   });
 
