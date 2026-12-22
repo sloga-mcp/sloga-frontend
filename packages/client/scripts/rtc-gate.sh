@@ -364,8 +364,8 @@ EXPECTED=(
   "components/rtc/androidScreenShareTiers.test.ts 3 0"
   # Android screen-share audio (slice 4, wave 3a): the tile's share-audio
   # badge truth table and its ParticipantTile.tsx source pins. First measured
-  # at 10.
-  "components/rtc/shareAudioBadge.test.ts 10 0"
+  # at 10; 13 once the badge also read the viewer's 0% volume and deafen.
+  "components/rtc/shareAudioBadge.test.ts 13 0"
   # Mid-call microphone-mode switch (push to talk -> voice activity left the
   # mic muted for the rest of the call). First measured at 18.
   "components/rtc/micModePolicy.test.ts 18 0"
