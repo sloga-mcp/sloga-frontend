@@ -684,6 +684,16 @@ export function ProtServerGoalsModal(
     return t`Members have ${days} days to fund it.`;
   }
 
+  /**
+   * The 7-day return (8.6), told to the owner before they launch; nothing
+   * while the server does not advertise the window
+   */
+  function seatWindowLine(): string | undefined {
+    const days = tankRules().launch_seat_window_days;
+    if (days <= 0) return undefined;
+    return t`Seat your contributors soon. ${days} days after you protect the channel, anyone who pledged and has no seat gets their Prot back, as far as the channel's balance covers it.`;
+  }
+
   function launchOn(id: string) {
     const name = channelName(id);
     return t`Launch on #${name}`;
@@ -1031,6 +1041,9 @@ export function ProtServerGoalsModal(
                                 </Trans>
                               </Show>
                             </span>
+                            <Show when={seatWindowLine()}>
+                              {(line) => <Note>{line()}</Note>}
+                            </Show>
                             <Show
                               when={launchable().length}
                               fallback={

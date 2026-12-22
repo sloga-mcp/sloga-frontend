@@ -68,7 +68,13 @@ export type {
 } from "stoat.js";
 
 /** The tank rules in the root advert (`features.prot.tank`) */
-export type ProtTankFeature = NonNullable<ProtFeature["tank"]>;
+export type ProtTankFeature = NonNullable<ProtFeature["tank"]> & {
+  /**
+   * Days after a launch until contributors without a seat get their Prot
+   * back; 0 while the server does not say (newer than the stoat.js type).
+   */
+  launch_seat_window_days: number;
+};
 
 /** `PUT /prot/servers/<id>/contributor` (hide-name is per server) */
 export type DataProtContributorPrefs = { hidden: boolean };
@@ -442,6 +448,7 @@ function closedTankFeature(): ProtTankFeature {
     min_launch_goal_days: 0,
     max_launch_goal_days: 0,
     launch_goal_deadline_days: 0,
+    launch_seat_window_days: 0,
     withdraw_cutoff_hours: 0,
     contribute_hold_hours: 0,
     grace_days: 0,
@@ -453,6 +460,7 @@ function closedTankFeature(): ProtTankFeature {
 /** Advert counts read as whole numbers, 0 when unreadable */
 const TANK_FEATURE_COUNTS = [
   "launch_goal_deadline_days",
+  "launch_seat_window_days",
   "withdraw_cutoff_hours",
   "contribute_hold_hours",
   "grace_days",

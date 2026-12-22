@@ -316,6 +316,9 @@ export function useError() {
         return t`This Protected channel is frozen until it's topped up.`;
       // Goals only (NIT 23): a closed tank answers InvalidOperation
       if (errType === "ProtGoalClosed") return t`This goal is closed.`;
+      // A launch goal put onto a channel that could never be protected
+      if (errType === "ProtChannelHasThreads")
+        return t`This channel has threads, so it can't be protected. Delete its threads first, or pick another channel.`;
       if (errType === "ProtTierBelowSeats")
         return t`Some members are still seated or cooling down. Unseat members first, or wait for their seats to free up.`;
       // In-app Prot purchases (S6, same lag pattern). Verify answers a wrong

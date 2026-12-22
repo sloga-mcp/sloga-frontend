@@ -861,8 +861,8 @@ msgstr "Este canal Protected está sendo encerrado."
 
 #: components/modal/modals/ProtectedTank.tsx
 #: src/interface/channels/text/ProtBanner.tsx
-msgid "This Protected channel was deleted from Sloga's servers because it ran out of Prot."
-msgstr "Este canal Protected foi excluído dos servidores da Sloga porque ficou sem Prot."
+msgid "This channel ran out of Prot, so its protected messages were deleted from Sloga's servers."
+msgstr "Este canal ficou sem Prot, então as mensagens protegidas dele foram excluídas dos servidores da Sloga."
 
 #: src/interface/channels/text/ProtBanner.tsx
 msgid "This Protected channel has about {days} days of Prot left."

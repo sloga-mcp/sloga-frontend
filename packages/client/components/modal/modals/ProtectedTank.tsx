@@ -454,7 +454,7 @@ export function ProtectedTankModal(
       case "Settling":
         return t`This Protected channel is being closed.`;
       case "Deleted":
-        return t`This Protected channel was deleted from Sloga's servers because it ran out of Prot.`;
+        return t`This channel ran out of Prot, so its protected messages were deleted from Sloga's servers.`;
       case "Terminated":
         return noticeCopy("tank_deleted");
       default: {
