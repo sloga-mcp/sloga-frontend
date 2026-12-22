@@ -14388,24 +14388,20 @@ msgid "Create a server"
 msgstr "Create a server"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Send encrypted files up to 5 GB"
-msgstr "Send encrypted files up to 5 GB"
+msgid "Events shows one screen at a time on phones"
+msgstr "Events shows one screen at a time on phones"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Download big files with pause and resume"
-msgstr "Download big files with pause and resume"
-
-#: src/interface/home/WhatsNewCard.tsx
-msgid "A crown on the servers you own"
-msgstr "A crown on the servers you own"
+msgid "A muted icon on screen shares you turned down to 0%"
+msgstr "A muted icon on screen shares you turned down to 0%"
 
 #: src/interface/home/WhatsNewCard.tsx
 msgid "New in v{HIGHLIGHTS_RELEASE}"
 msgstr "New in v{HIGHLIGHTS_RELEASE}"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Send big encrypted files"
-msgstr "Send big encrypted files"
+msgid "Events that fit your phone"
+msgstr "Events that fit your phone"
 
 #: src/interface/home/WhatsNewCard.tsx
 msgid "Read the patch notes"

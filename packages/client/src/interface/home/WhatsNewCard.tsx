@@ -9,9 +9,8 @@ import { iconSize } from "@revolt/ui";
 
 import MdArrowForward from "@material-design-icons/svg/filled/arrow_forward.svg?component-solid";
 import MdClose from "@material-design-icons/svg/filled/close.svg?component-solid";
-import MdDownload from "@material-design-icons/svg/filled/download.svg?component-solid";
-import MdUploadFile from "@material-design-icons/svg/filled/upload_file.svg?component-solid";
-import MdWorkspacePremium from "@material-design-icons/svg/filled/workspace_premium.svg?component-solid";
+import MdEvent from "@material-design-icons/svg/filled/event.svg?component-solid";
+import MdVolumeOff from "@material-design-icons/svg/filled/volume_off.svg?component-solid";
 
 import pkg from "../../../../../package.json";
 
@@ -21,23 +20,21 @@ import { showWhatsNew, WHATS_NEW_KEY } from "./homeHub";
  * The release these highlights were written for. Update it together with
  * HIGHLIGHTS each release; until both are updated the card stays hidden.
  */
-const HIGHLIGHTS_RELEASE = "0.78";
+const HIGHLIGHTS_RELEASE = "0.79";
 
 const ACCENT = "#3BB8ED";
 
 /** Two or three headline changes, short enough for one line each */
 const HIGHLIGHTS: { icon: () => JSX.Element; text: () => JSX.Element }[] = [
   {
-    icon: () => <MdUploadFile {...iconSize(18)} />,
-    text: () => <Trans>Send encrypted files up to 5 GB</Trans>,
+    icon: () => <MdEvent {...iconSize(18)} />,
+    text: () => <Trans>Events shows one screen at a time on phones</Trans>,
   },
   {
-    icon: () => <MdDownload {...iconSize(18)} />,
-    text: () => <Trans>Download big files with pause and resume</Trans>,
-  },
-  {
-    icon: () => <MdWorkspacePremium {...iconSize(18)} />,
-    text: () => <Trans>A crown on the servers you own</Trans>,
+    icon: () => <MdVolumeOff {...iconSize(18)} />,
+    text: () => (
+      <Trans>A muted icon on screen shares you turned down to 0%</Trans>
+    ),
   },
 ];
 
@@ -231,7 +228,7 @@ export function WhatsNewCard(props: {
           <Trans>New in v{HIGHLIGHTS_RELEASE}</Trans>
         </Tag>
         <Title id="home-whats-new-title">
-          <Trans>Send big encrypted files</Trans>
+          <Trans>Events that fit your phone</Trans>
         </Title>
         <List>
           {/* eslint-disable-next-line solid/prefer-for -- HIGHLIGHTS is a

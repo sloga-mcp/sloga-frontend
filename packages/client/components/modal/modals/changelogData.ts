@@ -9,6 +9,26 @@ import type { ChangelogResponse } from "./Changelog";
  */
 export const CHANGELOGS: ChangelogResponse[] = [
   // ==========================================================================
+  // v0.79.0 (written 2026-12-22 by the merge steward, /home/mcp/sweep079/
+  // notes079.md, checked against main 8c7421c5). Same copy constraints as
+  // below. Protected channels are still switched off on the server, so their
+  // changes in this release are not announced.
+  {
+    id: "sloga-2026-12-22",
+    title: "Patch Notes",
+    published_at: "2026-12-22T12:00:00.000Z",
+    web_version: "0.79.0",
+    markdown_content: `## v0.79.0: Events That Fit Your Phone
+
+### 📅 Events
+- **The Events page now shows one screen at a time on phones:** the calendar, a day, an event or the create form, each at full width. Before, the form was squeezed into a narrow strip with no way back.
+- A Back arrow takes you back one step. On Android, the back button does the same.
+
+### 🎧 Calls
+- **A screen share you turned down to 0% now shows the muted icon** on its tile, so you can tell why it's silent. The icon also shows while you're deafened.
+`,
+  },
+  // ==========================================================================
   // v0.78.0 (written 2026-12-20 by the merge steward, /home/mcp/sweep078/
   // notes078.md, checked against main b9144a21). Same copy constraints as
   // below. Large encrypted files are announced because the owner approved
