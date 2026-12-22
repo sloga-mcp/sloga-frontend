@@ -40,6 +40,8 @@ import { styled } from "styled-system/jsx";
 import { SOFTRES_CREATION_ENABLED } from "@revolt/app";
 import { useClient } from "@revolt/client";
 import { isGuestUser } from "@revolt/client/guestPolicy";
+import { useDevice } from "@revolt/common";
+import { Keybind, KeybindAction } from "@revolt/keybinds";
 import { useModals } from "@revolt/modal";
 import { useVoice } from "@revolt/rtc";
 import { useLocation, useNavigate, useParams } from "@revolt/routing";
@@ -47,6 +49,7 @@ import { Avatar, Button, Column, IconButton, Row, typography } from "@revolt/ui"
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
 import { parseEventLink } from "./home/homeHub";
+import { eventsPaneBackStep, eventsPaneOpen } from "./serverEventsPane";
 
 /**
  * Typography text that also applies `style`. The shared `@revolt/ui` `Text`
@@ -91,6 +94,7 @@ export const ServerEvents: Component = () => {
   const client = useClient();
   const navigate = useNavigate();
   const { showError } = useModals();
+  const { t } = useLingui();
 
   const server = createMemo(() => client()!.servers.get(params.server));
 
@@ -414,6 +418,14 @@ export const ServerEvents: Component = () => {
     () => server()?.havePermission("ManageChannel") ?? false,
   );
 
+  function openImport() {
+    setOpenEvent(undefined);
+    setShowCreate(false);
+    setEditEvent(undefined);
+    setImportResult(undefined);
+    setShowImport(true);
+  }
+
   async function runImport(channelId: string) {
     const s = server();
     if (!s) return;
@@ -429,6 +441,64 @@ export const ServerEvents: Component = () => {
     }
   }
 
+  // ------------------------------------------------------------- phone pane
+  // A phone shows the calendar OR the side panel, never both: side by side,
+  // the calendar's fixed column left the panel a clipped strip a few dozen
+  // pixels wide. Tapping a date opens that day's list; Back (the arrow in the
+  // panel header, or the Android back key) closes one view at a time and
+  // finally returns to the calendar. Desktop and tablet are unchanged.
+  const { layout } = useDevice();
+  const phone = () => layout() === "phone";
+  const [dayOpen, setDayOpen] = createSignal(false);
+
+  const paneState = () => ({
+    importing: showImport(),
+    creating: showCreate(),
+    editing: !!editEvent(),
+    detail: !!openEvent(),
+    day: dayOpen(),
+  });
+  const paneOpen = () => eventsPaneOpen(paneState());
+
+  function paneBack() {
+    switch (eventsPaneBackStep(paneState())) {
+      case "import":
+        setShowImport(false);
+        setImportResult(undefined);
+        break;
+      case "create":
+        setShowCreate(false);
+        break;
+      case "edit":
+        setEditEvent(undefined);
+        break;
+      case "detail":
+        setOpenEvent(undefined);
+        break;
+      case "day":
+        setDayOpen(false);
+        break;
+    }
+  }
+
+  // One step per press. A held Escape re-runs every bound keybind whenever
+  // the set of bound keybinds changes, and closing a view changes it, so one
+  // press would otherwise walk back several steps. Released when the key comes
+  // up, or after a moment for the Android back key, which has no key up.
+  let backLatched = false;
+  function paneBackKey() {
+    if (backLatched) return;
+    backLatched = true;
+    const release = () => {
+      backLatched = false;
+      window.removeEventListener("keyup", release);
+      window.clearTimeout(timer);
+    };
+    const timer = window.setTimeout(release, 300);
+    window.addEventListener("keyup", release);
+    paneBack();
+  }
+
   // Reset transient view state when navigating between servers (the route param
   // can change without remounting), so an open detail / create form from server
   // A never bleeds into server B's roster.
@@ -436,6 +506,7 @@ export const ServerEvents: Component = () => {
     on(
       () => params.server,
       () => {
+        setDayOpen(false);
         setOpenEvent(undefined);
         setShowCreate(false);
         setEditEvent(undefined);
@@ -500,20 +571,25 @@ export const ServerEvents: Component = () => {
         </Text>
         <div style={{ flex: 1 }} />
         <Show when={canManageServer() && !featureDisabled()}>
-          <Button
-            variant="text"
-            onPress={() => {
-              setOpenEvent(undefined);
-              setShowCreate(false);
-              setEditEvent(undefined);
-              setImportResult(undefined);
-              setShowImport(true);
-            }}
+          {/* On a phone the labelled button squeezed the page title onto
+              three lines; the icon alone keeps the header to one row. */}
+          <Show
+            when={!phone()}
+            fallback={
+              <IconButton
+                aria-label={t`Import legacy events`}
+                onPress={openImport}
+              >
+                <Symbol>upload</Symbol>
+              </IconButton>
+            }
           >
-            <Symbol size={18}>upload</Symbol>
-            &nbsp;
-            <Trans>Import legacy events</Trans>
-          </Button>
+            <Button variant="text" onPress={openImport}>
+              <Symbol size={18}>upload</Symbol>
+              &nbsp;
+              <Trans>Import legacy events</Trans>
+            </Button>
+          </Show>
         </Show>
       </PageHeader>
 
@@ -550,159 +626,179 @@ export const ServerEvents: Component = () => {
         </Match>
         <Match when={!featureDisabled()}>
           <CalendarLayout>
-            <CalendarPanel>
-              <MonthNav>
-                <IconButton onPress={prevMonth}>
-                  <Symbol>chevron_left</Symbol>
-                </IconButton>
-                <MonthLabel>{monthLabel(viewYear(), viewMonth())}</MonthLabel>
-                <IconButton onPress={nextMonth}>
-                  <Symbol>chevron_right</Symbol>
-                </IconButton>
-              </MonthNav>
+            <Show when={phone() && paneOpen()}>
+              <Keybind
+                keybind={KeybindAction.CLOSE_SIDEBAR}
+                onPressed={paneBackKey}
+              />
+            </Show>
+            <Show when={!phone() || !paneOpen()}>
+              <CalendarPanel>
+                <MonthNav>
+                  <IconButton onPress={prevMonth}>
+                    <Symbol>chevron_left</Symbol>
+                  </IconButton>
+                  <MonthLabel>{monthLabel(viewYear(), viewMonth())}</MonthLabel>
+                  <IconButton onPress={nextMonth}>
+                    <Symbol>chevron_right</Symbol>
+                  </IconButton>
+                </MonthNav>
 
-              <DayGrid>
-                <For each={weekdayHeaders()}>
-                  {(name) => <DayName>{name}</DayName>}
-                </For>
-                <For each={calendarDays()}>
-                  {(day) => (
-                    <Show when={day} fallback={<EmptyCell />}>
-                      <DayCell
-                        isToday={isSameDay(day!, today)}
-                        isSelected={isSameDay(day!, selectedDate())}
-                        onClick={() => {
-                          setSelectedDate(day!);
-                          setOpenEvent(undefined);
-                        }}
-                      >
-                        <DayNumber>{day!.getDate()}</DayNumber>
-                        <Show when={daysWithOccurrences().has(dayKey(day!))}>
-                          <EventDot />
-                        </Show>
-                      </DayCell>
-                    </Show>
-                  )}
-                </For>
-              </DayGrid>
-
-              <Show when={canCreate()}>
-                <div style={{ padding: "0 12px 12px" }}>
-                  <Button
-                    variant="filled"
-                    onPress={() => {
-                      setOpenEvent(undefined);
-                      openCreate(selectedDate());
-                    }}
-                  >
-                    <Symbol size={18}>add</Symbol>
-                    &nbsp;
-                    <Trans>Create Event</Trans>
-                  </Button>
-                </div>
-              </Show>
-            </CalendarPanel>
-
-            <EventsPanel>
-              <EventsPanelHeader>
-                <Text class="title" size="medium">
-                  {displayDate(selectedDate())}
-                </Text>
-              </EventsPanelHeader>
-
-              <Switch
-                fallback={
-                  <DayView
-                    occurrences={occurrencesForDay()}
-                    upcoming={upcoming()}
-                    loading={events.loading}
-                    onOpen={openDetail}
-                    onJump={(start) => {
-                      const d = new Date(start);
-                      setViewYear(d.getFullYear());
-                      setViewMonth(d.getMonth());
-                      setSelectedDate(d);
-                    }}
-                  />
-                }
-              >
-                <Match when={showImport() && server()}>
-                  <ImportPanel
-                    server={server()!}
-                    importing={importing()}
-                    result={importResult()}
-                    onImport={runImport}
-                    onClose={() => {
-                      setShowImport(false);
-                      setImportResult(undefined);
-                    }}
-                  />
-                </Match>
-                <Match when={showCreate() && server()}>
-                  <CreateForm
-                    defaultDate={createDate()}
-                    saving={saving()}
-                    onCancel={() => setShowCreate(false)}
-                    onSubmit={createEvent}
-                    server={server()!}
-                  />
-                </Match>
-                <Match when={editEvent() && server()}>
-                  {/* Keyed: the form's signal initializers (prefill) run once per
-                      mount, so switching the edited event must remount it. */}
-                  <Show when={editEvent()} keyed>
-                    {(event) => (
-                      <CreateForm
-                        defaultDate={selectedDate()}
-                        saving={saving()}
-                        onCancel={() => setEditEvent(undefined)}
-                        onSubmit={createEvent}
-                        onEdit={saveEdit}
-                        event={event}
-                        server={server()!}
-                      />
+                <DayGrid>
+                  <For each={weekdayHeaders()}>
+                    {(name) => <DayName>{name}</DayName>}
+                  </For>
+                  <For each={calendarDays()}>
+                    {(day) => (
+                      <Show when={day} fallback={<EmptyCell />}>
+                        <DayCell
+                          isToday={isSameDay(day!, today)}
+                          isSelected={isSameDay(day!, selectedDate())}
+                          onClick={() => {
+                            setSelectedDate(day!);
+                            setOpenEvent(undefined);
+                            // Only a phone reads it: there the tap opens the day.
+                            setDayOpen(true);
+                          }}
+                        >
+                          <DayNumber>{day!.getDate()}</DayNumber>
+                          <Show when={daysWithOccurrences().has(dayKey(day!))}>
+                            <EventDot />
+                          </Show>
+                        </DayCell>
+                      </Show>
                     )}
+                  </For>
+                </DayGrid>
+
+                <Show when={canCreate()}>
+                  <div style={{ padding: "0 12px 12px" }}>
+                    <Button
+                      variant="filled"
+                      onPress={() => {
+                        setOpenEvent(undefined);
+                        openCreate(selectedDate());
+                      }}
+                    >
+                      <Symbol size={18}>add</Symbol>
+                      &nbsp;
+                      <Trans>Create Event</Trans>
+                    </Button>
+                  </div>
+                </Show>
+              </CalendarPanel>
+            </Show>
+
+            <Show when={!phone() || paneOpen()}>
+              <EventsPanel>
+                <EventsPanelHeader>
+                  <Show when={phone()}>
+                    <IconButton aria-label={t`Back`} onPress={paneBack}>
+                      <Symbol>arrow_back</Symbol>
+                    </IconButton>
                   </Show>
-                </Match>
-                <Match when={openEvent()}>
-                  <EventDetail
-                    event={openEvent()!}
-                    occStart={openOccStart()}
-                    attendees={attendees()}
-                    attendeesLoading={attendeesLoading()}
-                    hasMore={hasMoreAttendees()}
-                    byStatus={attendeesByStatus}
-                    onLoadMore={() => loadAttendees(false)}
-                    onBack={() => setOpenEvent(undefined)}
-                    onRsvp={doRsvp}
-                    canManage={canManage()}
-                    onCancel={cancelOpenEvent}
-                    onEdit={() => setEditEvent(openEvent())}
-                    onUninvite={async (userId) => {
-                      try {
-                        await openEvent()!.uninvite(userId);
-                        // Refresh counts too (not just the attendee page).
+                  <Text class="title" size="medium">
+                    {displayDate(selectedDate())}
+                  </Text>
+                </EventsPanelHeader>
+
+                <Switch
+                  fallback={
+                    <DayView
+                      occurrences={occurrencesForDay()}
+                      upcoming={upcoming()}
+                      loading={events.loading}
+                      onOpen={openDetail}
+                      onJump={(start) => {
+                        const d = new Date(start);
+                        setViewYear(d.getFullYear());
+                        setViewMonth(d.getMonth());
+                        setSelectedDate(d);
+                      }}
+                    />
+                  }
+                >
+                  <Match when={showImport() && server()}>
+                    <ImportPanel
+                      server={server()!}
+                      importing={importing()}
+                      result={importResult()}
+                      onImport={runImport}
+                      onClose={() => {
+                        setShowImport(false);
+                        setImportResult(undefined);
+                      }}
+                    />
+                  </Match>
+                  <Match when={showCreate() && server()}>
+                    <CreateForm
+                      defaultDate={createDate()}
+                      saving={saving()}
+                      onCancel={() => setShowCreate(false)}
+                      onSubmit={createEvent}
+                      server={server()!}
+                    />
+                  </Match>
+                  <Match when={editEvent() && server()}>
+                    {/* Keyed: the form's signal initializers (prefill) run once per
+                        mount, so switching the edited event must remount it. */}
+                    <Show when={editEvent()} keyed>
+                      {(event) => (
+                        <CreateForm
+                          defaultDate={selectedDate()}
+                          saving={saving()}
+                          onCancel={() => setEditEvent(undefined)}
+                          onSubmit={createEvent}
+                          onEdit={saveEdit}
+                          event={event}
+                          server={server()!}
+                        />
+                      )}
+                    </Show>
+                  </Match>
+                  <Match when={openEvent()}>
+                    <EventDetail
+                      event={openEvent()!}
+                      occStart={openOccStart()}
+                      attendees={attendees()}
+                      attendeesLoading={attendeesLoading()}
+                      hasMore={hasMoreAttendees()}
+                      byStatus={attendeesByStatus}
+                      onLoadMore={() => loadAttendees(false)}
+                      onBack={() => setOpenEvent(undefined)}
+                      onRsvp={doRsvp}
+                      canManage={canManage()}
+                      onCancel={cancelOpenEvent}
+                      onEdit={() => setEditEvent(openEvent())}
+                      onUninvite={async (userId) => {
+                        try {
+                          await openEvent()!.uninvite(userId);
+                          // Refresh counts too (not just the attendee page).
+                          await refreshDetail();
+                        } catch (error) {
+                          showError(error);
+                        }
+                      }}
+                      onInvite={async (userIds, roleIds) => {
+                        const result = await openEvent()!.invite(
+                          userIds,
+                          roleIds,
+                        );
                         await refreshDetail();
-                      } catch (error) {
-                        showError(error);
+                        return result;
+                      }}
+                      memberOf={(userId) =>
+                        client().serverMembers.getByKey({
+                          server: params.server,
+                          user: userId,
+                        })
                       }
-                    }}
-                    onInvite={async (userIds, roleIds) => {
-                      const result = await openEvent()!.invite(userIds, roleIds);
-                      await refreshDetail();
-                      return result;
-                    }}
-                    memberOf={(userId) =>
-                      client().serverMembers.getByKey({
-                        server: params.server,
-                        user: userId,
-                      })
-                    }
-                    server={server()!}
-                  />
-                </Match>
-              </Switch>
-            </EventsPanel>
+                      server={server()!}
+                    />
+                  </Match>
+                </Switch>
+              </EventsPanel>
+            </Show>
           </CalendarLayout>
         </Match>
       </Switch>
@@ -1885,7 +1981,7 @@ function CreateForm(props: {
         </label>
       </Row>
 
-      <Row gap="sm">
+      <DateTimeRow>
         <FormInput
           type="date"
           value={date()}
@@ -1893,28 +1989,30 @@ function CreateForm(props: {
           style={{ flex: 1 }}
         />
         <Show when={!allDay()}>
-          <FormInput
-            type="time"
-            value={startTime()}
-            onInput={(e) => setStartTime(e.currentTarget.value)}
-            style={{ flex: 1 }}
-          />
-          <span
-            style={{
-              "align-self": "center",
-              color: "var(--md-sys-color-on-surface-variant)",
-            }}
-          >
-            →
-          </span>
-          <FormInput
-            type="time"
-            value={endTime()}
-            onInput={(e) => setEndTime(e.currentTarget.value)}
-            style={{ flex: 1 }}
-          />
+          <TimeRange>
+            <FormInput
+              type="time"
+              value={startTime()}
+              onInput={(e) => setStartTime(e.currentTarget.value)}
+              style={{ flex: 1 }}
+            />
+            <span
+              style={{
+                "align-self": "center",
+                color: "var(--md-sys-color-on-surface-variant)",
+              }}
+            >
+              →
+            </span>
+            <FormInput
+              type="time"
+              value={endTime()}
+              onInput={(e) => setEndTime(e.currentTarget.value)}
+              style={{ flex: 1 }}
+            />
+          </TimeRange>
         </Show>
-      </Row>
+      </DateTimeRow>
 
       <FormInput
         type="text"
@@ -2455,6 +2553,10 @@ const PageBase = styled("div", {
     // strip behind the bar painted in this page's own surface.
     _phone: {
       paddingBlockEnd: "var(--layout-height-user-footer)",
+      // Fill the content pane: the page is a flex item sized by its content,
+      // and a phone shows the calendar alone, which would leave it narrow.
+      flex: 1,
+      minWidth: 0,
     },
   },
 });
@@ -2481,6 +2583,16 @@ const CalendarPanel = styled("div", {
     flexShrink: 0,
     borderRight: "1px solid var(--md-sys-color-outline-variant)",
     background: "var(--md-sys-color-surface-container-low)",
+
+    // A phone shows the calendar on its own (see the phone pane in the
+    // page), so it takes the whole width, and scrolls on a phone held in
+    // landscape, where the grid is taller than the screen.
+    _phone: {
+      width: "100%",
+      flexShrink: 1,
+      borderRight: "none",
+      overflowY: "auto",
+    },
   },
 });
 
@@ -2574,6 +2686,14 @@ const EventsPanelHeader = styled("div", {
     padding: "16px",
     borderBottom: "1px solid var(--md-sys-color-outline-variant)",
     flexShrink: 0,
+
+    // The phone's Back arrow sits before the date.
+    _phone: {
+      display: "flex",
+      alignItems: "center",
+      gap: "8px",
+      padding: "8px 16px 8px 8px",
+    },
   },
 });
 
@@ -2585,6 +2705,30 @@ const FormWrap = styled("div", {
     padding: "12px 16px",
     borderBottom: "1px solid var(--md-sys-color-outline-variant)",
     background: "var(--md-sys-color-surface-container)",
+  },
+});
+
+/**
+ * The date and time row of the event form. Elsewhere it is the plain row it
+ * always was; on a phone it wraps, so the times go under the date instead of
+ * running off the edge.
+ */
+const DateTimeRow = styled("div", {
+  base: {
+    display: "flex",
+    gap: "var(--gap-sm)",
+    _phone: { flexWrap: "wrap" },
+  },
+});
+
+/**
+ * Start → end. Off a phone it takes no part in the layout (its fields sit in
+ * the row as before); on a phone it is the row's second line.
+ */
+const TimeRange = styled("div", {
+  base: {
+    display: "contents",
+    _phone: { display: "flex", gap: "var(--gap-sm)", flex: "1 1 100%" },
   },
 });
 
