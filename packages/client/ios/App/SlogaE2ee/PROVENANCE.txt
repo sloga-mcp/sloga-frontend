@@ -1,6 +1,6 @@
-desktop_sha: a19b643268057502acbb59d2202cdf0d784bf3be
-desktop_branch: feat/p4-send
-built_utc: 2026-12-19T20:27:04Z
+desktop_sha: a8903a5dbfaf0fc19916fed6ac3abd4a2b5f81c9
+desktop_branch: feat/r2-direct
+built_utc: 2026-12-23T03:39:13Z
 rustc: rustc 1.98.1 (48a229cea 2026-09-01)
 rustc_host: aarch64-apple-darwin
 cargo: cargo 1.98.1 (797e8a9bc 2026-08-05)
@@ -9,15 +9,15 @@ xcode: Xcode 27.3 / Build version 27C47
 iphoneos_deployment_target: 15.0
 lto: fat (cargo rustc --crate-type staticlib)
 slice.aarch64-apple-ios.path: AcutestE2ee.xcframework/ios-arm64/libacutest_e2ee_ios.a
-slice.aarch64-apple-ios.sha256: 4458db3d1ba376c2eaa189a7d0faa24bf5d1551b588c7ee31d0ae3fa73d6ea9f
-slice.aarch64-apple-ios.bytes: 10646312
+slice.aarch64-apple-ios.sha256: 401f4df216c70d3e95df494d5e5b45647e200e6b2c8839fff5c73e54770b06f5
+slice.aarch64-apple-ios.bytes: 10647640
 slice.aarch64-apple-ios-sim.path: AcutestE2ee.xcframework/ios-arm64-simulator/libacutest_e2ee_ios.a
-slice.aarch64-apple-ios-sim.sha256: d20b0f42ab0c057826b26aee458c7e8801388bc4e95bc919f4d9415e6d861a01
-slice.aarch64-apple-ios-sim.bytes: 10666296
+slice.aarch64-apple-ios-sim.sha256: fd730f4ff6b2f8c0f2bf4539140aca0f9be4ba0853045044c4530b2d6fbcbd67
+slice.aarch64-apple-ios-sim.bytes: 10667544
 bindings.swift.sha256: 90d832b4141dead915bf9ebb720a14dbb3c56147bdc3f2ef7adedb444b9086ed
 bindings.header.sha256: b6c2078c57feac6d9f54d1486374f6dddacda958b7e39db7c5eab14d873a5032
 bindings.modulemap.sha256: 235a03a92c3a35b97da1197a87e91dcdfda1fe34a6c1aee8983443254ecdaa85
-xcframework.info_plist.sha256: d2194137377b02a359ab88bb5a4a2c13ffc4a4b79399592abf8e5beff33bdf6e
+xcframework.info_plist.sha256: 3b5f7707b70a89a3db6804c16fae07f59ffe92ba68de13260bb2d1b9f0d41a0e
 regen_rule: bindings and binary are regenerated together from desktop_sha; never hand-edit
 rustc_cfg.acutest_e2ee_ios.aarch64-apple-ios: none
 rustc_cfg.acutest_e2ee_core.aarch64-apple-ios: feature="ios-keychain-protector",feature="transfer"
