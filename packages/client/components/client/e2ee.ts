@@ -9203,8 +9203,8 @@ export class E2EEBridge implements E2EEAdapter {
         selfUserId: this.#client.user!.id,
         localId,
         ...this.#chunkedAuth(),
-        // The direct store transport stays off in this release
-        allowDirect: false,
+        // As in `#chunkedFetchDm`: the app asks, the server decides
+        allowDirect: true,
       });
     } catch (error) {
       throw this.#largeError(error, "e2ee_attachment_upload", localId);
@@ -9589,11 +9589,13 @@ export class E2EEBridge implements E2EEAdapter {
   }
 
   async #chunkedFetchDm(localId: string, confirmed: boolean): Promise<unknown> {
-    // `allowDirect` stays false in this release (D4)
+    // `allowDirect` only asks: the server decides per account whether this
+    // file may go straight to the store, and the core goes through the server
+    // when it says no
     const args = {
       localId,
       ...this.#chunkedAuth(),
-      allowDirect: false,
+      allowDirect: true,
       confirmed,
     };
     return this.#chunkedAndroid()
@@ -16509,7 +16511,8 @@ export class E2EEBridge implements E2EEAdapter {
       channelId,
       localId,
       ...this.#chunkedAuth(),
-      allowDirect: false,
+      // As in `#chunkedFetchDm`: the app asks, the server decides
+      allowDirect: true,
       confirmed,
     };
     return this.#protectedChunkedInvoke(

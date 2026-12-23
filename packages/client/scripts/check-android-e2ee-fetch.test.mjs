@@ -378,6 +378,42 @@ describe("4. allowDirect is true only for a JSON true", () => {
     });
     red(root, "allow-direct", "attachmentFetchChunked must read allowDirect once");
   });
+
+  const READ = "            val allowDirect = allowDirectArg(call.data)\n";
+  const PASS = "                    allowDirect,\n";
+  for (const name of ["attachmentFetchChunked", "textAttachmentFetchChunked", "attachmentUploadLarge", "textAttachmentUploadLarge"]) {
+    const anchor = `fun ${name}(call: PluginCall)`;
+    const message = `: ${name} must read allowDirect once`;
+
+    for (const literal of ["false", "true"]) {
+      test(`${name} hard-coded ${literal}`, () => {
+        // As the argument, by name, and as the value it read
+        for (const passed of [`                    ${literal},\n`, `                    allowDirect = ${literal},\n`]) {
+          red(fixture((r) => replaceAfter(r, anchor, PASS, passed)), "allow-direct", message);
+        }
+        red(fixture((r) => replaceAfter(r, anchor, READ, `            val allowDirect = ${literal}\n`)), "allow-direct", message);
+      });
+    }
+
+    test(`${name} reading allowDirect some other way`, () => {
+      const ways = [
+        ["call.getBoolean(\"allowDirect\") ?: false", "\"allowDirect\" is named 2 times"],
+        ["call.data.optBoolean(\"allow\" + \"Direct\")", message],
+        ["confirmedArg(call.data)", message],
+        ["!allowDirectArg(call.data)", message],
+        ["allowDirectArg(call.data) || true", message],
+      ];
+      for (const [value, why] of ways) {
+        const root = fixture((r) => replaceAfter(r, anchor, READ, `            val allowDirect = ${value}\n`));
+        red(root, "allow-direct", message);
+        red(root, "allow-direct", why);
+      }
+    });
+
+    test(`${name} passing something else than what it read`, () => {
+      red(fixture((r) => replaceAfter(r, anchor, PASS, "                    !allowDirect,\n")), "allow-direct", message);
+    });
+  }
 });
 
 describe("5. the progress sink never reaches the engine", () => {
@@ -1072,13 +1108,6 @@ describe("10. large sends (Phase 4 send side)", () => {
       replaceAfter(r, "fun attachmentUploadLarge(call: PluginCall)", "runBounded(call, engineUploads) {", "runBounded(call, largeSends) {"),
     );
     red(root, "large-sends", "attachmentUploadLarge does not run on");
-  });
-
-  test("an upload that reads allowDirect from the page", () => {
-    const root = fixture((r) =>
-      replaceAfter(r, "fun textAttachmentUploadLarge(call: PluginCall)", "allowDirect = false,", "allowDirect = allowDirectArg(call.data),"),
-    );
-    red(root, "large-sends", "textAttachmentUploadLarge must pass the literal allowDirect = false");
   });
 
   test("a channel stream step without the legacy-bridge refusal", () => {

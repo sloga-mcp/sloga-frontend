@@ -402,9 +402,23 @@ class E2eeGenericCallTest {
             "fun textAttachmentFetchChunked(call: PluginCall)",
         )) {
             val method = code.substring(body(signature))
-            assertEquals("$signature reads allowDirect once", 1, count(method, "allowDirectArg(call.data)"))
-            assertEquals("$signature passes what it read", 1, count(method, "allowDirect,"))
+            assertPassesThePagesAllowDirect(signature, method)
         }
+    }
+
+    /**
+     * [method] reads `allowDirect` once, through its reader and with nothing added, and passes
+     * that value: no literal `true` or `false`, no other use.
+     */
+    private fun assertPassesThePagesAllowDirect(name: String, method: String) {
+        assertEquals(
+            "$name reads allowDirect once",
+            1,
+            Regex("\\n\\s*val allowDirect = allowDirectArg\\(call\\.data\\)\\n").findAll(method).count(),
+        )
+        assertEquals("$name passes what it read", 1, Regex("\\n\\s*allowDirect,\\n").findAll(method).count())
+        assertEquals("$name uses allowDirect nowhere else", 2, Regex("\\ballowDirect\\b").findAll(method).count())
+        assertEquals("$name calls the reader once", 1, count(method, "allowDirectArg("))
     }
 
     // ---- Renderer R1: the confirm tap ----
@@ -1733,15 +1747,14 @@ class E2eeGenericCallTest {
         assertEquals("engineUploads serves the two uploads only", 3, count(code, "engineUploads"))
     }
 
-    /** The direct store transport stays off in this build: whatever the page sends, never read. */
+    /** An upload asks for the direct store transport exactly when the page does, like a download. */
     @Test
-    fun uploadsNeverReadAllowDirect() {
+    fun uploadsReadAllowDirectOnlyThroughItsReader() {
         assertEquals("the literal appears only in the reader", 1, count(code, "\"allowDirect\""))
         for (name in listOf("attachmentUploadLarge", "textAttachmentUploadLarge")) {
             val method = code.substring(body("fun $name(call: PluginCall)"))
-            assertEquals("$name passes false", 1, count(method, "allowDirect = false,"))
-            assertEquals("$name names allowDirect once", 1, Regex("\\ballowDirect").findAll(method).count())
-            assertFalse(method.contains("call.data"))
+            assertPassesThePagesAllowDirect(name, method)
+            assertEquals("$name reads nothing else raw", 1, count(method, "call.data"))
             assertEquals("$name reports progress", 1, count(method, "progress = AttachmentProgressRelay(),"))
         }
     }

@@ -125,7 +125,8 @@
 //   - `.engineUpload` (2): the DM upload and its channel twin, on the serial
 //     UPLOAD worker (an upload blocks for its whole length), each inside a
 //     background task whose expiry cancels it (it then pauses, its session
-//     kept). `allowDirect` is never read from the page: false in this build;
+//     kept). `allowDirect` counts only as a JSON `true`, and the server
+//     decides whether the upload goes direct;
 //   - `.engineUploadCancel` (1): on a worker of its own, so a cancel never
 //     waits behind the upload it stops;
 //   - `.uploadUpkeep` (3): the discard, the limits read and the owed flush,

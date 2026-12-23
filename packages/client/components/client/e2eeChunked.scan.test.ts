@@ -7,7 +7,7 @@
 // commented-out line never satisfies a rule. `E2EE_CHUNKED_E2EE_TS` and
 // `E2EE_CHUNKED_QUEUE_SRC` point it at other copies (the known-bad controls).
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const here = new URL(".", import.meta.url);
@@ -304,16 +304,50 @@ test("the four bridge methods have the pinned signatures", () => {
 
 // ---- D4, confirmed, ack flush, availability -----------------------------------
 
-test("D4: allowDirect is always a literal false", () => {
-  const all = [...code.matchAll(/allowDirect\b(\s*:\s*([^,\s}]+))?/g)];
-  // The two fetches, and (P4 send) the large-file upload
-  assert.equal(all.length, 3, "the two fetches and the upload name it");
-  for (const m of all) assert.equal(m[2], "false", m[0]);
+test("allowDirect is a literal true in the DM upload and the two downloads, and nowhere else", () => {
+  // The whole value up to its comma: a variable, a condition, a shorthand or
+  // a quoted key is not `true`
+  const all = [...code.matchAll(/allowDirect(: ([^,\n]+),\n)?/g)];
+  assert.equal(all.length, 3, "the upload and the two downloads name it");
+  for (const m of all) assert.equal(m[2], "true", m[0]);
+  for (const name of [
+    "#largeUploadNow",
+    "#chunkedFetchDm",
+    "#chunkedFetchChannel",
+  ]) {
+    assert.equal(count(member(name), "allowDirect: true,\n"), 1, name);
+  }
   assert.match(
     member("#largeUploadNow"),
-    /"e2ee_attachment_upload",\s*\{[^}]*allowDirect: false,\s*\}/,
+    /"e2ee_attachment_upload",\s*\{[^}]*allowDirect: true,\s*\}/,
     "the upload's own argument",
   );
+  // Nothing after it in a download's arguments can replace it
+  for (const name of ["#chunkedFetchDm", "#chunkedFetchChannel"]) {
+    assert.match(
+      member(name),
+      /allowDirect: true,\n\s*confirmed,\n\s*\};/,
+      name,
+    );
+  }
+});
+
+test("no other client source names allowDirect", () => {
+  const client = new URL("../../", here);
+  const named: string[] = [];
+  let read = 0;
+  for (const root of ["components", "src"]) {
+    const files = readdirSync(new URL(root, client), { recursive: true });
+    for (const file of files.map((f) => String(f).replaceAll("\\", "/"))) {
+      if (!/\.tsx?$/.test(file) || /\.test\.tsx?$/.test(file)) continue;
+      if (file.startsWith("i18n/catalogs/")) continue;
+      read++;
+      const text = readFileSync(new URL(`${root}/${file}`, client), "utf8");
+      if (text.includes("allowDirect")) named.push(`${root}/${file}`);
+    }
+  }
+  assert.ok(read > 500, `only ${read} files read`);
+  assert.deepEqual(named, ["components/client/e2ee.ts"]);
 });
 
 test("P4 send: every file is routed by its size before any byte is read", () => {

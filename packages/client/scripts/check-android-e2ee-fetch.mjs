@@ -22,9 +22,10 @@
  *     defaultConfig (so no flavor overrides it), as EXPECTED_AUTUMN_BASE.
  *  4. `allowDirect` is true only for a JSON `true`: the reader is
  *     `data.opt("allowDirect") == true`, the only place the key is named, and
- *     each chunked download reads it once through that reader. `confirmed`
- *     (renderer R1, the tap above the core's confirm maximum) has the same
- *     rule through `confirmedArg`.
+ *     each of the four large transfers (two chunked downloads, two large
+ *     uploads) reads it once through that reader and passes that value.
+ *     `confirmed` (renderer R1, the tap above the core's confirm maximum)
+ *     has the same rule through `confirmedArg`, downloads only.
  *  5. The progress sink returns at once and never reaches the engine: the
  *     relay class does nothing but hand the event to emitAttachmentProgress,
  *     which only builds the payload and posts it (to the last plugin loaded,
@@ -84,8 +85,7 @@
  *     on the legacy bridge; no `call()` arm for any of them. A push's base64
  *     is measured (<= 1_398_104 characters) before it is decoded, through
  *     `pushBodyArg` only; the DM whole-buffer prepare is held for the bounded
- *     prepare pool and measured before it is decoded; an upload passes the
- *     literal `allowDirect = false` and never reads the page's value.
+ *     prepare pool and measured before it is decoded.
  *
  *   node check-android-e2ee-fetch.mjs [--root <client-root>] [--repo <repo-root>]
  *                                     [--no-git]
@@ -395,15 +395,18 @@ export function checkAndroidE2eeFetch(root, { repo = null, useGit = true } = {})
   if (count(code, '"allowDirect"') !== 1) {
     fail("allow-direct", `"allowDirect" is named ${count(code, '"allowDirect"')} times (must be 1, in the reader)`);
   }
-  for (const name of ["attachmentFetchChunked", "textAttachmentFetchChunked"]) {
+  for (const name of ["attachmentFetchChunked", "textAttachmentFetchChunked", "attachmentUploadLarge", "textAttachmentUploadLarge"]) {
     const m = plugin.body(`fun ${name}(call: PluginCall)`);
     if (m.error) {
       fail("allow-direct", m.error);
       continue;
     }
-    // `val allowDirect` and the one argument that passes it: nothing else.
+    // `val allowDirect` and the one argument that passes it, each a line of
+    // its own (so nothing is added to either): nothing else.
     const uses = (m.text.match(/\ballowDirect\b/g) ?? []).length;
-    if (count(m.text, "val allowDirect = allowDirectArg(call.data)") !== 1 || uses !== 2 || count(m.text, "allowDirect,") !== 1) {
+    const reads = (m.text.match(/\n\s*val allowDirect = allowDirectArg\(call\.data\)\n/g) ?? []).length;
+    const passes = (m.text.match(/\n\s*allowDirect,\n/g) ?? []).length;
+    if (reads !== 1 || passes !== 1 || uses !== 2 || count(m.text, "allowDirectArg(") !== 1) {
       fail("allow-direct", `${name} must read allowDirect once, through allowDirectArg, and pass that value`);
     }
   }
@@ -980,7 +983,7 @@ function checkMetered(plugin, fail) {
   }
 }
 
-/** 10. Large sends: the methods, their threads, the push and prepare bounds, allowDirect. */
+/** 10. Large sends: the methods, their threads, the push and prepare bounds. */
 function checkLargeSends(plugin, fail) {
   const { code } = plugin;
   const need = (text, label) => {
@@ -1082,15 +1085,6 @@ function checkLargeSends(plugin, fail) {
     fail("large-sends", "the DM prepare does not refuse an overlong base64 before it decodes it");
   }
   if (count(code, "Base64.decode(") !== 3) fail("large-sends", "something other than the two prepares and the push decodes base64");
-
-  // Uploads: the literal false, never the page's value.
-  for (const name of ["attachmentUploadLarge", "textAttachmentUploadLarge"]) {
-    const m = plugin.body(`fun ${name}(call: PluginCall)`);
-    if (m.error) continue;
-    if (count(m.text, "allowDirect = false,") !== 1 || (m.text.match(/\ballowDirect/g) ?? []).length !== 1) {
-      fail("large-sends", `${name} must pass the literal allowDirect = false and nothing else`);
-    }
-  }
 }
 
 function checkBaseline(root, pluginSource, { repo, useGit }, fail, notes) {
