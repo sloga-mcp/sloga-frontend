@@ -6,6 +6,7 @@ import { Channel } from "stoat.js";
 import { parseProtFeature } from "@revolt/app/interface/settings/user/protWallet";
 import { useClient } from "@revolt/client";
 import { useDevice } from "@revolt/common";
+import { appOrigin } from "@revolt/common/lib/appOrigin";
 import { channelNounOf } from "@revolt/common/lib/channelNoun";
 import { useModals } from "@revolt/modal";
 import { useState } from "@revolt/state";
@@ -210,7 +211,7 @@ export function ChannelContextMenu(props: { channel: Channel }) {
    */
   function copyLink() {
     navigator.clipboard.writeText(
-      `${location.origin}${
+      `${appOrigin()}${
         props.channel.server ? `/server/${props.channel.server?.id}` : ""
       }/channel/${props.channel.id}`,
     );

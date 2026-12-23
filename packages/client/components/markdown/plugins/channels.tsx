@@ -1,6 +1,8 @@
 import { Plugin } from "unified";
 import { visit } from "unist-util-visit";
 
+import { appOrigin } from "@revolt/common/lib/appOrigin";
+
 const RE_CHANNEL = /<#([A-z0-9]{26})>/g;
 
 export const remarkChannels: Plugin = () => (tree) => {
@@ -19,7 +21,10 @@ export const remarkChannels: Plugin = () => (tree) => {
         if (index % 2) {
           return {
             type: "link",
-            url: `${location.origin}/channel/${value}`,
+            // Not `location.origin`: `RenderAnchor` refuses the `app://` and
+            // `capacitor://` pages of the Electron and iOS shells, and this
+            // link has no text to fall back on.
+            url: `${appOrigin()}/channel/${value}`,
           };
         }
 

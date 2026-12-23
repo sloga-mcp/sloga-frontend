@@ -17,6 +17,7 @@ import {
 } from "stoat.js";
 import { styled } from "styled-system/jsx";
 
+import { appOrigin } from "@revolt/common/lib/appOrigin";
 import { useTime } from "@revolt/i18n";
 import { time } from "@revolt/markdown/elements";
 import { RenderAnchor } from "@revolt/markdown/plugins/anchors";
@@ -175,7 +176,7 @@ export function SystemMessage(props: Props) {
             pinned{" "}
             <RenderAnchor
               href={
-                location.origin +
+                appOrigin() +
                 (params().serverId ? `/server/${params().serverId}` : "") +
                 `/channel/${params().channelId}/${(props.systemMessage as MessagePinnedSystemMessage).messageId}`
               }
@@ -190,7 +191,7 @@ export function SystemMessage(props: Props) {
             unpinned{" "}
             <RenderAnchor
               href={
-                location.origin +
+                appOrigin() +
                 (params().serverId ? `/server/${params().serverId}` : "") +
                 `/channel/${params().channelId}/${(props.systemMessage as MessagePinnedSystemMessage).messageId}`
               }
@@ -263,7 +264,7 @@ export function SystemMessage(props: Props) {
             started a thread:{" "}
             <RenderAnchor
               href={
-                location.origin +
+                appOrigin() +
                 (params().serverId ? `/server/${params().serverId}` : "") +
                 `/channel/${(props.systemMessage as ThreadCreatedSystemMessage).threadId}`
               }

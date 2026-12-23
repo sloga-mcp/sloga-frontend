@@ -12,6 +12,7 @@ import {
   protectedActionsBlocked,
 } from "@revolt/client/protectedShield";
 import { useProtectedMessage } from "@revolt/client/useProtectedChannel";
+import { appOrigin } from "@revolt/common/lib/appOrigin";
 import { CustomEmoji, UnicodeEmoji } from "@revolt/markdown/emoji";
 import { useModals } from "@revolt/modal";
 import { useState } from "@revolt/state";
@@ -386,7 +387,7 @@ export function MessageContextMenu(props: {
    */
   function copyMessageLink() {
     navigator.clipboard.writeText(
-      `${location.origin}${
+      `${appOrigin()}${
         props.message!.server ? `/server/${props.message!.server?.id}` : ""
       }/channel/${props.message!.channelId}/${props.message!.id}`,
     );

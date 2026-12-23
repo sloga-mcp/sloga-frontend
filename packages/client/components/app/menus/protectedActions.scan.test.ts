@@ -485,6 +485,10 @@ test("A6: non-protected source is byte-identical to main 7fde1662", () => {
       [MENU_TIMED_GATES.forward, ""],
       [MENU_TIMED_GATES.publish, ""],
       [MENU_TIMED_GATES.pin, ""],
+      // Not a protected addition: "Copy link" writes the app's public address
+      // instead of the page's, which nobody else can open from a native app.
+      ['import { appOrigin } from "@revolt/common/lib/appOrigin";\n', ""],
+      ["`${appOrigin()}${", "`${location.origin}${"],
       // Not a protected addition: a temporary guest gets no Forward, Publish,
       // Create thread or Pin. These six entries undo the guest import, the
       // `guest()` helper and its four gates, so the pin stays on main's
