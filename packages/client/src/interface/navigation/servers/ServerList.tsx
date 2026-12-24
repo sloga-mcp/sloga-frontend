@@ -648,6 +648,9 @@ export const ServerList = (props: Props) => {
             <a
               href={state.layout.getLastActiveDiscoverPath()}
               class={entryContainer({ expanded: railExpanded() })}
+              // On phones the page opens in the content pane, which is slid
+              // off-screen while this rail is showing
+              onClick={() => state.appDrawer()?.setShown(true)}
             >
               <Avatar size={42} fallback={<MdExplore />} />
               <Show when={railExpanded()}>

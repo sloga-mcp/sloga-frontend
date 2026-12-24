@@ -67,8 +67,8 @@ const callCardContext = createContext<{
  * It used to be a state machine inside a memo that wrote `mode` and the
  * float's transform as side effects, fed by a snapshot the mount pushed. The
  * router runs every navigation inside `startTransition`, and the composer's
- * per-channel command fetch holds that transition open for a network round
- * trip. The phone drawer settles on a timer OUTSIDE the transition, so the old
+ * per-channel command fetch held that transition open for a network round
+ * trip (it no longer does, see AgeGate.tsx). The phone drawer settles on a timer OUTSIDE the transition, so the old
  * voice page docked the card, then the route committed the text page, and the
  * memo was left believing it was up to date: the full docked card stayed over
  * the wrong page (and over the channel list) until a voice page mounted again.

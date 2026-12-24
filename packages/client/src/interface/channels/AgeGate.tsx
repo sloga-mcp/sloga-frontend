@@ -1,11 +1,11 @@
-import { JSXElement, Show, Suspense, createSignal } from "solid-js";
+import { JSXElement, Show, createSignal } from "solid-js";
 
 import { Trans } from "@lingui-solid/solid/macro";
 import { styled } from "styled-system/jsx";
 
 import { useState } from "@revolt/state";
 import { LAYOUT_SECTIONS } from "@revolt/state/stores/Layout";
-import { Button, Checkbox, CircularProgress, Text, iconSize } from "@revolt/ui";
+import { Button, Checkbox, Text, iconSize } from "@revolt/ui";
 
 import MdWarning from "@material-design-icons/svg/round/warning.svg?component-solid";
 
@@ -48,51 +48,57 @@ export function AgeGate(props: {
   const [agreed, setAgreed] = createSignal(false);
 
   return (
-    // Suspense boundary for the channel views underneath. Not dead
-    // scaffolding: AgeGate mounts on *every* text channel, mature or not, and
-    // this is the only boundary wrapping TextChannel in this subtree, so
-    // removing it changes loading behaviour app-wide.
-    <Suspense fallback={<CircularProgress />}>
-      <Show when={props.enabled && !confirmed()} fallback={props.children}>
-        <Base>
-          <MdWarning {...iconSize("8em")} />
-          <Text class="headline" size="large">
-            {props.contentName}
-          </Text>
+    // No Suspense boundary here, on purpose. AgeGate mounts on *every* text
+    // channel and forum, and a boundary around the whole chat did two things
+    // to anything that loads inside it:
+    //  - the router changes page inside `startTransition`, which waits for
+    //    every load read under a boundary that is already showing. One
+    //    request that never settled (a phone changing network) kept the old
+    //    channel on screen, whatever was tapped, until the app restarted.
+    //  - a load started outside a navigation swapped the chat for the
+    //    spinner. That takes the composer off the page, so it lost focus and
+    //    the phone keyboard closed mid-word.
+    // Loads in the chat show their own state instead. A boundary around one
+    // panel is fine if it is new for each channel (see ThreadsListSidebar).
+    <Show when={props.enabled && !confirmed()} fallback={props.children}>
+      <Base>
+        <MdWarning {...iconSize("8em")} />
+        <Text class="headline" size="large">
+          {props.contentName}
+        </Text>
 
+        <Text class="body" size="large">
+          <Trans>This channel is marked as mature.</Trans>
+        </Text>
+
+        <Confirmation>
+          <Checkbox
+            checked={agreed()}
+            onChange={(event) => setAgreed(event.currentTarget.checked)}
+          />
           <Text class="body" size="large">
-            <Trans>This channel is marked as mature.</Trans>
+            <Trans>I confirm that I am at least 18 years old.</Trans>
           </Text>
+        </Confirmation>
 
-          <Confirmation>
-            <Checkbox
-              checked={agreed()}
-              onChange={(event) => setAgreed(event.currentTarget.checked)}
-            />
-            <Text class="body" size="large">
-              <Trans>I confirm that I am at least 18 years old.</Trans>
-            </Text>
-          </Confirmation>
-
-          <Actions>
-            <Button variant="text" onPress={() => history.back()}>
-              <Trans>Back</Trans>
-            </Button>
-            <Button
-              variant="filled"
-              isDisabled={!agreed()}
-              onPress={() =>
-                // setSectionState, not toggleSectionState: idempotent, and it
-                // cannot accidentally un-attest.
-                state.layout.setSectionState(LAYOUT_SECTIONS.MATURE, true)
-              }
-            >
-              <Trans>Enter Channel</Trans>
-            </Button>
-          </Actions>
-        </Base>
-      </Show>
-    </Suspense>
+        <Actions>
+          <Button variant="text" onPress={() => history.back()}>
+            <Trans>Back</Trans>
+          </Button>
+          <Button
+            variant="filled"
+            isDisabled={!agreed()}
+            onPress={() =>
+              // setSectionState, not toggleSectionState: idempotent, and it
+              // cannot accidentally un-attest.
+              state.layout.setSectionState(LAYOUT_SECTIONS.MATURE, true)
+            }
+          >
+            <Trans>Enter Channel</Trans>
+          </Button>
+        </Actions>
+      </Base>
+    </Show>
   );
 }
 

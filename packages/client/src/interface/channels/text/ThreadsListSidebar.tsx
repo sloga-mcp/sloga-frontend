@@ -134,35 +134,43 @@ export function ThreadsListSidebar(props: { channel: Channel }) {
         </Button>
       </Show>
 
-      <Suspense fallback={<CircularProgress />}>
-        <Show when={query.data && threads().length === 0}>
-          <Text>
-            <Show when={archived()} fallback={<Trans>No active threads</Trans>}>
-              <Trans>No archived threads</Trans>
-            </Show>
-          </Text>
-        </Show>
-        <For each={threads()}>
-          {(thread) => (
-            <a href={thread.path}>
-              <ThreadEntry>
-                <Symbol size={18}>subdirectory_arrow_right</Symbol>
-                <ThreadEntryDetails>
-                  <Text class="label">{thread.name}</Text>
-                  <Show when={thread.lastMessageAt}>
-                    <Text class="label" size="small">
-                      <Time format="relative" value={thread.lastMessageAt!} />
-                    </Text>
+      {/* A new boundary for each channel: one that is already showing would
+          hold the page change until the next channel's threads arrive (see
+          AgeGate.tsx) */}
+      <Show when={props.channel.id} keyed>
+        <Suspense fallback={<CircularProgress />}>
+          <Show when={query.data && threads().length === 0}>
+            <Text>
+              <Show
+                when={archived()}
+                fallback={<Trans>No active threads</Trans>}
+              >
+                <Trans>No archived threads</Trans>
+              </Show>
+            </Text>
+          </Show>
+          <For each={threads()}>
+            {(thread) => (
+              <a href={thread.path}>
+                <ThreadEntry>
+                  <Symbol size={18}>subdirectory_arrow_right</Symbol>
+                  <ThreadEntryDetails>
+                    <Text class="label">{thread.name}</Text>
+                    <Show when={thread.lastMessageAt}>
+                      <Text class="label" size="small">
+                        <Time format="relative" value={thread.lastMessageAt!} />
+                      </Text>
+                    </Show>
+                  </ThreadEntryDetails>
+                  <Show when={thread.unread}>
+                    <UnreadDot />
                   </Show>
-                </ThreadEntryDetails>
-                <Show when={thread.unread}>
-                  <UnreadDot />
-                </Show>
-              </ThreadEntry>
-            </a>
-          )}
-        </For>
-      </Suspense>
+                </ThreadEntry>
+              </a>
+            )}
+          </For>
+        </Suspense>
+      </Show>
     </ListBase>
   );
 }

@@ -500,7 +500,7 @@ test("P4 forbidden actions are gated by the protected predicate", () => {
   // Slash commands: not offered, not fetched
   const resource = code(
     COMPOSITION.slice(
-      COMPOSITION.indexOf("const [availableCommands] = createResource("),
+      COMPOSITION.indexOf("const [availableCommands, {"),
       COMPOSITION.indexOf("const searchSpace = createMemo"),
     ),
   );

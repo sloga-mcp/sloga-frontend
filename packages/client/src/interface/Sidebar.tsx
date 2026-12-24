@@ -145,17 +145,27 @@ export const Sidebar = (props: {
   const showSidebar = () =>
     slim() ||
     (state.layout.getSectionState(LAYOUT_SECTIONS.PRIMARY_SIDEBAR, true) &&
-      !location.pathname.startsWith("/discover"));
+      !discoverHidesNav());
+
+  /**
+   * /discover hides the channel sidebar and the user bar to give the page
+   * more room. Not on phones (the only layout with a drawer), where this
+   * block is a full screen of its own and would be left empty beside the
+   * rail.
+   */
+  const discoverHidesNav = () =>
+    location.pathname.startsWith("/discover") && !state.appDrawer();
 
   /**
    * The user bar stays mounted when the channel sidebar collapses — it
    * shrinks onto the server rail instead, mirroring how it already
-   * follows the rail's own expand/collapse. /discover keeps no bar.
+   * follows the rail's own expand/collapse. /discover keeps no bar, except
+   * on phones (`discoverHidesNav`).
    *
    * In Slim view it is always mounted: it holds the Settings button, which
    * is the way to turn Slim view off again.
    */
-  const showFooter = () => slim() || !location.pathname.startsWith("/discover");
+  const showFooter = () => slim() || !discoverHidesNav();
 
   /**
    * With the channel sidebar collapsed and the rail icons-only, 56px is

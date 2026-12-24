@@ -182,6 +182,18 @@ import {
   parseGameCommand,
   runGameLookup,
 } from "./gameLookup";
+import { commandsUnanswered, createSlashHold } from "./slashHold";
+
+/** Longest wait for the slash commands of a channel before a `/word` send */
+const COMMANDS_WAIT_MS = 5_000;
+
+/** What the last request for slash commands came to, and for which channel */
+interface LoadedCommands {
+  channelId: string;
+  commands: ApplicationCommandData[];
+  /** Whether the server gave no answer */
+  failed: boolean;
+}
 
 interface Props {
   /**
@@ -1993,11 +2005,18 @@ export function MessageComposition(props: Props) {
     // Unknown /words fall through and send as plain text.
     const slash = /^\/([a-z0-9_-]+)(?:\s+([\s\S]*))?$/i.exec(trimmed);
     if (slash) {
-      const command = availableCommands().find(
+      const command = commandsHere().find(
         (candidate) => candidate.name === slash[1].toLowerCase(),
       );
       if (command) {
         await sendInteraction(command, slash[2] ?? "");
+        return;
+      }
+
+      // Not a command, or its list has not arrived yet: sent now, a command
+      // would go out as text everyone can read. Hold it until that is known.
+      if (typeof useContent !== "string" && !commandsSettled()) {
+        slashHold.hold();
         return;
       }
     }
@@ -2809,8 +2828,11 @@ export function MessageComposition(props: Props) {
    * The same goes for any conversation the trust gate withholds plaintext
    * features from, an "unconfirmed" group included, and for a protected
    * channel (plan D11; not even fetched).
+   *
+   * Read it through `commandsHere`: while the next channel's list loads this
+   * still holds the last one's.
    */
-  const [availableCommands] = createResource(
+  const [availableCommands, { refetch: reloadCommands }] = createResource(
     () =>
       [
         props.channel.id,
@@ -2821,7 +2843,11 @@ export function MessageComposition(props: Props) {
         // Encrypted-only chats: a command is a plain write
         encryptedOnlyAllows("interaction"),
       ] as [string, string, string | undefined, boolean, boolean, boolean],
-    async ([, type, mode, blocked, protectedHidden, plainAllowed]) => {
+    async (
+      [id, type, mode, blocked, protectedHidden, plainAllowed],
+      { value }: { value?: LoadedCommands },
+    ): Promise<LoadedCommands> => {
+      const none = { channelId: id, commands: [], failed: false };
       if (
         protectedHidden ||
         blocked ||
@@ -2830,24 +2856,83 @@ export function MessageComposition(props: Props) {
         mode === "blocked" ||
         mode === "peer_downgraded"
       )
-        return [];
+        return none;
       if (type !== "TextChannel" && type !== "Thread" && type !== "Group")
-        return [];
-      if (guest()) return [];
+        return none;
+      if (guest()) return none;
       try {
-        return await props.channel.fetchCommands();
-      } catch {
-        // Older servers (404) or transient failures: no picker, no error.
-        return [];
+        return {
+          channelId: id,
+          commands: await props.channel.fetchCommands(),
+          failed: false,
+        };
+      } catch (error) {
+        // No picker, no error. An answer such as an older server's 404 means
+        // there are no commands; no answer means that is still not known.
+        return {
+          ...(value?.channelId === id ? value : none),
+          failed: commandsUnanswered(error),
+        };
       }
     },
-    { initialValue: [] },
   );
+
+  /**
+   * The slash commands of the channel being shown: empty until its own list
+   * has arrived, and empty at once where commands are withheld, rather than
+   * once the reload that clears the list has run.
+   */
+  const commandsHere = () => {
+    if (commandsWithheld()) return [];
+    const loaded = availableCommands();
+    return loaded?.channelId === props.channel.id ? loaded.commands : [];
+  };
+
+  /** Whether slash commands are withheld in the channel being shown */
+  const commandsWithheld = () =>
+    plaintextFeaturesBlocked() ||
+    protectedHides("slash_commands") ||
+    !encryptedOnlyAllows("interaction");
+
+  /**
+   * Whether an empty `commandsHere` means there are none, rather than that
+   * the list is still loading or could not be loaded
+   */
+  const commandsSettled = () => {
+    if (commandsWithheld()) return true;
+    const loaded = availableCommands();
+    return (
+      !availableCommands.loading &&
+      loaded?.channelId === props.channel.id &&
+      !loaded.failed
+    );
+  };
+
+  // A `/word` sent before that is known
+  let gaveUpOnce = false;
+  const slashHold = createSlashHold({
+    // Gone for a moment while another channel loads, or for good
+    channelId: () => (props.channel as Channel | undefined)?.id,
+    text: currentValue,
+    settled: commandsSettled,
+    ms: COMMANDS_WAIT_MS,
+    onHold: () => {
+      if (!availableCommands.loading) void reloadCommands();
+    },
+    send: () => void sendReporting(),
+    giveUp: () => {
+      // On a slow link the request may be about to answer, so it is let be
+      // once. After that it may never answer: ask again
+      if (gaveUpOnce) void reloadCommands();
+      gaveUpOnce = !gaveUpOnce;
+      openModal({ type: "error2", error: t`Try again in a moment.` });
+    },
+  });
 
   const searchSpace = createMemo(() => ({
     ...baseSearchSpace(),
     ...(guest() ? { roles: [] } : {}),
-    commands: availableCommands(),
+    commands: commandsHere(),
   }));
 
   // Disappearing messages
