@@ -7141,3 +7141,112 @@ describe("renderer slice R1: save order and leftover sweep", () => {
     );
   });
 });
+
+// Large sends: `allowDirect` of the two uploads, on the real tree. The
+// page asks and the server decides, so neither a fixed value nor another
+// reader may stand in for `args.isTrue("allowDirect")`.
+describe("large sends: allowDirect of the uploads", () => {
+  const READ = 'args.isTrue("allowDirect")';
+  const TAIL = "                progress: progress\n            ))\n";
+  const UPLOADS = [
+    {
+      name: "e2ee_attachment_upload",
+      anchor: `                allowDirect: ${READ},\n${TAIL}        case "e2ee_text_attachment_upload":`,
+    },
+    {
+      name: "e2ee_text_attachment_upload",
+      anchor: `                allowDirect: ${READ},\n${TAIL}        default:\n`,
+    },
+  ];
+  const WRONG = [
+    ["hard-coded false", "false"],
+    ["hard-coded true", "true"],
+    [
+      "read by the throwing reader",
+      '((try? args.bool("allowDirect")) ?? false)',
+    ],
+    [
+      "read by the optional reader",
+      '((try? args.optionalBool("allowDirect")) ?? nil) ?? true',
+    ],
+    ["negated", `!${READ}`],
+    ["read under another key", 'args.isTrue("direct")'],
+  ];
+  const IS_TRUE_GUARD =
+    "    func isTrue(_ key: String) -> Bool {\n        guard let number = value(key) as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {\n            return false\n";
+
+  for (const { name, anchor } of UPLOADS) {
+    for (const [what, value] of WRONG) {
+      test(`${name}: allowDirect ${what}`, () => {
+        expectViolationWith(
+          "G6-upload-args",
+          [`case "${name}" must be exactly`],
+          [PLUGIN, anchor, anchor.replace(READ, value)],
+        );
+      });
+    }
+
+    test(`${name}: "confirmed" read in the upload arm`, () => {
+      expectViolationWith(
+        "G6-fetch-args",
+        ['"confirmed" outside the fetch arms'],
+        [PLUGIN, anchor, anchor.replace(READ, 'args.isTrue("confirmed")')],
+      );
+    });
+  }
+
+  test("allowDirect read in another send arm", () => {
+    expectViolationWith(
+      "G6-fetch-args",
+      ['"allowDirect" outside the fetch arms and the two upload arms'],
+      [
+        PLUGIN,
+        "            return try engine.attachmentUploadsPending()\n",
+        `            _ = ${READ}\n            return try engine.attachmentUploadsPending()\n`,
+      ],
+    );
+  });
+
+  test("allowDirect named in another file", () => {
+    const LOCAL_ID =
+      "        let localId = try engine.attachmentSaveLocalId(messageId: messageId, idx: idx)\n";
+    expectViolationWith(
+      "G6-fetch-args",
+      ['"allowDirect" outside the fetch arms and the two upload arms'],
+      [
+        `${SOURCES}/ChunkedSave.swift`,
+        LOCAL_ID,
+        `${LOCAL_ID}        _ = "allowDirect"\n`,
+      ],
+    );
+  });
+
+  test("isTrue answering true for anything that is not a boolean", () => {
+    expectViolationWith(
+      "G6-fetch-args",
+      ["E2eeCallArgs.isTrue must be declared once"],
+      [
+        PLUGIN,
+        IS_TRUE_GUARD,
+        IS_TRUE_GUARD.replace("return false", "return true"),
+      ],
+    );
+  });
+
+  test("isTrue stays pinned for the uploads when the bindings lack a fetch method", () => {
+    expectViolationWith(
+      "G6-fetch-args",
+      ["E2eeCallArgs.isTrue must be declared once"],
+      [
+        BINDINGS,
+        "open func attachmentAckFlush(",
+        "open func attachmentAckFlushGone(",
+      ],
+      [
+        PLUGIN,
+        IS_TRUE_GUARD,
+        IS_TRUE_GUARD.replace("return false", "return true"),
+      ],
+    );
+  });
+});

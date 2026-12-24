@@ -519,7 +519,8 @@
  *                      pinned (true only for a JSON boolean true: absent,
  *                      null, 1 or "true" is false, never an error); runFetch
  *                      and runFetchCancel have their pinned heads; and the
- *                      literal "allowDirect" appears nowhere else
+ *                      literal "allowDirect" appears nowhere else but in the
+ *                      two upload arms (G6-upload-args)
  *   G7-fetch-worker    on: runFetch is called once, from a
  *                      `fetchWorker.submit` closure, runFetchCancel once,
  *                      from a `fetchCancelWorker.submit` closure, and each
@@ -575,8 +576,8 @@
  * Phase 4 renderer R1, receiving large files. The rules below are "on" with
  * the chunked fetch (the same bindings carry the save; the fixture worlds
  * of the tests have neither). Each fetch arm also reads `confirmed`, only
- * through `args.isTrue("confirmed")` (FETCH_ARMS; the literal "confirmed",
- * like "allowDirect", appears nowhere else).
+ * through `args.isTrue("confirmed")` (FETCH_ARMS; the literal "confirmed"
+ * appears nowhere else, not even in the upload arms).
  *   G6-save-route      on: e2ee_attachment_save_chunked is the one
  *                      `.chunkedSave` line and e2ee_network_metered the one
  *                      `.networkMetered` line, `static let chunkedSaveCount
@@ -638,9 +639,10 @@
  *                      args.byteCounts (Int64, negatives refused, then
  *                      UInt64), a push's bytes only through
  *                      args.pushBody("plaintextBase64") with our copy zeroed,
- *                      the uploads' `allowDirect: false` literally (the
- *                      page's key is never read) inside an UploadTask begun
- *                      after the arguments are read and ended by `defer`.
+ *                      the uploads' `allowDirect` read only by
+ *                      `args.isTrue("allowDirect")`, never a literal (the
+ *                      page asks, the server decides), inside an UploadTask
+ *                      begun after the strings are read and ended by `defer`.
  *                      The muxes have their pinned heads; pushBody,
  *                      maxPushBase64, byteCount, byteCounts and sizeEntry of
  *                      E2eeCallArgs are pinned whole (READERS: the base64
@@ -913,7 +915,8 @@ const FETCH_ARMS = {
 };
 /**
  * The one lenient reader (mutation 19: `allowDirect` absent → false; R1:
- * `confirmed` the same, so only a JSON `true` is the user's tap).
+ * `confirmed` the same, so only a JSON `true` is the user's tap). The uploads
+ * read `allowDirect` with it too.
  */
 const IS_TRUE = {
   name: "isTrue",
@@ -1122,9 +1125,9 @@ const UPLOAD_ROUTES = {
  * Each send arm's whole body, whitespace and comments dropped
  * (G6-upload-args): the Tauri argument names, ids, the base and the token
  * required strings, sizes through byteCount/byteCounts, a push's bytes
- * through pushBody (zeroed after), and each upload with the literal
- * `allowDirect: false` inside its own UploadTask (whatever the page
- * sends, direct uploads stay off in this build).
+ * through pushBody (zeroed after), and each upload with `allowDirect` only
+ * through isTrue, inside its own UploadTask (true only asks for a direct
+ * upload; the server decides).
  */
 const UPLOAD_ARMS = {
   e2ee_attachment_stream_begin:
@@ -1149,9 +1152,9 @@ const UPLOAD_ARMS = {
     'tryengine.attachmentSendPrecheck(selfUserId:args.string("selfUserId"),conversation:args.string("conversation"),sizes:args.byteCounts("sizes"))return"null"',
   e2ee_attachment_uploads_pending: "returntryengine.attachmentUploadsPending()",
   e2ee_attachment_upload:
-    'letselfUserId=tryargs.string("selfUserId")letlocalId=tryargs.string("localId")letautumnBase=tryargs.string("autumnBase")letsessionToken=tryargs.string("sessionToken")lettask=UploadTask(cancelling:localId)defer{task.end()}returntryjsonQuote(engine.attachmentUpload(selfUserId:selfUserId,localId:localId,autumnBase:autumnBase,sessionToken:sessionToken,allowDirect:false,progress:progress))',
+    'letselfUserId=tryargs.string("selfUserId")letlocalId=tryargs.string("localId")letautumnBase=tryargs.string("autumnBase")letsessionToken=tryargs.string("sessionToken")lettask=UploadTask(cancelling:localId)defer{task.end()}returntryjsonQuote(engine.attachmentUpload(selfUserId:selfUserId,localId:localId,autumnBase:autumnBase,sessionToken:sessionToken,allowDirect:args.isTrue("allowDirect"),progress:progress))',
   e2ee_text_attachment_upload:
-    'letselfUserId=tryargs.string("selfUserId")letchannelId=tryargs.string("channelId")letlocalId=tryargs.string("localId")letautumnBase=tryargs.string("autumnBase")letsessionToken=tryargs.string("sessionToken")lettask=UploadTask(cancelling:localId)defer{task.end()}returntryjsonQuote(engine.channelAttachmentUpload(selfUserId:selfUserId,channelId:channelId,localId:localId,autumnBase:autumnBase,sessionToken:sessionToken,allowDirect:false,progress:progress))',
+    'letselfUserId=tryargs.string("selfUserId")letchannelId=tryargs.string("channelId")letlocalId=tryargs.string("localId")letautumnBase=tryargs.string("autumnBase")letsessionToken=tryargs.string("sessionToken")lettask=UploadTask(cancelling:localId)defer{task.end()}returntryjsonQuote(engine.channelAttachmentUpload(selfUserId:selfUserId,channelId:channelId,localId:localId,autumnBase:autumnBase,sessionToken:sessionToken,allowDirect:args.isTrue("allowDirect"),progress:progress))',
   e2ee_attachment_upload_cancel:
     'tryengine.attachmentUploadCancel(localId:args.string("localId"))return"null"',
   e2ee_attachment_upload_discard:
@@ -8087,7 +8090,7 @@ function check(opts) {
       }
     }
   }
-  if (fetchOn) {
+  if (fetchOn || uploadOn) {
     const readers = plugin.frames.filter(
       (f) =>
         f.kind === "func" &&
@@ -8110,16 +8113,23 @@ function check(opts) {
     }
   }
   // The allowDirect and confirmed keys are read nowhere but in the pinned
-  // fetch arms.
+  // fetch arms, and allowDirect in the two pinned upload arms.
   for (const f of swift) {
     for (const s of f.strings.values()) {
       if (!IS_TRUE.keys.includes(s.value)) continue;
       if (f === plugin && fetchArmOf(s.start)) continue;
+      if (
+        f === plugin &&
+        s.value === "allowDirect" &&
+        has(ENGINE_UPLOAD, uploadArmOf(s.start))
+      ) {
+        continue;
+      }
       add(
         "G6-fetch-args",
         f,
         s.start,
-        `"${s.value}" outside the fetch arms (only args.${IS_TRUE.name}("${s.value}") there reads it)`,
+        `"${s.value}" outside the fetch arms${s.value === "allowDirect" ? " and the two upload arms" : ""} (only args.${IS_TRUE.name}("${s.value}") there reads it)`,
       );
     }
   }
@@ -8230,7 +8240,7 @@ function check(opts) {
           "G6-upload-args",
           plugin,
           a.p,
-          `case "${name}" must be exactly \`${UPLOAD_ARMS[name]}\` (whitespace and comments aside): the Tauri argument names, required strings, sizes through byteCount/byteCounts, a push only through pushBody, an upload with allowDirect: false inside its UploadTask, nothing else`,
+          `case "${name}" must be exactly \`${UPLOAD_ARMS[name]}\` (whitespace and comments aside): the Tauri argument names, required strings, sizes through byteCount/byteCounts, a push only through pushBody, an upload with allowDirect only through args.isTrue inside its UploadTask, nothing else`,
         );
       }
     }

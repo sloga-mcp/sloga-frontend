@@ -60,7 +60,8 @@
 // engine methods with the labels the arms pass, the argument refusals
 // (64-bit sizes read as Int64, negatives refused; a push's base64 refused
 // above 1,398,104 characters, before it is decoded), `allowDirect` of any
-// shape never read and never refused, every base but the pinned one refused
+// shape read and never refused by both uploads, and passed on only through
+// isTrue (a scan of the plugin's source), every base but the pinned one refused
 // as bad_base by both uploads, the limits read and the owed flush, the
 // bounded large-send worker answering transfer_busy, and none of the 17
 // reachable as a plugin method or selector. They compile only against
@@ -1980,9 +1981,8 @@ final class CommandTableTests: XCTestCase {
     /// Phase 4 send side (slice 4 I-HOST carried to uploads): every base but
     /// the pinned one is transfer_failed{bad_base} in the engine before any
     /// request, for both uploads, the limits read and the owed flush.
-    /// `allowDirect` of any shape is never read and never refused (the
-    /// engine gets false in this build), so none of these is an
-    /// invalid_argument.
+    /// `allowDirect` of any shape is read, never refused: true only for a
+    /// JSON `true`, so none of these is an invalid_argument.
     func testUploadsRefuseEveryBaseButThePinnedOne() {
         for base in refusedAutumnBases {
             let commands: [[String: Any]] = [
@@ -2009,6 +2009,39 @@ final class CommandTableTests: XCTestCase {
                 options["allowDirect"] = value
                 assertRejected(invoke("call", options), badBaseJSON, "\(name) allowDirect: \(String(describing: value))")
             }
+        }
+    }
+
+    /// Large sends: each upload passes the page's `allowDirect` on
+    /// through isTrue, never a literal. An upload refused for its base looks
+    /// the same whichever value the engine got, so this reads the plugin's
+    /// source.
+    func testUploadsPassAllowDirectThroughIsTrue() throws {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // AppTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // SlogaE2ee
+            .appendingPathComponent("Sources/SlogaE2ee/E2eePlugin.swift")
+        let lines = try String(contentsOf: url, encoding: .utf8)
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.hasPrefix("//") }
+        let start = try XCTUnwrap(lines.firstIndex(where: { $0.hasPrefix("static func runUpload(") }), "no runUpload")
+        let end = try XCTUnwrap(lines[start...].firstIndex(of: "default:"), "no default arm in runUpload")
+        let uploads = [
+            (name: "e2ee_attachment_upload", method: "attachmentUpload"),
+            (name: "e2ee_text_attachment_upload", method: "channelAttachmentUpload"),
+        ]
+        for upload in uploads {
+            let open = try XCTUnwrap(lines[start..<end].firstIndex(of: "case \"\(upload.name)\":"), "no \(upload.name) arm")
+            let close = lines[(open + 1)..<end].firstIndex(where: { $0.hasPrefix("case ") }) ?? end
+            let arm = lines[open..<close]
+            XCTAssertEqual(arm.filter { $0.contains("engine.\(upload.method)(") }.count, 1, "\(upload.name) must call \(upload.method) once")
+            XCTAssertEqual(
+                arm.filter { $0.contains("allowDirect") },
+                [pin("allowDirect: args.isTrue(\"allowDirect\"),", wrong: "allowDirect: false,")],
+                "\(upload.name) must pass allowDirect through isTrue"
+            )
         }
     }
 

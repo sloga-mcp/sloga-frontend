@@ -775,7 +775,7 @@ test("each shell streams its own way: a slice at a time, offsets as numbers", as
 
 // ---- Upload ----------------------------------------------------------------------------
 
-test("the upload: ids, the autumn base and the token only, allowDirect false; then the check", async () => {
+test("the upload: ids, the autumn base and the token only, allowDirect true; then the check", async () => {
   const { bridge, dm } = await ready();
   const reported: [number, string][] = [];
   const ids = await bridge.prepareDraftAttachments(
@@ -794,7 +794,7 @@ test("the upload: ids, the autumn base and the token only, allowDirect false; th
   assert.deepEqual(ids, ["W1", "L2"]);
   assert.deepEqual(reported, [[1, "L2"]], "by its place in the items");
   assert.deepEqual(argsOf("e2ee_attachment_upload"), [
-    { selfUserId: SELF, localId: "L2", ...AUTH, allowDirect: false },
+    { selfUserId: SELF, localId: "L2", ...AUTH, allowDirect: true },
   ]);
   assert.deepEqual(argsOf("e2ee_attachment_send_check"), [
     { selfUserId: SELF, localIds: ["L2"], conversation: PEER },
@@ -832,7 +832,7 @@ test("an id from an earlier try is uploaded again, never streamed again", async 
     [],
   );
   assert.deepEqual(argsOf("e2ee_attachment_upload"), [
-    { selfUserId: SELF, localId: "LX", ...AUTH, allowDirect: false },
+    { selfUserId: SELF, localId: "LX", ...AUTH, allowDirect: true },
   ]);
   assert.deepEqual(argsOf("e2ee_attachment_send_check"), [
     { selfUserId: SELF, localIds: ["LX"], conversation: PEER },
@@ -999,7 +999,7 @@ test("a paused upload is E2EEUploadPausedError, and resumes by its id", async ()
   native.args = [];
   assert.equal(await bridge.resumeLargeUpload("L1"), "B-L1");
   assert.deepEqual(argsOf("e2ee_attachment_upload"), [
-    { selfUserId: SELF, localId: "L1", ...AUTH, allowDirect: false },
+    { selfUserId: SELF, localId: "L1", ...AUTH, allowDirect: true },
   ]);
   await bridge.cancelLargeUpload("L1");
   assert.deepEqual(argsOf("e2ee_attachment_upload_cancel"), [

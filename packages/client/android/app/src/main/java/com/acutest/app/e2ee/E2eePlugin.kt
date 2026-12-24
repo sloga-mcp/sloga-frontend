@@ -4205,16 +4205,16 @@ class E2eePlugin : Plugin() {
     // whole-buffer upload of a file up to 20 MiB. Arguments are the desktop
     // names; a push's bytes arrive as `plaintextBase64` (the prepare's name).
     // `total`, `offset` and `sizes` are JSON integers ([byteCountArg]).
-    // `allowDirect` is never read: an upload passes `false` (the direct
-    // transport stays off in this build, whatever the page sends). Answers
-    // are `{json}`: a begin's local id and an upload's blob id as JSON
-    // strings, a finish's PreparedAttachment and the pending list as the
-    // core's JSON, the limits and the flush count as JSON numbers, the rest
-    // `null`. Errors are the core's JSON through [rejectScrubbed], and
-    // `transfer_busy` when a queue is full. An upload's progress is
-    // [ATTACHMENT_PROGRESS_EVENT], phases `hash` then `upload`. Channel
-    // methods are refused `unavailable` on the legacy bridge. Nothing here
-    // logs an argument, retries or formats an error.
+    // `allowDirect` goes through [allowDirectArg] only, as for a download: the
+    // page asks, the server decides per account. Answers are `{json}`: a
+    // begin's local id and an upload's blob id as JSON strings, a finish's
+    // PreparedAttachment and the pending list as the core's JSON, the limits
+    // and the flush count as JSON numbers, the rest `null`. Errors
+    // are the core's JSON through [rejectScrubbed], and `transfer_busy` when
+    // a queue is full. An upload's progress is [ATTACHMENT_PROGRESS_EVENT],
+    // phases `hash` then `upload`. Channel methods are refused `unavailable`
+    // on the legacy bridge. Nothing here logs an argument, retries or formats
+    // an error.
     // ================================================================
 
     /** [runTransfer] on a bounded pool: a full queue answers `transfer_busy` at once. */
@@ -4365,13 +4365,14 @@ class E2eePlugin : Plugin() {
             val localId = requireString(call, "localId")
             val autumnBase = requireString(call, "autumnBase")
             val sessionToken = requireString(call, "sessionToken")
+            val allowDirect = allowDirectArg(call.data)
             val blobId =
                 engine().attachmentUpload(
                     selfUserId,
                     localId,
                     autumnBase,
                     sessionToken,
-                    allowDirect = false,
+                    allowDirect,
                     progress = AttachmentProgressRelay(),
                 )
             resolveJson(call, org.json.JSONObject.quote(blobId))
@@ -4391,6 +4392,7 @@ class E2eePlugin : Plugin() {
             val localId = requireString(call, "localId")
             val autumnBase = requireString(call, "autumnBase")
             val sessionToken = requireString(call, "sessionToken")
+            val allowDirect = allowDirectArg(call.data)
             val blobId =
                 engine().channelAttachmentUpload(
                     selfUserId,
@@ -4398,7 +4400,7 @@ class E2eePlugin : Plugin() {
                     localId,
                     autumnBase,
                     sessionToken,
-                    allowDirect = false,
+                    allowDirect,
                     progress = AttachmentProgressRelay(),
                 )
             resolveJson(call, org.json.JSONObject.quote(blobId))

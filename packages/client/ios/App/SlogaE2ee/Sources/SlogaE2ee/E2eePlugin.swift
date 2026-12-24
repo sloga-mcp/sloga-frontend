@@ -40,8 +40,8 @@
 //   - engineUpload: `call` runs an engine upload on the serial UPLOAD
 //     worker, `uploadWorker` (an upload blocks for its whole length), inside
 //     an UploadTask (Support.swift) whose expiry cancels it; its progress
-//     goes out like a download's, phases "hash" then "upload". The page's
-//     `allowDirect` is not read: the engine gets false in this build;
+//     goes out like a download's, phases "hash" then "upload".
+//     `allowDirect` counts only as a JSON `true`, and the server decides;
 //   - engineUploadCancel: `call` runs the cancel on `uploadCancelWorker`, so
 //     it never waits behind the upload it stops;
 //   - uploadUpkeep: `call` runs the discard, the limits read and the owed
@@ -1267,12 +1267,13 @@ private extension E2eePlugin {
     /// arguments are ids, the autumn base and the session token VALUE, under
     /// the Tauri names; the engine computes the recipients, builds every
     /// request and refuses any base but the pinned one before sending
-    /// anything. `allowDirect` is the literal false (direct uploads stay off
-    /// in this build, whatever the page sends; the key is not read). Each
-    /// upload runs inside its own UploadTask, begun after the arguments are
-    /// read: an expiry cancels the upload, which then pauses. Resolves the
-    /// blob id as a JSON string; errors are the core's JSON. Neither the
-    /// token nor any other argument or result is logged.
+    /// anything. `allowDirect` is true only for a JSON `true` (absent, null
+    /// or any other value is false, never an error); it only asks, the
+    /// server decides whether an upload goes direct. Each upload runs inside
+    /// its own UploadTask, begun after the string arguments are read: an
+    /// expiry cancels the upload, which then pauses. Resolves the blob id as
+    /// a JSON string; errors are the core's JSON. Neither the token nor any
+    /// other argument or result is logged.
     static func runUpload(_ name: String, _ args: E2eeCallArgs, _ progress: AttachmentProgressRelay) throws -> String {
         dispatchPrecondition(condition: .notOnQueue(.main))
         let engine = try E2eeRuntime.shared.engine()
@@ -1289,7 +1290,7 @@ private extension E2eePlugin {
                 localId: localId,
                 autumnBase: autumnBase,
                 sessionToken: sessionToken,
-                allowDirect: false,
+                allowDirect: args.isTrue("allowDirect"),
                 progress: progress
             ))
         case "e2ee_text_attachment_upload":
@@ -1306,7 +1307,7 @@ private extension E2eePlugin {
                 localId: localId,
                 autumnBase: autumnBase,
                 sessionToken: sessionToken,
-                allowDirect: false,
+                allowDirect: args.isTrue("allowDirect"),
                 progress: progress
             ))
         default:
