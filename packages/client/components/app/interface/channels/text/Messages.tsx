@@ -1622,7 +1622,9 @@ export function Messages(props: Props) {
   );
 
   // Tell the view which channel has its newest message on screen
-  createEffect(() =>
+  let reportNewest: typeof props.onNewestOnScreen;
+  createEffect(() => {
+    reportNewest = props.onNewestOnScreen;
     props.onNewestOnScreen?.(
       newestOnScreen({
         channelId: props.channel.id,
@@ -1630,9 +1632,12 @@ export function Messages(props: Props) {
         endLoaded: atEnd(),
         bottomVisible: bottomVisible(),
       }),
-    ),
-  );
-  onCleanup(() => props.onNewestOnScreen?.(undefined));
+    );
+  });
+  // Not through the prop: reading it looks up the channel, and on the way to
+  // another page that recomputes the tree being taken down, from inside the
+  // take-down. Solid then throws, and the old page stays on screen for good.
+  onCleanup(() => reportNewest?.(undefined));
 
   // The same answer from a fresh measurement (`ListView2` bottomCheckRef),
   // with the newest message the list shows, read in that same measurement

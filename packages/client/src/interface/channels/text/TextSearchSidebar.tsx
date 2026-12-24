@@ -98,15 +98,20 @@ export function TextSearchSidebar(props: {
             </ProtectedSearchNotice>
           }
         >
-          <Suspense fallback={<CircularProgress />}>
-            <For each={query.data}>
-              {(message) => (
-                <a href={message.path}>
-                  <Message message={message} isLink />
-                </a>
-              )}
-            </For>
-          </Suspense>
+          {/* A new boundary for each channel: one that is already showing
+              would hold the page change until the next results arrive (see
+              AgeGate.tsx) */}
+          <Show when={props.channel.id} keyed>
+            <Suspense fallback={<CircularProgress />}>
+              <For each={query.data}>
+                {(message) => (
+                  <a href={message.path}>
+                    <Message message={message} isLink />
+                  </a>
+                )}
+              </For>
+            </Suspense>
+          </Show>
         </Show>
       </Show>
     </>

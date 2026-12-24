@@ -747,7 +747,7 @@ test("Composition: /roll and slash commands check before any request", () => {
   // Not offered either
   const resource = code(
     COMPOSITION.slice(
-      COMPOSITION.indexOf("const [availableCommands] = createResource("),
+      COMPOSITION.indexOf("const [availableCommands, {"),
       COMPOSITION.indexOf("const searchSpace = createMemo"),
     ),
   );

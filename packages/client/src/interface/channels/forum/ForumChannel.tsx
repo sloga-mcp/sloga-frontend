@@ -2,7 +2,6 @@ import {
   For,
   Match,
   Show,
-  Suspense,
   Switch,
   createEffect,
   createMemo,
@@ -781,71 +780,74 @@ export function ForumChannel(props: ChannelPageProps) {
         </Toolbar>
 
         <Scroll>
-          <Suspense fallback={<CircularProgress />}>
-            <Show when={posts().length === 0 && !query.isLoading}>
-              <Text>
-                <Show when={archived()} fallback={<Trans>No posts yet</Trans>}>
-                  <Trans>No archived posts</Trans>
-                </Show>
-              </Text>
-            </Show>
-            <Switch
-              fallback={
-                <Grid>
-                  <For each={posts()}>
-                    {(post) => (
-                      <PostCard
-                        post={post}
-                        forum={props.channel}
-                        starter={starterFor(post)}
-                      />
-                    )}
-                  </For>
-                </Grid>
-              }
-            >
-              <Match when={layout() === "Classic"}>
-                <List>
-                  <For each={posts()}>
-                    {(post) => (
-                      <PostRow
-                        post={post}
-                        forum={props.channel}
-                        stats={statsFor(post)}
-                        lastMessage={lastMessageFor(post)}
-                      />
-                    )}
-                  </For>
-                </List>
-              </Match>
-              <Match when={layout() === "ClassicPlus"}>
-                {/* No header row over an empty forum: the empty-state text
+          {/* Not a Suspense boundary: it would hold the page change until
+                the next forum's posts arrive (see AgeGate.tsx) */}
+          <Show when={posts().length === 0 && query.isPending}>
+            <CircularProgress />
+          </Show>
+          <Show when={posts().length === 0 && !query.isPending}>
+            <Text>
+              <Show when={archived()} fallback={<Trans>No posts yet</Trans>}>
+                <Trans>No archived posts</Trans>
+              </Show>
+            </Text>
+          </Show>
+          <Switch
+            fallback={
+              <Grid>
+                <For each={posts()}>
+                  {(post) => (
+                    <PostCard
+                      post={post}
+                      forum={props.channel}
+                      starter={starterFor(post)}
+                    />
+                  )}
+                </For>
+              </Grid>
+            }
+          >
+            <Match when={layout() === "Classic"}>
+              <List>
+                <For each={posts()}>
+                  {(post) => (
+                    <PostRow
+                      post={post}
+                      forum={props.channel}
+                      stats={statsFor(post)}
+                      lastMessage={lastMessageFor(post)}
+                    />
+                  )}
+                </For>
+              </List>
+            </Match>
+            <Match when={layout() === "ClassicPlus"}>
+              {/* No header row over an empty forum: the empty-state text
                     above already says there is nothing to list. */}
-                <Show when={posts().length > 0}>
-                  <PostTable
-                    posts={posts()}
-                    forum={props.channel}
-                    statsFor={statsFor}
-                    lastMessageFor={lastMessageFor}
-                  />
+              <Show when={posts().length > 0}>
+                <PostTable
+                  posts={posts()}
+                  forum={props.channel}
+                  statsFor={statsFor}
+                  lastMessageFor={lastMessageFor}
+                />
+              </Show>
+            </Match>
+          </Switch>
+          <Show when={mayHaveMore()}>
+            <LoadMoreRow>
+              <Button
+                size="sm"
+                variant="text"
+                isDisabled={loadingMore()}
+                onPress={loadMore}
+              >
+                <Show when={!loadingMore()} fallback={<CircularProgress />}>
+                  <Trans>Load more</Trans>
                 </Show>
-              </Match>
-            </Switch>
-            <Show when={mayHaveMore()}>
-              <LoadMoreRow>
-                <Button
-                  size="sm"
-                  variant="text"
-                  isDisabled={loadingMore()}
-                  onPress={loadMore}
-                >
-                  <Show when={!loadingMore()} fallback={<CircularProgress />}>
-                    <Trans>Load more</Trans>
-                  </Show>
-                </Button>
-              </LoadMoreRow>
-            </Show>
-          </Suspense>
+              </Button>
+            </LoadMoreRow>
+          </Show>
         </Scroll>
       </Show>
     </Base>

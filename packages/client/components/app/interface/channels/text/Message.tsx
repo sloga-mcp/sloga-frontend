@@ -92,6 +92,7 @@ import { SoftResMessage, isSoftResMessage } from "./SoftResMessage";
 import { TimelockMessage, isTimelockMessage } from "./TimelockMessage";
 import { encryptedRowMarker, rowExpiry } from "./disappearingRow";
 import { serverActionsBlocked } from "./e2eeTranscriptTrust";
+import { GIF_PROVIDERS_REGEX } from "./gifLinks";
 import {
   protectedRowBody,
   protectedRowNotes,
@@ -105,11 +106,6 @@ import {
  */
 const RE_URL =
   /[(http(s)?)://(www.)?a-zA-Z0-9@:%._+~#=]{2,256}\.[a-z]{2,6}\b([-a-zA-Z0-9@:%_+.~#?&//=]*)/;
-
-/**
- * Regex for matching gif providers
- */
-const GIF_PROVIDERS_REGEX = /^https:\/\/(tenor\.com|gifbox\.me|giphy\.com)/;
 
 /**
  * Replies a Protected channel row may show (the server's own cap). Reply

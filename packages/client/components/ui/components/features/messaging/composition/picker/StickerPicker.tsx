@@ -5,7 +5,12 @@ import { styled } from "styled-system/jsx";
 import { useClient } from "@revolt/client";
 import { CONFIGURATION } from "@revolt/common";
 import { useState } from "@revolt/state";
-import { Avatar, Ripple, TextField } from "@revolt/ui/components/design";
+import {
+  Avatar,
+  CircularProgress,
+  Ripple,
+  TextField,
+} from "@revolt/ui/components/design";
 
 import { useContext } from "solid-js";
 import {
@@ -109,11 +114,16 @@ export function StickerPicker() {
           <Show
             when={filteredStickers().length > 0}
             fallback={
-              <EmptyState>
-                <span>
-                  No stickers available. Add stickers to your servers!
-                </span>
-              </EmptyState>
+              <Show
+                when={!allServerStickers.loading}
+                fallback={<CircularProgress />}
+              >
+                <EmptyState>
+                  <span>
+                    No stickers available. Add stickers to your servers!
+                  </span>
+                </EmptyState>
+              </Show>
             }
           >
             <For each={servers()}>
