@@ -69,7 +69,12 @@ export function CompositionMediaPicker(props: Props) {
   let altRef: HTMLDivElement | undefined;
 
   const context: Pick<Props, "onMessage" | "onTextReplacement"> = {
-    onMessage: (content) => props.onMessage(content),
+    onMessage: (content) => {
+      props.onMessage(content);
+      // A picked GIF or sticker is sent at once, so the picker is done. Left
+      // open it covers the message just sent, most of the screen on a phone.
+      setShow();
+    },
     onTextReplacement: (node) => {
       props.onTextReplacement(node);
       // An emoji-only picker chooses one emoji, so it is done after a pick;
