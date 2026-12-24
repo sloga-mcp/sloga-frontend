@@ -9,6 +9,30 @@ import type { ChangelogResponse } from "./Changelog";
  */
 export const CHANGELOGS: ChangelogResponse[] = [
   // ==========================================================================
+  // v0.80.0 (written 2026-12-24 by the merge steward, /home/mcp/sweep080/
+  // notes080.md, checked against main c0e29dcb). Same copy constraints as
+  // below. Direct file transfer is in this build but switched off on the
+  // server, so it is not announced.
+  {
+    id: "sloga-2026-12-24",
+    title: "Patch Notes",
+    published_at: "2026-12-24T12:00:00.000Z",
+    web_version: "0.80.0",
+    markdown_content: `## v0.80.0: Channels That Open Right Away
+
+### 💬 Channels and Messages
+- **Channels open right away on phones,** even on a slow connection. Before, a tap could leave you on the old channel until you restarted the app.
+- **The keyboard stays open while you type.** It used to close by itself when the app reloaded a channel's commands.
+- **#channel mentions show up in the Linux, Mac and iPhone apps.** Before, they were missing there. Links to pinned messages and threads now open inside those apps too.
+- "Copy link" on a channel or message now copies a link that works for everyone, in the desktop and phone apps too.
+- A command you send before the channel's command list has loaded now waits for the list. Before, it could go out as a normal message.
+
+### 🧭 Discover and GIFs
+- **Discover opens on the first tap** on phones.
+- GIFs from the GIF picker no longer show their long link above the picture.
+`,
+  },
+  // ==========================================================================
   // v0.79.0 (written 2026-12-22 by the merge steward, /home/mcp/sweep079/
   // notes079.md, checked against main 8c7421c5). Same copy constraints as
   // below. Protected channels are still switched off on the server, so their

@@ -9,8 +9,8 @@ import { iconSize } from "@revolt/ui";
 
 import MdArrowForward from "@material-design-icons/svg/filled/arrow_forward.svg?component-solid";
 import MdClose from "@material-design-icons/svg/filled/close.svg?component-solid";
-import MdEvent from "@material-design-icons/svg/filled/event.svg?component-solid";
-import MdVolumeOff from "@material-design-icons/svg/filled/volume_off.svg?component-solid";
+import MdSpeed from "@material-design-icons/svg/filled/speed.svg?component-solid";
+import MdTag from "@material-design-icons/svg/filled/tag.svg?component-solid";
 
 import pkg from "../../../../../package.json";
 
@@ -20,20 +20,24 @@ import { showWhatsNew, WHATS_NEW_KEY } from "./homeHub";
  * The release these highlights were written for. Update it together with
  * HIGHLIGHTS each release; until both are updated the card stays hidden.
  */
-const HIGHLIGHTS_RELEASE = "0.79";
+const HIGHLIGHTS_RELEASE = "0.80";
 
 const ACCENT = "#3BB8ED";
 
 /** Two or three headline changes, short enough for one line each */
 const HIGHLIGHTS: { icon: () => JSX.Element; text: () => JSX.Element }[] = [
   {
-    icon: () => <MdEvent {...iconSize(18)} />,
-    text: () => <Trans>Events shows one screen at a time on phones</Trans>,
+    icon: () => <MdSpeed {...iconSize(18)} />,
+    text: () => (
+      <Trans>
+        Channels open right away on phones, even on slow connections
+      </Trans>
+    ),
   },
   {
-    icon: () => <MdVolumeOff {...iconSize(18)} />,
+    icon: () => <MdTag {...iconSize(18)} />,
     text: () => (
-      <Trans>A muted icon on screen shares you turned down to 0%</Trans>
+      <Trans>#channel mentions show up in the Linux, Mac and iPhone apps</Trans>
     ),
   },
 ];
@@ -228,7 +232,7 @@ export function WhatsNewCard(props: {
           <Trans>New in v{HIGHLIGHTS_RELEASE}</Trans>
         </Tag>
         <Title id="home-whats-new-title">
-          <Trans>Events that fit your phone</Trans>
+          <Trans>Channels that open right away</Trans>
         </Title>
         <List>
           {/* eslint-disable-next-line solid/prefer-for -- HIGHLIGHTS is a

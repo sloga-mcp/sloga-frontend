@@ -14388,20 +14388,20 @@ msgid "Create a server"
 msgstr "Create a server"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Events shows one screen at a time on phones"
-msgstr "Events shows one screen at a time on phones"
+msgid "Channels open right away on phones, even on slow connections"
+msgstr "Channels open right away on phones, even on slow connections"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "A muted icon on screen shares you turned down to 0%"
-msgstr "A muted icon on screen shares you turned down to 0%"
+msgid "#channel mentions show up in the Linux, Mac and iPhone apps"
+msgstr "#channel mentions show up in the Linux, Mac and iPhone apps"
 
 #: src/interface/home/WhatsNewCard.tsx
 msgid "New in v{HIGHLIGHTS_RELEASE}"
 msgstr "New in v{HIGHLIGHTS_RELEASE}"
 
 #: src/interface/home/WhatsNewCard.tsx
-msgid "Events that fit your phone"
-msgstr "Events that fit your phone"
+msgid "Channels that open right away"
+msgstr "Channels that open right away"
 
 #: src/interface/home/WhatsNewCard.tsx
 msgid "Read the patch notes"
