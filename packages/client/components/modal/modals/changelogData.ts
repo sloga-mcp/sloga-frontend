@@ -9,6 +9,27 @@ import type { ChangelogResponse } from "./Changelog";
  */
 export const CHANGELOGS: ChangelogResponse[] = [
   // ==========================================================================
+  // v0.80.1 (written 2026-12-25 by the merge steward, /home/mcp/sweep0801/
+  // notes0801.md). Same copy constraints as below. Protected channels are
+  // staff only, so their changes in this release are not announced.
+  {
+    id: "sloga-2026-12-25",
+    title: "Patch Notes",
+    published_at: "2026-12-25T12:00:00.000Z",
+    web_version: "0.80.1",
+    markdown_content: `## v0.80.1: Phone and GIF Picker Fixes
+
+### 📱 Phones
+- **Opening a search result or a pinned message closes the panel** and shows you the message. Before, the panel stayed on top of it.
+- On old Android phones, Sloga now says which update it needs. Before, the login page came up broken.
+
+### 💬 Chat
+- **The GIF and sticker picker closes after you pick one.** It used to stay open, so a second tap sent it twice.
+- Jumping far back in a channel now lands on the right message.
+- What you typed stays in the message box when the window changes between phone and desktop size.
+`,
+  },
+  // ==========================================================================
   // v0.80.0 (written 2026-12-24 by the merge steward, /home/mcp/sweep080/
   // notes080.md, checked against main c0e29dcb). Same copy constraints as
   // below. Direct file transfer is in this build but switched off on the
