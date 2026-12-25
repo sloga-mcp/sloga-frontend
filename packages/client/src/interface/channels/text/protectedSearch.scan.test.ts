@@ -200,7 +200,7 @@ test("S4: results render through the shared Message component", () => {
   assert.match(SIDEBAR, /import\s*\{\s*Message\s*\}\s*from\s*"@revolt\/app"/);
   assert.match(
     SIDEBAR,
-    /<For each=\{query\.data\}>\s*\{\(message\)\s*=>\s*\(\s*<a href=\{message\.path\}>\s*<Message message=\{message\} isLink \/>\s*<\/a>/,
+    /<For each=\{query\.data\}>\s*\{\(message\)\s*=>\s*\(\s*<a\s+href=\{message\.path\}\s+onClick=\{\(event\) => \{\s*if \(opensResult\(event, event\.currentTarget\)\)\s*props\.onOpenResult\?\.\(message\.id\);\s*\}\}\s*>\s*<Message message=\{message\} isLink \/>\s*<\/a>/,
   );
 });
 
