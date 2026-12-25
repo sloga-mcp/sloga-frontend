@@ -11015,6 +11015,10 @@ msgid "Pick an empty text channel to launch on. It becomes a Protected channel o
 msgstr "Pick an empty text channel to launch on. It becomes a Protected channel once you protect it from its settings."
 
 #: components/modal/modals/ProtServerGoals.tsx
+msgid "Seat your contributors soon. {days} days after you protect the channel, anyone who pledged but never got access to it gets their Prot back, as far as the channel's balance covers it. Anyone who had access and left gets nothing back."
+msgstr "Seat your contributors soon. {days} days after you protect the channel, anyone who pledged but never got access to it gets their Prot back, as far as the channel's balance covers it. Anyone who had access and left gets nothing back."
+
+#: components/modal/modals/ProtServerGoals.tsx
 msgid "There's no empty text channel to launch on. Create a new text channel first."
 msgstr "There's no empty text channel to launch on. Create a new text channel first."
 
@@ -12842,8 +12846,8 @@ msgstr "This Protected channel is being closed."
 
 #: components/modal/modals/ProtectedTank.tsx
 #: src/interface/channels/text/ProtBanner.tsx
-msgid "This Protected channel was deleted from Sloga's servers because it ran out of Prot."
-msgstr "This Protected channel was deleted from Sloga's servers because it ran out of Prot."
+msgid "This channel ran out of Prot, so its protected messages were deleted from Sloga's servers."
+msgstr "This channel ran out of Prot, so its protected messages were deleted from Sloga's servers."
 
 #: src/interface/channels/text/ProtBanner.tsx
 msgid "This Protected channel has about {days} days of Prot left."
@@ -13632,6 +13636,10 @@ msgstr "Prot isn't available right now."
 #: components/modal/modals/ProtContribute.tsx
 msgid "This goal is closed."
 msgstr "This goal is closed."
+
+#: components/i18n/errors.ts
+msgid "This channel has threads, so it can't be protected. Delete its threads first, or pick another channel."
+msgstr "This channel has threads, so it can't be protected. Delete its threads first, or pick another channel."
 
 #: components/i18n/errors.ts
 msgid "Some members are still seated or cooling down. Unseat members first, or wait for their seats to free up."
