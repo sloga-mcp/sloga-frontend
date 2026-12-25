@@ -88,7 +88,10 @@ export class SlideDrawer {
   constructor(
     private drawer: HTMLElement,
     private root: HTMLElement,
+    //Which side a phone sees first: the content, or the list beside it
+    startShown = true,
   ) {
+    this.lShow = startShown;
     this.start = this.start.bind(this);
     this.move = this.move.bind(this);
     this.cancel = this.cancel.bind(this);
