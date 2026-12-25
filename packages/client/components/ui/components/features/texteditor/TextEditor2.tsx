@@ -41,9 +41,10 @@ interface Props {
   createdWith?: string;
 
   /**
-   * Signal for sending a node replacement or focus request to the editor
+   * Signal for sending a node replacement or focus request to the editor.
+   * Text also focuses the editor, unless it is marked "unfocused".
    */
-  nodeReplacement?: readonly [string | "_focus"];
+  nodeReplacement?: readonly [string | "_focus", "unfocused"?];
 
   /**
    * Event is fired when the text content changes
@@ -268,7 +269,7 @@ export function TextEditor2(props: Props) {
       () => props.nodeReplacement,
       (value) => {
         if (value) {
-          view.focus();
+          if (value[1] !== "unfocused") view.focus();
 
           const text = value[0];
           if (text !== "_focus") {

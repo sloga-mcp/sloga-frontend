@@ -49,6 +49,7 @@ function useMediaProxy() {
 
 export function GifPicker() {
   const client = useClient();
+  const { screenKeyboard } = useContext(CompositionMediaPickerContext);
   const [filter, setFilter] = createSignal("");
 
   const fliterLowercase = () => filter().toLowerCase();
@@ -61,12 +62,13 @@ export function GifPicker() {
   return (
     <Stack>
       <TextField
-        autoFocus
+        autoFocus={!screenKeyboard}
         variant="filled"
         placeholder="Search for GIFs..."
         value={filter()}
         onMouseDown={(e) => {
-          e.preventDefault();
+          // Blocks focusing by hand too, which a phone relies on
+          if (!screenKeyboard) e.preventDefault();
           e.stopPropagation();
           e.stopImmediatePropagation();
         }}

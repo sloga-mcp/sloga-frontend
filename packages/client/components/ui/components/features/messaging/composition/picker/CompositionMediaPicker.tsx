@@ -11,6 +11,7 @@ import {
   createSignal,
   onCleanup,
   onMount,
+  useContext,
 } from "solid-js";
 import { Portal } from "solid-js/web";
 import { Motion, Presence } from "solid-motionone";
@@ -19,12 +20,14 @@ import { flip, offset, shift } from "@floating-ui/dom";
 import { cva } from "styled-system/css";
 import { styled } from "styled-system/jsx";
 
+import { useDevice } from "@revolt/common";
 import { Button } from "@revolt/ui/components/design";
 import { Row } from "@revolt/ui/components/layout";
 
 import { EmojiPicker } from "./EmojiPicker";
 import { GifPicker } from "./GifPicker";
 import { StickerPicker } from "./StickerPicker";
+import { dismissKeyboard, opensScreenKeyboard } from "./pickerKeyboard";
 
 export type MediaPickerProps = {
   ref: Setter<HTMLElement | undefined>;
@@ -47,8 +50,11 @@ interface Props {
 
   /**
    * Text replacement
+   * @param screenKeyboard Whether focusing a text field here brings up an
+   * on-screen keyboard. The composer then takes the emoji without focus, so
+   * the keyboard stays away while the picker is open.
    */
-  onTextReplacement: (node: string) => void;
+  onTextReplacement: (node: string, screenKeyboard: boolean) => void;
 
   /**
    * Offer only the emoji tab. For pickers that choose an emoji rather than
@@ -59,8 +65,16 @@ interface Props {
   emojiOnly?: boolean;
 }
 
+type PickerContext = {
+  onMessage: (content: string) => void;
+  onTextReplacement: (node: string) => void;
+
+  /** On a phone the search field waits for a tap (see `pickerKeyboard.ts`) */
+  screenKeyboard: boolean;
+};
+
 export const CompositionMediaPickerContext = createContext(
-  null as unknown as Pick<Props, "onMessage" | "onTextReplacement">,
+  null as unknown as PickerContext,
 );
 
 export function CompositionMediaPicker(props: Props) {
@@ -68,7 +82,13 @@ export function CompositionMediaPicker(props: Props) {
   const [show, setShow] = createSignal<"gif" | "emoji" | "sticker">();
   let altRef: HTMLDivElement | undefined;
 
-  const context: Pick<Props, "onMessage" | "onTextReplacement"> = {
+  const screenKeyboard = opensScreenKeyboard(
+    useDevice().isMobile,
+    useWindowCtx().win,
+  );
+
+  const context: PickerContext = {
+    screenKeyboard,
     onMessage: (content) => {
       props.onMessage(content);
       // A picked GIF or sticker is sent at once, so the picker is done. Left
@@ -76,7 +96,7 @@ export function CompositionMediaPicker(props: Props) {
       setShow();
     },
     onTextReplacement: (node) => {
-      props.onTextReplacement(node);
+      props.onTextReplacement(node, screenKeyboard);
       // An emoji-only picker chooses one emoji, so it is done after a pick;
       // the composer's picker stays open for inserting several.
       if (props.emojiOnly) setShow();
@@ -134,6 +154,8 @@ function Picker(
 ) {
   const [floating, setFloating] = createSignal<HTMLDivElement>();
   const [fixed, setFixed] = createSignal(false);
+  const { screenKeyboard } = useContext(CompositionMediaPickerContext);
+  const { doc } = useWindowCtx();
 
   const position = useFloating(() => props.anchor(), floating, {
     placement: "top-end",
@@ -152,6 +174,7 @@ function Picker(
     if (rect.right > innerWidth || rect.bottom > innerHeight) setFixed(true);
   }
   onMount(() => {
+    if (screenKeyboard) dismissKeyboard(doc);
     addEventListener("mousedown", onMouseDown);
     addEventListener("resize", onResize);
     setTimeout(onResize, 1);

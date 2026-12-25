@@ -35,7 +35,9 @@ interface Sticker {
 export function StickerPicker() {
   const client = useClient();
   const state = useState();
-  const { onMessage } = useContext(CompositionMediaPickerContext);
+  const { onMessage, screenKeyboard } = useContext(
+    CompositionMediaPickerContext,
+  );
 
   const [filter, setFilter] = createSignal("");
 
@@ -98,12 +100,13 @@ export function StickerPicker() {
   return (
     <Stack>
       <TextField
-        autoFocus
+        autoFocus={!screenKeyboard}
         variant="filled"
         placeholder="Search for stickers..."
         value={filter()}
         onMouseDown={(e) => {
-          e.preventDefault();
+          // Blocks focusing by hand too, which a phone relies on
+          if (!screenKeyboard) e.preventDefault();
           e.stopPropagation();
           e.stopImmediatePropagation();
         }}
