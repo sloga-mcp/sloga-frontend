@@ -684,6 +684,12 @@ interface Props {
    */
   jumpToBottomRef?: (fn: (nearby?: string) => void) => void;
 
+  /**
+   * Bind the function that goes to one message, for a caller whose message
+   * is already the highlighted one
+   */
+  jumpToMessageRef?: (fn: (messageId: string) => void) => void;
+
   atEnd?: Signal<boolean>;
 
   /**
@@ -1528,20 +1534,21 @@ export function Messages(props: Props) {
   async function caseJumpToMessage(messageId: string) {
     /**
      * Scroll to the nearest message (to the id) in history
+     * @param behavior Glide there, or go there at once
      */
-    const scrollToNearestMessage = () => {
+    const scrollToNearestMessage = (behavior: "smooth" | "instant") => {
       const index = messagesWithTail().findIndex(
         (entry) => entry.t === 0 && entry.message.id === messageId,
       ); // use localeCompare
 
       listRef!.children[index + (atStart() ? 1 : 0)].scrollIntoView({
-        behavior: "smooth",
+        behavior,
         block: "center",
       });
     };
 
     if (messages().find((message) => message.id === messageId)) {
-      scrollToNearestMessage();
+      scrollToNearestMessage("smooth");
       return;
     }
 
@@ -1576,8 +1583,11 @@ export function Messages(props: Props) {
       // A one-shot read, as with the global setTimeout the rule allows
       // eslint-disable-next-line solid/reactivity
       listWindow().setTimeout(() => {
-        // Scroll to the message
-        scrollToNearestMessage();
+        // Go to the message at once. The rows are all new, so there is
+        // nothing to glide through, and a glide still running when fetching
+        // is allowed again below is cut short by the next page of older
+        // messages: the list then stops short of the message.
+        scrollToNearestMessage("instant");
 
         // Mark as fetching has ended
         listWindow().setTimeout(() => {
@@ -1594,6 +1604,7 @@ export function Messages(props: Props) {
   // Setup references if they exists
   onMount(() => {
     props.jumpToBottomRef?.(jumpToBottom);
+    props.jumpToMessageRef?.(caseJumpToMessage);
   });
 
   /**

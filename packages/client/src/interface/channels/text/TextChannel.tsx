@@ -153,6 +153,7 @@ export function TextChannel(props: ChannelPageProps) {
 
   // Get a reference to the message box's load latest function
   let jumpToBottomRef: ((nearby?: string) => void) | undefined;
+  let jumpToMessageRef: ((messageId: string) => void) | undefined;
 
   const [atEnd, setEnd] = createSignal(true);
 
@@ -282,6 +283,18 @@ export function TextChannel(props: ChannelPageProps) {
     }
   });
 
+  /**
+   * On a phone the side column covers the messages, so opening a search
+   * result or a pin closes it. At wider layouts (no drawer) the column sits
+   * next to the messages and stays, so several results can be looked at.
+   */
+  const openResult = (messageId: string) => {
+    // Already the opened message: the link changes nothing, so go back to it
+    const again = highlightMessageId() === messageId;
+    if (state.appDrawer()) setSidebarState({ state: "default" });
+    if (again) jumpToMessageRef?.(messageId);
+  };
+
   // Which channel has its newest message on screen in the list (Messages).
   // Only a 1:1 DM measures, and only while the server offers message
   // status; any other list is never measured.
@@ -393,6 +406,7 @@ export function TextChannel(props: ChannelPageProps) {
                     query={{
                       query: (sidebarState() as { query: string }).query,
                     }}
+                    onOpenResult={openResult}
                   />
                 </WideSidebarContainer>
               </Match>
@@ -406,6 +420,7 @@ export function TextChannel(props: ChannelPageProps) {
                   <TextSearchSidebar
                     channel={props.channel}
                     query={{ pinned: true, sort: "Latest" }}
+                    onOpenResult={openResult}
                   />
                 </WideSidebarContainer>
               </Match>
@@ -470,6 +485,7 @@ export function TextChannel(props: ChannelPageProps) {
             highlightedMessageId={highlightMessageId}
             clearHighlightedMessage={() => navigate(".")}
             jumpToBottomRef={(ref) => (jumpToBottomRef = ref)}
+            jumpToMessageRef={(ref) => (jumpToMessageRef = ref)}
             atEnd={[atEnd, setEnd]}
             onNewestOnScreen={
               statusList() ? (id) => setNewestOnScreen(id) : undefined

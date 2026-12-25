@@ -2,7 +2,7 @@ import { Accessor, createEffect, on, onCleanup, onMount } from "solid-js";
 
 import { defaultKeymap, history } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
-import { Compartment, EditorState } from "@codemirror/state";
+import { Compartment, EditorState, Text } from "@codemirror/state";
 import { EditorView, keymap, placeholder } from "@codemirror/view";
 import { css } from "styled-system/css";
 
@@ -33,6 +33,12 @@ interface Props {
    * Initial value to show in the text box
    */
   initialValue?: readonly [string];
+
+  /**
+   * Text to start with when the editor is created, if it differs from
+   * `initialValue`. Read once: later changes to it are ignored.
+   */
+  createdWith?: string;
 
   /**
    * Signal for sending a node replacement or focus request to the editor
@@ -129,13 +135,21 @@ export function TextEditor2(props: Props) {
     },
   ]);
 
+  // A draft carried over continues at its end, as it would have in the
+  // editor this one replaces
+  // eslint-disable-next-line solid/reactivity
+  const carried = props.createdWith;
+  const carriedDoc =
+    carried === undefined ? undefined : Text.of(carried.split(/\r\n?|\n/));
+
   /**
    * CodeMirror instance
    */
   const view = new EditorView({
     parent: codeMirror,
     state: EditorState.create({
-      doc: props.initialValue?.[0],
+      doc: carriedDoc ?? props.initialValue?.[0],
+      selection: carriedDoc ? { anchor: carriedDoc.length } : undefined,
       extensions: [
         /* Enable browser spellchecking, autocorrect and word suggestions.
            `autocorrect` and `autocapitalize` are enumerated attributes, so

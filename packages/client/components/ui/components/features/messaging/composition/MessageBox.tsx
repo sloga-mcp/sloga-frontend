@@ -414,6 +414,10 @@ export function MessageBox(props: Props) {
   /**
    * The text field, or a permission notice when sending isn't allowed.
    * Shared by both layouts (only one is ever mounted at a time).
+   *
+   * Crossing between the layouts builds a new field, and so does losing and
+   * regaining permission to send. `initialValue` still holds what the draft
+   * was when the channel opened, so the new field starts from `content`.
    */
   const Editor = () => (
     <Switch
@@ -421,6 +425,7 @@ export function MessageBox(props: Props) {
         <TextEditor2
           placeholder={props.placeholder}
           initialValue={props.initialValue}
+          createdWith={props.content}
           nodeReplacement={props.nodeReplacement}
           onChange={props.setContent}
           onComplete={props.onSendMessage}

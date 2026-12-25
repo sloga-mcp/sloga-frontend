@@ -31,6 +31,9 @@
          #floating must come later to stay clickable over the title bar. -->
     <div id="titlebar"></div>
     <div id="floating"></div>
+    <!-- Plain script on purpose, and before the app: it tells people with an
+         engine too old for the app's styles what to update. -->
+    <script src="/engine-check.js"></script>
     <script src="/src/index.tsx" type="module"></script>
   </body>
 </html>

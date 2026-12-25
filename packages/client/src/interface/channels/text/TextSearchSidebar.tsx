@@ -11,12 +11,19 @@ import { isGuestUser } from "@revolt/client/guestPolicy";
 import { searchCopy } from "@revolt/client/protectedCopy";
 import { Button, CircularProgress, Row, Text } from "@revolt/ui";
 
+import { opensResult } from "./resultTap";
+
 /**
  * Message search sidebar
  */
 export function TextSearchSidebar(props: {
   channel: Channel;
   query: Omit<API.DataMessageSearch, "include_users">;
+
+  /**
+   * A result was opened in this window
+   */
+  onOpenResult?: (messageId: string) => void;
 }) {
   const client = useClient();
   const [sort, setSort] = createSignal<API.DataMessageSearch["sort"]>("Latest");
@@ -105,7 +112,13 @@ export function TextSearchSidebar(props: {
             <Suspense fallback={<CircularProgress />}>
               <For each={query.data}>
                 {(message) => (
-                  <a href={message.path}>
+                  <a
+                    href={message.path}
+                    onClick={(event) => {
+                      if (opensResult(event, event.currentTarget))
+                        props.onOpenResult?.(message.id);
+                    }}
+                  >
                     <Message message={message} isLink />
                   </a>
                 )}
