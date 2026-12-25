@@ -34,6 +34,10 @@ import {
   tauriE2eeOffOf,
 } from "@revolt/client/useProtectedChannel";
 import { Button } from "@revolt/ui/components/design/Button";
+import {
+  ProtectedRecoveryCard,
+  readRecoveryOffer,
+} from "@revolt/ui/components/features/protected/ProtectedRecoveryCard";
 
 /**
  * Server settings "Protected channels" page (S2-D42 [a], W4-3 lane U11).
@@ -42,9 +46,10 @@ import { Button } from "@revolt/ui/components/design/Button";
  * "Delete Server"), re-checked here so a stale page id never shows it to
  * anyone else. One row per channel this client holds protected: its name,
  * its seat usage from the bridge's last seats read (`seatsSnapshot`; no
- * request of its own), and "Recover ownership on this device" under the
- * pill's rule (design 6.3 "Owner signing device lost"). Native dialogs run
- * only from a button's click.
+ * request of its own), and owner recovery under the pill's rule
+ * (`recoveryOffer`): the shared card, or "Recover ownership on this device"
+ * on an app or a server without that flow (design 6.3 "Owner signing device
+ * lost"). Native dialogs run only from a button's click.
  *
  * S2-D42 "Move ownership key" (lane U11b; the 6.3 K0 -> K1 handover): the
  * handover is signed by the CURRENT signing device, so (planner ruling) the
@@ -96,8 +101,26 @@ export function ProtectedChannels(props: { server: Server }) {
     }
   };
 
-  const recoverOffered = (channelId: string) =>
-    protectedChannelsRecoverOffered(view(channelId), self(), capable());
+  /** The same reading as the pill's and the settings page's. */
+  const offer = (channelId: string) => readRecoveryOffer(ui(), channelId);
+  /** The button of an app or a server without the recovery flow. */
+  const recoverOffered = (channelId: string) => offer(channelId).kind === "old";
+
+  // A channel nobody opened yet has no group on record here, so its lost
+  // managing device would not show. Each is asked about once; the bridge
+  // paces the reads, repeats one that got no answer, and signs nothing.
+  const groupAsked = new Set<string>();
+  createEffect(() => {
+    const api = ui();
+    if (!owner() || !api) return;
+    if (typeof api.protectedRecoveryCapable !== "function") return;
+    if (!api.protectedRecoveryCapable()) return;
+    for (const channel of channels()) {
+      if (groupAsked.has(channel.id) || view(channel.id)?.serverGroup) continue;
+      groupAsked.add(channel.id);
+      api.protectedReadGroup(channel.id);
+    }
+  });
 
   /** This device's id from the bridge (comparisons only, never rendered). */
   const selfDeviceId = (): string | null => {
@@ -160,7 +183,7 @@ export function ProtectedChannels(props: { server: Server }) {
         (own ?? []).map((d) => d.deviceId),
       ),
       capable: capable(),
-      recoverOffered: recoverOffered(channelId),
+      recoverOffered: offer(channelId).kind !== "none",
     });
   };
 
@@ -321,6 +344,10 @@ export function ProtectedChannels(props: { server: Server }) {
                   </Button>
                 </div>
               </Show>
+              <ProtectedRecoveryCard
+                channel={channel}
+                disabled={busy() !== null}
+              />
               <Show when={moveTargets(channel.id)}>
                 {(targets) => (
                   <Show
@@ -441,43 +468,6 @@ export function protectedChannelSeatLine(
 }
 
 /**
- * "Recover ownership on this device": the pill's `pillRecoverOffered`
- * rule, MIRRORED (the spec checks they agree): the owner's signing device
- * was signed out (`signer_lost`, cause `device_revoked`), this user IS that
- * owner, and this is ANOTHER device (never the lost one). And only where
- * this device runs the text plane (the pill's `full()`). Native's dialog
- * decides.
- * @param view The manager's channel view
- * @param self This session's user and E2EE device
- * @param capable `ui.protectedTextCapable()`
- */
-export function protectedChannelsRecoverOffered(
-  view: ProtectedChannelView | null | undefined,
-  self: {
-    userId: string | null | undefined;
-    deviceId: string | null | undefined;
-  },
-  capable: boolean,
-): boolean {
-  if (capable !== true) return false;
-  const lost: unknown = view?.serverGroup?.signer_lost ?? null;
-  if (typeof lost !== "object" || lost === null) return false;
-  const l = lost as { user_id?: unknown; device_id?: unknown; cause?: unknown };
-  return (
-    l.cause === "device_revoked" &&
-    typeof self.userId === "string" &&
-    self.userId.length > 0 &&
-    typeof self.deviceId === "string" &&
-    self.deviceId.length > 0 &&
-    typeof l.user_id === "string" &&
-    typeof l.device_id === "string" &&
-    l.device_id.length > 0 &&
-    l.user_id === self.userId &&
-    l.device_id !== self.deviceId
-  );
-}
-
-/**
  * The served list names `userId` as its signer (unverified server data:
  * it only decides whether to read the own device listing).
  * @param snapshot `ui.seatsSnapshot(channelId)`
@@ -521,8 +511,8 @@ export type ProtectedChannelsOwnerKey =
  * - `on_other_device`: this user signs the served list from ANOTHER of
  *   their devices, one still in the own listing.
  * - `none`: anything else, including no listing yet, not capable, another
- *   user's list, and while "Recover ownership" is offered (the signer was
- *   signed out; that action, not this line, applies).
+ *   user's list, and while recovery has something to say (the signer was
+ *   signed out; that, not this line, applies).
  */
 export function protectedChannelsOwnerKey(i: {
   snapshot:

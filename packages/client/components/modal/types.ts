@@ -34,6 +34,7 @@ import {
 import type { ChangelogResponse } from "./modals/Changelog";
 import type { ProtectedDeviceCapProps } from "./modals/ProtectedDeviceCap";
 import type { ProtectedOwnerReviewProps } from "./modals/ProtectedOwnerReview";
+import type { ProtectedRecoveryReviewProps } from "./modals/ProtectedRecoveryReview";
 
 export type Modals =
   | {
@@ -389,6 +390,12 @@ export type Modals =
    * the protected channel whose owner change is under review.
    */
   | ProtectedOwnerReviewProps
+  /**
+   * Owner recovery: `{ type: "protected_recovery_review"; channel; request;
+   * answer }`, the people on the member list of the channel being recovered.
+   * `answer` gets the ones to keep, or null when the screen is closed.
+   */
+  | ProtectedRecoveryReviewProps
   | {
       /**
        * A Protected channel's Prot tank (S5b, contracts 16.3 L6c): stage

@@ -319,6 +319,7 @@ import {
   type ShellTransportKind,
   type StoreOwnerCheck,
   type StructuralInput,
+  mapRecoveryInvokeError,
   mapTextInvokeError,
   protectedPlatformTag,
   reduceFlag,
@@ -357,6 +358,7 @@ import {
   pendingSeats,
   protect,
   recoverOwnership,
+  recoveryFlows,
   setHistory,
   setSeats,
   signOwnerDevices,
@@ -369,6 +371,7 @@ import {
   type ProtectedChannelView,
   type ProtectedMessageRow,
   type ProtectedMessageView,
+  type ProtectedRecoveryPort,
   type ProtectedSendFiles,
   type ProtectedTextManagerApi,
   type ProtectedTextManagerCallbacks,
@@ -376,6 +379,8 @@ import {
   type ProtectedTextPort,
   type ProtectedToastKind,
   type ProtectedUiApi,
+  type RecoveryResult,
+  type RecoveryReviewer,
   type TextApiHeaders,
   type TextApiMethod,
   type TextApiResponse,
@@ -386,6 +391,10 @@ import {
   type TextCommand,
   type TextCommandArgs,
   type TextCommandResult,
+  type TextRecoveryCommand,
+  type TextRecoveryCommandArgs,
+  type TextRecoveryCommandResult,
+  type TextRecoveryFlowCommand,
   type TimelineMarker,
   type TransferPauseReason,
   parseSendError,
@@ -393,6 +402,7 @@ import {
   TEXT_ATTACHMENT_COMMANDS,
   TEXT_CHUNKED_COMMANDS,
   TEXT_COMMANDS,
+  TEXT_RECOVERY_COMMANDS,
 } from "./protectedTextTypes";
 
 /** Author id used for locally-injected system/marker messages */
@@ -2540,7 +2550,8 @@ type E2eeCapacitorPlugin = {
    * confirmation, as dedicated methods (the `enableGroup` pattern). Reject
    * `declined` on cancel, `busy` while another consent dialog is open, and
    * `unavailable` on the legacy bridge or when no prompt could be shown.
-   * S2 adds `textAuthoritySign`, the same way.
+   * S2 adds `textAuthoritySign`, the same way, and owner recovery
+   * `textSeatListRecoverCommit`, whose dialog has several pages.
    */
   textSeatListSign(options: Record<string, unknown>): Promise<{ json: string }>;
   textOwnerConfirmChange(
@@ -2550,6 +2561,9 @@ type E2eeCapacitorPlugin = {
     options: Record<string, unknown>,
   ): Promise<{ json: string }>;
   textAuthoritySign(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  textSeatListRecoverCommit(
     options: Record<string, unknown>,
   ): Promise<{ json: string }>;
   /**
@@ -2740,6 +2754,12 @@ class CapacitorTransport implements NativeTransport {
       }
       if (command === "e2ee_text_authority_sign") {
         const { json } = await this.#plugin.textAuthoritySign(
+          (args as Record<string, unknown>) ?? {},
+        );
+        return JSON.parse(json) as T;
+      }
+      if (command === "e2ee_text_seat_list_recover_commit") {
+        const { json } = await this.#plugin.textSeatListRecoverCommit(
           (args as Record<string, unknown>) ?? {},
         );
         return JSON.parse(json) as T;
@@ -3679,6 +3699,9 @@ export class E2EEBridge implements E2EEAdapter {
   constructor(client: Client) {
     this.#client = client;
     this.#transport = createNativeTransport();
+    // A page that reloaded while a recovery was being confirmed: what that
+    // dialog would sign belongs to the page that is gone.
+    this.#protectedRecoveryCancel();
     // The build's cap on encrypted sends, if it sets one
     setSendClamp(buildSendClamp());
 
@@ -13906,6 +13929,9 @@ export class E2EEBridge implements E2EEAdapter {
   readonly #ptPendingMax = 2000;
   /** S3: the one capability answer of this session; null = not asked. */
   #ptFilesAsked: Promise<boolean> | null = null;
+  /** The shell's answer about owner recovery (`#protectedRecoveryAsk`). */
+  #ptRecoveryAsked: Promise<boolean> | null = null;
+  #ptRecoveryOk = false;
   /** S3: that answer, once known (the render URL is synchronous). */
   #ptFilesOk = false;
   /** S3: the running sends, `<channel>/<idempotency key>`. */
@@ -14677,6 +14703,7 @@ export class E2EEBridge implements E2EEAdapter {
         // S4: the history toggle and the wipe.
         setHistory,
         wipeHistory,
+        recovery: recoveryFlows,
       },
       messages: { encryptAndSend, decryptRow, markerForError },
       // S4 (design 8.5 "Refresh", OPEN 3): the existing courier, so native
@@ -14855,6 +14882,8 @@ export class E2EEBridge implements E2EEAdapter {
    * Calling it from both is safe.
    */
   disposeProtected(): void {
+    // First: confirming pages that are still open must sign nothing now.
+    this.#protectedRecoveryCancel();
     // Idempotent, safe at any time; final: the client this bridge serves is
     // gone, so no later UI action or reconnect may build another manager.
     this.#ptSignedOut = true;
@@ -14984,6 +15013,224 @@ export class E2EEBridge implements E2EEAdapter {
         return Promise.reject({ source: "client", reason: "not_allowed" });
       }
     }
+  }
+
+  // ---- Owner recovery of a protected channel ----
+
+  /**
+   * The ONLY way a recovery command but the cancel reaches native: listed in
+   * `TEXT_RECOVERY_COMMANDS` and, like every text command, refused unless
+   * `protectedTextCapable()`. A foreign store raises the A-1 latch. The
+   * shell's own switch is not asked here: with it off, native refuses the
+   * preview and the commit, and a recovery signed before can still end.
+   */
+  #protectedRecoveryInvoke<C extends TextRecoveryCommand>(
+    cmd: C,
+    args: TextRecoveryCommandArgs[C],
+  ): Promise<TextRecoveryCommandResult[C]> {
+    if (!(TEXT_RECOVERY_COMMANDS as readonly string[]).includes(cmd)) {
+      return Promise.reject({ source: "client", reason: "not_allowed" });
+    }
+    if (!this.protectedTextCapable()) {
+      return Promise.reject({ source: "client", reason: "not_capable" });
+    }
+    return this.#protectedRecoveryDispatch(cmd, args).catch(
+      (error: unknown) => {
+        if (
+          (error as NativeError | null)?.type ===
+          "mls_store_owned_by_another_account"
+        ) {
+          this.#raiseStoreOwnedByAnotherAccount();
+        }
+        throw error;
+      },
+    );
+  }
+
+  /**
+   * `#protectedRecoveryInvoke`'s native call; nothing else calls it. One
+   * literal arm per command (iOS gate G6-fe-dynamic; each is an `.out` row
+   * in E2eeCommands.swift).
+   */
+  #protectedRecoveryDispatch<C extends TextRecoveryCommand>(
+    cmd: C,
+    args: TextRecoveryCommandArgs[C],
+  ): Promise<TextRecoveryCommandResult[C]> {
+    type Out = TextRecoveryCommandResult[C];
+    const a = args as unknown as Record<string, unknown>;
+    const command: TextRecoveryCommand = cmd;
+    switch (command) {
+      case "e2ee_text_seat_list_recover_preview":
+        return this.#invoke<Out>("e2ee_text_seat_list_recover_preview", a);
+      case "e2ee_text_seat_list_recover_commit":
+        return this.#invoke<Out>("e2ee_text_seat_list_recover_commit", a);
+      case "e2ee_text_seat_list_recover_abandon":
+        return this.#invoke<Out>("e2ee_text_seat_list_recover_abandon", a);
+      case "e2ee_text_seat_list_recover_cancel":
+        return this.#invoke<Out>("e2ee_text_seat_list_recover_cancel", a);
+      case "e2ee_text_recovery_capability":
+        return this.#invoke<Out>("e2ee_text_recovery_capability", a);
+      default: {
+        // Unreachable: the allow-list above already refused anything else.
+        const _exhaustive: never = command;
+        return Promise.reject({ source: "client", reason: "not_allowed" });
+      }
+    }
+  }
+
+  /**
+   * Drops an open recovery preview, so pages still on screen sign nothing.
+   * Not behind `protectedTextCapable()`: it is sent when a session ends and
+   * before one is known, and it opens no store. A shell without the command
+   * answers a refusal, which means there was nothing to drop. Main window of
+   * a shell with the text plane only: iOS and a browser have no such dialog.
+   */
+  #protectedRecoveryCancel(): void {
+    if (!IS_MAIN_WINDOW) return;
+    const kind = this.#protectedTransportKind();
+    if (kind === "web") return;
+    if (kind === "capacitor" && Capacitor.getPlatform() !== "android") return;
+    try {
+      void this.#protectedRecoveryDispatch(
+        "e2ee_text_seat_list_recover_cancel",
+        {},
+      ).catch(() => {});
+    } catch {
+      // never in the way of building or closing the bridge
+    }
+  }
+
+  /**
+   * Asks the shell whether it offers owner recovery. A definite answer is
+   * kept for the session (`again` asks anew); an error that says nothing is
+   * "no" for now and asked again next time. On Android the plugin answers
+   * for itself (its library has no switch and would always say 1).
+   */
+  async #protectedRecoveryAsk(again = false): Promise<boolean> {
+    if (this.#protectedTransportKind() === "capacitor") {
+      if (Capacitor.getPlatform() !== "android") return false;
+    }
+    if (!this.protectedTextCapable()) return false;
+    if (again) this.#ptRecoveryAsked = null;
+    this.#ptRecoveryAsked ??= this.#protectedRecoveryInvoke(
+      "e2ee_text_recovery_capability",
+      {},
+    )
+      .then(
+        (answer) => answer === 1,
+        (error: unknown) => {
+          const { type } = (error ?? {}) as { type?: unknown };
+          if (
+            !isMissingCommandError(error) &&
+            !isUnknownCommand("e2ee_text_recovery_capability", error) &&
+            type !== "unavailable"
+          ) {
+            this.#ptRecoveryAsked = null;
+          }
+          return false;
+        },
+      )
+      .then((ok) => {
+        if (this.#ptRecoveryOk !== ok) {
+          this.#ptRecoveryOk = ok;
+          // `protectedRecoveryCapable` readers re-run
+          this.#protectedPlatformChanged();
+        }
+        return ok;
+      });
+    return this.#ptRecoveryAsked;
+  }
+
+  /** `ProtectedUiApi.protectedRecoveryCapable`. */
+  protectedRecoveryCapable(): boolean {
+    return this.protectedTextCapable() && this.#ptRecoveryOk;
+  }
+
+  /** The manager's recovery port (`ProtectedRecoveryPort`). */
+  #protectedRecoveryPort(): ProtectedRecoveryPort {
+    const offered = () =>
+      this.protectedRecoveryCapable() &&
+      this.protectedFlag().ownerRecovery === true &&
+      !!this.#client.sessionId;
+    return {
+      invoke: <C extends TextRecoveryFlowCommand>(
+        cmd: C,
+        args: TextRecoveryCommandArgs[C],
+      ) =>
+        this.#protectedRecoveryInvoke(cmd, args).catch(
+          async (error: unknown) => {
+            const unavailable =
+              (error as NativeError | null)?.type === ("unavailable" as never);
+            throw mapRecoveryInvokeError(cmd, error, {
+              missing:
+                isMissingCommandError(error) || isUnknownCommand(cmd, error),
+              offered: unavailable && (await this.#protectedRecoveryAsk(true)),
+            });
+          },
+        ),
+      cancel: () => this.#protectedRecoveryCancel(),
+      offered,
+      ask: async () => {
+        await this.#protectedRecoveryAsk();
+        return offered();
+      },
+      advertised: () => this.protectedFlag().ownerRecovery === true,
+      sessionId: () => this.#client.sessionId || null,
+      publishKeys: () => this.#protectedPublishKeys(),
+    };
+  }
+
+  /**
+   * `#protectedPublishKeysNow` in the slot of the ordinary top-up
+   * (`#replenish`), never beside one: `e2ee_mark_published` marks every key
+   * made so far, also those of the other call that did not go out. It waits
+   * for a running one, whose keys may all have been handed out before this.
+   */
+  async #protectedPublishKeys(): Promise<void> {
+    while (this.#replenishing) await this.#replenishing.catch(() => {});
+    this.#replenishing = this.#protectedPublishKeysNow().finally(() => {
+      this.#replenishing = null;
+    });
+    return this.#replenishing;
+  }
+
+  /**
+   * Publishes this device's keys now, for the server to see that it is back.
+   * The ordinary top-up answers nothing while the server holds enough, so it
+   * is told a low count; it then hands over at most 31 keys, which fits
+   * under the server's 100 while it holds 69 or fewer. Above that the whole
+   * set is replaced, as after a restore.
+   */
+  async #protectedPublishKeysNow(): Promise<void> {
+    const deviceId = this.status.get("state")?.device_id;
+    const userId = this.#client.user?.id;
+    if (!deviceId || !userId) {
+      throw { source: "client", reason: "not_capable" };
+    }
+    const devices = await this.#api<
+      { device_id: string; one_time_key_count?: number }[]
+    >("GET", `/e2ee/devices/${userId}`);
+    const count = devices.find(
+      (d) => d.device_id === deviceId,
+    )?.one_time_key_count;
+    if (count === undefined) {
+      throw { source: "client", reason: "not_registered" };
+    }
+    const topUp = count <= 69;
+    const payload = topUp
+      ? await this.#invoke<Record<string, unknown> | null>("e2ee_replenish", {
+          serverRemaining: Math.min(count, 19),
+        })
+      : await this.#invoke<Record<string, unknown> | null>(
+          "e2ee_backup_rederive_republish",
+        );
+    if (!payload) throw { source: "client", reason: "no_keys" };
+    await this.#api(
+      "PUT",
+      "/e2ee/keys",
+      topUp ? payload : { ...payload, replace_one_time_keys: true },
+    );
+    await this.#invoke("e2ee_mark_published");
   }
 
   /**
@@ -15764,6 +16011,7 @@ export class E2EEBridge implements E2EEAdapter {
       formatsV2: () => this.protectedFlag().formatsV2 === true,
       // S4 (R-W4-9): the root advert's `history_setting`, read the same way.
       historySetting: () => this.protectedFlag().historySetting === true,
+      recovery: this.#protectedRecoveryPort(),
       // S3: what the send flow may ask about a send's files.
       attachments: {
         blobIds: (channelId, localIds) =>
@@ -16387,6 +16635,26 @@ export class E2EEBridge implements E2EEAdapter {
   async recoverOwnership(channelId: string): Promise<void> {
     const manager = await this.#protectedManagerFor(channelId);
     return manager.recoverOwnership(channelId);
+  }
+
+  /** Owner recovery or its resume; only from this UI call. */
+  async recoverChannel(
+    channelId: string,
+    review: RecoveryReviewer,
+  ): Promise<RecoveryResult> {
+    const manager = await this.#protectedManagerFor(channelId);
+    return manager.recoverChannel(channelId, review);
+  }
+
+  /** `ProtectedUiApi.settleStoredChange`; only from this UI call. */
+  async settleStoredChange(channelId: string): Promise<void> {
+    const manager = await this.#protectedManagerFor(channelId);
+    return manager.settleStoredChange(channelId);
+  }
+
+  /** `ProtectedUiApi.protectedReadGroup`. No manager = no-op. */
+  protectedReadGroup(channelId: string): void {
+    this.#ptManager?.readGroupOnly(channelId);
   }
 
   /**

@@ -26,6 +26,14 @@
 //       literal appears anywhere in `call()`: ciphertext, fetch targets and
 //       blob ids never cross the bridge on Android. They are not text arms
 //       for R1 / R2 / R3.
+//   R1b. Owner recovery: the commands `call()` takes are exactly the four of
+//       `ANDROID_RECOVERY_ARMS`, each once, each body exactly the pinned one:
+//       the capability answers `"0"` and preview refuses while
+//       `OWNER_RECOVERY_DIALOG_CHECKED` is off, abandon and cancel never look
+//       at it. The commit is the one dialog method of `RECOVERY_DIALOGS`:
+//       its whole body is `runTextDialog` over the same refusal, then the
+//       engine. The switch is one top-level `const val` literal, still
+//       `false`, read in those places only.
 //   R2. Every text arm's whole body is
 //       `resolveText(call) { engine.<camelCase command>(it) }`. `resolveText`
 //       and `runTextDialog` each OPEN with
@@ -105,6 +113,7 @@ import { test } from "node:test";
 import {
   TEXT_ATTACHMENT_COMMANDS,
   TEXT_COMMANDS,
+  TEXT_RECOVERY_COMMANDS,
 } from "./protectedTextTypes.ts";
 
 const E2EE_DIR = "../../android/app/src/main/java/com/acutest/app/e2ee/";
@@ -116,7 +125,7 @@ const DEFAULT_DIALOG = new URL(
 const PLUGIN_FILE = process.env.PROTECTED_TEXT_PLUGIN_KT || DEFAULT_PLUGIN;
 const DIALOG_FILE = process.env.PROTECTED_TEXT_DIALOG_KT || DEFAULT_DIALOG;
 
-/** The four dialog commands and their dedicated plugin methods (D3). */
+/** The four text-plane dialog commands and their plugin methods (D3). */
 const DIALOGS = [
   { command: "e2ee_text_seat_list_sign", method: "textSeatListSign" },
   {
@@ -129,6 +138,17 @@ const DIALOGS = [
   },
   { command: "e2ee_text_authority_sign", method: "textAuthoritySign" },
 ] as const;
+
+/** The owner recovery command with a dialog (R1b). */
+const RECOVERY_DIALOGS = [
+  {
+    command: "e2ee_text_seat_list_recover_commit",
+    method: "textSeatListRecoverCommit",
+  },
+] as const;
+const DIALOG_METHODS: readonly string[] = [...DIALOGS, ...RECOVERY_DIALOGS].map(
+  (x) => x.method,
+);
 
 const EMITS = ["emitKeysChanged", "emitFromOutcome"];
 const MIN_DELAY_MS = 700;
@@ -150,6 +170,27 @@ const ANDROID_FILE_ARMS: Readonly<Record<string, string>> = {
     "resolveText(call){engine.textAttachmentRelease(it)}",
 };
 const FILE_PREFIX = "e2ee_text_attachment_";
+
+/** The switch that keeps owner recovery off (R1b). */
+const RECOVERY_SWITCH = "OWNER_RECOVERY_DIALOG_CHECKED";
+
+/**
+ * The owner recovery commands Android's `call()` takes, and each arm's whole
+ * body (whitespace removed, string contents kept).
+ */
+const ANDROID_RECOVERY_ARMS: Readonly<Record<string, string>> = {
+  e2ee_text_recovery_capability: `resolveText(call){if(${RECOVERY_SWITCH})engine.textRecoveryCapability()else"0"}`,
+  e2ee_text_seat_list_recover_preview:
+    "resolveText(call){requireOwnerRecovery()engine.textSeatListRecoverPreview(it)}",
+  e2ee_text_seat_list_recover_abandon:
+    "resolveText(call){engine.textSeatListRecoverAbandon(it)}",
+  e2ee_text_seat_list_recover_cancel:
+    "resolveText(call){engine.textSeatListRecoverCancel()}",
+};
+const RECOVERY_LITERAL =
+  /"(e2ee_text_(?:seat_list_recover|recovery)_[^"\n]*)"/g;
+const isRecoveryArm = (a: Arm) =>
+  a.labels.length === 1 && Object.hasOwn(ANDROID_RECOVERY_ARMS, a.labels[0]);
 const isFileArm = (a: Arm) =>
   a.labels.length === 1 && Object.hasOwn(ANDROID_FILE_ARMS, a.labels[0]);
 
@@ -658,8 +699,8 @@ interface CallShape {
   arms: Arm[];
   /** Arms with a text label, or whose body names `resolveText`. */
   text: Arm[];
-  /** S3: the file arms (R1a), which are not text arms. */
-  files: Arm[];
+  /** The file and owner recovery arms (R1a, R1b), which are not text arms. */
+  pinned: Arm[];
 }
 
 function callShape(p: Kt, v: string[]): CallShape | null {
@@ -670,17 +711,17 @@ function callShape(p: Kt, v: string[]): CallShape | null {
     v.push("call(): no `when` arms found");
     return null;
   }
-  const files = arms.filter(isFileArm);
+  const pinned = arms.filter((a) => isFileArm(a) || isRecoveryArm(a));
   const text = arms.filter(
     (a) =>
-      !isFileArm(a) &&
+      !pinned.includes(a) &&
       (a.labels.some((l) => TEXT_SET.has(l) || l.startsWith("e2ee_text_")) ||
         findAll(p.code, /(?<![\w$])resolveText\b/g, [
           a.body[0] - 1,
           a.body[1] + 1,
         ]).length > 0),
   );
-  return { fun, arms, text, files };
+  return { fun, arms, text, pinned };
 }
 
 const armLine = (p: Kt, a: Arm) => `line ${lineOf(p.src, a.at)}`;
@@ -707,11 +748,16 @@ function checkR1(p: Kt): string[] {
       );
     }
   }
+  // The recovery commit's body is pinned by R1b.
+  for (const d of RECOVERY_DIALOGS) {
+    const f = oneFun(p, d.method, v, { annotated: true });
+    if (f) dialogFuns.push(f);
+  }
   for (const m of p.code.matchAll(/(?<![\w$])runTextDialog\b/g)) {
     if (isDefinition(p.code, m.index)) continue;
     if (!dialogFuns.some((f) => inside(blockOf(f), m.index))) {
       v.push(
-        `line ${lineOf(p.src, m.index)}: runTextDialog named outside the four dialog methods`,
+        `line ${lineOf(p.src, m.index)}: runTextDialog named outside the dialog methods`,
       );
     }
   }
@@ -747,7 +793,7 @@ function checkR1(p: Kt): string[] {
       );
     }
   }
-  for (const d of DIALOGS) {
+  for (const d of [...DIALOGS, ...RECOVERY_DIALOGS]) {
     for (const i of findAll(
       p.text,
       new RegExp(`"${d.command}"`, "g"),
@@ -758,8 +804,8 @@ function checkR1(p: Kt): string[] {
       );
     }
   }
-  // A file arm's whole body is pinned by R1a.
-  const textBodies = [...shape.text, ...shape.files].map((a) => a.body);
+  // A file or recovery arm's whole body is pinned by R1a or R1b.
+  const textBodies = [...shape.text, ...shape.pinned].map((a) => a.body);
   const onlyInTextArms = [
     /(?<![\w$])resolveText\b/g,
     /\.\s*text[A-Z]\w*\s*\(/g,
@@ -804,6 +850,87 @@ function checkR1a(p: Kt): string[] {
     if (!Object.hasOwn(ANDROID_FILE_ARMS, label)) {
       v.push(`line ${lineOf(p.src, i)}: call() names file command "${label}"`);
     }
+  }
+  return v;
+}
+
+/** Owner recovery: its exact arms, its dialog method and its switch. */
+function checkR1b(p: Kt): string[] {
+  const v: string[] = [];
+  const shape = callShape(p, v);
+  if (!shape) return v;
+  for (const [label, want] of Object.entries(ANDROID_RECOVERY_ARMS)) {
+    const arms = shape.arms.filter((a) => a.labels.includes(label));
+    if (arms.length !== 1) {
+      v.push(`call(): "${label}" has ${arms.length} arms, want 1`);
+      continue;
+    }
+    const [arm] = arms;
+    if (arm.labels.length !== 1) {
+      v.push(`${armLine(p, arm)}: "${label}" shares its arm`);
+    }
+    // String contents are kept: "0" is the subject of the rule.
+    const got = squash(p.text.slice(arm.body[0], arm.body[1] + 1));
+    if (got !== want) {
+      v.push(
+        `${armLine(p, arm)}: arm "${label}" is \`${got}\`, not \`${want}\``,
+      );
+    }
+  }
+  for (const i of findAll(p.text, RECOVERY_LITERAL, blockOf(shape.fun))) {
+    const label = /^"([^"\n]*)"/.exec(p.text.slice(i))![1];
+    if (!Object.hasOwn(ANDROID_RECOVERY_ARMS, label)) {
+      v.push(
+        `line ${lineOf(p.src, i)}: call() names recovery command "${label}"`,
+      );
+    }
+  }
+  for (const d of RECOVERY_DIALOGS) {
+    const f = oneFun(p, d.method, v, { annotated: true });
+    if (!f) continue;
+    const whole = new RegExp(
+      String.raw`^\{runTextDialog\(call\)\{(\w+),(\w+)->requireOwnerRecovery\(\)engine\(\)\.${d.method}\(\1,\2\)\}\}$`,
+    );
+    if (!whole.test(squash(p.code.slice(f.open, f.close + 1)))) {
+      v.push(
+        `${d.method}: body is not \`runTextDialog(call) { a, c -> requireOwnerRecovery(); engine().${d.method}(a, c) }\``,
+      );
+    }
+  }
+  const require = oneFun(p, "requireOwnerRecovery", v);
+  if (
+    require &&
+    squash(p.code.slice(require.open, require.close + 1)) !==
+      `{ownerRecoveryRefusal(${RECOVERY_SWITCH})?.let{throwE2eeException.Failure(it)}}`
+  ) {
+    v.push("requireOwnerRecovery: does not throw ownerRecoveryRefusal(switch)");
+  }
+  if (
+    !squash(p.text).includes(
+      String.raw`internalfunownerRecoveryRefusal(offered:Boolean):String?=if(offered)nullelse"{\"type\":\"invalid_argument\",\"field\":\"command\"}"`,
+    )
+  ) {
+    v.push("ownerRecoveryRefusal: not null when offered, else the refusal");
+  }
+  // One literal, top level (no indentation), and still off.
+  const declared = [
+    ...p.code.matchAll(
+      new RegExp(`^.*\\b(?:val|var)\\s+${RECOVERY_SWITCH}\\b.*$`, "gm"),
+    ),
+  ].map((m) => m[0].trimEnd());
+  if (
+    declared.length !== 1 ||
+    declared[0] !== `internal const val ${RECOVERY_SWITCH} = false`
+  ) {
+    v.push(
+      `${RECOVERY_SWITCH} is declared as ${JSON.stringify(declared)}, want one top-level \`internal const val ... = false\``,
+    );
+  }
+  const uses = p.code.split(RECOVERY_SWITCH).length - 1;
+  if (uses !== 3) {
+    v.push(
+      `${RECOVERY_SWITCH} is named ${uses} times, want 3 (declaration, capability arm, requireOwnerRecovery)`,
+    );
   }
   return v;
 }
@@ -997,7 +1124,7 @@ function checkR3(p: Kt, d: Kt): string[] {
   const shape = callShape(p, v);
   if (shape) {
     if (shape.text.length === 0) v.push("call(): no text arms found");
-    for (const a of shape.text) {
+    for (const a of [...shape.text, ...shape.pinned.filter(isRecoveryArm)]) {
       roots.push({ name: `arm "${a.labels.join(",")}"`, span: a.body });
     }
   }
@@ -1005,7 +1132,7 @@ function checkR3(p: Kt, d: Kt): string[] {
     "resolveText",
     "runTextDialog",
     "textCapability",
-    ...DIALOGS.map((x) => x.method),
+    ...DIALOG_METHODS,
   ]) {
     const f = oneFun(p, name, v);
     if (f) roots.push({ name, span: blockOf(f) });
@@ -1960,6 +2087,11 @@ const RULES: Record<string, { title: string; check: Check }> = {
       "S3: call() takes exactly four file commands, each behind resolveText; no other file command is named in it",
     check: (p) => checkR1a(p),
   },
+  R1b: {
+    title:
+      "owner recovery: four exact call() arms and one dialog method, preview and commit refused while the switch is off",
+    check: (p) => checkR1b(p),
+  },
   R2: {
     title:
       "every text arm goes through resolveText; resolveText and runTextDialog check usingWebMessageListener first",
@@ -2037,6 +2169,14 @@ test(`sources: ${String(PLUGIN_FILE)} + ${String(DIALOG_FILE)}`, () => {
   for (const c of Object.keys(ANDROID_FILE_ARMS)) {
     assert.ok((TEXT_ATTACHMENT_COMMANDS as readonly string[]).includes(c), c);
   }
+  // Every recovery command is an arm or a dialog method, and nothing else is.
+  assert.deepEqual(
+    [
+      ...Object.keys(ANDROID_RECOVERY_ARMS),
+      ...RECOVERY_DIALOGS.map((d) => d.command),
+    ].sort(),
+    [...TEXT_RECOVERY_COMMANDS].sort(),
+  );
 });
 
 for (const [id, rule] of Object.entries(RULES)) {
@@ -2132,6 +2272,140 @@ const CONTROLS: Control[] = [
         lines(
           `"e2ee_text_attachment_fetch_target" -> resolveText(call) { engine.textAttachmentFetchTarget(it) }`,
           `                ${FILE_ARM("e2ee_text_attachment_release")}`,
+        ),
+      ],
+    ],
+    expect: "fail",
+  },
+  // R1b
+  {
+    id: "recovery-switched-on",
+    rule: "R1b",
+    file: "plugin",
+    edits: [
+      [
+        `const val ${RECOVERY_SWITCH} = false`,
+        `const val ${RECOVERY_SWITCH} = true`,
+      ],
+    ],
+    expect: "fail",
+  },
+  {
+    id: "recovery-capability-ignores-the-switch",
+    rule: "R1b",
+    file: "plugin",
+    edits: [
+      [
+        `if (${RECOVERY_SWITCH}) engine.textRecoveryCapability() else "0"`,
+        "engine.textRecoveryCapability()",
+      ],
+    ],
+    expect: "fail",
+  },
+  {
+    id: "recovery-capability-says-one-while-off",
+    rule: "R1b",
+    file: "plugin",
+    edits: [
+      [
+        `textRecoveryCapability() else "0"`,
+        `textRecoveryCapability() else "1"`,
+      ],
+    ],
+    expect: "fail",
+  },
+  {
+    id: "recovery-preview-ungated",
+    rule: "R1b",
+    file: "plugin",
+    edits: [
+      [
+        lines(
+          "                        requireOwnerRecovery()",
+          "                        engine.textSeatListRecoverPreview(it)",
+        ),
+        "                        engine.textSeatListRecoverPreview(it)",
+      ],
+    ],
+    expect: "fail",
+  },
+  {
+    id: "recovery-commit-ungated",
+    rule: "R1b",
+    file: "plugin",
+    edits: [
+      [
+        lines(
+          "            requireOwnerRecovery()",
+          "            engine().textSeatListRecoverCommit(args, confirm)",
+        ),
+        "            engine().textSeatListRecoverCommit(args, confirm)",
+      ],
+    ],
+    expect: "fail",
+  },
+  {
+    id: "recovery-commit-gate-commented-out",
+    rule: "R1b",
+    file: "plugin",
+    edits: [
+      [
+        lines(
+          "            requireOwnerRecovery()",
+          "            engine().textSeatListRecoverCommit(args, confirm)",
+        ),
+        lines(
+          "            // requireOwnerRecovery()",
+          "            engine().textSeatListRecoverCommit(args, confirm)",
+        ),
+      ],
+    ],
+    expect: "fail",
+  },
+  {
+    id: "recovery-cancel-gated",
+    rule: "R1b",
+    file: "plugin",
+    edits: [
+      [
+        "{ engine.textSeatListRecoverCancel() }",
+        "{ requireOwnerRecovery(); engine.textSeatListRecoverCancel() }",
+      ],
+    ],
+    expect: "fail",
+  },
+  {
+    id: "recovery-refusal-inverted",
+    rule: "R1b",
+    file: "plugin",
+    edits: [["if (offered) null else", "if (!offered) null else"]],
+    expect: "fail",
+  },
+  {
+    id: "recovery-commit-arm-in-call",
+    rule: "R1",
+    file: "plugin",
+    edits: [
+      [
+        ARM("e2ee_text_join"),
+        lines(
+          ARM("e2ee_text_join"),
+          `                "e2ee_text_seat_list_recover_commit" -> resolveText(call) { engine.textJoin(it) }`,
+        ),
+      ],
+    ],
+    expect: "fail",
+  },
+  {
+    id: "recovery-commit-literal-in-call",
+    rule: "R1b",
+    file: "plugin",
+    edits: [
+      [
+        ARM("e2ee_text_join"),
+        lines(
+          ARM("e2ee_text_join"),
+          `                "e2ee_text_seat_list_recover_commit" -> resolveText(call) { engine.textJoin(it) }`,
         ),
       ],
     ],

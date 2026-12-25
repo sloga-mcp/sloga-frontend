@@ -368,5 +368,13 @@
     "e2ee_text_attachment_export": ["channelId", "messageId", "idx"],
     "e2ee_text_attachment_capability": []
   },
-  "s3_file_meta": ["idx", "name", "mime", "size", "state", "fail_reason"]
+  "s3_file_meta": ["idx", "name", "mime", "size", "state", "fail_reason"],
+  "recovery_commands": [
+    "e2ee_text_seat_list_recover_preview",
+    "e2ee_text_seat_list_recover_commit",
+    "e2ee_text_seat_list_recover_abandon",
+    "e2ee_text_seat_list_recover_cancel",
+    "e2ee_text_recovery_capability"
+  ],
+  "recovery_state_fields": ["boundary_unchecked", "recovery_pending"]
 }

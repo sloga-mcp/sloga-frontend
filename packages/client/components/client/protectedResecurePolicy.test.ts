@@ -10,13 +10,19 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  type RecoveryOffer,
+  type RecoveryOfferInputs,
   type ResecureCause,
   type ResecureEscalation,
   type ResecureInputs,
   RESECURE_ACTIONS,
   RESECURE_CAUSES,
   RESECURE_ESCALATION_MS,
+  recoveryCovers,
+  recoveryOffer,
   resecureCause,
+  servedOwnerDevices,
+  signerUnlisted,
 } from "./protectedResecurePolicy.ts";
 import type {
   ProtectedChannelView,
@@ -534,4 +540,287 @@ test("a ProtectedChannelView plus the three caller fields is a ResecureInputs", 
     selfDeviceId: MEMBER_D,
   };
   assert.equal(resecureCause(i, T0).cause, "waiting_for_member");
+});
+
+// ---------------------------------------------------------------------------
+// recoveryOffer
+// ---------------------------------------------------------------------------
+
+type Rec = NonNullable<RecoveryOfferInputs["recovery"]>;
+
+const rec = (over: Partial<Rec> = {}): Rec => ({
+  available: true,
+  running: false,
+  busy: false,
+  stored: "none",
+  seatChange: false,
+  resume: false,
+  discardable: false,
+  noGroup: false,
+  signerGone: false,
+  ownDevices: [{ deviceId: OWNER_D2, name: "This PC", key: "S0Vy" }],
+  notice: null,
+  ...over,
+});
+
+const listBy = (
+  device: string,
+  authority: string | null = null,
+  user = OWNER_U,
+): NonNullable<RecoveryOfferInputs["seats"]> =>
+  ({
+    list: {
+      version: 4,
+      body: "",
+      signature: "",
+      signer_user_id: user,
+      signer_device_id: device,
+      handovers: [],
+      ...(authority === null
+        ? {}
+        : { authority: { version: 1, body: authority, signature: "" } }),
+    },
+  }) as unknown as NonNullable<RecoveryOfferInputs["seats"]>;
+
+const offerInputs = (
+  over: Partial<RecoveryOfferInputs> = {},
+): RecoveryOfferInputs => ({
+  serverGroup: lostDevice,
+  selfUserId: OWNER_U,
+  selfDeviceId: OWNER_D2,
+  seats: listBy(OWNER_D),
+  recovery: rec(),
+  ...over,
+});
+const offer = (over: Partial<RecoveryOfferInputs> = {}) =>
+  recoveryOffer(offerInputs(over));
+
+test("recoveryOffer: a reported lost device on another device of the owner offers recovery; nobody else is offered it", () => {
+  assert.deepEqual(offer(), { kind: "recover" });
+  assert.deepEqual(offer({ selfUserId: MEMBER_U, selfDeviceId: MEMBER_D }), {
+    kind: "none",
+  });
+  assert.deepEqual(offer({ selfDeviceId: OWNER_D }), { kind: "none" });
+  assert.deepEqual(offer({ serverGroup: lostAccount }), { kind: "none" });
+  assert.deepEqual(offer({ serverGroup: group() }), { kind: "none" });
+  assert.deepEqual(recoveryOffer(null), { kind: "none" });
+});
+
+test("recoveryOffer: a shell or server without the flow keeps the old action, and only for a reported device", () => {
+  for (const recovery of [undefined, rec({ available: false })]) {
+    assert.deepEqual(offer({ recovery }), { kind: "old" });
+    assert.deepEqual(offer({ recovery, serverGroup: group() }), {
+      kind: "none",
+    });
+  }
+  // The new entry points need the new flow.
+  assert.deepEqual(
+    offer({
+      serverGroup: null,
+      recovery: rec({ available: false, noGroup: true }),
+    }),
+    { kind: "none" },
+  );
+});
+
+test("recoveryOffer: not offered while an ordinary change of the channel is stored", () => {
+  // `finish_change` sends the owner to its buttons, so only where there are
+  // any: a stored protect or history wipe has none.
+  for (const [seatChange, kind] of [
+    [true, "finish_change"],
+    [false, "change_unsettled"],
+  ] as const) {
+    const stored = { stored: "other", seatChange } as const;
+    assert.deepEqual(offer({ recovery: rec(stored) }), { kind });
+    assert.deepEqual(
+      offer({
+        serverGroup: null,
+        recovery: rec({ ...stored, noGroup: true }),
+      }),
+      { kind },
+    );
+    // Nothing to recover: that change is nobody's business here.
+    assert.deepEqual(offer({ serverGroup: group(), recovery: rec(stored) }), {
+      kind: "none",
+    });
+    // Being sent right now: not an earlier change that was left behind.
+    assert.deepEqual(offer({ recovery: rec({ ...stored, busy: true }) }), {
+      kind: "recover",
+    });
+  }
+});
+
+test("recoveryOffer: a recovery is running only when a recovery runs, not another owner change", () => {
+  const stored = { stored: "recovery", resume: true } as const;
+  for (const over of [{}, stored, { stored: "other" }, { available: false }]) {
+    for (const serverGroup of [null, group(), lostDevice]) {
+      assert.deepEqual(
+        offer({
+          serverGroup,
+          recovery: rec({ ...(over as Partial<Rec>), running: true }),
+        }),
+        { kind: "running" },
+      );
+    }
+  }
+  // Another change of the channel: nothing is being recovered, and what was
+  // offered stays.
+  assert.deepEqual(
+    offer({ serverGroup: group(), recovery: rec({ busy: true }) }),
+    { kind: "none" },
+  );
+  assert.deepEqual(offer({ recovery: rec({ busy: true }) }), {
+    kind: "recover",
+  });
+  assert.deepEqual(offer({ recovery: rec({ ...stored, busy: true }) }), {
+    kind: "resume",
+    discardable: false,
+  });
+});
+
+test("signerUnlisted: only over a fresh listing that lacks the device", () => {
+  const at = (over: Partial<RecoveryOfferInputs> = {}) =>
+    signerUnlisted(offerInputs(over));
+  assert.equal(at(), true);
+  assert.equal(at({ serverGroup: null }), true, "the list's signer");
+  // Not read, or the read failed or came from a cache.
+  assert.equal(at({ recovery: rec({ ownDevices: null }) }), false);
+  assert.equal(at({ recovery: undefined }), false);
+  // The server reports it, the list still has it.
+  const both = [
+    { deviceId: OWNER_D2, name: null },
+    { deviceId: OWNER_D, name: "Phone" },
+  ];
+  assert.equal(at({ recovery: rec({ ownDevices: both }) }), false);
+  assert.equal(offer({ recovery: rec({ ownDevices: both }) }).kind, "recover");
+  // Nobody of this account to say it about.
+  assert.equal(at({ serverGroup: null, seats: null }), false);
+  assert.equal(
+    at({ serverGroup: null, seats: listBy(MEMBER_D, null, MEMBER_U) }),
+    false,
+  );
+  assert.equal(signerUnlisted(null), false);
+});
+
+test("recoveryOffer: resume is offered wherever a stored recovery can go on, whatever the server says now", () => {
+  const stored = { stored: "recovery", resume: true } as const;
+  for (const serverGroup of [null, group(), lostDevice, lostAccount]) {
+    for (const available of [true, false]) {
+      for (const ownDevices of [null, [], rec().ownDevices]) {
+        assert.deepEqual(
+          offer({
+            serverGroup,
+            seats: null,
+            recovery: rec({ ...stored, available, ownDevices }),
+          }),
+          { kind: "resume", discardable: false },
+        );
+      }
+    }
+  }
+  assert.deepEqual(
+    offer({ recovery: rec({ ...stored, discardable: true }) }),
+    { kind: "resume", discardable: true },
+  );
+  // Another session's: nothing to press.
+  assert.deepEqual(offer({ recovery: rec({ ...stored, resume: false }) }), {
+    kind: "none",
+  });
+});
+
+test("recoveryOffer: without a report, only a signer missing from a fresh listing, with no open group or a signer known gone", () => {
+  const quiet = (over: Partial<Rec>, seats = listBy(OWNER_D)) =>
+    offer({ serverGroup: null, seats, recovery: rec(over) }).kind;
+  assert.equal(quiet({ noGroup: true }), "recover");
+  assert.equal(quiet({ signerGone: true }), "recover");
+  assert.equal(quiet({}), "none", "nothing says it is needed");
+  // The listing was not read, failed or came from a cache: nobody is gone.
+  assert.equal(quiet({ noGroup: true, ownDevices: null }), "none");
+  assert.equal(quiet({ signerGone: true, ownDevices: null }), "none");
+  // The signer is still registered.
+  const both = [
+    { deviceId: OWNER_D2, name: null },
+    { deviceId: OWNER_D, name: "Phone" },
+  ];
+  assert.equal(quiet({ noGroup: true, ownDevices: both }), "none");
+  // This device signed, another user signed, or there is no list.
+  assert.equal(quiet({ noGroup: true }, listBy(OWNER_D2)), "none");
+  assert.equal(quiet({ noGroup: true }, listBy(MEMBER_D, null, MEMBER_U)), "none");
+  assert.equal(
+    offer({ serverGroup: null, seats: null, recovery: rec({ noGroup: true }) })
+      .kind,
+    "none",
+  );
+});
+
+test("recoveryOffer: another registered device the authority lists has to do it", () => {
+  const third = "third-device";
+  const auth = (line: string) =>
+    listBy(OWNER_D, `sloga-owner-authority-v1\nowner_devices:${line}\nx:1`);
+  const devices = [
+    { deviceId: OWNER_D2, name: "This PC", key: "S0Vy" },
+    { deviceId: third, name: "Phone", key: "QUJD+/" },
+  ];
+  const at = (line: string, over: Partial<Rec> = {}) =>
+    offer({ seats: auth(line), recovery: rec({ ownDevices: devices, ...over }) });
+  assert.deepEqual(at(`${OWNER_D}.AA,${third}.QUJD-_`), {
+    kind: "other_device",
+    devices: [devices[1]],
+  });
+  // Listed itself: it may recover.
+  assert.equal(at(`${OWNER_D2}.S0Vy,${third}.QUJD-_`).kind, "recover");
+  // The same id with another key is not the device the authority names.
+  assert.equal(at(`${third}.WFla`).kind, "recover");
+  // Only the lost device is listed, or the listing is not known.
+  assert.equal(at(`${OWNER_D}.AA`).kind, "recover");
+  assert.equal(at(`${third}.QUJD-_`, { ownDevices: null }).kind, "recover");
+  // The engine's own answer wins, also when the server named no device.
+  assert.deepEqual(
+    at(`${OWNER_D2}.S0Vy`, {
+      notice: { kind: "other_device", deviceIds: [third, "gone"] },
+    }),
+    {
+      kind: "other_device",
+      devices: [devices[1], { deviceId: "gone", name: null }],
+    },
+  );
+  assert.deepEqual(
+    at("", { notice: { kind: "other_device", deviceIds: [] } }),
+    { kind: "other_device", devices: [] },
+  );
+});
+
+test("servedOwnerDevices: an unreadable authority lists nobody", () => {
+  assert.deepEqual(servedOwnerDevices(null), []);
+  assert.deepEqual(servedOwnerDevices(listBy(OWNER_D)), []);
+  assert.deepEqual(servedOwnerDevices(listBy(OWNER_D, "x:1")), []);
+  assert.deepEqual(
+    servedOwnerDevices(listBy(OWNER_D, "owner_devices:a.K,broken")),
+    [],
+  );
+  assert.deepEqual(servedOwnerDevices(listBy(OWNER_D, "owner_devices:a.K=")), [
+    { deviceId: "a", key: "K=" },
+  ]);
+});
+
+test("recoveryCovers: what the screens leave out for each offer; a run hides what it hid before", () => {
+  const hides = (o: RecoveryOffer) => {
+    const c = recoveryCovers(o);
+    return [c.signerLine, c.ownerDevices, c.storedChange];
+  };
+  for (const [o, want] of [
+    [{ kind: "none" }, [false, false, false]],
+    [{ kind: "old" }, [false, false, false]],
+    // There the ordinary change of the owner's devices is the way out, and
+    // the stored change has its buttons.
+    [{ kind: "finish_change" }, [true, false, false]],
+    [{ kind: "change_unsettled" }, [true, false, false]],
+    [{ kind: "other_device", devices: [] }, [true, false, false]],
+    // A stored change beside `recover` is one that is being sent.
+    [{ kind: "recover" }, [true, true, false]],
+    [{ kind: "resume", discardable: false }, [true, true, true]],
+    [{ kind: "running" }, [true, true, true]],
+  ] as [RecoveryOffer, boolean[]][]) {
+    assert.deepEqual(hides(o), want, o.kind);
+  }
 });

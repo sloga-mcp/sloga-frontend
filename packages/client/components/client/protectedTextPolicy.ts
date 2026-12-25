@@ -1722,6 +1722,9 @@ function textEnvelopeVerdict(tag: TextNativeErrorTag): TextEnvelopeVerdict {
     case "declined":
       return { ack: false, action: "hold" };
     // Poisoned path (design 3.12.3, 9.2): never merged, wait for successor.
+    // signer_gone is raised only for a list read; if it ever came from here it
+    // would be a bad signature with a name for the key, so it is never treated
+    // better.
     case "roster_mismatch":
     case "mls_leaf_rejected":
     case "text_group_full":
@@ -1730,11 +1733,26 @@ function textEnvelopeVerdict(tag: TextNativeErrorTag): TextEnvelopeVerdict {
     case "duplicate_leaf":
     case "replayed_rejoin_intent":
     case "bad_sig":
+    case "signer_gone":
     case "seat_list_invalid":
     case "seat_list_equivocation":
     case "seat_list_rollback":
     case "mls_poisoned_epoch":
       return set(true, "await_successor");
+    // An owner recovery on this device is not read back yet. It passes by
+    // itself: held, and the shield keeps the state it had.
+    case "recovery_pending":
+      return { ack: false, action: "hold" };
+    // Answers of the owner recovery commands and of a list read: unexpected
+    // from `_process`.
+    case "recovery_not_needed":
+    case "recovery_blocked_by_device":
+    case "recovery_refused_rollback":
+    case "recovery_refused_changed":
+    case "recovery_list_invalid":
+    case "recovery_superseded":
+    case "recovery_refused_bounds":
+      return set(false, "hold");
     // Message-, sign- or encrypt-only tags: unexpected from `_process`.
     // `unsupported_envelope_version` is raised only by `_decrypt` (outer
     // payload `v` 2..=255 in `formats.rs` `parse_encrypted_payload`, inner
@@ -2152,6 +2170,8 @@ const ADMIT_TRANSIENT_TAGS: readonly string[] = [
   "protector",
   "protector_locked",
   "identity_pin_required",
+  // This device's own recovery is not read back yet; the request is good.
+  "recovery_pending",
 ];
 
 /**

@@ -73,6 +73,10 @@ import {
   type TextApiResponse,
   type TextAttachmentCommand,
   type TextAttachmentCommandArgs,
+  type _TextRecoveryArgsAlwaysSent,
+  type _TextRecoveryArgsComplete,
+  type _TextRecoveryDisjoint,
+  type _TextRecoveryResultComplete,
   type TextChannelState,
   type TextCommand,
   type TextCommandArgs,
@@ -91,6 +95,7 @@ import {
   SEND_NATIVE_ERROR_TAGS,
   TEXT_ATTACHMENT_COMMANDS,
   TEXT_COMMANDS,
+  TEXT_RECOVERY_COMMANDS,
   TEXT_LEFT_REASONS,
   TEXT_NATIVE_ERROR_TAGS,
   TRANSFER_FAIL_REASONS,
@@ -123,6 +128,11 @@ export const _fileArgsComplete: _TextAttachmentArgsComplete = true;
 export const _fileResultComplete: _TextAttachmentResultComplete = true;
 export const _fileArgsAlwaysSent: _TextAttachmentArgsAlwaysSent = true;
 export const _fileDisjoint: _TextAttachmentDisjoint = true;
+// And for the owner recovery commands, in none of the other lists.
+export const _recoveryArgsComplete: _TextRecoveryArgsComplete = true;
+export const _recoveryResultComplete: _TextRecoveryResultComplete = true;
+export const _recoveryArgsAlwaysSent: _TextRecoveryArgsAlwaysSent = true;
+export const _recoveryDisjoint: _TextRecoveryDisjoint = true;
 
 // ---------------------------------------------------------------------------
 // Fixtures (always present) and the optional pinned sources
@@ -159,6 +169,8 @@ const COMMANDS = fixture<{
   s4_structs: Record<string, string[]>;
   s4_omitted: Record<string, string[]>;
   s4_input_default: Record<string, string[]>;
+  recovery_commands: string[];
+  recovery_state_fields: string[];
 }>("native-text-commands.json");
 
 const ERRORS = fixture<{
@@ -168,6 +180,7 @@ const ERRORS = fixture<{
   s2_appended: string[];
   s4_appended: string[];
   s3_appended: string[];
+  recovery_appended: string[];
   s3_source: Required<Source>;
   design_8_4_rows: string[];
   design_8_4_existing: string[];
@@ -596,11 +609,38 @@ test("S3: the file command keys equal the native parameters; no key, ref or dige
 test("NATIVE_ERROR_TAGS equals the native Error enum, in order", () => {
   assert.ok(ERRORS.error_enum.length >= 60);
   assert.equal(new Set(ERRORS.error_enum).size, ERRORS.error_enum.length);
-  // The pinned enum, then what S3 appended to it.
+  // The pinned enum, then what S3 and then owner recovery appended to it (the
+  // transfer and send tags between those two are tables of their own).
   assert.deepEqual(
     [...NATIVE_ERROR_TAGS],
-    [...ERRORS.error_enum, ...ERRORS.s3_appended],
+    [
+      ...ERRORS.error_enum,
+      ...ERRORS.s3_appended,
+      ...ERRORS.recovery_appended,
+    ],
   );
+});
+
+test("owner recovery: nine appended tags, each a text-plane tag; five commands in the shells' order", () => {
+  assert.deepEqual(ERRORS.recovery_appended, [
+    "signer_gone",
+    "recovery_pending",
+    "recovery_not_needed",
+    "recovery_blocked_by_device",
+    "recovery_refused_rollback",
+    "recovery_refused_changed",
+    "recovery_list_invalid",
+    "recovery_superseded",
+    "recovery_refused_bounds",
+  ]);
+  for (const t of ERRORS.recovery_appended) {
+    assert.ok(has(TEXT_NATIVE_ERROR_TAGS, t), t);
+    assert.ok(!has(ERRORS.error_enum, t), t);
+  }
+  assert.deepEqual([...TEXT_RECOVERY_COMMANDS], COMMANDS.recovery_commands);
+  for (const c of TEXT_RECOVERY_COMMANDS) {
+    assert.ok(!has(TEXT_COMMANDS, c), `${c} is not a text command`);
+  }
 });
 
 test("S3: the four appended file tags are native tags but not text-plane tags", () => {
@@ -1159,12 +1199,12 @@ test("S2 + S4: the three appended tags close the pinned enum, in native order", 
   assert.deepEqual(ERRORS.s4_appended, ["history_link_invalid"]);
   const appended = [...ERRORS.s2_appended, ...ERRORS.s4_appended];
   assert.deepEqual(ERRORS.error_enum.slice(-3), appended);
-  // S3's four follow them.
-  const s3 = ERRORS.s3_appended.length;
-  assert.equal(s3, 4);
-  assert.deepEqual(NATIVE_ERROR_TAGS.slice(-3 - s3, -s3), appended);
+  // S3's four follow them, then owner recovery's nine.
+  assert.equal(ERRORS.s3_appended.length, 4);
+  const after = ERRORS.s3_appended.length + ERRORS.recovery_appended.length;
+  assert.deepEqual(NATIVE_ERROR_TAGS.slice(-3 - after, -after), appended);
   assert.equal(
-    NATIVE_ERROR_TAGS[NATIVE_ERROR_TAGS.length - 4 - s3],
+    NATIVE_ERROR_TAGS[NATIVE_ERROR_TAGS.length - 4 - after],
     "handover_target_invalid",
   );
   // S4 added exactly one variant to the S2 enum (72 tags at desktop 876c034).
@@ -1210,7 +1250,13 @@ test("TEXT_NATIVE_ERROR_TAGS = W3 variants + design 8.4 existing", () => {
   assert.equal(thrown.length, 29);
   assert.deepEqual(
     sorted(tags),
-    sorted(new Set([...thrown, ...ERRORS.design_8_4_existing])),
+    sorted(
+      new Set([
+        ...thrown,
+        ...ERRORS.design_8_4_existing,
+        ...ERRORS.recovery_appended,
+      ]),
+    ),
   );
 });
 
@@ -1383,6 +1429,8 @@ const S4_STRUCTS: {
       history_boundary: true,
       pre_history: true,
       history_time_limit: true,
+      recovery_pending: true,
+      boundary_unchecked: true,
     },
     {
       owner_alert: true,
@@ -1391,6 +1439,8 @@ const S4_STRUCTS: {
       history_boundary: true,
       pre_history: true,
       history_time_limit: true,
+      recovery_pending: true,
+      boundary_unchecked: true,
     },
   ],
   HistoryFloor: [{ group_id: true, epoch: true, stopped: true }, {}],
@@ -1481,6 +1531,10 @@ const S4_STRUCTS: {
   ],
 };
 
+/** The optional fields owner recovery appended to the pinned channel state. */
+const addedByRecovery = (name: string): string[] =>
+  name === "TextChannelState" ? COMMANDS.recovery_state_fields : [];
+
 /** The argument structs: a caller may leave out what native defaults. */
 const S4_INPUT_STRUCTS = ["HistoryProbe", "HistoryImportStep"];
 
@@ -1492,7 +1546,7 @@ test("S4: the wire types carry exactly the native struct fields", () => {
   for (const [name, [keys]] of Object.entries(S4_STRUCTS)) {
     assert.deepEqual(
       sorted(Object.keys(keys)),
-      sorted(COMMANDS.s4_structs[name]),
+      sorted([...COMMANDS.s4_structs[name], ...addedByRecovery(name)]),
       name,
     );
   }
@@ -1513,7 +1567,7 @@ test("S4: a key is optional exactly where native may leave it out", () => {
     // A result: `skip_serializing_if`. An argument: `serde(default)`.
     const native = S4_INPUT_STRUCTS.includes(name)
       ? COMMANDS.s4_input_default[name]
-      : COMMANDS.s4_omitted[name];
+      : [...COMMANDS.s4_omitted[name], ...addedByRecovery(name)];
     assert.deepEqual(sorted(Object.keys(absent)), sorted(native), name);
   }
   // An argument struct is never an output with omitted keys.

@@ -194,8 +194,9 @@ describe("the real tree", () => {
       // make it 106; Slice 1's six timed/delete commands (.generic) make it
       // 112; S3's 12 e2ee_text_attachment_* (.out) make it 124; Slice 3's
       // two receipt commands make it 126, generic since the cf28c8c
-      // xcframework (they were .out before it).
-      /^ok: table generic 47, native 2, call 22, dedicated 8, out 49;/,
+      // xcframework (they were .out before it). Owner recovery's five
+      // (.out) take out from 49 to 54.
+      /^ok: table generic 47, native 2, call 22, dedicated 8, out 54;/,
     );
   });
 
@@ -240,7 +241,25 @@ describe("G6 command table", () => {
         "G6-fe-unlisted",
         [`e2ee_text_attachment_${suffix} is not in E2eeCommands.table`],
         [COMMANDS, `        ("e2ee_text_attachment_${suffix}", .out),\n`, ""],
-        [COMMANDS, "static let outCount = 49", "static let outCount = 48"],
+        [COMMANDS, "static let outCount = 54", "static let outCount = 53"],
+      );
+    });
+  }
+
+  // Owner recovery: every command is a literal in e2ee.ts as well.
+  for (const name of [
+    "e2ee_text_seat_list_recover_preview",
+    "e2ee_text_seat_list_recover_commit",
+    "e2ee_text_seat_list_recover_abandon",
+    "e2ee_text_seat_list_recover_cancel",
+    "e2ee_text_recovery_capability",
+  ]) {
+    test(`the ${name} row missing`, () => {
+      expectViolationWith(
+        "G6-fe-unlisted",
+        [`${name} is not in E2eeCommands.table`],
+        [COMMANDS, `        ("${name}", .out),\n`, ""],
+        [COMMANDS, "static let outCount = 54", "static let outCount = 53"],
       );
     });
   }
@@ -284,7 +303,7 @@ describe("G6 command table", () => {
           "static let genericCount = 47",
           "static let genericCount = 46",
         ],
-        [COMMANDS, "static let outCount = 49", "static let outCount = 50"],
+        [COMMANDS, "static let outCount = 54", "static let outCount = 55"],
       );
     });
   }
@@ -1775,6 +1794,11 @@ const W_OUT = [
   "e2ee_text_attachment_capability",
   "e2ee_text_attachment_local_id",
   "e2ee_text_attachment_save_chunked",
+  "e2ee_text_seat_list_recover_preview",
+  "e2ee_text_seat_list_recover_commit",
+  "e2ee_text_seat_list_recover_abandon",
+  "e2ee_text_seat_list_recover_cancel",
+  "e2ee_text_recovery_capability",
 ];
 /** Gated engine method (snake) → its dedicated plugin method. */
 const W_GATED = {
@@ -1837,7 +1861,7 @@ const W_COMMANDS_SWIFT = [
   "    static let nativeCount = 2",
   "    static let callCount = 22",
   "    static let dedicatedCount = 8",
-  "    static let outCount = 49",
+  "    static let outCount = 54",
   "",
   "    static func route(for name: String) -> E2eeRoute {",
   "        .out",
@@ -2841,13 +2865,13 @@ describe("phase 2: the command table (C-W2-3)", () => {
   test("a 50th .out name, its static count kept in step", () => {
     worldExpect(
       "G6-count",
-      ["the table has 50 .out lines; the contract pins 49"],
+      ["the table has 55 .out lines; the contract pins 54"],
       [
         COMMANDS,
         '        ("e2ee_rc_start", .out),\n',
         '        ("e2ee_rc_start", .out),\n        ("e2ee_rc_extra", .out),\n',
       ],
-      [COMMANDS, "static let outCount = 49", "static let outCount = 50"],
+      [COMMANDS, "static let outCount = 54", "static let outCount = 55"],
     );
   });
 
@@ -7033,9 +7057,9 @@ describe("renderer slice R1: streamed save, metered query, confirmed", () => {
   test("the channel text save row missing, the out count lowered with it", () => {
     expectViolationWith(
       "G6-count",
-      ["the table has 48 .out lines; the contract pins 49"],
+      ["the table has 53 .out lines; the contract pins 54"],
       [COMMANDS, '        ("e2ee_text_attachment_save_chunked", .out),\n', ""],
-      [COMMANDS, "static let outCount = 49", "static let outCount = 48"],
+      [COMMANDS, "static let outCount = 54", "static let outCount = 53"],
     );
   });
 });

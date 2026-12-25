@@ -8,8 +8,9 @@
 // region (`// protected-pure:begin` .. `// protected-pure:end`) with no
 // imports; this spec cuts it out, strips the types with Node's own stripper
 // and runs the real source. The pill's pure block is loaded the same way so
-// the mirrored recover rule is checked against the pill's own. The wiring
-// is checked by scanning both files with comments removed.
+// the seat line is checked against the pill's own. The recovery rule is the
+// shared `recoveryOffer`, imported as it is. The wiring is checked by
+// scanning both files with comments removed.
 //
 //  S1  owner only: the page and the entry need `server.ownerId === self`
 //      (both known); the entry also needs a protected channel;
@@ -17,16 +18,19 @@
 //      `hidden` goes through the S1 rule, the page id is registered once;
 //  S3  seat usage: seats used of the slot cap; a null cap stays unknown
 //      (never 0); no read = "not loaded"; agrees with the pill's pillSeats;
-//  S4  "Recover ownership on this device": owner user, ANOTHER device,
-//      `device_revoked`, capable only; agrees with the pill's
-//      pillRecoverOffered on every case;
+//  S4  "Recover ownership on this device" (an app or a server without the
+//      recovery flow): owner user, ANOTHER device, `device_revoked`, capable
+//      only; one shared rule, read by one function the pill reads too, and
+//      everything newer is the shared recovery card's;
 //  S5  the native dialog runs only from the recover button's click, which
-//      exists only while S4 offers it, and the click re-checks; the one
-//      automatic step is the own device listing READ (U11b);
+//      exists only while S4 offers it, and the click re-checks; the only
+//      automatic steps are two READS: the own device listing (U11b), and
+//      the group of a channel nobody opened yet, once each, for the owner
+//      on an app with the recovery flow;
 //  S6  no signing of its own (revised by U11b for S2-D42): the page reaches
 //      the bridge only through `recoverOwnership` / `moveOwnerKey` /
-//      `seatsSnapshot` / `selfDeviceId` / the view map and the own listing
-//      read; never the native handover command, `textApi` or a raw request;
+//      `seatsSnapshot` / `selfDeviceId` / the view map / the group read and
+//      the own listing read; never the native handover command, `textApi` or a raw request;
 //  S7  no id is ever rendered; the channel NAME is the only channel field;
 //  S8  copy through t / protectedCopy only; exhaustive seat-line switch;
 //  S9  blank-page traps: string-tag styled only, no use:floating, no barrel;
@@ -50,6 +54,11 @@ import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import {
+  type RecoveryOfferInputs,
+  recoveryOffer,
+} from "../../../../client/protectedResecurePolicy.ts";
+
 const here = dirname(fileURLToPath(import.meta.url));
 const CLIENT_ROOT = resolve(here, "../../../../..");
 const source = readFileSync(
@@ -65,6 +74,10 @@ const settingsSource = readFileSync(
 const PILL_PATH = resolve(
   CLIENT_ROOT,
   "src/interface/channels/ProtectedChannelPill.tsx",
+);
+const CARD_PATH = resolve(
+  CLIENT_ROOT,
+  "components/ui/components/features/protected/ProtectedRecoveryCard.tsx",
 );
 const SHIELD_PATH = resolve(
   CLIENT_ROOT,
@@ -87,11 +100,6 @@ interface Rules {
     protectedCount: number;
   }): boolean;
   protectedChannelSeatLine(snapshot: unknown): SeatLine;
-  protectedChannelsRecoverOffered(
-    view: unknown,
-    self: Self,
-    capable: boolean,
-  ): boolean;
   protectedChannelsSignedByUser(snapshot: unknown, userId: unknown): boolean;
   protectedChannelsOwnerKey(i: OwnerKeyInput): OwnerKey;
 }
@@ -114,7 +122,6 @@ const RULE_NAMES = [
   "protectedChannelsOwner",
   "protectedChannelsEntryShown",
   "protectedChannelSeatLine",
-  "protectedChannelsRecoverOffered",
   "protectedChannelsSignedByUser",
   "protectedChannelsOwnerKey",
 ] as const;
@@ -205,7 +212,7 @@ const moveFn = () =>
     "async function move(channelId: string, deviceId: string) {",
     "\n  }\n",
   );
-const listingEffect = () => block("  createEffect(", "\n  );\n");
+const listingEffect = () => block("  createEffect(\n    on(", "\n  );\n");
 
 /** F5's real `ownerKeyMoveTargets`, as the page calls it. */
 let flowsPromise: Promise<{
@@ -444,34 +451,52 @@ test("S3 seat usage: used of the slot cap, a null cap stays unknown, no read is 
 // ---- S4 / S5 recover ----------------------------------------------------
 
 test("S4 recover is offered only to the owner user on another device, capable, device_revoked", async () => {
-  const r = await loadRules();
-  const pill = await loadPill();
-  const pillRecover = pill.pillRecoverOffered as (
-    v: unknown,
-    s: Self,
-  ) => boolean;
-  assert.equal(
-    typeof pillRecover,
-    "function",
-    "pill pillRecoverOffered missing",
-  );
+  // The shared rule, on an app or a server without the recovery flow (no
+  // `recovery` on the view, or one that is not available): the same cases as
+  // before there was one.
+  const unavailable = {
+    available: false,
+    stored: null,
+    resume: false,
+    discardable: false,
+    running: false,
+    ownDevices: null,
+    noGroup: false,
+    signerGone: false,
+    notice: null,
+  };
   for (const [name, view, self, want] of RECOVER_CASES) {
+    const inputs = {
+      serverGroup:
+        (view as { serverGroup?: unknown } | null)?.serverGroup ?? null,
+      selfUserId: self.userId,
+      selfDeviceId: self.deviceId,
+    } as unknown as RecoveryOfferInputs;
+    const kind = want ? "old" : "none";
+    assert.equal(recoveryOffer(inputs).kind, kind, name);
     assert.equal(
-      r.protectedChannelsRecoverOffered(view, self, true),
-      want,
-      name,
-    );
-    assert.equal(pillRecover(view, self), want, `pill: ${name}`);
-    assert.equal(
-      r.protectedChannelsRecoverOffered(view, self, false),
-      false,
-      `not capable: ${name}`,
+      recoveryOffer({
+        ...inputs,
+        recovery: unavailable as unknown as RecoveryOfferInputs["recovery"],
+      }).kind,
+      kind,
+      `not available: ${name}`,
     );
   }
-  // Wired with this session's ids and the capability.
+  // The page asks the one shared reading, which offers nothing where this
+  // app can't use protected channels, and shows the old button for `old`.
   assert.match(
     BODY,
-    /const recoverOffered = \(channelId: string\) =>\s*protectedChannelsRecoverOffered\(view\(channelId\), self\(\), capable\(\)\);/,
+    /const offer = \(channelId: string\) => readRecoveryOffer\(ui\(\), channelId\);/,
+  );
+  assert.match(
+    BODY,
+    /const recoverOffered = \(channelId: string\) => offer\(channelId\)\.kind === "old";/,
+  );
+  const card = code(readFileSync(CARD_PATH, "utf8"));
+  assert.match(
+    card,
+    /export function readRecoveryOffer\([^)]*\): RecoveryOffer \{\s*if \(!api \|\| typeof api\.resecureInputs !== "function"\) return \{ kind: "none" \};\s*try \{\s*if \(api\.protectedTextCapable\(\) !== true\) return \{ kind: "none" \};\s*return recoveryOffer\(api\.resecureInputs\(channelId\)\);\s*\} catch \{\s*return \{ kind: "none" \};/,
   );
   assert.match(
     BODY,
@@ -509,12 +534,13 @@ test("S5 the native dialog runs only from the recover button, shown only while o
   const render = renderBlock();
   assert.match(
     render,
-    /<Show when=\{recoverOffered\(channel\.id\)\}>\s*<Line>\{noticeCopy\("owner_device_lost"\)\}<\/Line>\s*<div>\s*<Button\s+variant="filled"\s+isDisabled=\{busy\(\) !== null\}\s+onPress=\{\(\) => void recover\(channel\.id\)\}\s*>\s*\{panelCopy\.recoverOwnership\(\)\}\s*<\/Button>\s*<\/div>\s*<\/Show>/,
+    /<Show when=\{recoverOffered\(channel\.id\)\}>\s*<Line>\{noticeCopy\("owner_device_lost"\)\}<\/Line>\s*<div>\s*<Button\s+variant="filled"\s+isDisabled=\{busy\(\) !== null\}\s+onPress=\{\(\) => void recover\(channel\.id\)\}\s*>\s*\{panelCopy\.recoverOwnership\(\)\}\s*<\/Button>\s*<\/div>\s*<\/Show>\s*<ProtectedRecoveryCard\s+channel=\{channel\}\s+disabled=\{busy\(\) !== null\}\s*\/>/,
   );
-  // Nothing runs on its own but the own device listing READ (U11b: the
-  // move offer needs it before any click). It is the one effect, keyed on
-  // the "a list names this user as signer" memo, and it calls nothing but
-  // `listOwnDevices` and the setter.
+  assert.equal(count(render, "<ProtectedRecoveryCard"), 1);
+  // Nothing runs on its own but two reads. The own device listing (U11b:
+  // the move offer needs it before any click) is keyed on the "a list names
+  // this user as signer" memo and calls nothing but `listOwnDevices` and
+  // the setter. The group read is below.
   for (const auto of [
     "onMount",
     "createResource",
@@ -524,7 +550,14 @@ test("S5 the native dialog runs only from the recover button, shown only while o
   ]) {
     assert.ok(!CODE.includes(auto), `${auto} in the page`);
   }
-  assert.equal(count(CODE, "createEffect("), 1, "one effect");
+  assert.equal(count(CODE, "createEffect("), 2, "two effects");
+  // A channel nobody opened: the owner only, an app with the recovery flow
+  // only, no group on record, once per channel, and a read that signs nothing.
+  assert.match(
+    BODY,
+    /const groupAsked = new Set<string>\(\);\s*createEffect\(\(\) => \{\s*const api = ui\(\);\s*if \(!owner\(\) \|\| !api\) return;\s*if \(typeof api\.protectedRecoveryCapable !== "function"\) return;\s*if \(!api\.protectedRecoveryCapable\(\)\) return;\s*for \(const channel of channels\(\)\) \{\s*if \(groupAsked\.has\(channel\.id\) \|\| view\(channel\.id\)\?\.serverGroup\) continue;\s*groupAsked\.add\(channel\.id\);\s*api\.protectedReadGroup\(channel\.id\);\s*\}\s*\}\);/,
+  );
+  assert.equal(count(CODE, "protectedReadGroup("), 1);
   const effect = listingEffect();
   assert.match(
     effect,
@@ -549,7 +582,7 @@ test("S5 the native dialog runs only from the recover button, shown only while o
 // U11 had "no handover at all" (no webview flow existed). The S2-D42 ruling
 // puts "Move ownership key" here through F5's `ui.moveOwnerKey`; what stays
 // banned is the page signing or publishing anything itself.
-test("S6 no signing of its own: the bridge only through recoverOwnership, moveOwnerKey, seatsSnapshot, selfDeviceId, the views and the own listing", () => {
+test("S6 no signing of its own: the bridge only through recoverOwnership, moveOwnerKey, seatsSnapshot, selfDeviceId, the views, the group read and the own listing", () => {
   for (const banned of [
     "andover",
     "authoritySign",
@@ -575,6 +608,8 @@ test("S6 no signing of its own: the bridge only through recoverOwnership, moveOw
   assert.deepEqual([...members].sort(), [
     "moveOwnerKey",
     "protectedChannels",
+    "protectedReadGroup",
+    "protectedRecoveryCapable",
     "protectedTextCapable",
     "recoverOwnership",
     "seatsSnapshot",
@@ -846,7 +881,7 @@ test("S11 move ownership key: offered on the signing device only, named by sessi
   // Wired with F5's helper over this session's ids and the listing.
   assert.match(
     BODY,
-    /return protectedChannelsOwnerKey\(\{\s*snapshot: snapshot\(channelId\),\s*selfUserId: self\(\)\.userId,\s*selfDeviceId: selfDeviceId\(\),\s*ownDevices: own,\s*targets: ownerKeyMoveTargets\(\s*snapshot\(channelId\),\s*selfDeviceId\(\),\s*\(own \?\? \[\]\)\.map\(\(d\) => d\.deviceId\),\s*\),\s*capable: capable\(\),\s*recoverOffered: recoverOffered\(channelId\),\s*\}\);/,
+    /return protectedChannelsOwnerKey\(\{\s*snapshot: snapshot\(channelId\),\s*selfUserId: self\(\)\.userId,\s*selfDeviceId: selfDeviceId\(\),\s*ownDevices: own,\s*targets: ownerKeyMoveTargets\(\s*snapshot\(channelId\),\s*selfDeviceId\(\),\s*\(own \?\? \[\]\)\.map\(\(d\) => d\.deviceId\),\s*\),\s*capable: capable\(\),\s*recoverOffered: offer\(channelId\)\.kind !== "none",\s*\}\);/,
   );
   assert.match(
     BODY,

@@ -26,13 +26,14 @@ export type ProtectedRowMarker =
 /** A view sorted by what it may show, before the row itself is looked at. */
 export type ProtectedViewClass =
   | { kind: "ok"; view: ProtectedOkView }
-  | { kind: "plain" }
+  | { kind: "plain"; dateUnchecked?: true }
   | { kind: "checking" }
   | { kind: "marker"; marker: ProtectedRowMarker };
 
 /** What a Protected channel row renders as its body. */
 export type ProtectedRowBody =
-  | { kind: "ordinary" }
+  /** `dateUnchecked`: captioned; the row renders as it does without it. */
+  | { kind: "ordinary"; dateUnchecked?: true }
   | { kind: "ok"; view: ProtectedOkView }
   | { kind: "checking" }
   | { kind: "marker"; marker: ProtectedRowMarker };
@@ -125,7 +126,9 @@ export function protectedViewClass(
     case "pending":
       return waiting;
     case "plain":
-      return { kind: "plain" };
+      return view.dateUnchecked === true
+        ? { kind: "plain", dateUnchecked: true }
+        : { kind: "plain" };
     case "checking":
       return { kind: "checking" };
     default: {
@@ -187,7 +190,10 @@ export function protectedRowBody(
   if (foreign !== false) return { kind: "marker", marker: "error" };
   const sorted = protectedViewClass(view, capable);
   if (sorted.kind !== "plain") return sorted;
-  return plainRenderable(message) ? { kind: "ordinary" } : { kind: "checking" };
+  if (!plainRenderable(message)) return { kind: "checking" };
+  return sorted.dateUnchecked === true
+    ? { kind: "ordinary", dateUnchecked: true }
+    : { kind: "ordinary" };
 }
 
 /**

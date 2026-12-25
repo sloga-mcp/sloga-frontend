@@ -31,6 +31,8 @@ import {
 } from "../common/lib/e2eeSizes.ts";
 import { humanFileSize } from "../ui/components/utils/files/humanFileSize.ts";
 
+import { toastSessionName } from "./e2eeDeviceToast.ts";
+
 import type {
   CanAttachResult,
   ProtectedAttachRefusal,
@@ -53,6 +55,8 @@ import type {
   PreHistorySetting,
   ProtectedMarkerKind,
   ProtectedToastKind,
+  RecoveryNotice,
+  RecoveryResult,
   TimelineMarker,
   TransferError,
   TransferFailReason,
@@ -202,6 +206,38 @@ function displayName(name: string | null | undefined): string | null {
   return s.length === 0 ? null : s;
 }
 
+/** `text` with a direction of its own, so it can't reorder its sentence. */
+function isolated(text: string): string {
+  return `\u2068${text}\u2069`;
+}
+
+/**
+ * Session names of this account's devices for a sentence, null for one
+ * without a name. Whoever signed in chose the name: hidden characters are
+ * dropped and each name is isolated. Names that read the same are numbered,
+ * so two devices never look like one.
+ */
+function deviceNames(
+  names: readonly (string | null | undefined)[],
+): (string | null)[] {
+  const shown = names.map(toastSessionName);
+  const seen = new Map<string, number>();
+  return shown.map((name) => {
+    if (name === null) return null;
+    if (shown.filter((other) => other === name).length === 1) {
+      return isolated(name);
+    }
+    const n = (seen.get(name) ?? 0) + 1;
+    seen.set(name, n);
+    return `${isolated(name)} (${n})`;
+  });
+}
+
+/** `deviceNames` for one device. */
+function deviceName(name: string | null | undefined): string | null {
+  return deviceNames([name])[0];
+}
+
 /**
  * S2 alert `owner_device_dropped` (the `dropped_this_device` owner alert or
  * notice). `channelName` is the channel's display name, never its id.
@@ -278,14 +314,22 @@ function noGroupRefusedCopy(): string {
  * `replayed_change`) re-secures here on its own; absent or false is any
  * other device (the owner has to act). FXP F-L6: `"no_group"` is any device
  * holding no group (its own join was refused): it is never told to wait for
- * the owner, nor that it re-secures (`noGroupRefusedCopy`).
+ * the owner, nor that it re-secures (`noGroupRefusedCopy`). `ctx.ownerUser`:
+ * this account owns the channel, so `signer_gone` is about one of its own
+ * devices; absent or false reads a line that holds for anyone.
+ * `ctx.signerUnlisted` (`signerUnlisted` in protectedResecurePolicy): a
+ * fresh device list lacks that device, which only then is said.
  */
 export function noticeCopy(
   kind: ProtectedNoticeKind,
   max: number | null = null,
   _names: readonly string[] | null = null,
   channelName: string | null = null,
-  ctx: { signingDevice?: boolean | "no_group" } = {},
+  ctx: {
+    signingDevice?: boolean | "no_group";
+    ownerUser?: boolean;
+    signerUnlisted?: boolean;
+  } = {},
 ): string {
   switch (kind) {
     // shield states
@@ -317,6 +361,16 @@ export function noticeCopy(
       return t`The owner's signing device was signed out. Messages are paused until the owner signs in on another device.`;
     case "owner_account_unavailable":
       return t`The owner's account is unavailable. Messages are paused.`;
+    // The device that signed the member list is said to be gone. What the
+    // owner's device list shows is all this device knows, so it never says
+    // who signed it out.
+    case "signer_gone":
+      if (ctx.ownerUser !== true) {
+        return t`Messages are paused until the owner restores this channel.`;
+      }
+      return ctx.signerUnlisted === true
+        ? t`The device that managed this channel is no longer in your device list. Messages are paused.`
+        : t`Sloga can't confirm the device that managed this channel. Messages are paused.`;
     case "owner_device_dropped":
       return ownerDeviceDroppedCopy(channelName);
     case "owner_changed_unlisted":
@@ -411,6 +465,9 @@ export function noticeCopy(
       // `recoverOwnership` preconditions: no lost signing device of this
       // user, this is that device, or no member list held here.
       return t`Ownership can't be recovered on this device right now.`;
+    case "recovery_refused":
+      // Native refused the list it would start from; nothing was signed.
+      return t`This channel can't be recovered on this device. Its member list didn't pass a security check.`;
     case "publish_in_flight":
       return publishInFlightCopy();
     case "invalid_reason":
@@ -524,13 +581,13 @@ export function ownerNoticeCopy(n: OwnerNoticeDisplay): string {
     case "dropped_this_device":
       return ownerDeviceDroppedCopy(n.channel);
     case "changed_by_other": {
-      const device = displayName(n.device);
+      const device = deviceName(n.device);
       return device === null
         ? t`Your signing devices were changed from another device. If you didn't do this, secure your account.`
         : t`Your signing devices were changed from ${device}. If you didn't do this, secure your account.`;
     }
     case "seated_by_other": {
-      const device = displayName(n.device);
+      const device = deviceName(n.device);
       const names = namedList(n.names);
       if (device === null) {
         return names === null
@@ -700,6 +757,14 @@ export function rowNoteCopy(kind: RowNoteKind): string {
       return verifyMessageFailedCopy();
     }
   }
+}
+
+/**
+ * Under a plain row from before the channel was protected, on a device that
+ * has only the server's word for the date protection was turned on.
+ */
+export function dateUncheckedCopy(): string {
+  return t`Sent before this channel was protected. This device couldn't check when that was.`;
 }
 
 /** A row that has no body to show yet. */
@@ -897,6 +962,226 @@ export function errorUiCopy(
     }
   }
 }
+
+// ---------------------------------------------------------------------------
+// Owner recovery: the offer, its results and the review screen
+// ---------------------------------------------------------------------------
+
+/**
+ * Another device of this account manages the channel. `names`: the session
+ * names of the devices this account's own listing gave, null for one without
+ * a name. A list that can't be shown whole names no device.
+ */
+function recoveryOtherDeviceCopy(names: readonly (string | null)[]): string {
+  const shown = deviceNames(names);
+  const list = shown.includes(null) ? null : namedList(shown as string[]);
+  if (list === null) {
+    return t`Another of your devices manages this channel. Use it, or remove it from your account if you no longer have it.`;
+  }
+  if (shown.length === 1) {
+    const device = list;
+    return t`${device} manages this channel. Use it, or remove it from your account if you no longer have it.`;
+  }
+  return t`These devices manage this channel: ${list}. Use one of them, or remove them from your account if you no longer have them.`;
+}
+
+/** The server's daily limit of new groups for the channel is used up. */
+function recoveryTomorrowCopy(): string {
+  return t`This channel was re-secured too many times today. Try again tomorrow.`;
+}
+
+/** The server's answer doesn't match this device's own list yet. */
+function recoveryHandoversCopy(): string {
+  return t`The server's record of this channel doesn't match this device yet. Sloga will check again.`;
+}
+
+export const recoveryCopy = {
+  /** Resumes a recovery that is signed and not on the server. */
+  resume: (): string => t`Continue recovery`,
+  /** Above the resume button. */
+  resumeNote: (): string =>
+    t`Recovery of this channel isn't finished. Continue to send it again.`,
+  /** Ends a recovery that never reached the server. */
+  discard: (): string => t`Discard this recovery`,
+  /** While a run is going, dialogs included. */
+  running: (): string => t`Recovering this channel…`,
+  /** Another stored change of the channel comes first. */
+  finishChange: (): string =>
+    t`An earlier change to this channel hasn't finished saving. Finish or discard it in this channel's settings first.`,
+  /** The same for one the settings can neither finish nor discard. */
+  changeUnsettled: (): string =>
+    t`An earlier change to this channel hasn't finished saving, so the channel can't be recovered yet.`,
+  /** Asks the server about that change now. */
+  checkAgain: (): string => t`Check again`,
+  otherDevice: recoveryOtherDeviceCopy,
+  /** A run's result as a toast, for when no screen shows the channel. */
+  toast: (channelName: string, text: string): string => {
+    const channel = displayName(channelName);
+    if (channel === null) return text;
+    const name = isolated(channel);
+    return t`#${name}: ${text}`;
+  },
+};
+
+/**
+ * What keeps a recovery waiting, as the view keeps it. `names`: as in
+ * `recoveryCopy.otherDevice`, for the devices of an `other_device` notice.
+ */
+export function recoveryNoticeCopy(
+  notice: RecoveryNotice,
+  names: readonly (string | null)[],
+): string {
+  switch (notice.kind) {
+    case "other_device":
+      return recoveryOtherDeviceCopy(names);
+    case "wait_until_tomorrow":
+      return recoveryTomorrowCopy();
+    case "handovers_changed":
+      return recoveryHandoversCopy();
+    default: {
+      const _exhaustive: never = notice;
+      return verifyChannelFailedCopy();
+    }
+  }
+}
+
+/**
+ * How a recovery run ended; null where the owner stopped it. `names`: as in
+ * `recoveryCopy.otherDevice`.
+ */
+export function recoveryResultCopy(
+  result: RecoveryResult,
+  names: readonly (string | null)[],
+): string | null {
+  switch (result.kind) {
+    case "done":
+      return t`This device now manages this channel.`;
+    case "no_group":
+      return t`Nobody can send messages here yet because this device can't finish setting up the channel. On another of your devices, remove this device in Settings > Encryption, then recover this channel there.`;
+    case "cancelled":
+      return null;
+    case "busy":
+      return t`Another confirmation is open, or you just declined this one. Wait 30 seconds, then try again.`;
+    case "not_needed":
+      return t`This channel doesn't need to be recovered.`;
+    case "asked_to_join":
+      return t`Open this channel on another of your devices to let this one in.`;
+    case "other_device":
+      return recoveryOtherDeviceCopy(names);
+    case "wait_until_tomorrow":
+      return recoveryTomorrowCopy();
+    case "changed":
+      return t`The channel changed before the recovery finished. Start again.`;
+    case "pending":
+      switch (result.why) {
+        case "network":
+          return t`Couldn't reach the server, so the recovery isn't finished. Continue it when you're back online.`;
+        case "read_back":
+          return t`The recovery was sent. Sloga is checking that the server has it.`;
+        case "handovers_changed":
+          return recoveryHandoversCopy();
+        default: {
+          const _exhaustive: never = result.why;
+          return verifyChannelFailedCopy();
+        }
+      }
+    default: {
+      const _exhaustive: never = result;
+      return verifyChannelFailedCopy();
+    }
+  }
+}
+
+/**
+ * Client failure reasons a recovery run can end with that read better about
+ * the recovery than as the shield's catch-all. Other owner actions share
+ * some of these reasons and keep their own text.
+ */
+export const RECOVERY_FAILURE_REASONS = [
+  "aborted",
+  "device_listing_unreadable",
+  "invalid_argument",
+  "publish_refused",
+  "not_protected",
+  "unexpected_error",
+] as const;
+
+export type RecoveryFailureReason = (typeof RECOVERY_FAILURE_REASONS)[number];
+
+function recoveryFailureReasonCopy(reason: RecoveryFailureReason): string {
+  switch (reason) {
+    case "aborted":
+      return t`The recovery was stopped. Try again.`;
+    case "device_listing_unreadable":
+      return t`Couldn't read your device list. Check your connection and try again.`;
+    case "publish_refused":
+      return t`The server didn't accept the recovery. Try again later.`;
+    case "not_protected":
+      return t`The server has no member list for this channel, so there is nothing to recover.`;
+    case "invalid_argument":
+    case "unexpected_error":
+      return t`The recovery didn't finish. Try again.`;
+    default: {
+      const _exhaustive: never = reason;
+      return verifyChannelFailedCopy();
+    }
+  }
+}
+
+/**
+ * Text for a failed recovery run. `ui` is the `protectedNoticeForError`
+ * answer for `failure`; a client reason in `RECOVERY_FAILURE_REASONS` wins
+ * over it, everything else reads as `errorUiCopy` has it.
+ */
+export function recoveryFailureCopy(
+  ui: ProtectedErrorUi,
+  failure: unknown,
+): string | null {
+  if (typeof failure === "object" && failure !== null) {
+    const f = failure as { source?: unknown; reason?: unknown };
+    if (
+      f.source === "client" &&
+      (RECOVERY_FAILURE_REASONS as readonly unknown[]).includes(f.reason)
+    ) {
+      return recoveryFailureReasonCopy(f.reason as RecoveryFailureReason);
+    }
+  }
+  return errorUiCopy(ui, { failure });
+}
+
+/** The review screen. It signs nothing: native shows and asks again. */
+export const recoveryReviewCopy = {
+  title: (): string => t`Check who stays in this channel`,
+  intro: (): string =>
+    t`These people are on this channel's member list. Uncheck anyone you don't know. You'll confirm the full list in the next step.`,
+  /** The run started over because the server's list changed meanwhile. */
+  restarted: (): string =>
+    t`The member list changed, so it has to be checked again.`,
+  /** This device holds no key of the device that signed the list. */
+  unknownSigner: (device: string | null): string => {
+    const name = deviceName(device);
+    return name === null
+      ? t`This device doesn't know the device that last signed this list, so it can't check who signed it. Look at every person carefully.`
+      : t`This device doesn't know ${name}, the device that last signed this list, so it can't check who signed it. Look at every person carefully.`;
+  },
+  onlyThisDevice: (): string =>
+    t`Afterward, only this device can manage this channel.`,
+  /** Heading over people the list this device holds does not have. */
+  added: (): string => t`Added since this device last checked`,
+  /** Heading over everyone else, shown only beside the one above. */
+  known: (): string => t`Already on this device's list`,
+  you: (): string => t`You`,
+  unknownUser: (): string => t`Unknown user`,
+  /** Why a person starts unchecked. */
+  released: (): string =>
+    t`Starts unchecked because this person no longer has a seat.`,
+  /** How many people are unchecked now. */
+  losing: (count: number): string => t`People who will lose access: ${count}`,
+  /** In its place while everyone is checked. */
+  everyoneStays: (): string => t`Everyone on the list keeps access.`,
+  cancel: (): string => t`Cancel`,
+  confirm: (): string => t`Continue`,
+};
 
 // ---------------------------------------------------------------------------
 // Shield labels (plan D14)

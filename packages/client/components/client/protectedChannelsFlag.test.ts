@@ -42,11 +42,14 @@ import {
 } from "./protectedChannelsFlag.ts";
 
 /** The S3 fields of an advert that says nothing about files. */
-const NO_FILES = {
+const NO_FILES_ALONE = {
   attachments: false,
   attachmentMaxSize: 20_971_520,
   attachmentsPerMessage: 5,
 };
+
+/** An advert that says nothing of owner recovery or files. */
+const NO_FILES = { ownerRecovery: false, ...NO_FILES_ALONE };
 
 const OFF = {
   enabled: false,
@@ -318,22 +321,22 @@ test("S2 an S1 root parses byte-identically, apart from formatsV2: false", async
     [
       "on",
       { enabled: true, default_device_cap: 7 },
-      '{"enabled":true,"defaultDeviceCap":7,"formatsV2":false,"historySetting":false,"attachments":false,"attachmentMaxSize":20971520,"attachmentsPerMessage":5}',
+      '{"enabled":true,"defaultDeviceCap":7,"formatsV2":false,"historySetting":false,"ownerRecovery":false,"attachments":false,"attachmentMaxSize":20971520,"attachmentsPerMessage":5}',
     ],
     [
       "off",
       { enabled: false, default_device_cap: 5 },
-      '{"enabled":false,"defaultDeviceCap":5,"formatsV2":false,"historySetting":false,"attachments":false,"attachmentMaxSize":20971520,"attachmentsPerMessage":5}',
+      '{"enabled":false,"defaultDeviceCap":5,"formatsV2":false,"historySetting":false,"ownerRecovery":false,"attachments":false,"attachmentMaxSize":20971520,"attachmentsPerMessage":5}',
     ],
     [
       "unlimited",
       { enabled: true, default_device_cap: 0 },
-      '{"enabled":true,"defaultDeviceCap":0,"formatsV2":false,"historySetting":false,"attachments":false,"attachmentMaxSize":20971520,"attachmentsPerMessage":5}',
+      '{"enabled":true,"defaultDeviceCap":0,"formatsV2":false,"historySetting":false,"ownerRecovery":false,"attachments":false,"attachmentMaxSize":20971520,"attachmentsPerMessage":5}',
     ],
     [
       "malformed",
       { enabled: "yes", default_device_cap: 5 },
-      '{"enabled":false,"defaultDeviceCap":null,"formatsV2":false,"historySetting":false,"attachments":false,"attachmentMaxSize":20971520,"attachmentsPerMessage":5}',
+      '{"enabled":false,"defaultDeviceCap":null,"formatsV2":false,"historySetting":false,"ownerRecovery":false,"attachments":false,"attachmentMaxSize":20971520,"attachmentsPerMessage":5}',
     ],
   ];
   for (const [name, advert, json] of s1) {
@@ -1257,7 +1260,7 @@ test("S3 protectedAttachmentsFlagOf: a stored flag, read as strictly", () => {
     { attachments: "true" },
     { attachments: 1 },
   ]) {
-    assert.deepEqual(protectedAttachmentsFlagOf(flag as object), NO_FILES);
+    assert.deepEqual(protectedAttachmentsFlagOf(flag as object), NO_FILES_ALONE);
   }
   // a stored limit is untrusted too
   assert.deepEqual(
@@ -1266,7 +1269,7 @@ test("S3 protectedAttachmentsFlagOf: a stored flag, read as strictly", () => {
       attachmentMaxSize: 9e12,
       attachmentsPerMessage: 99,
     }),
-    { ...NO_FILES, attachments: true },
+    { ...NO_FILES_ALONE, attachments: true },
   );
 });
 
@@ -1346,7 +1349,7 @@ test("S5 protectedAttachmentsFlagOf: the streamed size, read as strictly", () =>
     attachment_max_size: 5_000_000_000,
   });
   assert.deepEqual(protectedAttachmentsFlagOf(stored), {
-    ...NO_FILES,
+    ...NO_FILES_ALONE,
     attachments: true,
     attachmentStreamedMaxSize: 5_000_000_000,
   });
@@ -1356,7 +1359,7 @@ test("S5 protectedAttachmentsFlagOf: the streamed size, read as strictly", () =>
         attachments: true,
         attachmentStreamedMaxSize: v,
       }),
-      { ...NO_FILES, attachments: true },
+      { ...NO_FILES_ALONE, attachments: true },
       String(v),
     );
   }
@@ -1416,5 +1419,36 @@ test("S3 backend source: attachments is effective over e2ee only, its limits fol
   assert.match(
     src,
     /const PROTECTED_ATTACHMENT_MAX_SIZE: u64 = 20 \* 1024 \* 1024;/,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// owner_recovery
+// ---------------------------------------------------------------------------
+
+test("owner_recovery is on for the boolean true alone; absent is off", async () => {
+  const read = (over: Record<string, unknown>) =>
+    parseProtectedChannelsFeature({
+      enabled: true,
+      default_device_cap: 5,
+      ...over,
+    }).ownerRecovery;
+  assert.equal(read({ owner_recovery: true }), true);
+  assert.equal(read({}), false, "a server without the flow says nothing");
+  for (const v of [false, "true", 1, null, {}, []]) {
+    assert.equal(read({ owner_recovery: v }), false, JSON.stringify(v));
+  }
+  // A channel that exists is recovered with growth switched off as well.
+  assert.equal(read({ enabled: false, owner_recovery: true }), true);
+  // A malformed advert is off whatever else it says.
+  assert.equal(read({ enabled: "yes", owner_recovery: true }), false);
+  const { client } = fakeClient(async () =>
+    root({ enabled: true, default_device_cap: 5, owner_recovery: true }),
+  );
+  assert.equal((await fetchProtectedChannelsFlag(client)).ownerRecovery, true);
+  const none = fakeClient(async () => ({ features: {} }));
+  assert.equal(
+    (await fetchProtectedChannelsFlag(none.client)).ownerRecovery,
+    false,
   );
 });

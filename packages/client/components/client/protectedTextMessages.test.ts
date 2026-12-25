@@ -3020,3 +3020,18 @@ test("S3 states: an ok view remembers when its decrypt was asked; withFiles swap
   const plain = { status: "plain" } as const;
   assert.equal(withFiles(plain, [meta(0, "ready")]), plain);
 });
+
+test("an unchecked date is a caption on the plain row, asked again when it changes, and turns no row red", async () => {
+  const unchecked = nativeState({ boundary_unchecked: true });
+  const v = await plainView({ state: unchecked });
+  assert.deepEqual(v, { status: "plain", dateUnchecked: true });
+  assert.deepEqual(await plainView({ state: unchecked }, ABOVE), RED);
+  const h = harness({});
+  const on = plainRowInput(s4(h, { state: unchecked }).ops, CH, BELOW);
+  const off = plainRowInput(s4(h).ops, CH, BELOW);
+  const plain = { status: "plain" } as const;
+  assert.equal(redecide(v, on), false);
+  assert.equal(redecide(v, off), true, "the date was checked since");
+  assert.equal(redecide(plain, on), true);
+  assert.equal(redecide(plain, off), false);
+});

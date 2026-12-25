@@ -44,6 +44,9 @@
 //      allow-list and dispatch inside the block; lifted and RUN too.
 //  S15 (FE-M1) the advert: a failed read keeps the last good one; re-read on
 //      a connect and an open, bounded. Lifted and RUN.
+//  S16 owner recovery: its own command list, guard and dispatch, the two
+//      Android routes, every literal site, and what each shell's "off", an
+//      ended session and a low key count do. Lifted and RUN.
 //
 // Run: node --test --conditions=browser components/client/protectedSeam.scan.test.ts
 // `PROTECTED_SEAM_TS=<path>` scans another copy (named controls; the
@@ -58,6 +61,7 @@ import { test } from "node:test";
 
 import { encryptedLimit } from "../common/lib/e2eeSendLimit.ts";
 import { isChunkedSize } from "../common/lib/e2eeSizes.ts";
+import { isUnknownCommand } from "./e2eeEphemeral.ts";
 import * as Bridge from "./protectedAttachmentBridge.ts";
 import { canAttach } from "./protectedAttachmentPolicy.ts";
 import {
@@ -67,6 +71,7 @@ import {
 import {
   type ShellTransportKind,
   type StructuralInput,
+  mapRecoveryInvokeError,
   storeOwnerAllows,
   structuralState,
   TEXT_PROTOCOL,
@@ -81,6 +86,7 @@ import {
   TEXT_ATTACHMENT_COMMANDS,
   TEXT_CHUNKED_COMMANDS,
   TEXT_COMMANDS,
+  TEXT_RECOVERY_COMMANDS,
 } from "./protectedTextTypes.ts";
 
 const FILE =
@@ -200,9 +206,14 @@ const SRC = readFileSync(FILE, "utf8");
  * - `CapacitorTransport.invoke`: on Android only, those 12 commands go to
  *   their own methods (`androidLargeSendMethod`, outside the region).
  * The table, `pushOffset` and the send logic itself sit outside it.
+ *
+ * Re-pinned for owner recovery, on purpose. Against ef0b5baa... (main
+ * afac1803) it only ADDS code (`diff` removes one comment line, reworded):
+ * - `E2eeCapacitorPlugin.textSeatListRecoverCommit`;
+ * - `CapacitorTransport.invoke`: its dialog route, the S5 pattern above.
  */
 const TRANSPORT_REGION_SHA256 =
-  "ef0b5baa7627072f935296d1f50645b6a0fd00a346c83b2a817660e5b96c1112";
+  "0a6625cf749d773384bedfd4a8e58ab76e4d4809ed98dc181098a2ca852580d3";
 
 /**
  * S7 D9 / PA-7: the text commands Android signs only after a tap on a native
@@ -217,6 +228,16 @@ const CAPACITOR_DIALOG_ROUTES: Readonly<Record<string, string>> = {
   // S2: the channel authority (lane L0T).
   e2ee_text_authority_sign: "textAuthoritySign",
 };
+
+/**
+ * A text command literal. The file commands are S14's and the owner recovery
+ * commands S16's: each has its own list, dispatch and exact sites.
+ */
+const TEXT_LIT =
+  /"e2ee_text_(?!attachment_|seat_list_recover_|recovery_)\w+"|"e2ee_mls_group_kind"/g;
+
+/** The one recovery command `CapacitorTransport.invoke` names (S16). */
+const CAPACITOR_RECOVERY_SITES = 1;
 
 /**
  * `#encryptedIds.add(` call sites at 4363b406 and at origin/main 1dcdd1b4;
@@ -489,8 +510,7 @@ test("S5: textInvoke is allow-listed and refuses unless protectedTextCapable()",
   // shows the 3 dialog commands' prompts from dedicated plugin methods, so
   // `CapacitorTransport.invoke` names exactly those (S5 test below). They
   // are reached only through the dispatch's own arms (`this.#invoke`).
-  // S3: the file commands' literals are S14's (exact sites, own dispatch).
-  const textLit = /"e2ee_text_(?!attachment_)\w+"|"e2ee_mls_group_kind"/g;
+  const textLit = TEXT_LIT;
   const raw = member(SRC, /\n {2}#protectedTextDispatch</);
   assert.ok(SRC.includes(raw), "dispatch lifted verbatim");
   assert.equal(
@@ -525,8 +545,7 @@ test("S5: textInvoke is allow-listed and refuses unless protectedTextCapable()",
 });
 
 test("S5 (S7 D9): outside textInvoke's dispatch, only CapacitorTransport.invoke names a text command, as a dialog route", () => {
-  // S3: the file commands' literals are S14's (exact sites, own dispatch).
-  const textLit = /"e2ee_text_(?!attachment_)\w+"|"e2ee_mls_group_kind"/g;
+  const textLit = TEXT_LIT;
   // S1-final A-1 moved the literal arms into `#protectedTextDispatch`.
   const raw = member(SRC, /\n {2}#protectedTextDispatch</);
   const tiAt = SRC.indexOf(raw);
@@ -573,7 +592,7 @@ test("S5 (S7 D9): outside textInvoke's dispatch, only CapacitorTransport.invoke 
   // No prefix or pattern dispatch of text commands in the transport.
   assert.equal(
     count(stripComments(capInvoke), "e2ee_text_"),
-    outside.length,
+    outside.length + CAPACITOR_RECOVERY_SITES,
     "CapacitorTransport.invoke names e2ee_text_ only in the routes",
   );
   assert.equal(count(stripComments(capInvoke), "e2ee_mls_group_kind"), 0);
@@ -775,7 +794,7 @@ test("S8: the manager is built only once status.device_id is known (and capable)
   // and the wipe (without them the manager answers `history_unavailable`).
   assert.match(
     ensure,
-    /owner: \{\s*protect,\s*setSeats,\s*signOwnerDevices,\s*moveOwnerKey,\s*pendingSeats,\s*cancelPendingSeats,\s*recoverOwnership,\s*setHistory,\s*wipeHistory,\s*\}/,
+    /owner: \{\s*protect,\s*setSeats,\s*signOwnerDevices,\s*moveOwnerKey,\s*pendingSeats,\s*cancelPendingSeats,\s*recoverOwnership,\s*setHistory,\s*wipeHistory,\s*recovery: recoveryFlows,\s*\}/,
   );
   assert.match(
     ensure,
@@ -1026,6 +1045,11 @@ test("S9 (M3 support): disposeProtected is idempotent and final", () => {
   assert.match(
     dispose,
     /this\.#ptSignedOut = true;\s*this\.#protectedDispose\(\);/,
+  );
+  assert.match(
+    stripComments(dispose),
+    /^\{\s*this\.#protectedRecoveryCancel\(\);/,
+    "open confirming pages are ended first",
   );
   const ensure = member(SRC, /\n {2}#protectedEnsureManager\(\): void /);
   assert.match(
@@ -1760,6 +1784,8 @@ function ownerHarness(): OwnerHarness {
   reads = 0;
   boots = 0;
   disposes = 0;
+  recoveryCancels = 0;
+  #protectedRecoveryCancel() { this.recoveryCancels++; }
   timers = [];
   #protectedStructural() { return this.structural; }
   // S7 (merge re-anchor): the Tauri main window, never on hold; the A8
@@ -3927,4 +3953,402 @@ test("S15: the flag is re-read on a protected channel's open, at most once per 3
     /this\.#ptFlagReread\.note\(\);\s*void this\.#protectedRefreshFlag\(\);\s*\}$/,
   );
   assert.equal(count(SRC, "this.#protectedRereadFlag()"), 2, "connect, open");
+});
+
+// ---- S16 owner recovery -------------------------------------------------------
+
+const RECOVERY_LIT = /"(e2ee_text_(?:seat_list_recover_|recovery_)\w+)"/g;
+const RECOVERY_DISPATCH = /\n {2}#protectedRecoveryDispatch</;
+const RECOVERY_INVOKE = /\n {2}#protectedRecoveryInvoke</;
+const RECOVER = {
+  preview: "e2ee_text_seat_list_recover_preview",
+  commit: "e2ee_text_seat_list_recover_commit",
+  abandon: "e2ee_text_seat_list_recover_abandon",
+  cancel: "e2ee_text_seat_list_recover_cancel",
+  probe: "e2ee_text_recovery_capability",
+} as const;
+
+test("S16: TEXT_RECOVERY_COMMANDS is its own list of 5, in no other list", () => {
+  assert.deepEqual([...TEXT_RECOVERY_COMMANDS], Object.values(RECOVER));
+  const others: readonly string[] = [
+    ...TEXT_COMMANDS,
+    ...TEXT_ATTACHMENT_COMMANDS,
+    ...TEXT_CHUNKED_COMMANDS,
+  ];
+  for (const c of TEXT_RECOVERY_COMMANDS) assert.ok(!others.includes(c), c);
+});
+
+test("S16: #protectedRecoveryInvoke is allow-listed, refuses unless capable, raises the A-1 latch; one arm per command", () => {
+  const body = stripComments(member(SRC, RECOVERY_INVOKE));
+  assert.match(
+    body,
+    /^\{\s*if \(!\(TEXT_RECOVERY_COMMANDS as readonly string\[\]\)\.includes\(cmd\)\) \{\s*return Promise\.reject\(\{ source: "client", reason: "not_allowed" \}\);\s*\}\s*if \(!this\.protectedTextCapable\(\)\) \{\s*return Promise\.reject\(\{ source: "client", reason: "not_capable" \}\);\s*\}\s*return this\.#protectedRecoveryDispatch\(cmd, args\)\.catch\(/,
+  );
+  assert.match(
+    body,
+    /"mls_store_owned_by_another_account"\s*\) \{\s*this\.#raiseStoreOwnedByAnotherAccount\(\);\s*\}\s*throw error;/,
+  );
+  assert.equal(count(body, "this.#invoke"), 0, "no direct #invoke here");
+  assert.equal(
+    count(SRC, "this.#protectedRecoveryDispatch("),
+    2,
+    "the guarded invoke, and the cancel that must work without a session",
+  );
+  const dispatch = stripComments(member(SRC, RECOVERY_DISPATCH));
+  for (const name of TEXT_RECOVERY_COMMANDS) {
+    assert.equal(
+      count(
+        dispatch,
+        `case "${name}":\n        return this.#invoke<Out>("${name}", a);`,
+      ),
+      1,
+      `${name}: its one arm`,
+    );
+  }
+  assert.equal(count(dispatch, "case "), TEXT_RECOVERY_COMMANDS.length);
+  assert.equal(count(dispatch, "this.#invoke"), TEXT_RECOVERY_COMMANDS.length);
+  assert.match(
+    dispatch,
+    /default: \{\s*const _exhaustive: never = command;\s*return Promise\.reject\(\{ source: "client", reason: "not_allowed" \}\);\s*\}/,
+  );
+});
+
+test("S16: outside its dispatch a recovery command is named by the cancel, the probe and Android's dialog route", () => {
+  const raw = member(SRC, RECOVERY_DISPATCH);
+  const rest = stripComments(SRC.replace(raw, ""));
+  const named = [...rest.matchAll(RECOVERY_LIT)].map((m) => m[1]).sort();
+  assert.deepEqual(
+    named,
+    [RECOVER.commit, RECOVER.cancel, RECOVER.probe, RECOVER.probe].sort(),
+  );
+  const cap = stripComments(
+    member(
+      member(SRC, /\nclass CapacitorTransport implements NativeTransport /),
+      /\n {2}async invoke<T>\(/,
+    ),
+  );
+  assert.equal([...cap.matchAll(RECOVERY_LIT)].length, CAPACITOR_RECOVERY_SITES);
+  assert.match(
+    cap,
+    /if \(command === "e2ee_text_seat_list_recover_commit"\) \{\s*const \{ json \} = await this\.#plugin\.textSeatListRecoverCommit\(\s*\(args as Record<string, unknown>\) \?\? \{\},\s*\);\s*return JSON\.parse\(json\) as T;\s*\}/,
+  );
+  // The probe has no route of its own: the plugin's `call()` answers it.
+  const call = cap.indexOf("this.#plugin.call(");
+  assert.ok(call > cap.indexOf(RECOVER.commit) && call > 0);
+});
+
+test("S16: the bridge drops an open preview when it is built and before a session is torn down", () => {
+  assert.match(
+    stripComments(SRC),
+    /this\.#transport = createNativeTransport\(\);\s*this\.#protectedRecoveryCancel\(\);/,
+  );
+  assert.equal(count(SRC, "this.#protectedRecoveryCancel()"), 3);
+});
+
+interface RecoveryHarness {
+  kind: string;
+  capable: boolean;
+  main: boolean;
+  flag: { ownerRecovery?: boolean };
+  sessionId: string | undefined;
+  native: [string, unknown][];
+  answers: Record<string, (args: unknown) => unknown>;
+  requests: [string, string, unknown][];
+  devices: unknown;
+  changed: number;
+  latched: number;
+  cancel(): void;
+  port(): {
+    invoke(cmd: string, args: unknown): Promise<unknown>;
+    offered(): boolean;
+    ask(): Promise<boolean>;
+    advertised(): boolean;
+    sessionId(): string | null;
+    publishKeys(): Promise<void>;
+  };
+  protectedRecoveryCapable(): boolean;
+  /** The ordinary top-up (`#replenish`). */
+  topUp(): Promise<void>;
+}
+
+/** The recovery members, lifted; native, courier and session are stubs. */
+function recoveryHarness(platform = "web"): RecoveryHarness {
+  const from = SRC.indexOf(
+    "  // ---- Owner recovery of a protected channel ----",
+  );
+  const slice = SRC.slice(
+    from,
+    SRC.lastIndexOf("\n  /**", SRC.indexOf("\n  #protectedAttachmentInvoke<")),
+  );
+  assert.ok(from > 0 && slice.length > 0);
+  // `#replenish` and `#replenishNow`, the other user of the key slot.
+  const topUpAt = SRC.indexOf("\n  #replenish(): Promise<void> {");
+  const topUp = SRC.slice(topUpAt, SRC.indexOf("\n  /**", topUpAt));
+  assert.ok(topUpAt > 0 && topUp.includes("async #replenishNow("));
+  const ts = `class Harness {
+  kind = "tauri"; capable = true; main = true; flag = { ownerRecovery: true };
+  sessionId = "S1"; native = []; answers = {}; requests = []; devices = [];
+  changed = 0; latched = 0;
+  status = new Map([["state", { device_id: "D" }]]);
+  get #client() { return { user: { id: "U" }, sessionId: this.sessionId }; }
+  #ptRecoveryAsked = null;
+  #ptRecoveryOk = false;
+  #replenishing = null;
+  topUp() { return this.#replenish(); }
+  ${topUp}
+  #protectedTransportKind() { return this.kind; }
+  protectedTextCapable() { return this.capable; }
+  #protectedPlatformChanged() { this.changed++; }
+  #raiseStoreOwnedByAnotherAccount() { this.latched++; }
+  protectedFlag() { return this.flag; }
+  #invoke(command, args) {
+    this.native.push([command, args]);
+    const answer = this.answers[command];
+    if (!answer) return Promise.reject({ type: "invalid_argument", field: "command" });
+    return Promise.resolve().then(() => answer(args));
+  }
+  async #api(method, path, body) {
+    this.requests.push([method, path, body]);
+    return method === "GET" ? this.devices : undefined;
+  }
+  cancel() { this.#protectedRecoveryCancel(); }
+  port() { return this.#protectedRecoveryPort(); }
+  ${slice.replaceAll("IS_MAIN_WINDOW", "this.main")}
+}`;
+  const Cls = new Function(
+    "TEXT_RECOVERY_COMMANDS",
+    "Capacitor",
+    "mapRecoveryInvokeError",
+    "isUnknownCommand",
+    "isMissingCommandError",
+    `${stripTypeScriptTypes(ts)}\nreturn Harness;`,
+  )(
+    TEXT_RECOVERY_COMMANDS,
+    { getPlatform: () => platform },
+    mapRecoveryInvokeError,
+    isUnknownCommand,
+    new Function(
+      `${stripTypeScriptTypes(memberDecl(SRC, /\nfunction isMissingCommandError\(/))}\nreturn isMissingCommandError;`,
+    )(),
+  );
+  return new Cls() as RecoveryHarness;
+}
+
+const refuse = (error: unknown) => () => {
+  throw error;
+};
+const OFF_TAURI = { type: "invalid_argument", field: "command" };
+const OFF = { source: "client", reason: "recovery_unavailable" };
+
+test("S16 run: only a literal 1 from the shell offers recovery; both ways to say off read the same", async () => {
+  for (const [name, answer, want] of [
+    ["1", () => 1, true],
+    ["0", () => 0, false],
+    ["true", () => true, false],
+    ["electron off", refuse({ type: "unavailable" }), false],
+    ["no such command", refuse("Command x not found"), false],
+    ["missing", refuse(OFF_TAURI), false],
+    [
+      "android without it",
+      refuse({ type: "invalid_argument", field: "name" }),
+      false,
+    ],
+  ] as const) {
+    const h = recoveryHarness();
+    h.answers[RECOVER.probe] = answer;
+    assert.equal(h.protectedRecoveryCapable(), false, `${name}: not asked yet`);
+    assert.equal(h.port().offered(), false, name);
+    assert.equal(await h.port().ask(), want, name);
+    assert.equal(await h.port().ask(), want, name);
+    assert.equal(h.native.length, 1, `${name}: a definite answer is kept`);
+    assert.equal(h.protectedRecoveryCapable(), want, name);
+    assert.equal(h.changed, want ? 1 : 0, `${name}: readers re-run`);
+    assert.equal(h.latched, 0, `${name}: never a latch`);
+  }
+  // An error that says nothing is no for now, and asked again.
+  const h = recoveryHarness();
+  h.answers[RECOVER.probe] = refuse({ type: "busy" });
+  assert.equal(await h.port().ask(), false);
+  h.answers[RECOVER.probe] = () => 1;
+  assert.equal(await h.port().ask(), true);
+});
+
+test("S16 run: an absent advert or an unknown session offers nothing", async () => {
+  const h = recoveryHarness();
+  h.answers[RECOVER.probe] = () => 1;
+  assert.equal(await h.port().ask(), true);
+  h.flag = {};
+  assert.equal(h.port().offered(), false, "an older server");
+  assert.equal(h.port().advertised(), false);
+  h.flag = { ownerRecovery: true };
+  h.sessionId = undefined;
+  assert.equal(h.port().offered(), false);
+  assert.equal(h.port().sessionId(), null);
+  h.sessionId = "";
+  assert.equal(h.port().sessionId(), null, "an empty id is no session");
+});
+
+test("S16 run: iOS and a browser are never asked and never sent a cancel; Android is", async () => {
+  for (const [kind, platform, asked] of [
+    ["capacitor", "ios", false],
+    ["web", "web", false],
+    ["capacitor", "android", true],
+    ["electron", "web", true],
+    ["tauri", "web", true],
+  ] as const) {
+    const h = recoveryHarness(platform);
+    h.kind = kind;
+    h.answers[RECOVER.probe] = () => 1;
+    h.capable = kind !== "web";
+    h.cancel();
+    await settle();
+    assert.deepEqual(
+      h.native.map(([c]) => c),
+      asked ? [RECOVER.cancel] : [],
+      `${kind}/${platform}`,
+    );
+    assert.equal(await h.port().ask(), asked, `${kind}/${platform}`);
+  }
+  // A popout never ends the main window's review.
+  const h = recoveryHarness();
+  h.main = false;
+  h.cancel();
+  await settle();
+  assert.deepEqual(h.native, []);
+});
+
+test("S16 run: a shell that is off refuses preview and commit as one answer, and still ends a pending recovery", async () => {
+  for (const [shell, error, probe] of [
+    ["tauri", OFF_TAURI, () => 0],
+    [
+      "electron",
+      { type: "unavailable" },
+      refuse({ type: "unavailable" }),
+    ],
+  ] as const) {
+    const h = recoveryHarness();
+    h.kind = shell;
+    h.answers[RECOVER.probe] = probe;
+    h.answers[RECOVER.preview] = refuse(error);
+    h.answers[RECOVER.commit] = refuse(error);
+    h.answers[RECOVER.abandon] = () => ({ outcome: "abandoned" });
+    const port = h.port();
+    await port.ask();
+    await assert.rejects(port.invoke(RECOVER.preview, {}), OFF, shell);
+    await assert.rejects(port.invoke(RECOVER.commit, {}), OFF, shell);
+    assert.deepEqual(await port.invoke(RECOVER.abandon, {}), {
+      outcome: "abandoned",
+    });
+    assert.equal(h.latched, 0);
+  }
+});
+
+test("S16 run: a commit whose page could not be shown is busy while the shell stays on; other errors pass", async () => {
+  const h = recoveryHarness();
+  h.kind = "electron";
+  h.answers[RECOVER.probe] = () => 1;
+  h.answers[RECOVER.commit] = refuse({ type: "unavailable" });
+  const port = h.port();
+  await port.ask();
+  await assert.rejects(port.invoke(RECOVER.commit, {}), { type: "busy" });
+  assert.equal(h.protectedRecoveryCapable(), true, "still offered");
+  for (const e of [
+    { type: "busy" },
+    { type: "declined" },
+    { type: "recovery_pending", channel_id: "C" },
+  ]) {
+    h.answers[RECOVER.commit] = refuse(e);
+    await assert.rejects(port.invoke(RECOVER.commit, {}), e);
+  }
+  h.answers[RECOVER.preview] = refuse({
+    type: "mls_store_owned_by_another_account",
+  });
+  await assert.rejects(port.invoke(RECOVER.preview, {}));
+  assert.equal(h.latched, 1);
+  h.capable = false;
+  await assert.rejects(port.invoke(RECOVER.abandon, {}), {
+    reason: "not_capable",
+  });
+  h.capable = true;
+  await assert.rejects(port.invoke("e2ee_text_state", {}), {
+    reason: "not_allowed",
+  });
+});
+
+test("S16 run: a refused cancel is swallowed, also one that throws at once", async () => {
+  const h = recoveryHarness();
+  h.capable = false;
+  h.cancel();
+  await settle();
+  assert.deepEqual(h.native, [[RECOVER.cancel, {}]], "sent without a session");
+});
+
+test("S16 run: keys are published now: a top-up while it fits, the whole set otherwise", async () => {
+  const publish = async (count: number, topUp: unknown = { keys: 1 }) => {
+    const h = recoveryHarness();
+    h.devices = [
+      { device_id: "OTHER", one_time_key_count: 0 },
+      { device_id: "D", one_time_key_count: count },
+    ];
+    h.answers.e2ee_replenish = () => topUp;
+    h.answers.e2ee_backup_rederive_republish = () => ({ keys: 2 });
+    h.answers.e2ee_mark_published = () => null;
+    await h.port().publishKeys();
+    return h;
+  };
+  let h = await publish(0);
+  assert.deepEqual(h.native[0], ["e2ee_replenish", { serverRemaining: 0 }]);
+  assert.deepEqual(h.requests, [
+    ["GET", "/e2ee/devices/U", undefined],
+    ["PUT", "/e2ee/keys", { keys: 1 }],
+  ]);
+  assert.equal(h.native.at(-1)![0], "e2ee_mark_published");
+  h = await publish(69);
+  assert.deepEqual(h.native[0], ["e2ee_replenish", { serverRemaining: 19 }]);
+  h = await publish(70);
+  assert.equal(h.native[0][0], "e2ee_backup_rederive_republish");
+  assert.deepEqual(h.requests[1], [
+    "PUT",
+    "/e2ee/keys",
+    { keys: 2, replace_one_time_keys: true },
+  ]);
+  // Never beside the ordinary top-up, whichever starts first.
+  for (const first of ["topUp", "publish"] as const) {
+    const h = recoveryHarness();
+    h.devices = [{ device_id: "D", one_time_key_count: 0 }];
+    let made = 0;
+    h.answers.e2ee_replenish = () => ({ keys: ++made });
+    h.answers.e2ee_mark_published = () => null;
+    const runs =
+      first === "topUp"
+        ? [h.topUp(), h.port().publishKeys()]
+        : [h.port().publishKeys(), h.topUp()];
+    await Promise.all(runs);
+    // Each batch is marked before the next one is made.
+    assert.deepEqual(
+      h.native.map(([c]) => c),
+      first === "topUp"
+        ? [
+            "e2ee_replenish",
+            "e2ee_mark_published",
+            "e2ee_replenish",
+            "e2ee_mark_published",
+          ]
+        : ["e2ee_replenish", "e2ee_mark_published"],
+      first,
+    );
+  }
+  // One that fails leaves the slot free, and nothing is marked for it.
+  const bad = recoveryHarness();
+  bad.devices = [{ device_id: "D", one_time_key_count: 0 }];
+  bad.answers.e2ee_replenish = refuse({ type: "storage" });
+  await assert.rejects(bad.port().publishKeys());
+  bad.answers.e2ee_replenish = () => ({ keys: 1 });
+  bad.answers.e2ee_mark_published = () => null;
+  await bad.topUp();
+  assert.equal(bad.native.at(-1)![0], "e2ee_mark_published");
+  // Not on the server's list, or nothing to hand over: said, not hidden.
+  const gone = recoveryHarness();
+  await assert.rejects(gone.port().publishKeys(), { reason: "not_registered" });
+  await assert.rejects(publish(0, null), { reason: "no_keys" });
 });

@@ -644,3 +644,36 @@ test("ulidTimeMs: the same answers as stoat.js", () => {
     assert.equal(ulidTimeMs(id), sdkUlidTimeMs(id), JSON.stringify(id));
   }
 });
+
+// ---------------------------------------------------------------------------
+// boundary_unchecked
+// ---------------------------------------------------------------------------
+
+test("an unchecked date adds a caption to a plain row and moves none", () => {
+  const unchecked = native({ boundaryUnchecked: true });
+  assert.deepEqual(rowPolicy(row({ native: unchecked })), {
+    kind: "plain",
+    dateUnchecked: true,
+  });
+  // Rows that were not plain stay as they were.
+  for (const over of [
+    { id: ABOVE },
+    { hasEncrypted: true },
+    { native: null },
+  ] as Partial<RowPolicyInput>[]) {
+    const plainNative = over.native === null ? null : unchecked;
+    const checkedNative = over.native === null ? null : native();
+    assert.deepEqual(
+      rowPolicy(row({ ...over, native: plainNative })),
+      rowPolicy(row({ ...over, native: checkedNative })),
+      JSON.stringify(over),
+    );
+  }
+  const read = (over: Partial<TextChannelState>) =>
+    nativeHistoryInput(state(over), CLEAN);
+  assert.equal(read({ boundary_unchecked: true })?.boundaryUnchecked, true);
+  assert.ok(!("boundaryUnchecked" in read({})!), "absent stays absent");
+  assert.ok(
+    !("boundaryUnchecked" in read({ boundary_unchecked: 1 as never })!),
+  );
+});

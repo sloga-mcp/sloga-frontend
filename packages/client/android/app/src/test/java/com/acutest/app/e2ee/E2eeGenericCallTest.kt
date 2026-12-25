@@ -218,6 +218,40 @@ class E2eeGenericCallTest {
             )
     }
 
+    // ---- Owner recovery of a protected channel ----
+
+    @Test
+    fun ownerRecoveryIsOffAndRefusesAsAShellWithoutTheCommand() {
+        assertFalse("turning recovery on needs its dialog looked at first", OWNER_RECOVERY_DIALOG_CHECKED)
+        assertEquals("{\"type\":\"invalid_argument\",\"field\":\"command\"}", ownerRecoveryRefusal(false))
+        assertNull(ownerRecoveryRefusal(true))
+    }
+
+    @Test
+    fun onlyStartingARecoveryLooksAtTheSwitch() {
+        val preview = arm("e2ee_text_seat_list_recover_preview")
+        val refused = preview.indexOf("requireOwnerRecovery()")
+        assertTrue("preview never looks at the switch", refused >= 0)
+        assertTrue("preview reaches the engine first", refused < preview.indexOf("engine.textSeatListRecoverPreview("))
+        val commit = code.substring(body("fun textSeatListRecoverCommit(call: PluginCall)"))
+        val commitRefused = commit.indexOf("requireOwnerRecovery()")
+        assertTrue("commit never looks at the switch", commitRefused >= 0)
+        assertTrue(
+            "commit reaches the engine first",
+            commitRefused < commit.indexOf("engine().textSeatListRecoverCommit("),
+        )
+        for (name in listOf("e2ee_text_seat_list_recover_abandon", "e2ee_text_seat_list_recover_cancel")) {
+            val giveUp = arm(name)
+            assertEquals("$name must not be refused while recovery is off", 0, count(giveUp, "requireOwnerRecovery"))
+            assertEquals("$name must not be refused while recovery is off", 0, count(giveUp, "OWNER_RECOVERY"))
+        }
+        assertEquals(
+            "the commit has a dialog, so call() has no arm for it",
+            0,
+            count(code.substring(body("fun call(call: PluginCall)")), "\"e2ee_text_seat_list_recover_commit\""),
+        )
+    }
+
     // ---- Slice 1: timed messages and encrypted delete (plan F8) ----
 
     @Test

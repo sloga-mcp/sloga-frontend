@@ -24,6 +24,7 @@ import {
 } from "@revolt/client/protectedCopy";
 import {
   type ResecureEscalation,
+  recoveryCovers,
   resecureCause,
 } from "@revolt/client/protectedResecurePolicy";
 import {
@@ -46,6 +47,11 @@ import {
 } from "@revolt/client/useProtectedChannel";
 import { useWindowCtx } from "@revolt/client/windowCtx";
 import { useModals } from "@revolt/modal";
+import {
+  ProtectedRecoveryCard,
+  readRecoveryOffer,
+  readSignerUnlisted,
+} from "@revolt/ui/components/features/protected/ProtectedRecoveryCard";
 import { ProtectedShieldIcon } from "@revolt/ui/components/features/protected/ProtectedShieldIcon";
 import { ProtectedStorageMeter } from "@revolt/ui/components/features/protected/ProtectedStorageMeter";
 
@@ -67,8 +73,9 @@ import { ProtectedStorageMeter } from "@revolt/ui/components/features/protected/
  * S2: the persistent owner alert (`native.owner_alert`, OR-9) is a banner at
  * the top of the panel plus a dot on the pill, never dismissed here; the
  * one-shot `ownerNotice` is shown with names only (never ids); a lost owner
- * signing device offers "Recover ownership on this device" on another device
- * of the owner; a long re-securing (D36) gets amber wording and at most one
+ * signing device offers recovery on another device of the owner (the shared
+ * recovery card, or "Recover ownership on this device" on an app or a server
+ * without that flow); a long re-securing (D36) gets amber wording and at most one
  * action, never a state change.
  *
  * S3: seated members get the channel's storage meter (`storageMeterShown`);
@@ -343,38 +350,6 @@ export function pillSignerLost(
   return null;
 }
 
-/**
- * S2 (design 6.3): "Recover ownership on this device" only when the owner's
- * signing device was signed out (`signer_lost`, cause `device_revoked`),
- * this user IS that owner, and this is ANOTHER device (never the lost one).
- * Mirrors the manager's own check; native's dialog decides.
- * @param view The manager's channel view
- * @param self This session's user and E2EE device
- */
-export function pillRecoverOffered(
-  view: ProtectedChannelView | null | undefined,
-  self: {
-    userId: string | null | undefined;
-    deviceId: string | null | undefined;
-  },
-): boolean {
-  const lost: unknown = view?.serverGroup?.signer_lost ?? null;
-  if (typeof lost !== "object" || lost === null) return false;
-  const l = lost as { user_id?: unknown; device_id?: unknown; cause?: unknown };
-  return (
-    l.cause === "device_revoked" &&
-    typeof self.userId === "string" &&
-    self.userId.length > 0 &&
-    typeof self.deviceId === "string" &&
-    self.deviceId.length > 0 &&
-    typeof l.user_id === "string" &&
-    typeof l.device_id === "string" &&
-    l.device_id.length > 0 &&
-    l.user_id === self.userId &&
-    l.device_id !== self.deviceId
-  );
-}
-
 /** What a long re-securing adds to the panel (D36); amber only. */
 export type PillEscalation = {
   note: "slow" | "waiting_owner" | null;
@@ -564,8 +539,17 @@ export function ProtectedChannelPill(props: Props) {
   const recreateOffered = () =>
     full() &&
     pillRecreateOffered(view(), selfIds(), escalation().action === "recreate");
-  const recoverOffered = () => full() && pillRecoverOffered(view(), selfIds());
-  const signerLost = () => pillSignerLost(view());
+  /** The same reading as the settings page's and the server's list. */
+  const recovery = createMemo(() => readRecoveryOffer(ui(), props.channel.id));
+  /** The button of an app or a server without the recovery flow. */
+  const recoverOffered = () => full() && recovery().kind === "old";
+  /** Left out where the recovery card says what applies on this device. */
+  const signerLost = () =>
+    recoveryCovers(recovery()).signerLine ? null : pillSignerLost(view());
+  const ownerUser = () => {
+    const self = client()?.user?.id;
+    return self !== undefined && props.channel.server?.ownerId === self;
+  };
   /**
    * FXU: this device runs the D21 successor itself, so a poisoned-group
    * notice reads "Re-securing with a new group..." here only.
@@ -843,6 +827,11 @@ export function ProtectedChannelPill(props: Props) {
                   <PanelNote>
                     {noticeCopy(kind(), null, null, channelName(), {
                       signingDevice: signingDevice(),
+                      ownerUser: ownerUser(),
+                      signerUnlisted: readSignerUnlisted(
+                        ui(),
+                        props.channel.id,
+                      ),
                     })}
                   </PanelNote>
                 )}
@@ -878,6 +867,11 @@ export function ProtectedChannelPill(props: Props) {
                     {panelCopy.recoverOwnership()}
                   </PanelAction>
                 </Show>
+                <ProtectedRecoveryCard
+                  channel={props.channel}
+                  reasonShown={notice() === "signer_gone"}
+                  disabled={busyOp() !== null}
+                />
                 <Show when={retryAction()}>
                   {(action) => (
                     <PanelAction

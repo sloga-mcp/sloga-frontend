@@ -1441,6 +1441,15 @@ export function decidePlainRow(i: PlainRowInput | null): PlainRowDecision {
   }
 }
 
+/**
+ * Whether a `plain` row carries the caption that this device could not check
+ * the date messages were shared from. Asked of a row `decidePlainRow` let
+ * through; it decides no colour.
+ */
+function plainDateUnchecked(i: PlainRowInput | null): boolean {
+  return i?.native?.boundary_unchecked === true;
+}
+
 /** An encrypted row's id is at or below the verified boundary. */
 function belowBoundaryFrom(
   native: TextChannelState | null,
@@ -1491,7 +1500,7 @@ function belowBoundaryOf(ops: RowOps, row: ProtectedMessageRow): boolean {
  *
  * - `checking`: as soon as the decision is `plain` or red;
  * - `plain`: as soon as it is anything else (a wipe, a conflict, a state
- *   that is no longer verified);
+ *   that is no longer verified), or its caption changed;
  * - the red `unencrypted_row`: only when the decision is `plain`, which the
  *   policy gives from a verified state alone; it never goes back to
  *   `checking`;
@@ -1507,7 +1516,10 @@ export function redecide(
     case "checking":
       return decidePlainRow(input) !== "checking";
     case "plain":
-      return decidePlainRow(input) !== "plain";
+      return (
+        decidePlainRow(input) !== "plain" ||
+        (view.dateUnchecked === true) !== plainDateUnchecked(input)
+      );
     case "marker":
       return (
         view.kind === "unencrypted_row" && decidePlainRow(input) === "plain"
@@ -1718,8 +1730,13 @@ async function decryptOnce(
   // Design 3.9 step 1 and 9.5: never a native call, never the server's
   // content. Only the row policy lets such a row be anything but red.
   if (row.encrypted === null) {
-    const decision = decidePlainRow(plainRowInput(ops, row.channelId, row.id));
-    if (decision === "plain") return { status: "plain" };
+    const input = plainRowInput(ops, row.channelId, row.id);
+    const decision = decidePlainRow(input);
+    if (decision === "plain") {
+      return plainDateUnchecked(input)
+        ? { status: "plain", dateUnchecked: true }
+        : { status: "plain" };
+    }
     if (decision === "checking") return { status: "checking" };
     return marker("unencrypted_row");
   }

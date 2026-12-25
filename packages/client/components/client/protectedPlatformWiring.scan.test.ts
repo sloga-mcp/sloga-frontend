@@ -1407,7 +1407,11 @@ test("W3: CapacitorTransport routes the 4 dialog commands to their plugin method
   ].map((m) => m[0]);
   assert.deepEqual(
     textLits,
-    routes.map(([c]) => `"${c}"`),
+    [
+      ...routes.map(([c]) => `"${c}"`),
+      // Owner recovery's dialog (protectedSeam.scan.test.ts S16).
+      '"e2ee_text_seat_list_recover_commit"',
+    ],
     "no other text command in the transport",
   );
   assert.match(

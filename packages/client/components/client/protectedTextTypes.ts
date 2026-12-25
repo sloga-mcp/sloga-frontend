@@ -336,6 +336,18 @@ export interface TextChannelState {
   pre_history?: PreHistorySetting;
   /** `issued_at` of the earliest list ever verified for the channel, ms. */
   history_time_limit?: number;
+  // Owner recovery: each is absent when it does not hold, never `false`.
+  /**
+   * An owner recovery was signed on this device and its list has not been
+   * read back from the server yet. No commit is built and nothing else is
+   * signed for the channel until it is read back or abandoned.
+   */
+  recovery_pending?: true;
+  /**
+   * The held list came from a recovery on a device that held no earlier
+   * list, so nothing here checked the date messages were shared from.
+   */
+  boundary_unchecked?: true;
 }
 
 export type SeatListStatus = "accepted" | "unchanged";
@@ -952,6 +964,213 @@ export type _TextAttachmentArgsAlwaysSent = Assert<
   >
 >;
 
+// ---------------------------------------------------------------------------
+// Owner recovery commands (5). A list of their own, with their own dispatch
+// and capability answer: a shell without them, or with its switch off, keeps
+// the whole text plane.
+// ---------------------------------------------------------------------------
+
+/** The owner recovery command allow-list, in the shells' table order. */
+export const TEXT_RECOVERY_COMMANDS = [
+  "e2ee_text_seat_list_recover_preview",
+  "e2ee_text_seat_list_recover_commit",
+  "e2ee_text_seat_list_recover_abandon",
+  "e2ee_text_seat_list_recover_cancel",
+  "e2ee_text_recovery_capability",
+] as const;
+
+export type TextRecoveryCommand = (typeof TEXT_RECOVERY_COMMANDS)[number];
+
+/** One registered device of this account, from the server's own listing. */
+export interface RecoverDevice {
+  device_id: string;
+  /** The Ed25519 key (`ed25519_key` of a listing row). */
+  identity_key: string;
+}
+
+/** `recover_preview`'s input (snake_case inside, as native reads it). */
+export interface RecoverPreviewInput {
+  list: SeatListInput;
+  handovers: SignedHandover[];
+  /** The device the open group's lost mark names, if it has one. */
+  lost: { lost_device_id?: string };
+  devices: RecoverDevice[];
+  /** The channel's device limit; 0 is no limit. */
+  device_ceiling: number;
+}
+
+/** What the review screen and the first native page show. */
+export interface RecoverReview {
+  /** Single use, memory only. */
+  token: string;
+  /** The recovery case, 5 to 9. */
+  row: number;
+  /**
+   * `false`: this device holds no key for the served list's signer, so
+   * nothing here can check who signed it.
+   */
+  signer_known: boolean;
+  signer_user_id: string;
+  signer_device_id: string;
+  base_version: number;
+  /** The version of the list recovery will sign. */
+  version: number;
+  /** Every seat of the base list, sorted. */
+  seats: string[];
+  /** Base seats that are not on the list this device holds. */
+  added: string[];
+  this_device_id: string;
+  /** The device limit the new list will carry; 0 is no limit. */
+  device_cap: number;
+  /** The new list hides older messages from people added later. */
+  history_hidden: boolean;
+  history_boundary?: string;
+  history_boundary_at?: number;
+  pre_history?: PreHistorySetting;
+  held_version?: number;
+  held_signer_device_id?: string;
+  format: number;
+}
+
+/** A list a recovery signed and the reason text it is published with. */
+export interface RecoverSigned {
+  signed: SignedSeatList;
+  /** Empty when the list removes nobody. */
+  reason: string;
+}
+
+/** `recover_preview`'s answer when it is not a refusal. */
+export type RecoverPreview =
+  /** Seated, holding the current list, without a place: ask to be let in. */
+  | { outcome: "ask_admit" }
+  /** The served list verifies under a usable key: adopt it, ask again. */
+  | { outcome: "adopt_first" }
+  /** Already signed; the bytes to publish again. */
+  | ({ outcome: "pending" } & RecoverSigned)
+  | ({ outcome: "review" } & RecoverReview);
+
+/** `recover_commit`'s input. The names are labels and decide nothing. */
+export interface RecoverCommitInput {
+  token: string;
+  /** The base seats the owner kept. */
+  seats: string[];
+  display_names: DisplayName[];
+  device_names: { device_id: string; name: string }[];
+  channel_name?: string;
+}
+
+/** `recover_abandon`'s input: the list the server serves now. */
+export interface RecoverAbandonInput {
+  list: SeatListInput;
+  handovers: SignedHandover[];
+  server_owner_id: string;
+  as_of_epoch?: number;
+  as_of_group_id?: string;
+  as_of_generation?: number;
+}
+
+export type RecoverAbandon =
+  /** The channel has no pending recovery. */
+  | { outcome: "none" }
+  /** The served list is the one this device signed: it was adopted. */
+  | { outcome: "adopted"; verdict: SeatListVerdict }
+  /**
+   * The served list is this device's, beside another handover chain than the
+   * one it was signed over. Nothing changed; ask again later.
+   */
+  | { outcome: "handovers_changed" }
+  | { outcome: "abandoned"; group: "none" | "rolled_back" | "kept" };
+
+export interface TextRecoveryCommandArgs {
+  e2ee_text_seat_list_recover_preview: {
+    channelId: string;
+    userId: string;
+    input: RecoverPreviewInput;
+  };
+  /** Shows the native pages. No channel id: the token names it. */
+  e2ee_text_seat_list_recover_commit: {
+    userId: string;
+    input: RecoverCommitInput;
+  };
+  e2ee_text_seat_list_recover_abandon: {
+    channelId: string;
+    userId: string;
+    input: RecoverAbandonInput;
+  };
+  e2ee_text_seat_list_recover_cancel: Record<never, never>;
+  e2ee_text_recovery_capability: Record<never, never>;
+}
+
+export interface TextRecoveryCommandResult {
+  e2ee_text_seat_list_recover_preview: RecoverPreview;
+  e2ee_text_seat_list_recover_commit: RecoverSigned;
+  e2ee_text_seat_list_recover_abandon: RecoverAbandon;
+  e2ee_text_seat_list_recover_cancel: null;
+  /** 1 while the shell offers owner recovery; anything else is "no". */
+  e2ee_text_recovery_capability: number;
+}
+
+export type _TextRecoveryArgsComplete = Assert<
+  Equal<TextRecoveryCommand, keyof TextRecoveryCommandArgs>
+>;
+export type _TextRecoveryResultComplete = Assert<
+  Equal<TextRecoveryCommand, keyof TextRecoveryCommandResult>
+>;
+/** In neither other list, so no other dispatch reaches one. */
+export type _TextRecoveryDisjoint = Assert<
+  Equal<
+    Extract<
+      TextRecoveryCommand,
+      TextCommand | TextAttachmentCommand | TextChunkedCommand
+    >,
+    never
+  >
+>;
+export type _TextRecoveryArgsAlwaysSent = Assert<
+  Equal<
+    {
+      [C in TextRecoveryCommand]: AlwaysSent<TextRecoveryCommandArgs[C]>;
+    }[TextRecoveryCommand],
+    true
+  >
+>;
+
+/** The recovery commands a flow may call (the bridge asks the other two). */
+export type TextRecoveryFlowCommand = Exclude<
+  TextRecoveryCommand,
+  "e2ee_text_seat_list_recover_cancel" | "e2ee_text_recovery_capability"
+>;
+
+/** What the bridge gives the recovery flow beside the text commands. */
+export interface ProtectedRecoveryPort {
+  invoke<C extends TextRecoveryFlowCommand>(
+    cmd: C,
+    args: TextRecoveryCommandArgs[C],
+  ): Promise<TextRecoveryCommandResult[C]>;
+  /**
+   * Drops an open preview and closes a page sequence. Fire and forget: it
+   * asks nothing of the store and never rejects.
+   */
+  cancel(): void;
+  /**
+   * Whether a NEW recovery may be offered here: this shell answered 1 and
+   * the server advertises the flow. False while either is unknown. It never
+   * gates reading back, resuming or abandoning one already signed.
+   */
+  offered(): boolean;
+  /** Asks the shell if it was not asked yet, then `offered()`. */
+  ask(): Promise<boolean>;
+  /** The server advertises the flow, whatever this shell can do. */
+  advertised(): boolean;
+  /** This sign-in's session id; null while unknown. */
+  sessionId(): string | null;
+  /**
+   * Publishes this device's keys to the server now, whether or not a top-up
+   * is due. Rejects when the server did not take them.
+   */
+  publishKeys(): Promise<void>;
+}
+
 /**
  * The files of one protected send, both lists in `protectedFiles` order.
  * Both empty: the message has files this session does not know, so only the
@@ -1136,6 +1355,17 @@ export const NATIVE_ERROR_TAGS = [
   "attachment_scope_mismatch",
   "attachment_busy",
   "attachment_refetch_limit",
+  // Owner recovery, appended after the transfer and send tags (which are
+  // tables of their own below)
+  "signer_gone",
+  "recovery_pending",
+  "recovery_not_needed",
+  "recovery_blocked_by_device",
+  "recovery_refused_rollback",
+  "recovery_refused_changed",
+  "recovery_list_invalid",
+  "recovery_superseded",
+  "recovery_refused_bounds",
 ] as const;
 
 export type NativeErrorTag = (typeof NATIVE_ERROR_TAGS)[number];
@@ -1184,6 +1414,16 @@ export const TEXT_NATIVE_ERROR_TAGS = [
   "handover_target_invalid",
   "catch_up_leaf_unresolvable",
   "unsupported_envelope_version",
+  // owner recovery
+  "signer_gone",
+  "recovery_pending",
+  "recovery_not_needed",
+  "recovery_blocked_by_device",
+  "recovery_refused_rollback",
+  "recovery_refused_changed",
+  "recovery_list_invalid",
+  "recovery_superseded",
+  "recovery_refused_bounds",
   // existing variants that apply to text groups (design 8.4)
   "mls_group_not_found",
   "mls_unsolicited_welcome",
@@ -1348,7 +1588,27 @@ export type NativeError =
   | { type: "attachment_budget_exceeded" }
   | { type: "attachment_scope_mismatch" }
   | { type: "attachment_busy" }
-  | { type: "attachment_refetch_limit" };
+  | { type: "attachment_refetch_limit" }
+  /**
+   * The served list verifies under a stored key of a device this store marks
+   * revoked. Nothing is adopted: never treated more kindly than `bad_sig`.
+   */
+  | { type: "signer_gone"; user_id: string; device_id: string }
+  /** A recovery signed here is not read back yet; retryable later. */
+  | { type: "recovery_pending"; channel_id: string }
+  | { type: "recovery_not_needed"; channel_id: string }
+  /** Registered devices the served authority lists: use one of them. */
+  | {
+      type: "recovery_blocked_by_device";
+      channel_id: string;
+      device_ids: string[];
+    }
+  | { type: "recovery_refused_rollback"; channel_id: string }
+  | { type: "recovery_refused_changed"; channel_id: string }
+  | { type: "recovery_list_invalid"; channel_id: string }
+  /** Another list won: the pending recovery is gone, verify again. */
+  | { type: "recovery_superseded"; channel_id: string }
+  | { type: "recovery_refused_bounds"; channel_id: string };
 
 /** Plan `TextNativeError`: the text-plane subset of `NativeError`. */
 export type TextNativeError = Extract<
@@ -1656,6 +1916,12 @@ export interface ProtectedChannelsFlag {
    * offers no boundary protect, no history toggle and no wipe.
    */
   historySetting: boolean;
+  /**
+   * `owner_recovery`: only a literal true; absent (an older server) or
+   * malformed is off. Offers a new recovery, together with the shell's own
+   * capability; one already signed is finished whatever it says.
+   */
+  ownerRecovery?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -1728,7 +1994,14 @@ export type ProtectedMessageView =
       /** S3: the message's files, as the decrypt reported them; absent = none. */
       files?: readonly FileMeta[];
     }
-  | { status: "plain" }
+  | {
+      status: "plain";
+      /**
+       * The date messages were shared from was never checked on this device
+       * (`boundary_unchecked`): the row shows, with a caption that says so.
+       */
+      dateUnchecked?: true;
+    }
   | { status: "checking" }
   | { status: "marker"; kind: ProtectedMarkerKind };
 
@@ -1824,6 +2097,245 @@ export interface ProtectedChannelView {
    * a session cap and runs again on the next backward paging that needs it.
    */
   historyWalk: "idle" | "running" | "retry_later";
+  /**
+   * Owner recovery, on the server owner's own devices only (absent for
+   * anyone else). Read it through `recoveryOffer`.
+   */
+  recovery?: ProtectedRecoveryView;
+}
+
+/** A device of this account, as the owner's screens name it. */
+export interface RecoveryOwnDevice {
+  deviceId: string;
+  /** Its session name; null when it has none. */
+  name: string | null;
+  /** Its Ed25519 key; only on devices read from the listing. */
+  key?: string;
+}
+
+/** Why a recovery is not moving, until the next try or a change. */
+export type RecoveryNotice =
+  /**
+   * Another device of this account manages the channel. `deviceIds` may be
+   * empty: the server refused the write without naming one.
+   */
+  | { kind: "other_device"; deviceIds: string[] }
+  /** The server's daily limit of replacement groups is used up. */
+  | { kind: "wait_until_tomorrow"; retryAtMs: number | null }
+  /**
+   * The server serves this device's own list beside another handover chain.
+   * Nothing is lost; it is read again later.
+   */
+  | { kind: "handovers_changed" };
+
+/** What the owner's screens need to know about recovery of one channel. */
+export interface ProtectedRecoveryView {
+  /** This shell and this server offer the recovery flow. */
+  available: boolean;
+  /** A recovery of this channel, started or resumed here, is running now. */
+  running: boolean;
+  /**
+   * Any other owner change of the channel is running (a protect, a change of
+   * members, of devices or of history): no recovery can start beside it.
+   */
+  busy: boolean;
+  /**
+   * What is stored unpublished for the channel: a recovery signed by this
+   * flow, any other change (which has to be finished or discarded first),
+   * or nothing. A recovery an earlier version of the app stored is nothing
+   * here: the flow reads it back and never sends it.
+   */
+  stored: "none" | "recovery" | "other";
+  /**
+   * That other change is a member or device list, which the screens can
+   * finish or discard (`pendingSeats`). False for a protect or a history
+   * wipe: the next owner change of the channel settles those first.
+   */
+  seatChange: boolean;
+  /**
+   * The stored recovery can be sent again: it was made in this session and
+   * native still holds it. Shown whatever the lost mark, the device listing
+   * or the server's advert say now.
+   */
+  resume: boolean;
+  /** `cancelPendingSeats` would end the stored recovery now. */
+  discardable: boolean;
+  /** The server answered that the channel has no open group. */
+  noGroup: boolean;
+  /**
+   * The served list's signer is a device of this account that is no longer
+   * registered (native said so, or a fresh listing lacks it while the server
+   * reports it lost).
+   */
+  signerGone: boolean;
+  /**
+   * This account's registered devices from a listing fetched for this
+   * question; null when it was not read or the fetch failed. A list served
+   * from a cache is never put here.
+   */
+  ownDevices: readonly RecoveryOwnDevice[] | null;
+  notice: RecoveryNotice | null;
+}
+
+/** One person on the review screen. */
+export interface RecoveryPerson {
+  userId: string;
+  /** Both null: the server knows no such user, or shows them to nobody. */
+  displayName: string | null;
+  username: string | null;
+  /** This user: always kept. */
+  self: boolean;
+  /** Not on the list this device holds. */
+  added: boolean;
+  /**
+   * The server said it removed them since the list was signed. Start them
+   * unticked. Never set because a read came back short.
+   */
+  released: boolean;
+}
+
+/** What the review screen shows before the native pages. */
+export interface RecoveryReviewRequest {
+  review: RecoverReview;
+  people: RecoveryPerson[];
+  /** This device, the served signer and the held signer, when named. */
+  devices: RecoveryOwnDevice[];
+  /**
+   * This run started over because the server refused what was signed before
+   * (people were removed meanwhile, or another list landed).
+   */
+  restarted: boolean;
+}
+
+/**
+ * The review screen: the user ids to keep (a subset of `review.seats` that
+ * names this user), or null when the owner closes it. Signs nothing.
+ */
+export type RecoveryReviewer = (
+  request: RecoveryReviewRequest,
+) => Promise<readonly string[] | null>;
+
+/** How a recovery run ended when it did not fail. */
+export type RecoveryResult =
+  /** The list is on the server and this device follows it. */
+  | { kind: "done" }
+  /**
+   * The list landed, but the channel has no group and this device can't make
+   * its first one any more (`firstGroupBlocked`): nobody can send until
+   * another device of the owner recovers the channel.
+   */
+  | { kind: "no_group" }
+  /** The owner closed the review screen or declined a native page. */
+  | { kind: "cancelled" }
+  /** Another native dialog is open, or the pause after a decline runs. */
+  | { kind: "busy" }
+  /** Nothing to recover: the channel was read again as usual. */
+  | { kind: "not_needed" }
+  /** This device only lacked its place in the group and asked for it. */
+  | { kind: "asked_to_join" }
+  | { kind: "other_device"; deviceIds: string[] }
+  | { kind: "wait_until_tomorrow"; retryAfterMs: number | null }
+  /**
+   * What was signed earlier is no longer wanted, or the channel kept
+   * changing: nothing is pending, start again.
+   */
+  | { kind: "changed" }
+  /**
+   * Signed and stored, not confirmed. `network`: no usable answer, offer
+   * resume. `read_back`: the server took it, the app keeps checking.
+   * `handovers_changed`: see `RecoveryNotice`.
+   */
+  | { kind: "pending"; why: "network" | "read_back" | "handovers_changed" };
+
+/** What one read-back of a signed recovery came to. */
+export type RecoverySettled =
+  /** Nothing stored and native holds no recovery. */
+  | { kind: "none" }
+  /** An owner's own run holds it. */
+  | { kind: "running" }
+  /** The server holds this device's list and native follows it. */
+  | { kind: "landed" }
+  /** Another list won. */
+  | { kind: "superseded" }
+  | { kind: "abandoned" }
+  /** Not on the server; the owner may send it again. */
+  | { kind: "waiting" }
+  /** No definite answer: nothing was changed, ask again. */
+  | { kind: "retry"; why: "unanswered" | "handovers_changed" }
+  /**
+   * Native will not follow the server's answer, and asking the same again
+   * changes nothing. The record stays; the owner's own click may end it.
+   */
+  | { kind: "refused"; error: TextFlowFailure };
+
+/** What the manager hands a recovery run. */
+export interface RecoverChannelPlan {
+  /** The manager's lifetime: a run never outlives it. */
+  signal: AbortSignal;
+  /** Re-sends and re-reads of a transient answer before the run stops. */
+  retryBudget: number;
+  review: RecoveryReviewer;
+  /** The base seats the server says it removed (positive evidence only). */
+  released(
+    seats: readonly string[],
+    snapshot: Record<string, unknown>,
+    version: number,
+  ): string[];
+  /** The server refused a list over `version` for naming `users`. */
+  noteReleased(version: number, users: readonly string[]): void;
+  /**
+   * Creates the replacement group (native, then the server). A daily limit
+   * answer is not waited out.
+   */
+  createGroup(supersedes: string, generation: number): Promise<void>;
+  /** The signing step begins (true) or ended without a record (false). */
+  signing(on: boolean): void;
+}
+
+/** `protectedTextOwner.ts`'s recovery flow, injected by the bridge. */
+export interface RecoveryFlows {
+  /** What is stored for the channel (the publish store only). */
+  stored(
+    port: ProtectedTextPort,
+    channelId: string,
+  ): {
+    kind: "none" | "recovery" | "other";
+    sameSession: boolean;
+    discardable: boolean;
+  };
+  /**
+   * Reads back what is signed and not confirmed: adopts, drops or abandons
+   * it. Never sends a list and never creates a group. `body`: a
+   * `GET .../seats` answer fetched for this call; without one it asks once.
+   */
+  settle(
+    ops: GroupOps,
+    port: ProtectedTextPort,
+    channelId: string,
+    body?: unknown,
+  ): Promise<RecoverySettled>;
+  run(
+    ops: GroupOps,
+    port: ProtectedTextPort,
+    channelId: string,
+    plan: RecoverChannelPlan,
+  ): Promise<RecoveryResult>;
+  discard(
+    ops: GroupOps,
+    port: ProtectedTextPort,
+    channelId: string,
+  ): Promise<CancelPendingSeatsResult>;
+  /**
+   * Settles a stored protect or history wipe as every other owner change
+   * does first. Signs nothing and never sends a wipe. A stored change of the
+   * seats is not touched: it may need a reason only its own screen asks for.
+   */
+  settleOther(
+    ops: GroupOps,
+    port: ProtectedTextPort,
+    channelId: string,
+    retryBudget: number,
+  ): Promise<void>;
 }
 
 /** Toasts the manager raises through `port.notify` (D22). */
@@ -1947,6 +2459,8 @@ export interface ProtectedTextPort {
   historySetting?(): boolean;
   /** S3: the files of a send. Optional: without it a send carries none. */
   attachments?: ProtectedAttachmentPort;
+  /** Owner recovery. Optional: without it none is ever offered here. */
+  recovery?: ProtectedRecoveryPort;
 }
 
 /** Why a refresh runs (D8, D26). */
@@ -2143,6 +2657,11 @@ export interface OwnerFlows {
     channelId: string,
     plan: RecoveryPlan,
   ): Promise<void>;
+  /**
+   * The recovery flow of shells and servers that have it. Optional: without
+   * it `recoverOwnership` is the only one.
+   */
+  recovery?: RecoveryFlows;
 }
 
 /** B4 (`protectedTextMessages.ts`) signatures, injected by B5. */
@@ -2261,8 +2780,26 @@ export interface ProtectedTextManagerApi {
   recoverOwnership(channelId: string): Promise<void>;
   /** S2 F3: `OwnerFlows.pendingSeats` (pass-through). */
   pendingSeats(channelId: string): PendingSeats | null;
-  /** S2 F3: `OwnerFlows.cancelPendingSeats` (pass-through). */
-  cancelPendingSeats(channelId: string): CancelPendingSeatsResult;
+  /**
+   * S2 F3: `OwnerFlows.cancelPendingSeats` (pass-through). For a stored
+   * recovery it asks native to end it first, so the answer is a promise.
+   */
+  cancelPendingSeats(
+    channelId: string,
+  ): CancelPendingSeatsResult | Promise<CancelPendingSeatsResult>;
+  /**
+   * Owner recovery on this device, or the resume of one already signed.
+   * Only from the owner's click.
+   */
+  recoverChannel(
+    channelId: string,
+    review: RecoveryReviewer,
+  ): Promise<RecoveryResult>;
+  /**
+   * Reads only the channel's group, at the pace of first-sight checks, for
+   * a list of channels that are not open. Never a full refresh.
+   */
+  readGroupOnly(channelId: string): void;
   /**
    * `files` (S3) only on a manager with `sendsFiles`. A stored entry for
    * `key` is re-sent as stored, its blob ids included, whatever is passed.
@@ -2380,6 +2917,30 @@ export interface ProtectedUiApi {
    * device was lost. Never automatic: only this call starts it.
    */
   recoverOwnership(channelId: string): Promise<void>;
+  /**
+   * Owner recovery where `recoveryOffer` answers `recover` or `resume`
+   * (`old` is `recoverOwnership`). `review` shows the people; the native
+   * pages follow it and are the only confirmation. A resume shows neither
+   * when the signed list can still be sent. Rejects with a
+   * `TextFlowFailure`; everything else is a `RecoveryResult`.
+   */
+  recoverChannel(
+    channelId: string,
+    review: RecoveryReviewer,
+  ): Promise<RecoveryResult>;
+  /**
+   * Checks the stored change `recoveryOffer` answers `change_unsettled`
+   * for: finishes it where the server has it, drops it otherwise. Rejects
+   * with a `TextFlowFailure`.
+   */
+  settleStoredChange(channelId: string): Promise<void>;
+  /** This shell offers owner recovery (its own answer; reactive). */
+  protectedRecoveryCapable(): boolean;
+  /**
+   * For a list of the owner's channels: reads the group of one that is not
+   * open, paced, so its view can say whether recovery is offered.
+   */
+  protectedReadGroup(channelId: string): void;
   /**
    * S2 F3: the channel's stored (unresolved) seat-list publish, or null.
    * U8 offers "Discard this change" while it is non-null (enabled when

@@ -255,6 +255,30 @@ test("U2: a plain row with content or attachments renders what it has", () => {
   }
 });
 
+test("a plain view this device couldn't date keeps that on the ordinary body only", () => {
+  const view = { status: "plain", dateUnchecked: true };
+  for (const capable of [true, false]) {
+    assert.deepEqual(body(view, capable, { content: "hi" }), {
+      kind: "ordinary",
+      dateUnchecked: true,
+    });
+    // Only a literal true is one.
+    for (const other of [undefined, false, 1, "true"]) {
+      assert.deepEqual(
+        body({ status: "plain", dateUnchecked: other }, capable, {
+          content: "hi",
+        }),
+        { kind: "ordinary" },
+      );
+    }
+    // Nothing restored: still the checking line, never an empty message.
+    assert.deepEqual(
+      body(view, capable, EMPTY_ROW),
+      body({ status: "plain" }, capable, EMPTY_ROW),
+    );
+  }
+});
+
 test("FXU: a plain row with any one restored field renders as an ordinary message", () => {
   // Each field the verified reveal puts back, alone on the row (audit C3):
   // a join/leave/pin row, an embed-only row and a forwarded row have no

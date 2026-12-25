@@ -28,6 +28,7 @@ import {
   reasonRefusal,
   validReason,
 } from "@revolt/client/protectedRemovalReasonPolicy";
+import { recoveryCovers } from "@revolt/client/protectedResecurePolicy";
 import {
   type SeatDiscardOutcome,
   type SeatReleaseCause,
@@ -56,6 +57,10 @@ import { Avatar } from "@revolt/ui/components/design/Avatar";
 import { Button } from "@revolt/ui/components/design/Button";
 import { type DialogProps, Dialog } from "@revolt/ui/components/design/Dialog";
 import { CircularProgress } from "@revolt/ui/components/design/LoadingProgress";
+import {
+  ProtectedRecoveryCard,
+  readRecoveryOffer,
+} from "@revolt/ui/components/features/protected/ProtectedRecoveryCard";
 import { Column } from "@revolt/ui/components/layout/Column";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
@@ -370,8 +375,19 @@ export function ProtectedSeatPickerModal(
   );
   const poisoned = () => view()?.native?.state === "poisoned";
 
-  /** S2 (R27): the server reported revoked owner devices (owner reads). */
+  /** What recovery offers for this channel; the pill's reading. */
+  const recovery = createMemo(() =>
+    readRecoveryOffer(bridgeUi(), props.channel.id),
+  );
+  /** What that leaves out of this screen. */
+  const covered = () => recoveryCovers(recovery());
+  /**
+   * S2 (R27): the server reported revoked owner devices (owner reads). Left
+   * out only while this device is offered the recovery flow or runs it: that
+   * writes a new list of those devices itself.
+   */
   const revoked = () => {
+    if (covered().ownerDevices) return false;
     const r = snapshot()?.revoked_owner_devices;
     return viewerIsOwner() && Array.isArray(r) && r.length > 0;
   };
@@ -703,6 +719,10 @@ export function ProtectedSeatPickerModal(
           <Notice role="alert">{settingsCopy.ownerOnly()}</Notice>
         </Show>
 
+        <Show when={viewerIsOwner()}>
+          <ProtectedRecoveryCard channel={props.channel} disabled={pending()} />
+        </Show>
+
         {/* S2 R27: the server reports revoked owner devices (owner only). */}
         <Show when={revoked()}>
           <Alert role="alert" data-revoked-owner-devices>
@@ -881,11 +901,14 @@ export function ProtectedSeatPickerModal(
         </Show>
 
         {/* F3 / D40: a stored change wins over the picks here (4.9). Not
-            while a send runs: that send's own change is stored meanwhile. */}
+            while a send runs: that send's own change is stored meanwhile.
+            Not for a recovery that is signed or runs: its own card
+            continues or discards it. */}
         <Show
           when={
             viewerIsOwner() &&
             !pending() &&
+            !covered().storedChange &&
             (stored() !== null || reasonWanted())
           }
         >

@@ -12,7 +12,10 @@
 //      `modals.tsx` has ONE arm for it, before `default` (which only logs,
 //      so a missing arm never opens), rendering `ProtectedDeviceCapModal`;
 //  R2  the same for `protected_owner_review` (S2-D41) and
-//      `ProtectedOwnerReviewModal`.
+//      `ProtectedOwnerReviewModal`;
+//  R3  the same for `protected_recovery_review` and
+//      `ProtectedRecoveryReviewModal`, whose props also pin the request it
+//      shows and the callback that gets its one answer.
 //
 // Point `PROTECTED_MODAL_TYPES_FILE` or `PROTECTED_MODALS_FILE` at another
 // copy (a known-bad control) to check that instead; it must fail.
@@ -43,6 +46,8 @@ interface Registration {
   props: string;
   modal: string;
   file: string;
+  /** Props after `type` and `channel`, as written. */
+  extra?: readonly string[];
 }
 
 function assertRegistered(r: Registration) {
@@ -68,7 +73,7 @@ function assertRegistered(r: Registration) {
   assert.match(
     modalSource,
     new RegExp(
-      `export interface ${r.props} \\{\\s*type: "${r.id}";\\s*channel: Channel;\\s*\\}`,
+      `export interface ${r.props} \\{\\s*type: "${r.id}";\\s*channel: Channel;\\s*${(r.extra ?? []).map((p) => `${escape(p)}\\s*`).join("")}\\}`,
     ),
   );
   assert.match(
@@ -113,6 +118,19 @@ describe("S2 protected modals are registered (lane L9)", () => {
       props: "ProtectedOwnerReviewProps",
       modal: "ProtectedOwnerReviewModal",
       file: "ProtectedOwnerReview",
+    });
+  });
+
+  it("R3 protected_recovery_review: union member, props and one switch arm", () => {
+    assertRegistered({
+      id: "protected_recovery_review",
+      props: "ProtectedRecoveryReviewProps",
+      modal: "ProtectedRecoveryReviewModal",
+      file: "ProtectedRecoveryReview",
+      extra: [
+        "request: RecoveryReviewRequest;",
+        "answer: (kept: readonly string[] | null) => void;",
+      ],
     });
   });
 });
