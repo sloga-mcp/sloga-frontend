@@ -2253,8 +2253,12 @@ export type RecoveryResult =
   | { kind: "no_group" }
   /** The owner closed the review screen or declined a native page. */
   | { kind: "cancelled" }
-  /** Another native dialog is open, or the pause after a decline runs. */
-  | { kind: "busy" }
+  /**
+   * Another native dialog is open, or the pause after a decline runs.
+   * `settling`: neither, but a commit of this device for the channel has had
+   * no answer for as long as the run waits for one.
+   */
+  | { kind: "busy"; settling?: true }
   /** Nothing to recover: the channel was read again as usual. */
   | { kind: "not_needed" }
   /** This device only lacked its place in the group and asked for it. */

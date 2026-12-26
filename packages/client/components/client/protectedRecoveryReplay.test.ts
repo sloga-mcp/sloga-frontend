@@ -18,7 +18,7 @@ import {
   spawn,
 } from "node:child_process";
 import { createHash, createPublicKey, verify } from "node:crypto";
-import { existsSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { after, test } from "node:test";
 
@@ -28,7 +28,11 @@ import type {
   MlsMemberDevice,
   MlsPublishKeyPackages,
 } from "./e2ee";
-import { HISTORY_UPDATE_TRIES, ProtectedTextManager } from "./protectedText.ts";
+import {
+  HIDDEN_HISTORY_WAIT_MS,
+  HISTORY_UPDATE_TRIES,
+  ProtectedTextManager,
+} from "./protectedText.ts";
 import { textGroupId } from "./protectedTextIds.ts";
 import {
   _resetMessageFlowsForTest,
@@ -40,6 +44,7 @@ import {
   _resetOwnerFlowsForTest,
   cancelPendingSeats,
   moveOwnerKey,
+  OWN_COMMIT_WAIT_MS,
   pendingSeats,
   protect,
   recoverOwnership,
@@ -88,6 +93,8 @@ const OWNER = "01HZXAAAAAAAAAAAAAAAAAAAAA";
 const MEMBER = "01HZXBBBBBBBBBBBBBBBBBBBBB";
 /** Seated only by the scenario that adds somebody later. */
 const NEWCOMER = "01HZXCCCCCCCCCCCCCCCCCCCCC";
+/** A second member, in the scenarios about history. */
+const WITNESS = "01HZXDDDDDDDDDDDDDDDDDDDDD";
 const CAP = 5;
 const PREFIX = "@@replay ";
 /** How long a scenario waits for the devices to settle. */
@@ -108,6 +115,57 @@ const DEPS: ProtectedTextManagerDeps = {
   messages: { encryptAndSend, decryptRow, markerForError },
   requestBackupRefresh: () => undefined,
 };
+
+/**
+ * The app's flow modules keep what is under way per user and channel in
+ * module scope: in the app one process is one device. Every device here loads
+ * a copy of its own, or two devices of one user would share that state and
+ * the second to start a flow would be turned away before it did anything.
+ */
+let copies = 0;
+async function ownDeps(): Promise<ProtectedTextManagerDeps> {
+  const n = ++copies;
+  const owner = (await import(
+    `./protectedTextOwner.ts?device=${n}`
+  )) as typeof import("./protectedTextOwner.ts");
+  const messages = (await import(
+    `./protectedTextMessages.ts?device=${n}`
+  )) as typeof import("./protectedTextMessages.ts");
+  return {
+    owner: {
+      protect: owner.protect,
+      setSeats: owner.setSeats,
+      signOwnerDevices: owner.signOwnerDevices,
+      moveOwnerKey: owner.moveOwnerKey,
+      pendingSeats: owner.pendingSeats,
+      cancelPendingSeats: owner.cancelPendingSeats,
+      recoverOwnership: owner.recoverOwnership,
+      setHistory: owner.setHistory,
+      recovery: owner.recoveryFlows,
+    },
+    messages: {
+      encryptAndSend: messages.encryptAndSend,
+      decryptRow: messages.decryptRow,
+      markerForError: messages.markerForError,
+    },
+    requestBackupRefresh: () => undefined,
+  };
+}
+
+/**
+ * SLOGA_REPLAY_TRACE names a file: every engine command and every request to
+ * the stand-in is written there, one line each, for reading a failed run.
+ */
+const TRACE = process.env.SLOGA_REPLAY_TRACE ?? "";
+
+function trace(who: string, what: string, data: unknown): void {
+  if (TRACE === "") return;
+  const text = (JSON.stringify(data) ?? "undefined").replace(
+    /[A-Za-z0-9+/=]{44,}/g,
+    (run) => `${run.slice(0, 8)}~`,
+  );
+  appendFileSync(TRACE, `${who.slice(0, 6)} ${what} ${text.slice(0, 1400)}\n`);
+}
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -131,6 +189,8 @@ class Engine {
   readonly #waiting = new Map<number, Waiter>();
   #next = 1;
   #stderr = "";
+  /** The device it serves, for the trace. */
+  label = "engine";
   readonly ready: Promise<string[]>;
 
   constructor() {
@@ -149,6 +209,9 @@ class Engine {
     });
     this.#child.stderr.on("data", (chunk: Buffer) => {
       this.#stderr = (this.#stderr + chunk.toString()).slice(-4000);
+      for (const line of chunk.toString().split("\n")) {
+        if (line !== "") trace(this.label, "stderr", line);
+      }
     });
     createInterface({ input: this.#child.stdout }).on("line", (line) => {
       if (!line.startsWith(PREFIX)) return;
@@ -172,8 +235,18 @@ class Engine {
   /** One command; rejects with the engine's own error object. */
   call<T = unknown>(cmd: string, args: unknown = {}): Promise<T> {
     const id = this.#next++;
+    if (cmd !== "e2ee_text_state") trace(this.label, `> ${cmd}`, args);
     return new Promise<T>((resolve, reject) => {
-      this.#waiting.set(id, { resolve: (v) => resolve(v as T), reject });
+      this.#waiting.set(id, {
+        resolve: (v) => {
+          if (cmd !== "e2ee_text_state") trace(this.label, `< ${cmd} ok`, v);
+          resolve(v as T);
+        },
+        reject: (e) => {
+          trace(this.label, `< ${cmd} ERR`, e);
+          reject(e);
+        },
+      });
       this.#child.stdin.write(`${JSON.stringify({ id, cmd, args })}\n`);
     });
   }
@@ -373,7 +446,7 @@ function textGroupIdV2(channelId: string, generation: number, salt: string) {
  * - the stored Welcome route, messages and the audit log.
  */
 class Server {
-  readonly users = new Set<string>([OWNER, MEMBER, NEWCOMER]);
+  readonly users = new Set<string>([OWNER, MEMBER, NEWCOMER, WITNESS]);
   readonly identities = new Map<string, Map<string, Listing>>();
   readonly keyPackages = new Map<string, MlsPublishKeyPackages>();
   readonly devices = new Map<string, Device>();
@@ -385,6 +458,8 @@ class Server {
   historySetting = false;
   /** Every list write that changed the stored row. */
   listWrites = 0;
+  /** The list body of every seat PUT that arrived, taken or not. */
+  readonly received: string[] = [];
   seq = 0;
 
   // Fault knobs.
@@ -397,6 +472,12 @@ class Server {
   swallowed: { caller: Caller; body: unknown; reason: string | null }[] = [];
   /** What `GET .../seats` serves instead of the stored list. */
   serveInstead: StoredList | null = null;
+  /**
+   * Devices whose history links are answered as there already, and dropped.
+   * What they sent is kept in `droppedLinks`: it left the device.
+   */
+  readonly linksDropped = new Set<string>();
+  readonly droppedLinks: HistoryLinkWire[] = [];
 
   register(userId: string, keys: Listing, packages: MlsPublishKeyPackages) {
     const own = this.identities.get(userId) ?? new Map<string, Listing>();
@@ -438,6 +519,24 @@ class Server {
     body: unknown,
     reason: string | null,
   ): TextApiResponse {
+    const route = `${method} ${path.replace(CH, "CH")}`;
+    try {
+      const answer = this.#handle(caller, method, path, body, reason);
+      trace(caller.deviceId, `server ${route} ${answer.status}`, answer.body);
+      return answer;
+    } catch (e) {
+      trace(caller.deviceId, `server ${route} THREW`, String(e));
+      throw e;
+    }
+  }
+
+  #handle(
+    caller: Caller,
+    method: string,
+    path: string,
+    body: unknown,
+    reason: string | null,
+  ): TextApiResponse {
     if (!this.identities.get(caller.userId)?.has(caller.deviceId)) {
       return refusal(401, "InvalidSession");
     }
@@ -451,6 +550,9 @@ class Server {
       return this.#putList(caller, data, true, reason);
     }
     if (route === `PUT /channels/${CH}/seats`) {
+      if (isRecord(body) && typeof body.body === "string") {
+        this.received.push(body.body);
+      }
       if (this.swallowSeatPuts) {
         this.swallowed.push({ caller, body: structuredClone(body), reason });
         return ok();
@@ -519,6 +621,10 @@ class Server {
     }
     if (!this.historySetting) return refusal(400, "FeatureDisabled");
     if (!this.seated.has(caller.userId)) return refusal(403, "NotSeated");
+    if (this.linksDropped.has(caller.deviceId)) {
+      this.droppedLinks.push(link);
+      return refusal(409, "HistoryLinkExists");
+    }
     if (epoch > group.current_epoch) {
       return invalid("history_link.epoch is past the group's current epoch");
     }
@@ -1105,6 +1211,29 @@ for (let g = 0; g < 8; g++) V1_IDS.set(g, await textGroupId(CH, g));
 /** Thrown where a scenario closes the app in the middle of a call. */
 class AppClosed extends Error {}
 
+/** What a closed app gets back: nothing, ever. */
+function never<T>(): Promise<T> {
+  return new Promise<T>(() => undefined);
+}
+
+/** Something a scenario waits behind until it is opened. */
+function latch(): { wait: Promise<void>; open: () => void } {
+  let open = () => {};
+  const wait = new Promise<void>((resolve) => (open = resolve));
+  return { wait, open };
+}
+
+/**
+ * Where a scenario keeps a device's Updates back: the engine builds the
+ * commit at once, and the app hears of it, and so sends it, only after
+ * `send`. Until then that device's work on the channel stands still.
+ */
+interface UpdateGate {
+  send: Promise<void>;
+  /** Commits built so far. */
+  built: number;
+}
+
 class Port implements ProtectedTextPort {
   readonly selfUserId: string;
   readonly selfDeviceId: string;
@@ -1113,13 +1242,29 @@ class Port implements ProtectedTextPort {
   readonly logs: string[] = [];
   /** Virtual time the app slept, so a backoff costs no real wait. */
   #slept = 0;
-  /** Set by a scenario: what happens around the native recovery commit. */
-  afterCommit: (() => void) | null = null;
+  /**
+   * Set by a scenario: what happens once the native recovery commit has
+   * answered, before the app hears of it.
+   */
+  afterCommit: (() => void | Promise<void>) | null = null;
+  /** What this run of the app asked for, in order: `api` and `native`. */
+  readonly journal: string[] = [];
+  /** The body of every list a recovery commit of this run signed. */
+  readonly signed: string[] = [];
+  #closed = false;
   /** The app never gets as far as making a group natively. */
   failCreates = false;
   /** Set by a scenario: this device's own Updates fail, and are counted. */
   failUpdates = false;
   failedUpdates = 0;
+  /** Set by a scenario: this device's Updates are kept back. */
+  update: UpdateGate | null = null;
+  /**
+   * A wait of this length is the app's limit on work that is under way, so
+   * it is waited out: cut short like the others it would end before the work
+   * it limits has had one answer from the engine.
+   */
+  limit: number | null = null;
   readonly recovery: ProtectedRecoveryPort;
   readonly server: Server;
   readonly engine: Engine;
@@ -1142,11 +1287,17 @@ class Port implements ProtectedTextPort {
         cmd: C,
         args: TextRecoveryCommandArgs[C],
       ): Promise<TextRecoveryCommandResult[C]> => {
+        if (this.#closed) return never();
+        this.journal.push(`native ${cmd}`);
         const answer = await engine.call<TextRecoveryCommandResult[C]>(
           cmd,
           args,
         );
-        if (cmd === "e2ee_text_seat_list_recover_commit") this.afterCommit?.();
+        if (cmd === "e2ee_text_seat_list_recover_commit") {
+          this.signed.push((answer as { signed: { body: string } }).signed.body);
+          await this.afterCommit?.();
+        }
+        if (this.#closed) return never();
         return answer;
       },
       cancel: () => {
@@ -1161,10 +1312,21 @@ class Port implements ProtectedTextPort {
     };
   }
 
+  /**
+   * The app is closed. Nothing it still has under way reaches the engine or
+   * the server from here on, and nothing comes back to it: no answer on its
+   * way, no error either, and no wait of its ends.
+   */
+  close(): void {
+    this.#closed = true;
+  }
+
   invoke<C extends TextCommand>(
     cmd: C,
     args: TextCommandArgs[C],
   ): Promise<TextCommandResult[C]> {
+    if (this.#closed) return never();
+    if (cmd !== "e2ee_text_state") this.journal.push(`native ${cmd}`);
     if (this.failCreates && cmd === "e2ee_text_group_create") {
       return Promise.reject(new AppClosed("closed before the create"));
     }
@@ -1172,9 +1334,24 @@ class Port implements ProtectedTextPort {
       this.failedUpdates += 1;
       return Promise.reject({ type: "busy" });
     }
-    return this.engine.call<TextCommandResult[C]>(cmd, args);
+    if (this.update !== null && cmd === "e2ee_text_update") {
+      const gate = this.update;
+      return this.engine
+        .call<TextCommandResult[C]>(cmd, args)
+        .then(async (answer) => {
+          gate.built += 1;
+          await gate.send;
+          return this.#closed ? never<TextCommandResult[C]>() : answer;
+        });
+    }
+    return this.engine
+      .call<TextCommandResult[C]>(cmd, args)
+      .then((answer) =>
+        this.#closed ? never<TextCommandResult[C]>() : answer,
+      );
   }
-  pinCallIdentities(userId: string, targets: string[]): Promise<string[]> {
+  async pinCallIdentities(userId: string, targets: string[]): Promise<string[]> {
+    if (this.#closed) return never();
     return this.engine.call<string[]>("replay_pin_identities", {
       selfUserId: this.selfUserId,
       userId,
@@ -1192,6 +1369,8 @@ class Port implements ProtectedTextPort {
     body?: unknown,
     headers?: Readonly<Record<string, string>>,
   ): Promise<TextApiResponse> {
+    if (this.#closed) return never();
+    this.journal.push(`api ${method} ${path}`);
     return this.server.handle(
       { userId: this.selfUserId, deviceId: this.selfDeviceId },
       method,
@@ -1207,8 +1386,12 @@ class Port implements ProtectedTextPort {
   sleep(ms: number, signal: AbortSignal): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       if (signal.aborted) return reject(new Error("aborted"));
+      if (this.#closed) return;
       this.#slept += ms;
-      const timer = setTimeout(resolve, 5);
+      // The wait for a commit of this device is a real one too: it ends with
+      // an answer that takes real time.
+      const real = ms === this.limit || ms === OWN_COMMIT_WAIT_MS;
+      const timer = setTimeout(resolve, real ? ms : 5);
       signal.addEventListener("abort", () => {
         clearTimeout(timer);
         reject(new Error("aborted"));
@@ -1216,6 +1399,7 @@ class Port implements ProtectedTextPort {
     });
   }
   log(level: string, msg: string, ids: TextLogIds) {
+    trace(this.selfDeviceId, `log ${level} ${msg}`, ids);
     this.logs.push(`${level} ${msg} ${JSON.stringify(ids)}`);
     if (this.logs.length > 400) this.logs.shift();
   }
@@ -1232,7 +1416,14 @@ class Port implements ProtectedTextPort {
   displayNames(userIds: string[]) {
     return userIds.map((user_id) => ({
       user_id,
-      name: user_id === OWNER ? "Olga" : user_id === MEMBER ? "Marek" : "Nina",
+      name:
+        user_id === OWNER
+          ? "Olga"
+          : user_id === MEMBER
+            ? "Marek"
+            : user_id === WITNESS
+              ? "Dana"
+              : "Nina",
     }));
   }
   store = {
@@ -1283,14 +1474,16 @@ class Device {
   static async start(
     server: Server,
     userId: string,
-    deps: ProtectedTextManagerDeps = DEPS,
+    given?: ProtectedTextManagerDeps,
   ): Promise<Device> {
+    const deps = given ?? (await ownDeps());
     const engine = new Engine();
     await engine.ready;
     const enrolled = await engine.call<{
       keys: Listing;
       key_packages: MlsPublishKeyPackages;
     }>("replay_enroll", { userId });
+    engine.label = enrolled.keys.device_id;
     server.register(userId, enrolled.keys, enrolled.key_packages);
     const device = new Device(server, engine, userId, enrolled.keys, deps);
     server.devices.set(device.id, device);
@@ -1319,8 +1512,14 @@ class Device {
    * The app is closed and opened again: memory is gone on both sides, the
    * engine's store stays, and local storage stays unless `wipeStorage`.
    */
-  async relaunch(wipeStorage = false): Promise<void> {
+  /** The app is closed, whatever it was doing. */
+  close(): void {
     this.manager.dispose();
+    this.port.close();
+  }
+
+  async relaunch(wipeStorage = false): Promise<void> {
+    this.close();
     await this.engine.call("replay_restart");
     this.port = new Port(
       this.server,
@@ -1351,13 +1550,13 @@ class Device {
 
   /** The device is lost: off the account, its process ended. */
   lose(): void {
-    this.manager.dispose();
+    this.close();
     this.server.removeDevice(this.userId, this.id);
     this.engine.stop();
   }
 
   stop(): void {
-    this.manager.dispose();
+    this.close();
     this.server.devices.delete(this.id);
     this.engine.stop();
   }
@@ -1402,6 +1601,14 @@ interface World {
   b: Device;
   /** The member's device. */
   m: Device;
+  /**
+   * The second member's device, where the scenario has one. Which devices
+   * write the link into an epoch is a matter of who gets there first, and a
+   * message of a user who wrote one is no proof of the key it carries. None
+   * of this device's links reaches the server, so what its user wrote is
+   * proof to a newcomer whoever else wrote links.
+   */
+  d: Device | null;
   all: Device[];
 }
 
@@ -1411,7 +1618,14 @@ interface World {
  * device were let in.
  */
 async function world(
-  o: { history?: true; deps?: ProtectedTextManagerDeps } = {},
+  o: {
+    history?: true;
+    deps?: ProtectedTextManagerDeps;
+    /** The member joins last, and the Update it then owes is kept back. */
+    joining?: UpdateGate;
+    /** A second member is there (`World.d`). */
+    witness?: true;
+  } = {},
 ): Promise<World> {
   _resetOwnerFlowsForTest();
   _resetMessageFlowsForTest();
@@ -1421,26 +1635,55 @@ async function world(
   const a = await Device.start(server, OWNER, o.deps);
   const b = await Device.start(server, OWNER);
   const m = await Device.start(server, MEMBER);
-  const all = [a, b, m];
-  await a.manager.protect(CH, [MEMBER], CAP);
+  const d = o.witness === true ? await Device.start(server, WITNESS) : null;
+  if (d !== null) server.linksDropped.add(d.id);
+  const others = d === null ? [b] : [b, d];
+  const all = [a, b, m, ...(d === null ? [] : [d])];
+  await a.manager.protect(CH, d === null ? [MEMBER] : [MEMBER, WITNESS], CAP);
   await until("the first group is on the server", () => server.openGroup() !== null, [a]);
-  await Promise.all([m.manager.open(CH), b.manager.open(CH)]);
+  const placed = async (devices: Device[]) => {
+    for (const device of devices) {
+      if (!(await holdsPlace(device, server))) return false;
+    }
+    return true;
+  };
+  if (o.joining !== undefined) {
+    await Promise.all(others.map((device) => device.manager.open(CH)));
+    await until(
+      "the others hold a place and are at rest",
+      async () =>
+        (await placed(others)) && (await quiet(server, [a, ...others])),
+      [a, ...others],
+    );
+    m.port.update = o.joining;
+    await m.manager.open(CH);
+    // The member's device stands still behind its Update: it is not asked
+    // to read anything again here.
+    await until("the member holds a place", () => placed([m]), [a, ...others]);
+    return { server, a, b, m, d, all };
+  }
+  await Promise.all([m, ...others].map((device) => device.manager.open(CH)));
   await until(
-    "the member and the second owner device hold a place",
-    async () => (await holdsPlace(m, server)) && (await holdsPlace(b, server)),
+    "the member and the others hold a place",
+    () => placed([m, ...others]),
     all,
   );
-  return { server, a, b, m, all };
+  return { server, a, b, m, d, all };
 }
 
 function stopAll(devices: Device[]): void {
   for (const device of devices) device.stop();
 }
 
-/** Run the owner's click until it has nothing left to do. */
+/**
+ * Run the owner's click until it has nothing left to do. The engine signs
+ * nothing while a commit this device built is still on its way; the app waits
+ * for that by itself, so `busy` is an end like any other here.
+ */
 async function recoverToTheEnd(device: Device): Promise<RecoveryResult> {
   let result = await device.recover();
-  for (let n = 0; n < 5 && result.kind === "pending"; n++) {
+  for (let n = 0; n < 5; n++) {
+    if (result.kind !== "pending") break;
     await device.refresh();
     result = await device.recover();
   }
@@ -1454,6 +1697,26 @@ async function follows(device: Device, server: Server): Promise<boolean> {
     n.seat_list?.version === server.list?.version &&
     n.seat_list?.signer_device_id === server.list?.signer_device_id
   );
+}
+
+/**
+ * Nothing of the joins is left to do: every one of `devices` holds the open
+ * group at the server's epoch, owes no Update and has no commit staged.
+ */
+async function quiet(server: Server, devices: Device[]): Promise<boolean> {
+  const open = server.openGroup();
+  if (open === null) return false;
+  for (const device of devices) {
+    const n = await device.native();
+    if (n.state !== "active" || n.group_id !== open.id) return false;
+    if (n.epoch !== open.current_epoch) return false;
+    if (n.update_due || n.update_required) return false;
+    const staged = await device.engine.call("e2ee_text_pending_commit", {
+      groupId: open.id,
+    });
+    if (staged !== null) return false;
+  }
+  return true;
 }
 
 /** The member's app follows a new signer, confirming it where it is asked. */
@@ -1520,8 +1783,9 @@ test("plain recovery: read-back, then a member's device is let in and follows", 
     await until("the recovering device follows its own list", () => follows(w.b, w.server), [w.b]);
     await memberFollows(w, w.b.id);
     await until("the member holds a place in the open group", () => holdsPlace(w.m, w.server), [w.b, w.m]);
-    const counts = await w.b.engine.call<Record<string, number>>("replay_counts");
-    assert.equal(counts.e2ee_text_seat_list_recover_commit, 1);
+    // Not by the engine's count: that has every time it was asked, and it is
+    // asked again where a commit of its own was still on its way.
+    assert.equal(w.b.port.signed.length, 1, "signed once");
   } finally {
     stopAll([w.b, w.m]);
   }
@@ -1531,22 +1795,59 @@ test("the app is closed between the native commit and its own store", { skip: SK
   const w = await world();
   try {
     const before = w.server.list?.version ?? 0;
+    const writes = w.server.listWrites;
     w.a.lose();
-    w.b.port.afterCommit = () => {
-      throw new AppClosed("closed after the commit");
-    };
-    await assert.rejects(w.b.recover());
+    const closed = w.b.port;
+    closed.afterCommit = () => w.b.close();
+    // The call never comes back: nobody is there to hear it.
+    void w.b.recover().catch(() => undefined);
+    await until(
+      "the engine holds the list it signed",
+      async () =>
+        closed.signed.length === 1 &&
+        (await w.b.native()).recovery_pending === true,
+    );
     assert.equal(w.server.list?.version, before, "nothing was sent");
-    assert.equal((await w.b.native()).recovery_pending, true);
-    // Nothing of the run was stored by the app; the engine holds the record
+    assert.equal(closed.signed.length, 1);
+    const abandon = "native e2ee_text_seat_list_recover_abandon";
+    const commit = "native e2ee_text_seat_list_recover_commit";
+    const counts = () =>
+      w.b.engine.call<Record<string, number>>("replay_counts");
+    const count = async (cmd: string) => (await counts())[cmd] ?? 0;
+    // The closed app asks its engine for nothing more, by the engine's own
+    // count and with time to do it. Only this test reads state and counts.
+    const atClose = await counts();
+    await new Promise<void>((r) => setTimeout(r, 1_000));
+    const since = await counts();
+    for (const n of [atClose, since]) {
+      delete n.e2ee_text_state;
+      delete n.replay_counts;
+    }
+    assert.deepEqual(since, atClose, "the closed app did nothing");
+    assert.equal(await count("e2ee_text_seat_list_recover_abandon"), 0);
+    // Nothing of the run was stored by the app; the engine holds the record.
+    // What was signed never left the device, so the app that is opened again
+    // asks the server first, gives that list up and the owner starts over:
+    // a second list at the same version, and the only one the server sees.
     await w.b.relaunch(true);
     const result = await recoverToTheEnd(w.b);
     assert.deepEqual(result, { kind: "done" });
     assert.equal(w.server.list?.version, before + 1);
     assert.equal(w.server.list?.signer_device_id, w.b.id);
     await until("the device follows its list", () => follows(w.b, w.server), [w.b]);
-    const counts = await w.b.engine.call<Record<string, number>>("replay_counts");
-    assert.equal(counts.e2ee_text_seat_list_recover_commit, 1, "signed once");
+    const run = w.b.port.journal;
+    const gaveUp = run.indexOf(abandon);
+    const asked = run.indexOf(`api GET /channels/${CH}/seats`);
+    assert.ok(asked !== -1 && asked < gaveUp, "given up after a fresh read");
+    assert.ok(gaveUp < run.indexOf(commit), "and before it signed again");
+    assert.equal(await count("e2ee_text_seat_list_recover_abandon"), 1);
+    assert.equal(w.b.port.signed.length, 1);
+    assert.notEqual(w.b.port.signed[0], closed.signed[0]);
+    assert.equal(parseList(closed.signed[0])?.version, before + 1);
+    assert.equal(parseList(w.b.port.signed[0])?.version, before + 1);
+    assert.equal(w.server.listWrites, writes + 1, "one list landed");
+    assert.equal(w.server.list?.body, w.b.port.signed[0], "the second one");
+    assert.ok(!w.server.received.includes(closed.signed[0]), "never sent");
   } finally {
     stopAll([w.b, w.m]);
   }
@@ -1565,8 +1866,7 @@ test("the list landed and its answer was lost", { skip: SKIP }, async () => {
     assert.equal(w.server.listWrites, writes + 1, "one list landed");
     assert.equal(w.server.list?.version, before + 1);
     await until("the device follows its list", () => follows(w.b, w.server), [w.b]);
-    const counts = await w.b.engine.call<Record<string, number>>("replay_counts");
-    assert.equal(counts.e2ee_text_seat_list_recover_commit, 1, "signed once");
+    assert.equal(w.b.port.signed.length, 1, "signed once");
   } finally {
     stopAll([w.b, w.m]);
   }
@@ -1579,24 +1879,67 @@ test("two devices recover at once: one list, one group, the loser follows at epo
     await c.manager.open(CH);
     await until("the third owner device holds a place", () => holdsPlace(c, w.server), [w.a, c]);
     const before = w.server.list?.version ?? 0;
+    const writes = w.server.listWrites;
     const old = w.server.openGroup();
     w.a.lose();
+    // Neither hears of its own signed list before the other has signed too,
+    // so both go to the server with a list for the same version.
+    let signed = 0;
+    let go = () => {};
+    const both = new Promise<void>((resolve) => (go = resolve));
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      go();
+    }, 20_000);
+    for (const device of [w.b, c]) {
+      device.port.afterCommit = () => {
+        signed += 1;
+        if (signed === 2) go();
+        return both;
+      };
+    }
     const [first, second] = await Promise.allSettled([w.b.recover(), c.recover()]);
+    clearTimeout(timer);
     const kinds = [first, second].map((r) =>
       r.status === "fulfilled" ? r.value.kind : "rejected",
     );
+    trace("test", "two recoveries", [first, second]);
+    assert.equal(timedOut, false, `neither gave up on the other (${kinds})`);
+    assert.equal(signed, 2, `both signed (${kinds})`);
+    assert.equal(w.b.port.signed.length, 1);
+    assert.equal(c.port.signed.length, 1);
+    assert.notEqual(w.b.port.signed[0], c.port.signed[0], "two lists");
+    assert.equal(parseList(w.b.port.signed[0])?.version, before + 1);
+    assert.equal(parseList(c.port.signed[0])?.version, before + 1);
     assert.equal(w.server.list?.version, before + 1, `one list won (${kinds})`);
+    assert.equal(w.server.listWrites, writes + 1, "the server took one");
     const winner = w.server.list?.signer_device_id === w.b.id ? w.b : c;
     const loser = winner === w.b ? c : w.b;
+    assert.equal(w.server.list?.body, winner.port.signed[0]);
+    const [won, lost] = winner === w.b ? [first, second] : [second, first];
+    assert.deepEqual(won, { status: "fulfilled", value: { kind: "done" } });
+    // Its owner confirmed the pages: they are told who has the channel now.
+    assert.deepEqual(lost, {
+      status: "fulfilled",
+      value: { kind: "other_device", deviceIds: [] },
+    });
     const open = w.server.openGroup();
     assert.ok(open !== null && old !== null);
     assert.equal(open.generation, old.generation + 1);
     assert.equal(open.created_by.device_id, winner.id);
     // Both made the same derived id. The loser's own copy of it must be gone
     // before the winner's Welcome for that id can be taken.
+    // To the loser the winner's list is an owner change like any other: it
+    // is the owner who says yes to it.
     await until(
       "the loser holds no recovery and follows the winner's list",
-      () => follows(loser, w.server),
+      async () => {
+        if (loser.manager.stateOf(CH)?.ownerChangePending === true) {
+          await loser.manager.confirmOwnerChange(CH).catch(() => undefined);
+        }
+        return follows(loser, w.server);
+      },
       [winner, loser],
     );
     await until(
@@ -1607,7 +1950,15 @@ test("two devices recover at once: one list, one group, the loser follows at epo
       },
       [winner, loser],
     );
-    assert.equal(w.server.listWrites >= 2, true);
+    assert.equal(w.server.listWrites, writes + 1, "still one list");
+    const counts = (device: Device) =>
+      device.engine.call<Record<string, number>>("replay_counts");
+    const ofLoser = await counts(loser);
+    const ofWinner = await counts(winner);
+    assert.equal(loser.port.signed.length, 1, "nothing more was signed");
+    assert.equal(winner.port.signed.length, 1);
+    assert.equal(ofLoser.e2ee_text_seat_list_recover_abandon, 1, "rolled back once");
+    assert.equal(ofWinner.e2ee_text_seat_list_recover_abandon ?? 0, 0);
   } finally {
     stopAll([w.b, c, w.m]);
   }
@@ -1655,16 +2006,49 @@ test("the first group never landed, the list then became v2", { skip: SKIP }, as
     const stale = (await a.native()).group_id;
     assert.equal(stale, await textGroupId(CH, 0));
 
-    // A is gone for a while. B recovers, moves the list on, and is lost
-    // before it made a group.
+    // A is gone for a while. B recovers and moves the list on. Its own group
+    // never reaches the server either (a list is signed only by a device
+    // that holds a place in one), and it is lost before one did.
     const packages = server.keyPackages.get(a.id);
     assert.ok(packages !== undefined);
-    a.manager.dispose();
+    a.close();
     server.removeDevice(OWNER, a.id);
-    b.port.failCreates = true;
     assert.deepEqual(await recoverToTheEnd(b), { kind: "done" });
+    await until(
+      "the second device made a group of its own",
+      async () => (await b.native()).state === "active",
+      [b],
+    );
+    assert.equal(server.openGroup(), null, "which never landed either");
+    // The app signs nothing in this state: while the server has not taken
+    // the device's own first group, its read of the served list is refused.
+    // The list A meets on its return is therefore made on B's engine and
+    // sent as B, with no app in between.
+    await assert.rejects(b.manager.setSeats(CH, [OWNER, MEMBER], CAP), {
+      source: "native",
+      error: { type: "malformed_text_payload", reason: "structure" },
+    });
     server.formatsV2 = true;
-    await b.manager.setSeats(CH, [MEMBER], CAP);
+    const held = server.list;
+    assert.ok(held !== null);
+    const salted = await b.engine.call("e2ee_text_seat_list_sign", {
+      channelId: CH,
+      userId: OWNER,
+      seats: [OWNER, MEMBER],
+      deviceCap: CAP,
+      serverList: { version: held.version, body: held.body },
+      format: 2,
+      authority: null,
+      recovery: false,
+      history: null,
+      historyBoundary: null,
+      preHistory: null,
+      wipeCount: null,
+      channelName: "general",
+      displayNames: b.port.displayNames([OWNER, MEMBER]),
+    });
+    const sent = await b.port.api("PUT", `/channels/${CH}/seats`, salted);
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
     assert.equal(server.list?.signer_device_id, b.id);
     assert.ok(server.list?.body.startsWith("sloga-seat-list-v2"));
     assert.equal(server.openGroup(), null, "nobody made a group");
@@ -1682,6 +2066,10 @@ test("the first group never landed, the list then became v2", { skip: SKIP }, as
     assert.equal(n.generation, 0);
     assert.notEqual(n.group_id, stale);
     assert.equal(n.recovery_pending, undefined);
+    assert.ok(
+      a.port.journal.includes("native e2ee_text_mark_left"),
+      "the first group was given up",
+    );
   } finally {
     stopAll(lost ? [a] : [a, b]);
   }
@@ -1703,10 +2091,24 @@ test("a dishonest server serves the lost device's older list", { skip: SKIP }, a
     assert.notEqual(n.seat_list?.signer_device_id, w.b.id, "nothing adopted");
     // It turns honest: the same bytes land and are read back
     w.server.swallowSeatPuts = false;
+    const sent = w.server.swallowed.map((p) =>
+      isRecord(p.body) ? p.body.body : null,
+    );
     const landed = w.server.applySwallowed();
     assert.ok(landed.length > 0 && landed.every((r) => r.status === 200));
-    assert.deepEqual(await recoverToTheEnd(w.b), { kind: "done" });
+    assert.equal(w.server.list?.body, sent[0], "the bytes signed then");
+    // The server tells every device that the list changed, so the app may
+    // have read it back by itself before the click: the click then finds
+    // nothing left to recover.
+    const again = await recoverToTheEnd(w.b);
+    assert.ok(
+      again.kind === "done" || again.kind === "not_needed",
+      JSON.stringify(again),
+    );
     await until("the device follows its list", () => follows(w.b, w.server), [w.b]);
+    const counts = await w.b.engine.call<Record<string, number>>("replay_counts");
+    assert.equal(w.b.port.signed.length, 1, "signed once");
+    assert.equal(counts.e2ee_text_seat_list_recover_abandon ?? 0, 0);
     // Afterwards the older list is served again: it is never followed back
     w.server.serveInstead = old;
     await w.b.refresh();
@@ -1780,64 +2182,203 @@ async function sends(
   };
 }
 
-/** `row` as `device` shows it once there is nothing left to look up. */
+/**
+ * `rows` as `device` shows them once there is nothing left to look up. They
+ * come as one page of history, so what the device looks up for one of them
+ * it looks up knowing the others.
+ */
+async function readsPage(
+  device: Device,
+  rows: ProtectedMessageRow[],
+): Promise<ProtectedMessageView[]> {
+  const view = (row: ProtectedMessageRow) => device.port.messages.get(row.id);
+  device.manager.decryptHistory(CH, rows);
+  await until(
+    "the messages are decided",
+    () => rows.every((row) => (view(row)?.status ?? "pending") !== "pending"),
+    [device],
+  );
+  return rows.map((row) => view(row)!);
+}
+
+/** `row` alone, the same way. */
 async function reads(
   device: Device,
   row: ProtectedMessageRow,
 ): Promise<ProtectedMessageView> {
-  const view = () => device.port.messages.get(row.id);
-  device.manager.decryptHistory(CH, [row]);
-  await until(
-    "the message is decided",
-    () => (view()?.status ?? "pending") !== "pending",
-    [device],
-  );
-  return view()!;
+  return (await readsPage(device, [row]))[0];
 }
 
 /**
- * History is hidden and no Update follows it, a message is sent, history is
- * shown again, another message is sent, and only then somebody is added.
- * Answers what that newcomer's app shows for the two messages.
+ * History is hidden and none of the owner's Updates for it gets through.
+ * Answers the message `from` then sends, in the epoch from before.
  */
-async function addedAfterHiding(deps: ProtectedTextManagerDeps) {
-  const w = await world({ history: true, deps });
+async function hiddenWithoutUpdate(
+  w: World,
+  from: Device,
+): Promise<ProtectedMessageRow> {
+  const { a, server } = w;
+  // A device that joined owes an Update of its own. One still on its way
+  // would begin an epoch in the middle of what follows.
+  await until("the joins have settled", () => quiet(server, w.all), w.all);
+  const epoch = server.openGroup()!.current_epoch;
+  for (const d of w.all) d.port.failUpdates = true;
+  await a.manager.setHistoryVisible(CH, false);
+  await until(
+    "every Update of the hiding was tried",
+    () => a.port.failedUpdates >= HISTORY_UPDATE_TRIES,
+    [a],
+  );
+  await until("the owner follows the hiding", () => follows(a, server), [a]);
+  await until("the sender does", () => follows(from, server), [from]);
+  assert.equal((await a.native()).history_setting, "hidden");
+  const hidden = await sends(from, "while history was hidden", 1);
+  assert.equal(hidden.encrypted?.epoch, epoch, "in the epoch from before");
+  for (const d of w.all) d.port.failUpdates = false;
+  return hidden;
+}
+
+/** What one device makes of the epoch a commit began. */
+interface Begun {
+  device: string;
+  /** Why its engine builds no link into it; null where it does. */
+  refused: unknown;
+  link: boolean;
+  /** Its app sent one, taken by the server or not. */
+  sent: boolean;
+}
+
+/**
+ * History is hidden while the Update the member owes for its join is on its
+ * way. That commit was built under the list from before; it reaches the
+ * server after the hiding list did and before the owner's own Update, which
+ * loses to it. Answers the message `from` then sends in the epoch that
+ * Update began, and what every device makes of that epoch.
+ */
+async function hiddenUnderAJoin(
+  w: World,
+  from: Device,
+  joining: UpdateGate,
+  join: { open: () => void },
+): Promise<{ hidden: ProtectedMessageRow; begun: Begun[] }> {
+  const { a, b, m, server } = w;
+  const group = server.openGroup()!;
+  await until("the member's Update is built", () => joining.built >= 1);
+  const before = group.current_epoch;
+  assert.ok(
+    await quiet(server, w.all.filter((device) => device !== m)),
+    "nothing else is under way",
+  );
+  const version = server.list?.version ?? 0;
+  const own = latch();
+  const owners: UpdateGate = { send: own.wait, built: 0 };
+  a.port.update = owners;
+  const hiding = a.manager.setHistoryVisible(CH, false).then(
+    () => null,
+    (error: unknown) => error,
+  );
+  await until("the owner's Update for the hiding is built", () => owners.built >= 1);
+  assert.equal(server.list?.version, version + 1, "the hiding list landed");
+  assert.equal(group.current_epoch, before, "and no commit since");
+  join.open();
+  await until("the member's Update won", () => group.current_epoch === before + 1);
+  const won = group.commits.find((c) => c.epoch === before + 1);
+  assert.equal(won?.committer.device_id, m.id);
+  m.port.update = null;
+  own.open();
+  trace("test", "the hiding call", await hiding);
+  a.port.update = null;
+  await until("the devices are at rest again", () => quiet(server, w.all), w.all);
+  assert.equal(group.current_epoch, before + 1, "the owner's began none");
+  await until("the member follows the hiding", () => follows(m, server), [m]);
+  await until("the sender does", () => follows(from, server), [from]);
+  assert.equal((await m.native()).history_setting, "hidden");
+  assert.equal((await a.native()).history_setting, "hidden");
+  const hidden = await sends(from, "while history was hidden", 1);
+  assert.equal(hidden.encrypted?.epoch, before + 1, "in the epoch it began");
+  // No link into an epoch is built by a device that holds it as hidden.
+  const begun: Begun[] = [];
+  const name = (device: Device) =>
+    device === a
+      ? "owner"
+      : device === b
+        ? "owner, second device"
+        : device === m
+          ? "member who joined"
+          : "second member";
+  for (const device of w.all) {
+    const built = await device.engine.call<{ link: unknown; refused: unknown }>(
+      "e2ee_text_history_link_build",
+      { groupId: group.id, epoch: before + 1, candidates: [] },
+    );
+    begun.push({
+      device: name(device),
+      refused: built.refused,
+      link: built.link !== null,
+      sent: [...server.links, ...server.droppedLinks].some(
+        (l) => l.epoch === before + 1 && l.writer_device_id === device.id,
+      ),
+    });
+  }
+  trace("test", "the epoch the join's Update began", {
+    epoch: before + 1,
+    now: group.current_epoch,
+    begun,
+  });
+  return { hidden, begun };
+}
+
+/**
+ * History is hidden and no Update of the owner follows it at once, a message
+ * is sent, history is shown again, another message is sent, and only then
+ * somebody is added. Answers what that newcomer's app shows for the two
+ * messages. With `raced` it is the member's Update from its join that gets
+ * in the way of the owner's (`hiddenUnderAJoin`).
+ */
+async function addedAfterHiding(deps: ProtectedTextManagerDeps, raced = false) {
+  const join = latch();
+  const joining: UpdateGate = { send: join.wait, built: 0 };
+  const w = await world({
+    history: true,
+    deps,
+    witness: true,
+    ...(raced ? { joining } : {}),
+  });
   const all = [...w.all];
   try {
     const { a, server } = w;
+    const from = w.d!;
     const settled = () => follows(a, server);
-    await until("the owner follows the list", settled, [a]);
+    if (!raced) await until("the owner follows the list", settled, [a]);
     assert.equal((await a.native()).history_setting, "visible");
-    const epoch = server.openGroup()!.current_epoch;
+    a.port.limit = HIDDEN_HISTORY_WAIT_MS;
+    // Both messages are the second member's (`World.d`).
+    const under = raced ? await hiddenUnderAJoin(w, from, joining, join) : null;
+    const hidden = under?.hidden ?? (await hiddenWithoutUpdate(w, from));
+    const epoch = hidden.encrypted?.epoch ?? -1;
+    assert.equal(server.openGroup()!.current_epoch, epoch, "no epoch since");
 
-    for (const d of w.all) d.port.failUpdates = true;
-    await a.manager.setHistoryVisible(CH, false);
-    await until(
-      "every Update of the hiding was tried",
-      () => a.port.failedUpdates >= HISTORY_UPDATE_TRIES,
-      [a],
-    );
-    await until("the owner follows the hiding", settled, [a]);
-    await until("the member does", () => follows(w.m, server), [w.m]);
-    assert.equal((await a.native()).history_setting, "hidden");
-    const hidden = await sends(a, "while history was hidden", 1);
-    assert.equal(hidden.encrypted?.epoch, epoch, "in the epoch from before");
-
-    for (const d of w.all) d.port.failUpdates = false;
     await a.manager.setHistoryVisible(CH, true);
     await until("the owner follows the showing", settled, [a]);
     assert.equal((await a.native()).history_setting, "visible");
     // With the landing: one epoch that is hidden, and the first shown one.
-    const shown = deps === DEPS ? epoch + 2 : epoch;
+    // Without it: the epoch from before, or after the join's Update the one
+    // the owner's device begins for the showing.
+    const shown = deps === DEPS ? epoch + 2 : raced ? epoch + 1 : epoch;
     await until(
       "the epochs of the change are there",
       async () => (await a.native()).epoch === shown,
       [a],
     );
     assert.equal(server.openGroup()!.current_epoch, shown);
-    const after = await sends(a, "after history was shown again", 2);
+    await until(
+      "the sender is there too",
+      async () => (await from.native()).epoch === shown,
+      [from],
+    );
+    const after = await sends(from, "after history was shown again", 2);
 
-    await a.manager.setSeats(CH, [MEMBER, NEWCOMER], CAP);
+    await a.manager.setSeats(CH, [OWNER, MEMBER, WITNESS, NEWCOMER], CAP);
     const c = await Device.start(server, NEWCOMER);
     all.push(c);
     await c.manager.open(CH);
@@ -1856,19 +2397,21 @@ async function addedAfterHiding(deps: ProtectedTextManagerDeps) {
       () => server.links.some((l) => l.epoch === joined),
       [a],
     );
-    // The member was there and reads both, whatever the newcomer may.
+    // The owner was there and reads both, whatever the newcomer may.
     const texts = [];
     for (const row of [hidden, after]) {
-      const view = await reads(w.m, row);
+      const view = await reads(a, row);
       texts.push(view.status === "ok" ? view.text : view.status);
     }
     assert.deepEqual(texts, [
       "while history was hidden",
       "after history was shown again",
     ]);
+    const [hiddenView, afterView] = await readsPage(c, [hidden, after]);
     return {
       epoch,
-      links: server.links,
+      // Every link that left a device, the dropped ones included.
+      sentLinks: () => [...server.links, ...server.droppedLinks],
       native: () =>
         c.engine.call("e2ee_text_decrypt", {
           channelId: CH,
@@ -1879,8 +2422,9 @@ async function addedAfterHiding(deps: ProtectedTextManagerDeps) {
           live: false,
           blobIds: [],
         }),
-      after: await reads(c, after),
-      hidden: await reads(c, hidden),
+      after: afterView,
+      hidden: hiddenView,
+      begun: under?.begun ?? [],
       stop: () => stopAll(all),
     };
   } catch (err) {
@@ -1898,7 +2442,37 @@ test("a message sent while history was hidden is not readable for a member added
     assert.ok(!JSON.stringify(w.hidden).includes("while history was hidden"));
     // Nor by its engine, which was handed no key of that epoch.
     await assert.rejects(w.native(), { type: "unknown_epoch" });
-    assert.ok(!w.links.some((l) => l.prev_epoch === w.epoch));
+    assert.ok(!w.sentLinks().some((l) => l.prev_epoch === w.epoch));
+  } finally {
+    w.stop();
+  }
+});
+
+// The owner's Update for the hiding never begins an epoch here: the member's
+// own, built before the hiding, wins. The message goes into the epoch that
+// commit began.
+test("a join's Update wins while history is hidden: a message sent then is not readable for a member added later", { skip: SKIP }, async () => {
+  const w = await addedAfterHiding(DEPS, true);
+  try {
+    assert.ok(w.after.status === "ok", JSON.stringify(w.after));
+    assert.equal(w.after.text, "after history was shown again");
+    assert.notEqual(w.hidden.status, "ok");
+    assert.ok(!JSON.stringify(w.hidden).includes("while history was hidden"));
+    // The member's Update was built under the list from before the hiding, so
+    // its own device holds the epoch as a shown one and builds a link into it.
+    // The real server refuses such a commit (`stale_seat_list`,
+    // delta/src/routes/mls/commits_submit.rs:430), which the stand-in does not
+    // model. The app does not lean on that: the step that lands the hiding
+    // keeps the epoch's key from the newcomer, as asserted below.
+    const hiddenHere = { refused: "hidden", link: false, sent: false };
+    assert.deepEqual(w.begun, [
+      { device: "owner", ...hiddenHere },
+      { device: "owner, second device", ...hiddenHere },
+      { device: "member who joined", refused: null, link: true, sent: true },
+      { device: "second member", ...hiddenHere },
+    ]);
+    await assert.rejects(w.native(), { type: "unknown_epoch" });
+    assert.ok(!w.sentLinks().some((l) => l.prev_epoch === w.epoch));
   } finally {
     w.stop();
   }
@@ -1912,7 +2486,22 @@ test("control: without landing the hiding first, that message is readable for th
     assert.ok(w.after.status === "ok", JSON.stringify(w.after));
     assert.ok(w.hidden.status === "ok", JSON.stringify(w.hidden));
     assert.equal(w.hidden.text, "while history was hidden");
-    assert.ok(w.links.some((l) => l.prev_epoch === w.epoch));
+    assert.ok(w.sentLinks().some((l) => l.prev_epoch === w.epoch));
+  } finally {
+    w.stop();
+  }
+});
+
+// The join case without the step. The member's device holds the epoch its
+// own Update began as a shown one, so once history is shown again it hands
+// that epoch's key on.
+test("control: the join case without landing the hiding first, that message is readable for the new member", { skip: SKIP }, async () => {
+  const w = await addedAfterHiding(WITHOUT_LANDING, true);
+  try {
+    assert.ok(w.after.status === "ok", JSON.stringify(w.after));
+    assert.ok(w.hidden.status === "ok", JSON.stringify(w.hidden));
+    assert.equal(w.hidden.text, "while history was hidden");
+    assert.ok(w.sentLinks().some((l) => l.prev_epoch === w.epoch));
   } finally {
     w.stop();
   }

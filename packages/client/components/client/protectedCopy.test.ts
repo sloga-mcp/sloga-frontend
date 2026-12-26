@@ -711,6 +711,7 @@ const RECOVERY_RESULTS: RecoveryResult[] = [
   { kind: "no_group" },
   { kind: "cancelled" },
   { kind: "busy" },
+  { kind: "busy", settling: true },
   { kind: "not_needed" },
   { kind: "asked_to_join" },
   { kind: "changed" },
@@ -868,6 +869,15 @@ test("owner recovery: every result reads as something, but a cancel", () => {
   assert.equal(recoveryResultCopy({ kind: "superseded" }, []), lost());
   // Away from the card's buttons the text says where they are.
   assert.match(recoveryCopy.unfinished(), /Open channel settings/);
+  // A commit of this device that is not answered yet is not a dialog.
+  assert.match(
+    recoveryResultCopy({ kind: "busy" }, []) ?? "",
+    /^Another confirmation is open, or you just declined this one\./,
+  );
+  assert.equal(
+    recoveryResultCopy({ kind: "busy", settling: true }, []),
+    "This device is still finishing another change. Try again in a moment.",
+  );
   // The two ways to be waiting for the server are told apart.
   assert.notEqual(
     recoveryResultCopy({ kind: "pending", why: "network" }, []),

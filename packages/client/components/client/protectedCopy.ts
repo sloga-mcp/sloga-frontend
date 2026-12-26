@@ -1112,6 +1112,9 @@ export function recoveryResultCopy(
     case "cancelled":
       return null;
     case "busy":
+      if (result.settling === true) {
+        return t`This device is still finishing another change. Try again in a moment.`;
+      }
       return t`Another confirmation is open, or you just declined this one. Wait 30 seconds, then try again.`;
     case "not_needed":
       return t`This channel doesn't need to be recovered.`;

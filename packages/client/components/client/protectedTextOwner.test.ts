@@ -20,6 +20,8 @@ import {
   discardRecovery,
   freeFirstGroup,
   moveOwnerKey,
+  OWN_COMMIT_WAIT_MS,
+  OWN_COMMIT_WAITS,
   ownerKeyMoveTargets,
   pendingSeats,
   proposedOwnerDevices,
@@ -5273,6 +5275,8 @@ interface World {
   entry(): Record<string, unknown> | null;
 }
 
+const PENDING_COMMIT = "e2ee_text_pending_commit";
+
 const deviceRow = (id: string, name: string | null = null) => ({
   device_id: id,
   ed25519_key: `K-${id.slice(0, 2)}`,
@@ -5478,6 +5482,7 @@ function world(over: Partial<World> = {}): World {
           ...(w.record === null ? {} : { recovery_pending: true }),
         })),
       e2ee_text_seat_list_verify: verify,
+      [PENDING_COMMIT]: () => answer(PENDING_COMMIT, () => null),
       e2ee_text_mark_left: () =>
         answer("mark_left", () => {
           w.leaf = null;
@@ -6711,6 +6716,167 @@ test("recovery: declined, busy and a dropped token leave nothing behind", async 
   assert.deepEqual(await w.run(), { kind: "done" });
   assert.equal(w.reviews.length, 2);
   assert.equal(w.reviews[1].restarted, false, "nothing was refused");
+});
+
+test("recovery: a commit of this device that is still on its way is waited for, then the pages are asked for again", async () => {
+  // The group held here, or the open one: they differ.
+  for (const staged of [G_LOST, G_NEXT]) {
+    let looks = 0;
+    const w = world({
+      over: {
+        [RECOVER.commit]: () => {
+          if (looks < 4) throw { type: "busy" };
+          return undefined;
+        },
+        [PENDING_COMMIT]: () => {
+          const { groupId } = w.h.invokes.at(-1)!.args;
+          if (groupId !== staged) return null;
+          return ++looks < 4 ? { epoch: 2, commit_b64: "C" } : null;
+        },
+      },
+    });
+    w.group!.group_id = G_NEXT;
+    assert.deepEqual(await w.run(), { kind: "done" });
+    assert.equal(cmds(w.h, RECOVER.commit).length, 2);
+    assert.equal(
+      w.h.sleeps.filter((ms) => ms === OWN_COMMIT_WAIT_MS).length,
+      3,
+    );
+    assert.equal(w.reviews.length, 1, "the owner reviews once");
+    assert.equal(w.signs, 1);
+    // Nobody is let in while it waits.
+    assert.deepEqual(w.signing, [true, false]);
+  }
+});
+
+test("recovery: a commit that stays on its way ends the wait, and the owner is told that, not of a dialog", async () => {
+  const w = world({
+    over: {
+      [RECOVER.commit]: () => {
+        throw { type: "busy" };
+      },
+      [PENDING_COMMIT]: () => ({ epoch: 2, commit_b64: "C" }),
+    },
+  });
+  assert.deepEqual(await w.run(), { kind: "busy", settling: true });
+  assert.equal(
+    w.h.sleeps.filter((ms) => ms === OWN_COMMIT_WAIT_MS).length,
+    OWN_COMMIT_WAITS,
+  );
+  assert.equal(cmds(w.h, RECOVER.commit).length, 1);
+  assert.equal(w.entry(), null);
+  assert.deepEqual(w.signing, [true, false]);
+  // Stopped while it waits: nothing is asked for any more.
+  const s = world({ over: w.over });
+  const look = s.over[PENDING_COMMIT]!;
+  s.over[PENDING_COMMIT] = (n) => {
+    if (n === 2) s.abort.abort();
+    return look(n);
+  };
+  await assert.rejects(s.run(), { source: "client", reason: "aborted" });
+  assert.equal(cmds(s.h, RECOVER.commit).length, 1);
+});
+
+test("recovery: busy with no commit on its way is an open or declined dialog: asked once more, without a wait", async () => {
+  for (const over of [
+    {},
+    // What can't be read is no commit on its way.
+    {
+      [PENDING_COMMIT]: () => {
+        throw { type: "storage", code: "x" };
+      },
+    },
+  ]) {
+    const w = world({
+      over: {
+        ...over,
+        [RECOVER.commit]: () => {
+          throw { type: "busy" };
+        },
+      },
+    });
+    assert.deepEqual(await w.run(), { kind: "busy" });
+    assert.equal(cmds(w.h, RECOVER.commit).length, 2);
+    assert.equal(w.h.sleeps.includes(OWN_COMMIT_WAIT_MS), false);
+  }
+  // The commit ended just before it was looked for.
+  const ended = world({
+    over: {
+      [RECOVER.commit]: (n) => {
+        if (n === 1) throw { type: "busy" };
+        return undefined;
+      },
+    },
+  });
+  assert.deepEqual(await ended.run(), { kind: "done" });
+  assert.equal(ended.reviews.length, 1);
+});
+
+test("recovery: overtaken after the review, the owner is told that another device manages the channel; a list of this device is still nothing to recover", async () => {
+  const notNeeded = (n: number) => {
+    if (n > 1) throw { type: "recovery_not_needed" };
+    return undefined;
+  };
+  for (const own of [false, true]) {
+    const other = lostList({
+      version: 5,
+      body: "other",
+      signature: "OTHER",
+      signer_device_id: own ? MY_DEV : "cc".repeat(16),
+    });
+    const want = own
+      ? { kind: "not_needed" }
+      : { kind: "other_device", deviceIds: [] };
+    // Refused by the server because the other list was there first.
+    const refused = world({
+      put: [{ landed: false, reply: res(409, { type: "Conflict" }) }],
+      over: { [RECOVER.preview]: notNeeded },
+    });
+    refused.over["GET seats"] = () => {
+      if (puts(refused.h).length > 0) refused.list = other;
+      return undefined;
+    };
+    assert.deepEqual(await refused.run(), want);
+    assert.equal(refused.signs, 1);
+    assert.equal(refused.entry(), null);
+    // Followed here while the native pages were open.
+    const during = world({
+      over: {
+        [RECOVER.preview]: notNeeded,
+        [RECOVER.commit]: () => {
+          during.list = other;
+          throw { type: "seat_list_behind", channel_id: CH, have: 4, need: 5 };
+        },
+      },
+    });
+    assert.deepEqual(await during.run(), want);
+    // Signed in an earlier run, and refused when this one sent it again.
+    const resumed = world({
+      createFails: [{ source: "transport" }],
+      put: [{ landed: false, reply: res(409, { type: "Conflict" }) }],
+    });
+    assert.deepEqual(await resumed.run(), { kind: "pending", why: "network" });
+    resumed.over["GET seats"] = () => {
+      if (puts(resumed.h).length > 0) resumed.list = other;
+      return undefined;
+    };
+    resumed.over[RECOVER.preview] = () => {
+      if (resumed.record === null) throw { type: "recovery_not_needed" };
+      return undefined;
+    };
+    assert.deepEqual(await resumed.run(), want);
+    assert.equal(resumed.signs, 1);
+  }
+  // Nobody was asked anything: there was nothing to recover.
+  const first = world({
+    list: lostList({ signer_device_id: "cc".repeat(16) }),
+    over: {
+      [RECOVER.preview]: () => {
+        throw { type: "recovery_not_needed" };
+      },
+    },
+  });
+  assert.deepEqual(await first.run(), { kind: "not_needed" });
 });
 
 test("recovery: what the engine answers instead of a review", async () => {

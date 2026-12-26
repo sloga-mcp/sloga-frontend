@@ -12895,6 +12895,10 @@ msgid "Another confirmation is open, or you just declined this one. Wait 30 seco
 msgstr "Another confirmation is open, or you just declined this one. Wait 30 seconds, then try again."
 
 #: components/client/protectedCopy.ts
+msgid "This device is still finishing another change. Try again in a moment."
+msgstr "This device is still finishing another change. Try again in a moment."
+
+#: components/client/protectedCopy.ts
 msgid "This channel doesn't need to be recovered."
 msgstr "This channel doesn't need to be recovered."
 

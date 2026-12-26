@@ -2827,6 +2827,10 @@ export const RECOVERY_NAME_PACE_MS = 600;
 const RECOVERY_RESTARTS = 3;
 /** Read-backs right after an accepted write before the manager takes over. */
 const RECOVERY_READ_BACKS = 4;
+/** Between two looks at a commit of this device a recovery waits for. */
+export const OWN_COMMIT_WAIT_MS = 400;
+/** Such waits in one run, about ten seconds in all. */
+export const OWN_COMMIT_WAITS = 25;
 /**
  * How long a list that went out without an answer is waited for once it is
  * given up: the server retries one write for up to 10 s, so a read after
@@ -3493,8 +3497,11 @@ export async function discardRecovery(
 /** What a step of a run asks for next: a result, or the preview again. */
 type RecoveryStep =
   | RecoveryResult
-  /** `refused`: a list that was already signed was refused by the server. */
-  | { kind: "restart"; refused?: true };
+  /**
+   * `refused`: a list that was already signed was refused by the server.
+   * `overtaken`: the channel changed after the owner had reviewed it.
+   */
+  | { kind: "restart"; refused?: true; overtaken?: true };
 
 /**
  * `RecoveryFlows.run`: owner recovery on this device, or the resume of one
@@ -3538,6 +3545,7 @@ async function recoverySteps(
   if (older !== null) return older;
 
   let restarted = false;
+  let overtaken = false;
   const before = await settleOnce(ctx);
   switch (before.kind) {
     case "landed":
@@ -3556,6 +3564,7 @@ async function recoverySteps(
       const step = await resumeRecovery(ctx, plan);
       if (step.kind !== "restart") return step;
       restarted = step.refused === true;
+      overtaken = restarted;
       break;
     }
     default:
@@ -3563,9 +3572,10 @@ async function recoverySteps(
   }
 
   for (let n = 0; n < RECOVERY_RESTARTS; n++) {
-    const step = await signAndPublish(ctx, plan, restarted);
+    const step = await signAndPublish(ctx, plan, restarted, overtaken);
     if (step.kind !== "restart") return step;
     restarted ||= step.refused === true;
+    overtaken ||= restarted || step.overtaken === true;
   }
   return { kind: "changed" };
 }
@@ -3889,11 +3899,72 @@ async function readPeople(
   return names;
 }
 
-/** Preview, review, the native pages, then store and publish. */
+/** A group of the channel holds a commit of this device with no answer yet. */
+async function ownCommitOpen(
+  ctx: Ctx,
+  group: OpenGroup | null,
+): Promise<boolean> {
+  try {
+    const n = await ctx.port.invoke("e2ee_text_state", {
+      channelId: ctx.channelId,
+    });
+    for (const groupId of new Set([n.group_id, group?.groupId])) {
+      if (typeof groupId !== "string") continue;
+      const staged = await ctx.port.invoke("e2ee_text_pending_commit", {
+        groupId,
+      });
+      if (staged !== null) return true;
+    }
+  } catch {
+    // Not known: native is asked again and says what it says
+  }
+  return false;
+}
+
+/**
+ * Asks native to sign, once no commit of this device is on its way. Native
+ * says `busy` to three things alike: such a commit, another open dialog, and
+ * the pause after a declined one. It keeps only the first where the app can
+ * read it, and that one ends by itself, so it is waited for. Native shows no
+ * page before it says `busy`, and the token stays good.
+ */
+async function signWhenFree(
+  ctx: Ctx,
+  group: OpenGroup | null,
+  sign: () => Promise<RecoverSigned>,
+): Promise<{ out: RecoverSigned } | { busy: RecoveryResult }> {
+  let waits = 0;
+  for (let askAgain = true; ; ) {
+    try {
+      return { out: await sign() };
+    } catch (e) {
+      if (nativeTag(e) !== "busy") throw e;
+    }
+    let waited = false;
+    while (await ownCommitOpen(ctx, group)) {
+      if (waits === OWN_COMMIT_WAITS) {
+        return { busy: { kind: "busy", settling: true } };
+      }
+      waits += 1;
+      waited = true;
+      await pause(ctx, OWN_COMMIT_WAIT_MS);
+    }
+    if (waited) continue;
+    // It may have ended between native's answer and the look at it.
+    if (!askAgain) return { busy: { kind: "busy" } };
+    askAgain = false;
+  }
+}
+
+/**
+ * Preview, review, the native pages, then store and publish. `overtaken`:
+ * the owner went through a review in this run and the channel changed since.
+ */
 async function signAndPublish(
   ctx: Ctx,
   plan: RecoverChannelPlan,
   restarted: boolean,
+  overtaken: boolean,
 ): Promise<RecoveryStep> {
   const { port } = ctx;
   const recovery = port.recovery;
@@ -3914,6 +3985,16 @@ async function signAndPublish(
     const s = await settleOnce(ctx);
     if (s.kind === "refused") throw s.error;
     return { kind: "restart" };
+  }
+  if (
+    answer.kind === "not_needed" &&
+    overtaken &&
+    snap.list !== null &&
+    !isOwn(ctx, snap.list)
+  ) {
+    // Another device of this account got there first: that is what the owner
+    // is told, not that there was nothing to do.
+    return { kind: "other_device", deviceIds: [] };
   }
   if (answer.kind !== "review") return answer;
   const { review } = answer;
@@ -3976,34 +4057,39 @@ async function signAndPublish(
   try {
     let out: RecoverSigned;
     try {
-      out = await recovery.invoke("e2ee_text_seat_list_recover_commit", {
-        userId: port.selfUserId,
-        input: {
-          token: review.token,
-          seats: review.seats.filter((id) => keep.has(id)),
-          display_names: review.seats.flatMap((id) => {
-            const p = names.get(id);
-            return p === undefined
-              ? []
-              : [{ user_id: id, name: p.displayName ?? p.username }];
-          }),
-          device_names: own.devices.flatMap((d) => {
-            const name = own.names.get(d.device_id);
-            return name === undefined ? [] : [{ device_id: d.device_id, name }];
-          }),
-          ...(ctx.channelName ? { channel_name: ctx.channelName } : {}),
-        },
-      });
+      const signed = await signWhenFree(ctx, group, () =>
+        recovery.invoke("e2ee_text_seat_list_recover_commit", {
+          userId: port.selfUserId,
+          input: {
+            token: review.token,
+            seats: review.seats.filter((id) => keep.has(id)),
+            display_names: review.seats.flatMap((id) => {
+              const p = names.get(id);
+              return p === undefined
+                ? []
+                : [{ user_id: id, name: p.displayName ?? p.username }];
+            }),
+            device_names: own.devices.flatMap((d) => {
+              const name = own.names.get(d.device_id);
+              return name === undefined
+                ? []
+                : [{ device_id: d.device_id, name }];
+            }),
+            ...(ctx.channelName ? { channel_name: ctx.channelName } : {}),
+          },
+        }),
+      );
+      if ("busy" in signed) return signed.busy;
+      out = signed.out;
     } catch (e) {
       const err = nativeErrorOf(e);
       if (err?.type === "declined") return { kind: "cancelled" };
-      if (err?.type === "busy") return { kind: "busy" };
       // The store moved during the pages, or the token was dropped.
       if (
         err?.type === "seat_list_behind" ||
         (err?.type === "invalid_argument" && err.field === "token")
       ) {
-        return { kind: "restart" };
+        return { kind: "restart", overtaken: true };
       }
       throw e;
     }
