@@ -67,6 +67,7 @@ import type {
   ProtectedTextPort,
   RecoveryResult,
   RecoveryReviewer,
+  RecoveryReviewRequest,
   SignedAuthority,
   SignedHandover,
   TextApiResponse,
@@ -98,6 +99,28 @@ const NEWCOMER = "01HZXCCCCCCCCCCCCCCCCCCCCC";
 /** A second member, in the scenarios about history. */
 const WITNESS = "01HZXDDDDDDDDDDDDDDDDDDDDD";
 const CAP = 5;
+/** What the server knows of them by name. */
+const PEOPLE = [
+  { _id: OWNER, username: "olga", discriminator: "0001", display_name: "Olga" },
+  {
+    _id: MEMBER,
+    username: "marek",
+    discriminator: "0002",
+    display_name: "Marek",
+  },
+  {
+    _id: NEWCOMER,
+    username: "nina",
+    discriminator: "0003",
+    display_name: "Nina",
+  },
+  {
+    _id: WITNESS,
+    username: "dana",
+    discriminator: "0004",
+    display_name: "Dana",
+  },
+];
 const PREFIX = "@@replay ";
 /** How long a scenario waits for the devices to settle. */
 const SETTLE_MS = 60_000;
@@ -576,6 +599,11 @@ class Server {
     }
     if (route === `GET /mls/channels/${CH}/text_group`) {
       return this.#textGroup(caller);
+    }
+    // delta/src/routes/servers/member_fetch_all.rs:14: everybody here is in
+    // the server, seated in the channel or not
+    if (route === `GET /servers/${SERVER}/members`) {
+      return ok({ members: [], users: structuredClone(PEOPLE) });
     }
     if (route === "POST /mls/groups") {
       if (this.dropCreates) throw new Error("the create was lost");
@@ -1565,14 +1593,7 @@ class Port implements ProtectedTextPort {
   displayNames(userIds: string[]) {
     return userIds.map((user_id) => ({
       user_id,
-      name:
-        user_id === OWNER
-          ? "Olga"
-          : user_id === MEMBER
-            ? "Marek"
-            : user_id === WITNESS
-              ? "Dana"
-              : "Nina",
+      name: PEOPLE.find((p) => p._id === user_id)?.display_name ?? "Nina",
     }));
   }
   store = {
@@ -1692,8 +1713,9 @@ class Device {
   }
 
   /** The owner's click, keeping every seat the review screen shows. */
-  recover(): Promise<RecoveryResult> {
-    const review: RecoveryReviewer = async (request) => request.review.seats;
+  recover(
+    review: RecoveryReviewer = async (request) => request.review.seats,
+  ): Promise<RecoveryResult> {
     return this.manager.recoverChannel(CH, review);
   }
 
@@ -1829,12 +1851,15 @@ function stopAll(devices: Device[]): void {
  * nothing while a commit this device built is still on its way; the app waits
  * for that by itself, so `busy` is an end like any other here.
  */
-async function recoverToTheEnd(device: Device): Promise<RecoveryResult> {
-  let result = await device.recover();
+async function recoverToTheEnd(
+  device: Device,
+  review?: RecoveryReviewer,
+): Promise<RecoveryResult> {
+  let result = await device.recover(review);
   for (let n = 0; n < 5; n++) {
     if (result.kind !== "pending") break;
     await device.refresh();
-    result = await device.recover();
+    result = await device.recover(review);
   }
   return result;
 }
@@ -2259,6 +2284,99 @@ async function stagedInTheOlderGroup(
 test("a commit left staged in the group before: the server has it, and a later recovery signs", { skip: SKIP }, (t) => stagedInTheOlderGroup(t, true));
 
 test("a commit left staged in the group before: the server never got it, and a later recovery signs", { skip: SKIP }, (t) => stagedInTheOlderGroup(t, false));
+
+// Device B is away with the list that has the member on it. A third device of
+// the owner, which B never heard of, recovers the channel without the member
+// and is lost as well. B then builds on the list of that device, and its own
+// list is the only place that still names the member.
+//
+// SLOGA_REPLAY_REQUIRE_MISSING=1 makes an engine that does not name such
+// people (`missing`) a failure instead of a skip.
+test("a person whom only the recovering device's own list has is shown apart, named, and not signed for", { skip: SKIP }, async (t) => {
+  const w = await world();
+  const { a, b, m, server } = w;
+  const all = [...w.all];
+  try {
+    await until("the joins have settled", () => quiet(server, w.all), w.all);
+    b.close();
+    server.devices.delete(b.id);
+    const held = server.list!.version;
+    const c = await Device.start(server, OWNER);
+    all.push(c);
+    await c.manager.open(CH);
+    await until("the third owner device holds a place", () => holdsPlace(c, server), [a, c]);
+    await until("its join has settled", () => quiet(server, [a, m, c]), [a, m, c]);
+    a.lose();
+    assert.deepEqual(
+      await recoverToTheEnd(c, async (request) =>
+        request.review.seats.filter((id) => id !== MEMBER),
+      ),
+      { kind: "done" },
+    );
+    const base = server.list!;
+    assert.equal(base.signer_device_id, c.id);
+    assert.deepEqual(parseList(base.body)?.seats, [OWNER]);
+    c.lose();
+
+    await b.relaunch();
+    const inputs: TextRecoveryCommandArgs["e2ee_text_seat_list_recover_commit"]["input"][] =
+      [];
+    const { invoke } = b.port.recovery;
+    b.port.recovery.invoke = (cmd, args) => {
+      if (cmd === "e2ee_text_seat_list_recover_commit") {
+        inputs.push(
+          (args as TextRecoveryCommandArgs["e2ee_text_seat_list_recover_commit"])
+            .input,
+        );
+      }
+      return invoke(cmd, args);
+    };
+    const shown: RecoveryReviewRequest[] = [];
+    assert.deepEqual(
+      await recoverToTheEnd(b, async (request) => {
+        shown.push(request);
+        return request.review.seats;
+      }),
+      { kind: "done" },
+    );
+    // This device holds the older list and has no key for who signed the
+    // served one.
+    const [{ review, people, missing }] = shown;
+    assert.equal(review.row, 8);
+    assert.equal(review.signer_known, false);
+    assert.equal(review.held_version, held);
+    assert.equal(review.base_version, base.version);
+    assert.deepEqual(review.seats, [OWNER]);
+    assert.deepEqual(people.map((p) => p.userId), [OWNER]);
+    assert.equal(inputs.length, 1);
+    assert.deepEqual(inputs[0].seats, [OWNER]);
+    assert.equal(server.list?.signer_device_id, b.id);
+    assert.deepEqual(parseList(server.list!.body)?.seats, [OWNER]);
+    const olga = { user_id: OWNER, name: "Olga", username: "olga#0001" };
+    if (review.missing === undefined) {
+      assert.deepEqual(missing, []);
+      assert.deepEqual(inputs[0].display_names, [olga]);
+      if (process.env.SLOGA_REPLAY_REQUIRE_MISSING === "1") {
+        assert.fail(
+          "this engine does not name the people its own list has and the served one lacks (missing)",
+        );
+      }
+      return t.skip(
+        "NOT RUN: this engine does not name the people its own list has and the served one lacks (missing); build a newer replay harness",
+      );
+    }
+    assert.deepEqual(review.missing, [MEMBER]);
+    assert.deepEqual(missing, [
+      { userId: MEMBER, name: "Marek", username: "marek#0002" },
+    ]);
+    assert.deepEqual(inputs[0].display_names, [
+      olga,
+      { user_id: MEMBER, name: "Marek", username: "marek#0002" },
+    ]);
+  } finally {
+    stopAll(all);
+  }
+});
 
 /** What the server got to see since `gone` gave its place up. */
 interface Left {

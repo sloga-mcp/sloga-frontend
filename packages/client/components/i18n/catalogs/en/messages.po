@@ -12891,8 +12891,8 @@ msgid "Any other channels this device manages will pause until you recover them 
 msgstr "Any other channels this device manages will pause until you recover them there too."
 
 #: components/client/protectedCopy.ts
-msgid "Another confirmation is open, or you just declined this one. Wait 30 seconds, then try again."
-msgstr "Another confirmation is open, or you just declined this one. Wait 30 seconds, then try again."
+msgid "Another confirmation is open, or you just declined one. Wait 30 seconds, then try again."
+msgstr "Another confirmation is open, or you just declined one. Wait 30 seconds, then try again."
 
 #: components/client/protectedCopy.ts
 msgid "This device is still finishing another change. Try again in a moment."
@@ -12997,6 +12997,18 @@ msgstr "Added since this device last checked"
 #: components/client/protectedCopy.ts
 msgid "Already on this device's list"
 msgstr "Already on this device's list"
+
+#: components/client/protectedCopy.ts
+msgid "Not on the server's list now"
+msgstr "Not on the server's list now"
+
+#: components/client/protectedCopy.ts
+msgid "These people were on the list this device last checked. The server's list doesn't have them now, so they won't have access after the recovery. To give someone access again, add them to the channel afterward."
+msgstr "These people were on the list this device last checked. The server's list doesn't have them now, so they won't have access after the recovery. To give someone access again, add them to the channel afterward."
+
+#: components/client/protectedCopy.ts
+msgid "Same name as another person on these pages"
+msgstr "Same name as another person on these pages"
 
 #. Protected channel state
 #: components/client/protectedCopy.ts
@@ -15140,6 +15152,10 @@ msgstr "Starts unchecked because this person no longer has a seat."
 #: components/client/protectedCopy.ts
 msgid "People who will lose access: {count}"
 msgstr "People who will lose access: {count}"
+
+#: components/client/protectedCopy.ts
+msgid "People who won't have access afterward: {total} ({unchecked} unchecked, {missing} not on the server's list)"
+msgstr "People who won't have access afterward: {total} ({unchecked} unchecked, {missing} not on the server's list)"
 
 #: components/client/protectedCopy.ts
 msgid "Everyone on the list keeps access."

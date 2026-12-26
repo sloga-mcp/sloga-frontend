@@ -126,6 +126,7 @@ import type {
   RecoverChannelPlan,
   RecoverDevice,
   RecoveryFlows,
+  RecoveryNamed,
   RecoveryOwnDevice,
   RecoveryPlan,
   RecoveryResult,
@@ -3872,28 +3873,31 @@ async function preview(
 }
 
 /**
- * The names of the seats: the server's member list once, then one read per
+ * The names of `userIds`: the server's member list once, then one read per
  * person missing from it (someone who left is expected to be). "Not found"
  * and "no access" are answers: that person has no name. A failure that says
  * nothing stops the flow instead of showing a real member as unknown.
  */
 async function readPeople(
   ctx: Ctx,
-  seats: readonly string[],
-): Promise<Map<string, { displayName: string | null; username: string }>> {
-  const names = new Map<
-    string,
-    { displayName: string | null; username: string }
-  >();
+  userIds: readonly string[],
+): Promise<Map<string, { name: string; username: string | null }>> {
+  const names = new Map<string, { name: string; username: string | null }>();
   const note = (v: unknown) => {
     if (!isRecord(v) || typeof v._id !== "string") return;
-    if (typeof v.username !== "string" || !seats.includes(v._id)) return;
+    if (typeof v.username !== "string" || !userIds.includes(v._id)) return;
     names.set(v._id, {
-      displayName:
+      name:
         typeof v.display_name === "string" && v.display_name !== ""
           ? v.display_name
+          : v.username,
+      // Without the discriminator it is not unique, so not sent as if it were
+      username:
+        v.username !== "" &&
+        typeof v.discriminator === "string" &&
+        v.discriminator !== ""
+          ? `${v.username}#${v.discriminator}`
           : null,
-      username: v.username,
     });
   };
   const read = async (path: string): Promise<unknown> => {
@@ -3919,7 +3923,7 @@ async function readPeople(
     }
   }
   let paced = false;
-  for (const id of seats) {
+  for (const id of userIds) {
     if (names.has(id)) continue;
     if (paced) await pause(ctx, RECOVERY_NAME_PACE_MS);
     paced = true;
@@ -3954,7 +3958,7 @@ async function ownCommitOpen(ctx: Ctx): Promise<boolean> {
 /**
  * Asks native to sign, once no commit of this device is on its way. Native
  * says `busy` to three things alike: such a commit, another open dialog, and
- * the pause after a declined one. It keeps only the first where the app can
+ * the pause after a declined one, on whichever channel that was. It keeps only the first where the app can
  * read it, and that one ends by itself, so it is waited for. The token stays
  * good. Native looks for such a commit before its first page and again after
  * the last one: said then, the owner sees the pages a second time.
@@ -4052,7 +4056,16 @@ async function signAndPublish(
   const { review } = answer;
 
   let kept: readonly string[] | null;
-  const names = await readPeople(ctx, review.seats);
+  // People this device knew on the list and the server's list no longer has.
+  // They are named like the others, and nothing here can keep them.
+  const missing = review.missing ?? [];
+  const everyone = [...review.seats, ...missing];
+  const names = await readPeople(ctx, everyone);
+  const named = (userId: string): RecoveryNamed => ({
+    userId,
+    name: names.get(userId)?.name ?? null,
+    username: names.get(userId)?.username ?? null,
+  });
   const device = (deviceId: string): RecoveryOwnDevice => ({
     deviceId,
     name: own.names.get(deviceId) ?? null,
@@ -4067,13 +4080,12 @@ async function signAndPublish(
       plan.review({
         review,
         people: review.seats.map((userId) => ({
-          userId,
-          displayName: names.get(userId)?.displayName ?? null,
-          username: names.get(userId)?.username ?? null,
+          ...named(userId),
           self: userId === port.selfUserId,
           added: review.added.includes(userId),
           released: userId !== port.selfUserId && released.includes(userId),
         })),
+        missing: missing.map(named),
         devices: [
           ...new Set([
             review.this_device_id,
@@ -4116,11 +4128,16 @@ async function signAndPublish(
           input: {
             token: review.token,
             seats: review.seats.filter((id) => keep.has(id)),
-            display_names: review.seats.flatMap((id) => {
+            display_names: everyone.flatMap((id) => {
               const p = names.get(id);
-              return p === undefined
-                ? []
-                : [{ user_id: id, name: p.displayName ?? p.username }];
+              if (p === undefined) return [];
+              return [
+                {
+                  user_id: id,
+                  name: p.name,
+                  ...(p.username === null ? {} : { username: p.username }),
+                },
+              ];
             }),
             device_names: own.devices.flatMap((d) => {
               const name = own.names.get(d.device_id);

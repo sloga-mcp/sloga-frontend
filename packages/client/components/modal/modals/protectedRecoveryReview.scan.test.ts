@@ -12,13 +12,17 @@
 //  V2  the answer is exactly the checked people, in the list's order, always
 //      with this user;
 //  V3  every person is on the screen exactly once, whatever the device holds;
-//  V4  a person without a name reads "Unknown user", never nothing, and the
-//      full id is always shown;
+//  V4  a person without a name reads "Unknown user", never nothing; every row
+//      shows name, username and the full id, and a name two rows share is
+//      marked on each of them;
 //  V5  the run gets exactly one answer however the screen goes away, and
 //      only the confirm button answers with people;
 //  V6  an unknown signing device is an alert, on that condition alone;
 //  V7  the screen signs, sends and fetches nothing;
-//  V8  copy through protectedCopy only; string-tag styled only.
+//  V8  copy through protectedCopy only; string-tag styled only;
+//  V9  people the server's list no longer has are a group of their own after
+//      everyone who can be kept, with nothing to press, never in the answer,
+//      and the total counts them.
 //
 // `PROTECTED_RECOVERY_REVIEW_FILE` points at another copy (a known-bad
 // control); it must fail.
@@ -57,10 +61,13 @@ interface Rules {
     kept: ReadonlySet<string>,
   ): string[];
   recoverySections(p: readonly RecoveryPerson[], holds: boolean): Section[];
-  recoveryPersonNames(p: {
-    displayName: string | null;
+  recoveryPersonNames(p: { name: string | null; username: string | null }): {
+    name: string | null;
     username: string | null;
-  }): { name: string | null; username: string | null };
+  };
+  recoverySharedNames(
+    p: readonly { userId: string; name: string | null }[],
+  ): ReadonlySet<string>;
 }
 
 async function loadRules(): Promise<Rules> {
@@ -91,7 +98,7 @@ const person = (
   over: Partial<RecoveryPerson> = {},
 ): RecoveryPerson => ({
   userId,
-  displayName: userId.toLowerCase(),
+  name: userId.toLowerCase(),
   username: `${userId.toLowerCase()}#0001`,
   self: false,
   added: false,
@@ -183,25 +190,52 @@ test("V3 every person is on the screen exactly once", () => {
   );
 });
 
-test("V4 names: display name with the username under it, or an honest unknown", () => {
-  const names = (displayName: string | null, username: string | null) =>
-    rules.recoveryPersonNames({ displayName, username });
+test("V4 names: the name with the username under it, or an honest unknown", () => {
+  const names = (name: string | null, username: string | null) =>
+    rules.recoveryPersonNames({ name, username });
   assert.deepEqual(names("Ann", "ann#1"), { name: "Ann", username: "ann#1" });
-  assert.deepEqual(names("ann#1", "ann#1"), { name: "ann#1", username: null });
-  assert.deepEqual(names(null, "ann#1"), { name: "ann#1", username: null });
-  assert.deepEqual(names("  ", " ann#1 "), { name: "ann#1", username: null });
-  for (const blank of [null, "", "  "]) {
+  assert.deepEqual(names(" ann ", " ann#1 "), {
+    name: "ann",
+    username: "ann#1",
+  });
+  assert.deepEqual(names(null, "ann#1"), { name: null, username: "ann#1" });
+  for (const blank of [null, "", "  ", "\u200b\u2060", "\u202e"]) {
     assert.deepEqual(names(blank, blank), { name: null, username: null });
   }
+  assert.equal(names("\u202eecilA\u202c", null).name, "ecilA");
+  // One place writes the lines, and every row uses it.
   assert.match(
     CODE,
-    /const label = \(\) =>\s*names\.name \?\? recoveryReviewCopy\.unknownUser\(\);/,
+    /<PersonName dir="auto">\s*\{names\.name \?\? recoveryReviewCopy\.unknownUser\(\)\}\s*<\/PersonName>\s*<Show when=\{names\.username\}>\s*\{\(username\) => <PersonNote dir="auto">@\{username\(\)\}<\/PersonNote>\}\s*<\/Show>\s*<PersonId>\{person\.userId\}<\/PersonId>/,
   );
-  assert.match(CODE, /<PersonName dir="auto">\{label\(\)\}<\/PersonName>/);
   assert.equal(count("<PersonId>{person.userId}</PersonId>"), 1);
+  assert.equal(count("{lines(person)}"), 2);
   assert.match(
     CODE,
     /<Show when=\{person\.released\}>\s*<PersonNote>\s*\{recoveryReviewCopy\.released\(\)\}/,
+  );
+});
+
+test("V4 a name two rows share is marked on each of them, in whichever group they are", () => {
+  const shared = (...names: (string | null)[]) => [
+    ...rules.recoverySharedNames(
+      names.map((name, i) => ({ userId: `U${i}`, name })),
+    ),
+  ];
+  assert.deepEqual(shared("Ann", "Bob", "Cat"), []);
+  assert.deepEqual(shared("Ann", "Bob", "ANN"), ["U0", "U2"]);
+  // The same to read: spaces at the ends and characters nobody sees.
+  assert.deepEqual(shared("Ann  Lee", " ann\u200b lee\u2060"), ["U0", "U1"]);
+  assert.deepEqual(shared("Ann", "Ann\u202e"), ["U0", "U1"]);
+  // "Unknown user" is not a name.
+  assert.deepEqual(shared(null, null, "", "\u200b", "Ann"), []);
+  assert.match(
+    CODE,
+    /const shared = recoverySharedNames\(\[\.\.\.people, \.\.\.missing\]\);/,
+  );
+  assert.match(
+    CODE,
+    /<Show when=\{shared\.has\(person\.userId\)\}>\s*<PersonNote data-same-name>\s*\{recoveryReviewCopy\.sameName\(\)\}\s*<\/PersonNote>/,
   );
 });
 
@@ -264,4 +298,34 @@ test("V8 copy through protectedCopy, string-tag styled, a native checkbox row", 
   const styledCalls = [...source.matchAll(/\bstyled\(([^,]+),/g)];
   assert.ok(styledCalls.length > 5);
   for (const [, tag] of styledCalls) assert.match(tag, /^"[a-z]+"$/);
+});
+
+test("V9 people the server's list no longer has: their own group, nothing to press, counted", () => {
+  const rows = CODE.slice(CODE.indexOf("<Rows>"), CODE.indexOf("</Rows>"));
+  const at = rows.indexOf("<Show when={missing.length > 0}>");
+  assert.ok(at > rows.indexOf("<For each={sections}>"), "after the others");
+  const group = rows.slice(at);
+  assert.match(
+    group,
+    /<Heading data-section="missing">\s*\{recoveryReviewCopy\.missing\(\)\}\s*<\/Heading>\s*<GroupNote>\{recoveryReviewCopy\.missingNote\(\)\}<\/GroupNote>\s*<For each=\{missing\}>/,
+  );
+  assert.match(group, /<MissingRow data-missing>/);
+  assert.doesNotMatch(
+    group,
+    /button|checkbox|check_box|onClick|role=|aria-checked|tabIndex/i,
+  );
+  assert.match(source, /const MissingRow = styled\("div",/);
+  // The answer, who starts checked and the clicks know only the others.
+  for (const call of ["recoveryInitialKept(", "recoverySections(people,"]) {
+    assert.equal(count(call), 1, call);
+  }
+  assert.equal(count("recoveryKeptList(people, kept())"), 1);
+  assert.equal(count("recoveryToggled(people, kept(), person.userId)"), 1);
+  // While somebody is missing the only total is the one that counts them.
+  assert.match(
+    CODE,
+    /\{missing\.length > 0\s*\? recoveryReviewCopy\.notStaying\(losing\(\), missing\.length\)\s*: losing\(\) > 0\s*\? recoveryReviewCopy\.losing\(losing\(\)\)\s*: recoveryReviewCopy\.everyoneStays\(\)\}/,
+  );
+  assert.equal(count("recoveryReviewCopy.everyoneStays()"), 1);
+  assert.equal(count("recoveryReviewCopy.losing("), 1);
 });

@@ -5264,6 +5264,8 @@ interface World {
   users: Record<string, Reply>;
   listing: { listing: unknown[]; stale?: boolean } | Error;
   seats: string[];
+  /** The people native says the server's list no longer has. */
+  missing: string[] | null;
   created: [string, number][];
   createFails: unknown[];
   reviews: RecoveryReviewRequest[];
@@ -5332,12 +5334,13 @@ function world(over: Partial<World> = {}): World {
     over: {},
     put: [],
     members: [
-      { _id: ME, username: "me", display_name: "Me" },
-      { _id: BOB, username: "bob" },
+      { _id: ME, username: "me", discriminator: "0001", display_name: "Me" },
+      { _id: BOB, username: "bob", discriminator: "0002" },
     ],
     users: {},
     listing: { listing: [deviceRow(MY_DEV, "This PC")] },
     seats: [ME, BOB],
+    missing: null,
     created: [],
     createFails: [],
     reviews: [],
@@ -5517,6 +5520,9 @@ function world(over: Partial<World> = {}): World {
             version: w.list.version + 1,
             seats: w.seats,
             added: [],
+            ...(w.missing === null
+              ? {}
+              : { row: 8, held_version: 1, missing: w.missing }),
             this_device_id: MY_DEV,
             device_cap: 5,
             history_hidden: false,
@@ -6269,8 +6275,8 @@ test("recovery: preview, names, review, the pages, the group, then the list, the
       token: "T1",
       seats: [ME, BOB],
       display_names: [
-        { user_id: ME, name: "Me" },
-        { user_id: BOB, name: "bob" },
+        { user_id: ME, name: "Me", username: "me#0001" },
+        { user_id: BOB, name: "bob", username: "bob#0002" },
       ],
       device_names: [{ device_id: MY_DEV, name: "This PC" }],
       channel_name: "secret",
@@ -6610,19 +6616,25 @@ test("recovery names: a short member read unticks nobody, an unknown person has 
   const DAN = "01USERDAN00000000000000000";
   const w = world({
     seats: [ME, BOB, CAT, DAN],
-    members: [{ _id: ME, username: "me" }],
+    members: [{ _id: ME, username: "me", discriminator: "" }],
     users: {
-      [BOB]: res(200, { _id: BOB, username: "bob", display_name: "Bob" }),
+      [BOB]: res(200, {
+        _id: BOB,
+        username: "bob",
+        discriminator: "4321",
+        display_name: "Bob",
+      }),
       [DAN]: res(403),
     },
   });
   assert.deepEqual(await w.run(), { kind: "done" });
   const [r] = w.reviews;
   assert.deepEqual(
-    r.people.map((p) => [p.userId, p.displayName, p.username, p.released]),
+    r.people.map((p) => [p.userId, p.name, p.username, p.released]),
     [
-      [ME, null, "me", false],
-      [BOB, "Bob", "bob", false],
+      // Without its discriminator a username is not unique: no username.
+      [ME, "me", null, false],
+      [BOB, "Bob", "bob#4321", false],
       [CAT, null, null, false],
       [DAN, null, null, false],
     ],
@@ -6633,9 +6645,91 @@ test("recovery names: a short member read unticks nobody, an unknown person has 
       .display_names,
     [
       { user_id: ME, name: "me" },
-      { user_id: BOB, name: "Bob" },
+      { user_id: BOB, name: "Bob", username: "bob#4321" },
     ],
   );
+});
+
+test("recovery: people only the device's own list has are named and shown, and can't be kept", async () => {
+  const CAT = "01USERCAT00000000000000000";
+  const DAN = "01USERDAN00000000000000000";
+  const over = {
+    seats: [ME],
+    missing: [BOB, CAT, DAN],
+    users: {
+      [CAT]: res(200, { _id: CAT, username: "cat", discriminator: "0003" }),
+    },
+  };
+  const w = world(over);
+  assert.deepEqual(await w.run(), { kind: "done" });
+  const [r] = w.reviews;
+  assert.deepEqual(
+    r.people.map((p) => p.userId),
+    [ME],
+  );
+  assert.deepEqual(r.missing, [
+    { userId: BOB, name: "bob", username: "bob#0002" },
+    { userId: CAT, name: "cat", username: "cat#0003" },
+    { userId: DAN, name: null, username: null },
+  ]);
+  const input = cmds(w.h, RECOVER.commit)[0].args.input as {
+    seats: string[];
+    display_names: unknown;
+  };
+  assert.deepEqual(input.seats, [ME], "none of them is signed for");
+  assert.deepEqual(input.display_names, [
+    { user_id: ME, name: "Me", username: "me#0001" },
+    { user_id: BOB, name: "bob", username: "bob#0002" },
+    { user_id: CAT, name: "cat", username: "cat#0003" },
+  ]);
+  // A screen that hands one of them back is refused before native is asked.
+  const back = world({ ...over, keep: () => [ME, BOB] });
+  await assert.rejects(back.run(), { reason: "invalid_argument" });
+  assert.equal(back.signs, 0);
+  assert.equal(back.cancels, 1);
+  // A shell that does not say: nobody, not an error.
+  const old = world();
+  await old.run();
+  assert.deepEqual(old.reviews[0].missing, []);
+});
+
+test("recovery: a read of a missing person that says nothing stops the run like a seat's", async () => {
+  const CAT = "01USERCAT00000000000000000";
+  const w = world({ missing: [CAT], users: { [CAT]: res(503) } });
+  await assert.rejects(w.run());
+  assert.equal(w.reviews.length, 0);
+  assert.equal(w.signs, 0);
+});
+
+test("recovery: after a decline, and in the pause another channel's decline began, the run ends and asks no more", async () => {
+  const asks = async (error: object) => {
+    const w = world({
+      over: {
+        [RECOVER.commit]: () => {
+          throw error;
+        },
+      },
+    });
+    const result = await w.run();
+    assert.deepEqual(w.h.sleeps, [], "it does not wait to ask again");
+    assert.equal(w.entry(), null);
+    return {
+      result,
+      reviews: w.reviews.length,
+      asked: cmds(w.h, RECOVER.commit).length,
+    };
+  };
+  assert.deepEqual(await asks({ type: "declined" }), {
+    result: { kind: "cancelled" },
+    reviews: 1,
+    asked: 1,
+  });
+  // The second time at once, for a commit of this device that has just ended.
+  assert.deepEqual(await asks({ type: "busy" }), {
+    result: { kind: "busy" },
+    reviews: 1,
+    asked: 2,
+  });
 });
 
 test("recovery names: no answer, a server error or a rate limit that outlasts its retries stop the flow", async () => {

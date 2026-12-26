@@ -443,6 +443,15 @@ export interface DisplayName {
   name: string;
 }
 
+/** A person in the names a recovery sends along. */
+export interface RecoverDisplayName extends DisplayName {
+  /**
+   * The unique username with its discriminator, without a leading `@`. Left
+   * out when it is not known.
+   */
+  username?: string;
+}
+
 /** `e2ee_mls_group_kind` (null: no local table knows the id). */
 export type GroupKind = "call" | "text";
 
@@ -1040,6 +1049,12 @@ export interface RecoverReview {
   seats: string[];
   /** Base seats that are not on the list this device holds. */
   added: string[];
+  /**
+   * People on the list this device holds who are not in `seats`, sorted.
+   * They can't be kept. Absent when there are none, and from a shell that
+   * does not say.
+   */
+  missing?: string[];
   this_device_id: string;
   /** The device limit the new list will carry; 0 is no limit. */
   device_cap: number;
@@ -1075,7 +1090,8 @@ export interface RecoverCommitInput {
   token: string;
   /** The base seats the owner kept. */
   seats: string[];
-  display_names: DisplayName[];
+  /** Everyone in the review's `seats` and `missing` with a known name. */
+  display_names: RecoverDisplayName[];
   device_names: { device_id: string; name: string }[];
   channel_name?: string;
 }
@@ -2218,12 +2234,20 @@ export interface ProtectedRecoveryView {
   notice: RecoveryNotice | null;
 }
 
-/** One person on the review screen. */
-export interface RecoveryPerson {
+/** Who a row of the review screen is about. */
+export interface RecoveryNamed {
   userId: string;
-  /** Both null: the server knows no such user, or shows them to nobody. */
-  displayName: string | null;
+  /**
+   * The display name, or the plain username of someone without one. Null:
+   * the server knows no such user, or shows them to nobody.
+   */
+  name: string | null;
+  /** The unique username with its discriminator, without an `@`. */
   username: string | null;
+}
+
+/** One person on the review screen who can be kept. */
+export interface RecoveryPerson extends RecoveryNamed {
   /** This user: always kept. */
   self: boolean;
   /** Not on the list this device holds. */
@@ -2239,6 +2263,11 @@ export interface RecoveryPerson {
 export interface RecoveryReviewRequest {
   review: RecoverReview;
   people: RecoveryPerson[];
+  /**
+   * People on the list this device holds whom the server's list no longer
+   * has. Nobody can keep them: they are shown, and never part of the answer.
+   */
+  missing: RecoveryNamed[];
   /** This device, the served signer and the held signer, when named. */
   devices: RecoveryOwnDevice[];
   /**
@@ -2270,7 +2299,8 @@ export type RecoveryResult =
   /** The owner closed the review screen or declined a native page. */
   | { kind: "cancelled" }
   /**
-   * Another native dialog is open, or the pause after a decline runs.
+   * Another native dialog is open, or the pause after a decline runs, which
+   * holds for every channel of the account.
    * `settling`: neither, but a commit of this device for the channel has had
    * no answer for as long as the run waits for one.
    */

@@ -1115,7 +1115,7 @@ export function recoveryResultCopy(
       if (result.settling === true) {
         return t`This device is still finishing another change. Try again in a moment.`;
       }
-      return t`Another confirmation is open, or you just declined this one. Wait 30 seconds, then try again.`;
+      return t`Another confirmation is open, or you just declined one. Wait 30 seconds, then try again.`;
     case "not_needed":
       return t`This channel doesn't need to be recovered.`;
     case "asked_to_join":
@@ -1226,14 +1226,25 @@ export const recoveryReviewCopy = {
   added: (): string => t`Added since this device last checked`,
   /** Heading over everyone else, shown only beside the one above. */
   known: (): string => t`Already on this device's list`,
+  /** Heading over people this device's list has and the server's has not. */
+  missing: (): string => t`Not on the server's list now`,
+  missingNote: (): string =>
+    t`These people were on the list this device last checked. The server's list doesn't have them now, so they won't have access after the recovery. To give someone access again, add them to the channel afterward.`,
   you: (): string => t`You`,
   unknownUser: (): string => t`Unknown user`,
+  /** Under a name that two or more rows show; native marks them the same. */
+  sameName: (): string => t`Same name as another person on these pages`,
   /** Why a person starts unchecked. */
   released: (): string =>
     t`Starts unchecked because this person no longer has a seat.`,
   /** How many people are unchecked now. */
   losing: (count: number): string => t`People who will lose access: ${count}`,
-  /** In its place while everyone is checked. */
+  /** In its place while the server's list lacks people this device knew. */
+  notStaying: (unchecked: number, missing: number): string => {
+    const total = unchecked + missing;
+    return t`People who won't have access afterward: ${total} (${unchecked} unchecked, ${missing} not on the server's list)`;
+  },
+  /** While everyone is checked and nobody is missing from the list. */
   everyoneStays: (): string => t`Everyone on the list keeps access.`,
   cancel: (): string => t`Cancel`,
   confirm: (): string => t`Continue`,

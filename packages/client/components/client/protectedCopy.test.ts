@@ -779,6 +779,10 @@ function recoveryStrings(): string[] {
     recoveryReviewCopy.released(),
     recoveryReviewCopy.losing(3),
     recoveryReviewCopy.everyoneStays(),
+    recoveryReviewCopy.missing(),
+    recoveryReviewCopy.missingNote(),
+    recoveryReviewCopy.sameName(),
+    recoveryReviewCopy.notStaying(1, 2),
     dateUncheckedCopy(),
   ];
   return texts.filter((x) => x !== null);
@@ -872,7 +876,7 @@ test("owner recovery: every result reads as something, but a cancel", () => {
   // A commit of this device that is not answered yet is not a dialog.
   assert.match(
     recoveryResultCopy({ kind: "busy" }, []) ?? "",
-    /^Another confirmation is open, or you just declined this one\./,
+    /^Another confirmation is open, or you just declined one\. Wait 30 seconds/,
   );
   assert.equal(
     recoveryResultCopy({ kind: "busy", settling: true }, []),
@@ -945,6 +949,22 @@ test("device names: no name can reorder or hide its sentence, and two that read 
     "#\u2068general\u2069: Done.",
   );
   assert.equal(recoveryCopy.toast(" ", "Done."), "Done.");
+});
+
+test("people the server's list no longer has: counted, and never as if nobody lost access", () => {
+  const { notStaying, missing, missingNote } = recoveryReviewCopy;
+  assert.equal(
+    notStaying(1, 2),
+    "People who won't have access afterward: 3 (1 unchecked, 2 not on the server's list)",
+  );
+  assert.match(notStaying(0, 2), /afterward: 2 \(0 unchecked, 2 not/);
+  // What is known here is what the two lists say, not who took them off.
+  for (const text of [missing(), missingNote(), notStaying(0, 2)]) {
+    assert.match(text, /server's list/, text);
+    assert.doesNotMatch(text, /removed|everyone|nobody|keeps/i, text);
+  }
+  assert.match(missingNote(), /the list this device last checked/);
+  assert.match(missingNote(), /won't have access after the recovery/);
 });
 
 test("a stored change nothing here can finish is not said to have a button", () => {
