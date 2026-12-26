@@ -80,6 +80,7 @@ import {
   isProtectedSendError,
   ProtectedSendError,
   toProtectedSendError,
+  waitsForRecovery,
 } from "./protectedSendError.ts";
 import { computeShieldState, shieldInputsFromView } from "./protectedShield.ts";
 import {
@@ -2476,7 +2477,10 @@ function fileHarness(
   kind = "tauri"; capable = true; native = []; answers = {}; changed = 0; latched = 0;
   info = { serverProtected: true, locallyPinned: true };
   transport = { nativeBlobTransfer: false };
-  manager = { calls: [], sendsFiles: true, send: async (...a) => { this.manager.calls.push(a); return { messageId: "M", raw: {} }; } };
+  manager = { calls: [], sendsFiles: true, send: async (...a) => { this.manager.calls.push(a); return { messageId: "M", raw: {} }; },
+    recovering: false, refuseWhileRecovering: (channelId) => {
+      if (this.manager.recovering) throw { source: "native", error: { type: "recovery_pending", channel_id: channelId } };
+    } };
   #client = {
     user: { id: "U" },
     authenticationHeader: ["X-Session-Token", "tok"],
@@ -2544,6 +2548,7 @@ function fileHarness(
     "computeShieldState",
     "shieldInputsFromView",
     "greenView",
+    "isProtectedSendError",
     "toProtectedSendError",
     "sendStoreKey",
     "ProtectedChannelUnavailable",
@@ -2573,6 +2578,7 @@ function fileHarness(
     computeShieldState,
     shieldInputsFromView,
     greenView,
+    isProtectedSendError,
     toProtectedSendError,
     (u: string, c: string, k: string) => `protected-send:${u}:${c}:${k}`,
     class extends Error {},
@@ -3597,6 +3603,39 @@ test("S14 run: prepare and upload refuse unless canAttach and the permission say
     "too_many",
   );
   assert.equal(f.state.reads, 0);
+});
+
+test("S14 run: while this device's own recovery is open no file is read, encrypted or uploaded, and the refusal is the one a message gets", async () => {
+  const { h } = await uploaded([]);
+  const refused = async (work: Promise<unknown>, at: string) => {
+    const error = await work.then(
+      () => assert.fail("did not reject"),
+      (e: unknown) => e,
+    );
+    assert.equal(waitsForRecovery(error), true, at);
+  };
+  const manager = h.manager as { recovering: boolean };
+  manager.recovering = true;
+  const f = aFile(5);
+  const encrypted = () => commands(h).includes("prepare");
+  await refused(h.prepareProtectedAttachments(CH, [f.file]), "prepare");
+  assert.equal(f.state.reads, 0);
+  // It began while the file was read.
+  manager.recovering = false;
+  const slow = {
+    ...f.file,
+    arrayBuffer: async () => {
+      manager.recovering = true;
+      return new ArrayBuffer(5);
+    },
+  };
+  await refused(h.prepareProtectedAttachments(CH, [slow]), "after the read");
+  assert.equal(encrypted(), false, "nothing reached native");
+  manager.recovering = false;
+  const [file] = await h.prepareProtectedAttachments(CH, [aFile(5).file]);
+  manager.recovering = true;
+  await refused(h.uploadProtectedAttachment(CH, file), "upload");
+  assert.ok(!commands(h).includes("ciphertext"));
 });
 
 test("S14 run: the attach gate is asked again after a file read, after a wait for a slot and before a re-send", async () => {

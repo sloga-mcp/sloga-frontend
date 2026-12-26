@@ -462,6 +462,7 @@ test("S4 recover is offered only to the owner user on another device, capable, d
     running: false,
     ownDevices: null,
     noGroup: false,
+    firstGroupBlocked: false,
     signerGone: false,
     notice: null,
   };

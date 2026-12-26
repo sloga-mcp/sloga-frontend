@@ -641,7 +641,12 @@ describe("protected channel settings (C11)", () => {
     );
     assert.match(
       PAGE_BODY,
-      /<Show when=\{busy\(\)\}>[\s\S]*?\{settingsCopy\.publishInFlight\(\)\}/,
+      /<Show when=\{busy\(\)\}>[\s\S]*?\{savingHistory\(\)\s*\? settingsCopy\.savingHistory\(\)\s*: settingsCopy\.publishInFlight\(\)\}/,
+    );
+    // Also in a page opened while it is still being saved.
+    assert.match(
+      PAGE_BODY,
+      /const savingHistory = \(\) =>\s*view\(\)\?\.savingHistory === true \|\| pending\(\) === "history";/,
     );
     assert.match(
       PAGE_BODY,

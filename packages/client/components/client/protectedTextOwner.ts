@@ -94,6 +94,7 @@
 import type { MlsMemberDevice } from "./e2ee";
 import { TEXT_PROTOCOL } from "./protectedPlatform.ts";
 import { reasonRefusal } from "./protectedRemovalReasonPolicy.ts";
+import { textGroupId } from "./protectedTextIds.ts";
 import {
   type HistorySignOp,
   type ProtectJournalV2,
@@ -144,6 +145,7 @@ import type {
   TextChannelState,
   TextCreateGroupBody,
   TextFlowFailure,
+  TextLeftReason,
 } from "./protectedTextTypes";
 
 // ---------------------------------------------------------------------------
@@ -1023,32 +1025,97 @@ async function publishSeats(
   await finishSeats(ctx);
 }
 
-/** D7c crash rule for a stored seat publish: GET first. */
+/**
+ * D7c crash rule for a stored seat publish: GET first. False: it was given
+ * up (`giveUpShowing`), and the caller's own change may go on. `showing`:
+ * the caller asks for the very change it holds.
+ */
 async function resolveStoredSeats(
   ctx: Ctx,
   entry: StoredPublish,
   reason: string | null,
-) {
+  showing = false,
+): Promise<boolean> {
   const { signed } = entry;
+  const readAt = ctx.port.now();
   const snap = await readSeats(ctx);
   const l = snap.list;
-  if (
-    l !== null &&
-    l.version === signed.version &&
-    l.body === signed.body &&
-    l.signature === signed.signature
-  ) {
+  if (holdsSigned(l, signed)) {
     clearStored(ctx);
     await finishSeats(ctx);
-    return;
+    return true;
   }
   if (l !== null && l.version === signed.version - 1) {
+    // Shown again only over an epoch that began hidden, as in `setHistory`:
+    // the bytes may be older than that rule, and native tells.
+    if (entry.history === "visible" && snap.asOfGroupId !== null) {
+      try {
+        await ctx.ops.landHiddenHistory(ctx.channelId, snap.asOfGroupId);
+      } catch (e) {
+        if (showing || !hidePending(e)) throw e;
+        return giveUpShowing(ctx, entry, readAt);
+      }
+    }
     // not landed: re-send the SAME bytes (with the reason, if given now)
     await publishSeats(ctx, entry, reason);
-    return;
+    return true;
   }
   clearStored(ctx);
   throw clientFailure("publish_refused");
+}
+
+/** The server's list is the signed one, byte for byte. */
+function holdsSigned(
+  list: ProtectedSeatsResponse["list"],
+  signed: SignedSeatList,
+): boolean {
+  return (
+    list !== null &&
+    list.version === signed.version &&
+    list.body === signed.body &&
+    list.signature === signed.signature
+  );
+}
+
+/** `landHiddenHistory` gave up. */
+function hidePending(e: unknown): boolean {
+  return (
+    isRecord(e) && e.source === "client" && e.reason === "history_hide_pending"
+  );
+}
+
+/**
+ * A stored list that shows history again, which can't be sent yet and stands
+ * in the way of another change: a removal must not wait for it. Bytes that
+ * went out are let go as a recovery's are: only once a second read, long
+ * enough after the first, says that the server does not have them, so no two
+ * lists of one version can still be on their way. History stays hidden.
+ * True: they had landed after all.
+ */
+async function giveUpShowing(
+  ctx: Ctx,
+  entry: StoredPublish,
+  readAt: number,
+): Promise<boolean> {
+  if (maybeSent(entry)) {
+    const waited = ctx.port.now() - readAt;
+    await pause(ctx, Math.max(0, RECOVERY_END_DELAY_MS - Math.max(0, waited)));
+    const { list } = await readSeats(ctx);
+    if (holdsSigned(list, entry.signed)) {
+      clearStored(ctx);
+      await finishSeats(ctx);
+      return true;
+    }
+    if (list === null || list.version !== entry.signed.version - 1) {
+      clearStored(ctx);
+      throw clientFailure("publish_refused");
+    }
+  }
+  clearStored(ctx);
+  ctx.port.log("warn", "[protected] stored history change given up", {
+    channelId: ctx.channelId,
+  });
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1075,11 +1142,13 @@ function carriesReason(e: StoredPublish): boolean {
  * resolved, or null. `reason` rides on a stored plain seat publish's
  * re-PUT only (`carriesReason`). S4: a stored boundary protect that landed
  * answers as a protect entry; a stored wipe list is finished or dropped
- * (`settleStoredWipe`), never sent, and never answers as an entry.
+ * (`settleStoredWipe`), never sent, and never answers as an entry. Nor does
+ * a history list that was given up (`resolveStoredSeats`, also `showing`).
  */
 async function resumeStored(
   ctx: Ctx,
   reason: string | null,
+  showing = false,
 ): Promise<StoredPublish | null> {
   // S4: the two history shapes first (`readStored` calls both corrupt).
   const history = readHistoryEntry(ctx);
@@ -1107,7 +1176,9 @@ async function resumeStored(
   }
   const resentReason = carriesReason(stored) ? reason : null;
   if (stored.op === "protect") await resolveProtect(ctx, stored.signed, true);
-  else await resolveStoredSeats(ctx, stored, resentReason);
+  else if (!(await resolveStoredSeats(ctx, stored, resentReason, showing))) {
+    return null;
+  }
   return stored;
 }
 
@@ -2393,6 +2464,45 @@ export async function recoverOwnership(
   });
 }
 
+/** Lists `listToFollow` reads before it gives up on one that stays. */
+const HISTORY_LIST_READS = 4;
+
+/**
+ * The served list, verified, that a new history list follows. Before
+ * history is shown again (`visible`), the epoch in use has to have begun
+ * under a list that hides it: what was sent since it was hidden would
+ * otherwise be handed to new members with the rest. Decided over the list
+ * just read, so it does not matter who hid it, or when. That takes a moment,
+ * so the list is read again after it.
+ */
+async function listToFollow(ctx: Ctx, visible: boolean) {
+  let landed: number | null = null;
+  for (let n = 0; n < HISTORY_LIST_READS; n++) {
+    const { list, asOfEpoch, asOfGroupId, asOfGeneration } =
+      await readSeats(ctx);
+    if (list === null) throw clientFailure("not_protected");
+    const verdict = await verifyList(
+      ctx,
+      list,
+      asOfEpoch,
+      asOfGroupId,
+      asOfGeneration,
+    );
+    if (
+      !visible ||
+      list.version === landed ||
+      asOfGroupId === null ||
+      heldFormat(list) !== 2 ||
+      bodyLine(list.body, "history") === "visible"
+    ) {
+      return { list, verdict };
+    }
+    await ctx.ops.landHiddenHistory(ctx.channelId, asOfGroupId);
+    landed = list.version;
+  }
+  throw clientFailure("history_hide_pending");
+}
+
 /**
  * S4 (design 6.3 "History setting"): sign the next list with its `history`
  * line set to `visible` / `hidden` over the same seats and device cap,
@@ -2414,32 +2524,24 @@ export async function setHistory(
   assertHistorySetting(port, channelId);
   const history: HistorySetting = visible ? "visible" : "hidden";
   await run(ops, port, channelId, async (ctx) => {
-    const resumed = await resumeStored(ctx, null);
+    const resumed = await resumeStored(ctx, null, visible);
     if (resumed?.history === history) return;
     assertSignAllowed(ctx);
-    const snap = await readSeats(ctx);
-    if (snap.list === null) throw clientFailure("not_protected");
-    const verdict = await verifyList(
-      ctx,
-      snap.list,
-      snap.asOfEpoch,
-      snap.asOfGroupId,
-      snap.asOfGeneration,
-    );
+    const { list, verdict } = await listToFollow(ctx, visible);
     const raw = await signHistoryList(
       ctx,
       {
         seats: verdict.seats,
         deviceCap: verdict.device_cap,
-        serverList: { version: snap.list.version, body: snap.list.body },
-        format: nextFormat(port, snap.list),
+        serverList: { version: list.version, body: list.body },
+        format: nextFormat(port, list),
       },
       { kind: "set_history", history, recovery: false },
     );
     const signed = parseSigned(raw);
     if (
       signed === null ||
-      signed.version !== snap.list.version + 1 ||
+      signed.version !== list.version + 1 ||
       !isOwn(ctx, signed) ||
       bodyLine(signed.body, "history") !== history
     ) {
@@ -2686,9 +2788,11 @@ export const RECOVERY_END_DELAY_MS = 30_000;
 const NO_LEAF_REFUSAL = "seat list signer device holds no leaf";
 /**
  * The server's words for a group id that is not the one of this channel and
- * generation under the stored list.
+ * generation under the stored list. The same bytes as in the backend's
+ * `crates/delta/src/routes/mls/groups_create.rs` (`create`): change both
+ * together, or a first group that is in the way stays there. Kept here only.
  */
-const WRONG_GROUP_ID_REFUSAL =
+export const WRONG_GROUP_ID_REFUSAL =
   "group id does not derive from the channel and generation";
 
 /** The stored recovery of a channel, or null (none, or another change). */
@@ -2811,58 +2915,86 @@ async function settleOnce(
   body: unknown = undefined,
 ): Promise<RecoverySettled> {
   const s = await readBack(ctx, body);
-  if (s.kind !== "refused" || !(await clearWay(ctx, s.error))) return s;
-  return readBack(ctx, undefined);
+  if (s.kind !== "refused") return s;
+  const way = await clearWay(ctx, s.error);
+  if (way === "unchanged") return s;
+  if (way === "cleared") return readBack(ctx, undefined);
+  // Native removes the group only once it follows the new list, and not
+  // every build looks at it again once it is `left`: the list first, then
+  // the group.
+  const again = await readBack(ctx, undefined, way.refused);
+  if (again.kind === "landed" || again.kind === "superseded") {
+    await leaveRefused(ctx, way.refused);
+  }
+  return again;
 }
 
 /**
  * This device's list is on the server and native refuses it for the group it
- * holds. True once that has changed.
+ * holds. `cleared` once that has changed; `refused` names a first group the
+ * server makes under no circumstances, still held.
  *
  * - `mls_group_not_found`: the open group is a newer one (native derived its
  *   id itself), so the held one is over. It is left, as the ordinary join of
  *   the newer group would have it.
  * - `malformed_text_payload` without an open group: the server never got the
  *   first group this device made (text groups are only ever replaced, never
- *   closed). It is sent now, by the owner's own run only. When the server
- *   answers that no group of that id can be made (the list has changed its
- *   format since, and the id follows from it), the group is left instead.
+ *   closed). It is sent now, by the owner's own run only. The server may
+ *   answer that no group of that id can be made: the list has changed its
+ *   format since, and the id follows from it.
  */
-async function clearWay(ctx: Ctx, error: TextFlowFailure): Promise<boolean> {
+async function clearWay(
+  ctx: Ctx,
+  error: TextFlowFailure,
+): Promise<"unchanged" | "cleared" | { refused: string }> {
   const tag = nativeTag(error);
   const orphan = tag === "malformed_text_payload" && ctx.byOwner === true;
-  if (tag !== "mls_group_not_found" && !orphan) return false;
+  if (tag !== "mls_group_not_found" && !orphan) return "unchanged";
   let n: TextChannelState;
   try {
     n = await ctx.port.invoke("e2ee_text_state", { channelId: ctx.channelId });
   } catch {
-    return false;
+    return "unchanged";
   }
   const groupId = n.group_id;
-  if (n.state !== "active" || groupId === null) return false;
-  const leave = async (): Promise<boolean> => {
+  if (n.state !== "active" || groupId === null) return "unchanged";
+  if (!orphan) {
     try {
       await ctx.port.invoke("e2ee_text_mark_left", {
         groupId,
         reason: "not_found",
       });
-      return true;
+      return "cleared";
     } catch {
-      return false;
+      return "unchanged";
     }
-  };
-  if (!orphan) return leave();
-  const [leaf] = n.members;
-  if (
-    n.generation !== 0 ||
-    n.epoch !== 0 ||
-    n.members.length !== 1 ||
-    leaf.user_id !== ctx.port.selfUserId ||
-    leaf.device_id !== ctx.port.selfDeviceId ||
-    (await readOpenGroup(ctx)) !== null
-  ) {
-    return false;
   }
+  if (!untouchedFirst(ctx, n) || (await readOpenGroup(ctx)) !== null) {
+    return "unchanged";
+  }
+  return (await sendFirstGroup(ctx, groupId))
+    ? "cleared"
+    : { refused: groupId };
+}
+
+/** The held group is a first one with this device alone in it. */
+function untouchedFirst(ctx: Ctx, n: TextChannelState): boolean {
+  const [leaf] = n.members;
+  return (
+    n.state === "active" &&
+    n.generation === 0 &&
+    n.epoch === 0 &&
+    n.members.length === 1 &&
+    leaf.user_id === ctx.port.selfUserId &&
+    leaf.device_id === ctx.port.selfDeviceId
+  );
+}
+
+/**
+ * Sends the channel's first group again. False only when the server says no
+ * group of that id can be made; any other failure rejects.
+ */
+async function sendFirstGroup(ctx: Ctx, groupId: string): Promise<boolean> {
   const group: TextCreateGroupBody = {
     group_id: groupId,
     channel_id: ctx.channelId,
@@ -2880,7 +3012,7 @@ async function clearWay(ctx: Ctx, error: TextFlowFailure): Promise<boolean> {
     a.response.body.type === "FailedValidation" &&
     a.response.body.error === WRONG_GROUP_ID_REFUSAL
   ) {
-    return leave();
+    return false;
   }
   // A conflict names an open group: the next read says what it is.
   if (
@@ -2893,11 +3025,135 @@ async function clearWay(ctx: Ctx, error: TextFlowFailure): Promise<boolean> {
 }
 
 /**
+ * The server makes no group of that id and has none for the channel. Native
+ * removes the group for this reason if it is one nobody else was ever in,
+ * and else moves it to `left`. False when native took neither: the group
+ * stays as it is, which says nothing about it, and `freeFirstGroup` asks
+ * again.
+ *
+ * A shell that does not know the reason has changed nothing when it says so
+ * and is told `not_found` then. Never after any other answer, and never
+ * first: not every build takes this reason for a group that is `left`.
+ */
+async function leaveRefused(ctx: Ctx, groupId: string): Promise<boolean> {
+  // Two shells give one answer for an unknown reason and for a missing id.
+  if (typeof groupId !== "string" || groupId === "") return false;
+  const leave = (reason: TextLeftReason) =>
+    ctx.port.invoke("e2ee_text_mark_left", { groupId, reason });
+  try {
+    try {
+      await leave("id_refused");
+    } catch (e) {
+      if (!unknownLeftReason(e)) throw e;
+      await leave("not_found");
+    }
+    return true;
+  } catch (e) {
+    ctx.port.log("warn", "[protected] refused group not left", {
+      channelId: ctx.channelId,
+      groupId,
+      ...failureTag(e),
+    });
+    return false;
+  }
+}
+
+/**
+ * The answer of a shell whose `e2ee_text_mark_left` does not know the reason
+ * it was given: Electron and Android name the arguments as a whole, Tauri
+ * rejects with a text that names the one it could not read.
+ */
+export function unknownLeftReason(e: unknown): boolean {
+  if (typeof e === "string") {
+    return e.includes("invalid args `reason`") && e.includes("unknown variant");
+  }
+  const n = nativeErrorOf(e);
+  return n?.type === "invalid_argument" && n.field === "args";
+}
+
+/**
+ * `RecoveryFlows.freeFirstGroup`: a first group whose id followed from a
+ * list without a salt, on a channel whose list has one now. Without a pending
+ * recovery the app gets here when it stopped after `readBack` and before
+ * `leaveRefused`, or when the shell of that day did not know the reason.
+ *
+ * The server is asked for that very id before native is told anything. The
+ * question can't make a group: under the served list, which is this device's
+ * own and the held one, the server derives another id.
+ */
+export async function freeFirstGroup(
+  ops: GroupOps,
+  port: ProtectedTextPort,
+  channelId: string,
+): Promise<"freed" | "kept" | "retry"> {
+  if (recoveryRunning(port, channelId)) return "retry";
+  return run(ops, port, channelId, async (ctx) => {
+    const stateNow = () => port.invoke("e2ee_text_state", { channelId });
+    try {
+      const n = await stateNow();
+      const held = n.seat_list;
+      if (n.recovery_pending === true || n.group_id === null || held === null) {
+        return "retry";
+      }
+      if (
+        n.generation !== 0 ||
+        !(n.state === "left" || untouchedFirst(ctx, n)) ||
+        n.group_id !== (await textGroupId(channelId, 0))
+      ) {
+        return "kept";
+      }
+      const a = await request(ctx, "GET", `/channels/${channelId}/seats`);
+      const snap =
+        a.kind === "response" && is2xx(a.response.status)
+          ? parseSeats(a.response.body)
+          : null;
+      if (snap === null) return "retry";
+      const { list } = snap;
+      if (list !== null && heldFormat(list) !== 2) return "kept";
+      // A list or a group that is newer than what is held here: the next
+      // refresh follows it, and none of it says the group is kept.
+      if (
+        list === null ||
+        !isOwn(ctx, list) ||
+        list.version !== held.version ||
+        held.signer_user_id !== port.selfUserId ||
+        held.signer_device_id !== port.selfDeviceId ||
+        snap.asOfGroupId !== null ||
+        (await readOpenGroup({ ...ctx, retryBudget: 0 })) !== null ||
+        (await sendFirstGroup(ctx, n.group_id))
+      ) {
+        return "retry";
+      }
+      if (!(await leaveRefused(ctx, n.group_id))) return "retry";
+      const after = await stateNow();
+      if (after.group_id === null) return "freed";
+      return after.state === "left" ? "kept" : "retry";
+    } catch (e) {
+      port.log("info", "[protected] first group not freed", {
+        channelId,
+        ...failureTag(e),
+      });
+      return "retry";
+    }
+  });
+}
+
+/**
  * The order is the point: the served list is verified (native adopts its own
  * list there, or drops its record) and only then is the stored entry
  * cleared. Anything short of a definite answer changes nothing.
+ *
+ * `refusedGroup`: the first group native holds and the server has just
+ * refused to make. Native reads no list without a place to measure it from,
+ * and the server names none, having no group: the held group's own beginning
+ * stands in, for this device's own list only. Everything native checks about
+ * the list itself is unchanged.
  */
-async function readBack(ctx: Ctx, body: unknown): Promise<RecoverySettled> {
+async function readBack(
+  ctx: Ctx,
+  body: unknown,
+  refusedGroup?: string,
+): Promise<RecoverySettled> {
   const retry: RecoverySettled = { kind: "retry", why: "unanswered" };
   const e = readFlow(ctx);
   const pending = await recordPending(ctx);
@@ -2921,13 +3177,14 @@ async function readBack(ctx: Ctx, body: unknown): Promise<RecoverySettled> {
   };
 
   if (e !== null && sameList(list, e.signed)) {
+    const alone = refusedGroup !== undefined && snap.asOfGroupId === null;
     try {
       await verifyList(
         ctx,
         list,
-        snap.asOfEpoch,
-        snap.asOfGroupId,
-        snap.asOfGeneration,
+        alone ? 0 : snap.asOfEpoch,
+        alone ? refusedGroup : snap.asOfGroupId,
+        alone ? 0 : snap.asOfGeneration,
         "asked",
       );
       return cleared("landed");
@@ -3236,7 +3493,7 @@ async function recoverySteps(
     case "landed":
       return { kind: "done" };
     case "superseded":
-      return { kind: "changed" };
+      return { kind: "superseded" };
     case "refused":
       throw before.error;
     case "retry":
@@ -3264,17 +3521,29 @@ async function recoverySteps(
 }
 
 /**
- * This device manages the channel and can't make its first group: it left an
- * earlier one (`clearWay`), and native makes no first group for a channel it
- * ever held one of. Only the device that signed the list may make it on the
+ * This device manages the channel and can't make its first group: native
+ * kept an earlier one as `left` (`leaveRefused`), and makes no first group
+ * for a channel it holds one of. Only the device that signed the list may make it on the
  * server, and the ownership key moves only to a device in the open group, so
  * the way on is a recovery on another device once this one is removed.
+ *
+ * Only for this run's own answer. The list has landed whatever these reads
+ * say, so one that fails is no failure of the run: the channel's view says
+ * it as soon as both are known.
  */
 async function firstGroupBlocked(ctx: Ctx): Promise<boolean> {
-  const n = await ctx.port.invoke("e2ee_text_state", {
-    channelId: ctx.channelId,
-  });
-  return n.state === "left" && (await readOpenGroup(ctx)) === null;
+  try {
+    const n = await ctx.port.invoke("e2ee_text_state", {
+      channelId: ctx.channelId,
+    });
+    return n.state === "left" && (await readOpenGroup(ctx)) === null;
+  } catch (e) {
+    ctx.port.log("info", "[protected] open group not read after a recovery", {
+      channelId: ctx.channelId,
+      ...failureTag(e),
+    });
+    return false;
+  }
 }
 
 /**
@@ -3392,7 +3661,11 @@ async function readOpenGroup(ctx: Ctx): Promise<OpenGroup | null> {
     );
     if (a.kind === "response") {
       const { status, body } = a.response;
-      if (status === 404) return null;
+      // Only the server's own answer: a 404 from anything on the way to it
+      // says nothing about the group.
+      if (status === 404 && isRecord(body) && body.type === "NotFound") {
+        return null;
+      }
       if (is2xx(status)) {
         const generation = isRecord(body)
           ? nonNegativeInt(body.generation)
@@ -3414,7 +3687,12 @@ async function readOpenGroup(ctx: Ctx): Promise<OpenGroup | null> {
                 : null,
           };
         }
-      } else if (status >= 400 && status < 500 && status !== 429) {
+      } else if (
+        status >= 400 &&
+        status < 500 &&
+        status !== 404 &&
+        status !== 429
+      ) {
         throw serverFailure(a.response);
       }
     }
@@ -3765,6 +4043,7 @@ async function endRecovery(ctx: Ctx): Promise<RecoveryResult | null> {
     s = await settleOnce(ctx);
   }
   if (s.kind === "landed") return { kind: "done" };
+  if (s.kind === "superseded") return { kind: "superseded" };
   if (s.kind === "refused") throw s.error;
   if (s.kind !== "retry" && s.kind !== "waiting") return null;
   return {
@@ -3853,6 +4132,7 @@ async function publishRecovery(
       case "landed":
         return { kind: "done" };
       case "superseded":
+        return { kind: "superseded" };
       case "abandoned":
       case "none":
         return { kind: "changed" };
@@ -3940,7 +4220,9 @@ async function refusedRecovery(
     );
   }
   const ended = await endRecovery(ctx);
-  if (ended !== null) return ended;
+  // Overtaken: the answer below says why, or the change is signed again over
+  // the list that won.
+  if (ended !== null && ended.kind !== "superseded") return ended;
   if (
     type === "NotOwner" ||
     (type === "FailedValidation" && body.error === NO_LEAF_REFUSAL)
@@ -3958,6 +4240,7 @@ async function refusedRecovery(
   ) {
     return { kind: "restart", refused: true };
   }
+  if (ended !== null) return ended;
   throw failure;
 }
 
@@ -3968,6 +4251,7 @@ export const recoveryFlows: RecoveryFlows = {
   run: recoverChannel,
   discard: discardRecovery,
   settleOther: settleStoredChange,
+  freeFirstGroup,
 };
 
 /**

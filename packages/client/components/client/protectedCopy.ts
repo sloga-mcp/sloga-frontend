@@ -335,6 +335,9 @@ export function noticeCopy(
     // shield states
     case "resecuring":
       return t`Re-securing this channel…`;
+    // This device's own recovery of the channel is not finished.
+    case "recovering":
+      return recoveryCopy.running();
     case "not_seated":
       return t`You don't have a seat in this protected channel. Ask the owner for a seat.`;
     case "not_available":
@@ -470,6 +473,8 @@ export function noticeCopy(
       return t`This channel can't be recovered on this device. Its member list didn't pass a security check.`;
     case "publish_in_flight":
       return publishInFlightCopy();
+    case "history_hide_pending":
+      return t`Sloga is still finishing hiding older messages. Try again in a moment.`;
     case "invalid_reason":
       // `setSeats`: the removal reason failed the header check.
       return t`This reason can't be used. Check it and try again.`;
@@ -723,6 +728,8 @@ export function toastCopy(kind: ProtectedToastKind): string {
       return t`History keys shared for a protected channel don't match. New members may not be able to read some earlier messages.`;
     case "history_too_large":
       return t`Some earlier history in a protected channel can't be shared with new members: too many people joined or left at once.`;
+    case "recovery_superseded":
+      return t`A protected channel changed before its recovery was finished, so the recovery was canceled. To see which one, open the server's settings and choose Protected channels.`;
     default: {
       const _exhaustive: never = kind;
       return verifyChannelFailedCopy();
@@ -995,12 +1002,21 @@ function recoveryHandoversCopy(): string {
   return t`The server's record of this channel doesn't match this device yet. Sloga will check again.`;
 }
 
+/** Another member list of the channel won over this device's own. */
+function recoverySupersededCopy(): string {
+  return t`This channel changed before the recovery was finished, so the recovery was canceled. If messages are still paused, recover the channel again.`;
+}
+
 export const recoveryCopy = {
   /** Resumes a recovery that is signed and not on the server. */
   resume: (): string => t`Continue recovery`,
   /** Above the resume button. */
   resumeNote: (): string =>
     t`Recovery of this channel isn't finished. Continue to send it again.`,
+  /** Opens the place with those two buttons. */
+  openSettings: (): string => t`Open channel settings`,
+  /** Takes a notice off that has been read. */
+  dismiss: (): string => t`Dismiss`,
   /** Ends a recovery that never reached the server. */
   discard: (): string => t`Discard this recovery`,
   /** While a run is going, dialogs included. */
@@ -1011,6 +1027,16 @@ export const recoveryCopy = {
   /** The same for one the settings can neither finish nor discard. */
   changeUnsettled: (): string =>
     t`An earlier change to this channel hasn't finished saving, so the channel can't be recovered yet.`,
+  /**
+   * This device manages the channel and can't make its first group. A phone
+   * and a browser can't recover a channel. A recovery code can bring back the
+   * record that is in the way here, so a new device starts without one.
+   */
+  noGroup: (): string =>
+    t`Nobody can send messages here yet because this device can't finish setting up the channel. You need the Sloga app on another computer. A phone or a browser won't work. If you have to set one up, choose Start fresh there, not a recovery code. On that computer, remove this device in Settings > Encryption, then recover this channel. Any other channels this device manages will pause until you recover them there too.`,
+  /** The same before it is known whether this device can. */
+  noGroupYet: (): string =>
+    t`Nobody can send messages here yet. Sloga is still checking whether this device can finish setting up the channel.`,
   /** Asks the server about that change now. */
   checkAgain: (): string => t`Check again`,
   otherDevice: recoveryOtherDeviceCopy,
@@ -1038,6 +1064,8 @@ export function recoveryNoticeCopy(
       return recoveryTomorrowCopy();
     case "handovers_changed":
       return recoveryHandoversCopy();
+    case "superseded":
+      return recoverySupersededCopy();
     default: {
       const _exhaustive: never = notice;
       return verifyChannelFailedCopy();
@@ -1057,7 +1085,7 @@ export function recoveryResultCopy(
     case "done":
       return t`This device now manages this channel.`;
     case "no_group":
-      return t`Nobody can send messages here yet because this device can't finish setting up the channel. On another of your devices, remove this device in Settings > Encryption, then recover this channel there.`;
+      return t`Nobody can send messages here yet. This channel's settings say what to do.`;
     case "cancelled":
       return null;
     case "busy":
@@ -1072,6 +1100,8 @@ export function recoveryResultCopy(
       return recoveryTomorrowCopy();
     case "changed":
       return t`The channel changed before the recovery finished. Start again.`;
+    case "superseded":
+      return recoverySupersededCopy();
     case "pending":
       switch (result.why) {
         case "network":
@@ -1376,6 +1406,9 @@ export const settingsCopy = {
     t({ message: "Owner", comment: "Protected channel seat list badge" }),
   /** Shown while a seat publish is unresolved (D7: signing is refused). */
   publishInFlight: publishInFlightCopy,
+  /** The same while the history setting is what is being saved. */
+  savingHistory: (): string =>
+    t`Saving who can see older messages. This can take up to a minute.`,
   /** After a verified seat change. */
   seatsSaved: (): string => t`Seats updated.`,
   /** Overview (C13): why the voice and announcement toggles are hidden. */

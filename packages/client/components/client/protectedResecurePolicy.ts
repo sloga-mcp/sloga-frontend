@@ -154,6 +154,13 @@ export type RecoveryOffer =
    * finishes or discards one: the next owner change settles it first.
    */
   | { kind: "change_unsettled" }
+  /**
+   * This device manages the channel and can't make its first group: nothing
+   * to press here, the way on is another device.
+   */
+  | { kind: "no_group" }
+  /** It is not known yet whether it can. */
+  | { kind: "no_group_yet" }
   /** `recoverOwnership`: a shell or a server without the recovery flow. */
   | { kind: "old" }
   /** `recoverChannel`. */
@@ -227,6 +234,8 @@ export function recoveryOffer(i: RecoveryOfferInputs | null): RecoveryOffer {
       ? { kind: "resume", discardable: r.discardable }
       : { kind: "none" };
   }
+  if (r.firstGroup === "blocked") return { kind: "no_group" };
+  if (r.firstGroup === "waiting") return { kind: "no_group_yet" };
   if (!r.available) return { kind: reported ? "old" : "none" };
 
   const own = r.ownDevices;
@@ -323,6 +332,8 @@ export function recoveryCovers(offer: RecoveryOffer): RecoveryCovers {
   switch (kind) {
     case "none":
     case "old":
+    case "no_group":
+    case "no_group_yet":
       return { signerLine: false, ownerDevices: false, storedChange: false };
     case "finish_change":
     case "change_unsettled":

@@ -120,6 +120,24 @@ export function readRecoveryOffer(
 }
 
 /**
+ * Whether a signed recovery of the channel stands still until its owner
+ * continues or discards it, for the screens that name the way there.
+ * Reactive; false without a channel.
+ */
+export function useRecoveryStands(
+  channelId: () => string | undefined,
+): () => boolean {
+  const client = useClient();
+  return createMemo(() => {
+    const id = channelId();
+    if (id === undefined) return false;
+    return (
+      readRecoveryOffer(protectedUiOf(client()?.e2ee), id).kind === "resume"
+    );
+  });
+}
+
+/**
  * Whether a fresh device list lacks the device that managed the channel, for
  * the screens that name it. Reactive; false when it is not known.
  */
@@ -191,7 +209,33 @@ export function ProtectedRecoveryCard(props: Props) {
   onCleanup(() => {
     cards.delete(shows);
     if (outcome() !== null) setOutcome(props.channel.id, null);
+    // A notice of something that is over goes the same way, once shown.
+    const notice = recovery()?.notice;
+    if (
+      notice?.kind === "superseded" &&
+      notice.over === true &&
+      noticeText() !== null
+    ) {
+      ui()?.dismissRecoveryNotice(props.channel.id);
+    }
   });
+
+  let box: HTMLDivElement | undefined;
+
+  /**
+   * Takes the notice off. Its button goes with it, and often the card: the
+   * keyboard then goes on from here, not from the top of the page.
+   */
+  function dismiss() {
+    const around = box?.parentElement;
+    const held = box?.contains(document.activeElement) === true;
+    ui()?.dismissRecoveryNotice(props.channel.id);
+    if (!held) return;
+    const next = box?.isConnected ? box : around;
+    if (!next?.isConnected) return;
+    if (!next.hasAttribute("tabindex")) next.tabIndex = -1;
+    next.focus({ preventScroll: true });
+  }
 
   /** Another owner change of the channel runs, or an action started here. */
   const blocked = () =>
@@ -358,7 +402,7 @@ export function ProtectedRecoveryCard(props: Props) {
 
   return (
     <Show when={card().shown || outcome()}>
-      <Card data-protected-recovery={offer().kind}>
+      <Card ref={box} data-protected-recovery={offer().kind}>
         <Switch>
           <Match when={card().running}>
             <span role="status">{recoveryCopy.running()}</span>
@@ -382,11 +426,24 @@ export function ProtectedRecoveryCard(props: Props) {
           <Match when={card().body === "change_unsettled"}>
             <span>{recoveryCopy.changeUnsettled()}</span>
           </Match>
+          <Match when={card().body === "no_group"}>
+            <span>{recoveryCopy.noGroup()}</span>
+          </Match>
+          <Match when={card().body === "no_group_yet"}>
+            <span role="status">{recoveryCopy.noGroupYet()}</span>
+          </Match>
           <Match when={card().body === "other_device"}>
             <span>{otherDeviceText()}</span>
           </Match>
         </Switch>
-        <Show when={noticeText()}>{(text) => <span>{text()}</span>}</Show>
+        <Show when={noticeText()}>
+          {(text) => <span role="status">{text()}</span>}
+        </Show>
+        <Show when={card().dismiss}>
+          <button type="button" class={quietButtonClass} onClick={dismiss}>
+            {recoveryCopy.dismiss()}
+          </button>
+        </Show>
         <Show when={card().start}>
           <button
             type="button"
@@ -445,6 +502,8 @@ export interface RecoveryCardModel {
     | "resume"
     | "finish_change"
     | "change_unsettled"
+    | "no_group"
+    | "no_group_yet"
     | "other_device"
     | null;
   /** The button that starts or resumes a run. */
@@ -454,6 +513,8 @@ export interface RecoveryCardModel {
   check: boolean;
   /** What the recovery waits for is shown as well. */
   notice: boolean;
+  /** That notice waits for nothing: the button that takes it off. */
+  dismiss: boolean;
 }
 
 /**
@@ -476,6 +537,7 @@ export function recoveryCardModel(i: {
       discard: false,
       check: false,
       notice: false,
+      dismiss: false,
     };
   }
   const offer = i.offer;
@@ -485,7 +547,9 @@ export function recoveryCardModel(i: {
     start: false,
     discard: false,
     check: false,
-    notice: false,
+    // Nothing else says that a recovery started here came to nothing.
+    notice: i.notice === "superseded",
+    dismiss: i.notice === "superseded",
   };
   switch (kind) {
     case "none":
@@ -498,8 +562,10 @@ export function recoveryCardModel(i: {
         notice: i.notice !== null,
       };
     case "old":
-      return { ...quiet, shown: false, body: null };
+      return { ...quiet, shown: quiet.notice, body: null };
     case "finish_change":
+    case "no_group":
+    case "no_group_yet":
     case "other_device":
       return { ...quiet, shown: true, body: kind };
     case "change_unsettled":
@@ -514,6 +580,7 @@ export function recoveryCardModel(i: {
         discard: kind === "resume" && offer.discardable === true,
         check: false,
         notice: i.notice !== null,
+        dismiss: quiet.dismiss,
       };
     default: {
       const _exhaustive: never = kind;
@@ -531,7 +598,10 @@ export function recoveryCardModel(i: {
  */
 export function recoveryOutcomeKept(result: RecoveryResult): boolean {
   if (result.kind === "pending") return result.why !== "handovers_changed";
+  if (result.kind === "superseded") return false;
   if (result.kind === "other_device") return result.deviceIds.length === 0;
+  // The card itself says it for as long as it is true.
+  if (result.kind === "no_group") return false;
   return result.kind !== "cancelled" && result.kind !== "wait_until_tomorrow";
 }
 

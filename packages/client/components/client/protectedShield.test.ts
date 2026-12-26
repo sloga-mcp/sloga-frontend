@@ -2283,9 +2283,58 @@ test("signer_gone is as loud as bad_sig; its own words only while nothing else i
   assert.deepEqual(explainShield(green({ signerGone: true })), explainShield(green()));
 });
 
-test("recovery_pending never moves the shield, and its words depend on the action", () => {
+test("recovery_pending: its words depend on the action, and a message or a file is only told to wait", () => {
   assert.equal(brief(ui(native("recovery_pending"), "owner")), "publish_in_flight");
-  assert.equal(brief(ui(native("recovery_pending"), "send")), "resecuring");
+  assert.equal(brief(ui(native("recovery_pending"), "send")), "recovering");
+  assert.equal(brief(ui(native("recovery_pending"), "upload")), "recovering");
+  assert.equal(brief(ui(native("recovery_pending"), "channel")), "none");
+});
+
+test("an open recovery of this device holds green and grace back, words step 7, and changes nothing else", () => {
+  const open = { recoveryOpen: true };
+  const held = { state: "resecuring", step: "8", notice: "recovering" };
+  assert.deepEqual(explainShield(green(open)), held);
+  assert.deepEqual(explainShield(green({ ...open, tankStage: "Grace" })), held);
+  assert.equal(shieldPresentation("resecuring").composer, "disabled");
+  // A value that is not true is no recovery.
+  assert.deepEqual(
+    explainShield(green({ recoveryOpen: "yes" as never })),
+    explainShield(green()),
+  );
+  const at = green().native!;
+  const cases: Partial<ShieldInputs>[] = [
+    { serverProtected: false },
+    { capable: false },
+    { seatListError: "bad_sig" },
+    { groupError: "unknown" },
+    { clientOutdated: 3 },
+    { tankStage: "Frozen" },
+    { native: null },
+    { native: { ...at, verdict: "not_seated" } },
+    { native: { ...at, verdict: "roster_mismatch" } },
+    { native: { ...at, self_seated: false } },
+    { signerLeafMissingRetries: 3 },
+    { welcomeRetriesExhausted: true },
+  ];
+  for (const over of cases) {
+    assert.deepEqual(
+      explainShield(green({ ...over, ...open })),
+      explainShield(green(over)),
+      JSON.stringify(over),
+    );
+  }
+  assert.deepEqual(
+    explainShield(green({ native: { ...at, verdict: "no_group" }, ...open })),
+    { state: "resecuring", step: "7", notice: "recovering" },
+  );
+  // From the manager's view, and only from true.
+  const flags = { serverProtected: true, locallyPinned: true, capable: true };
+  const view = { recoveryOpen: true } as unknown as ProtectedChannelView;
+  assert.equal(shieldInputsFromView(view, flags, 0).recoveryOpen, true);
+  assert.equal(
+    "recoveryOpen" in shieldInputsFromView({} as ProtectedChannelView, flags, 0),
+    false,
+  );
 });
 
 test("D17 op-dependent rows", () => {
@@ -2834,6 +2883,7 @@ test("D17 transport and client failures", () => {
       "maybe_unsent",
       "recovery_unavailable",
       "publish_in_flight",
+      "history_hide_pending",
       "client_outdated",
       "invalid_reason",
       "create_predecessor_unknown",

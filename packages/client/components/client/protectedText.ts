@@ -95,7 +95,7 @@ import {
   SHIELD_LOUD_SEAT_LIST_ERRORS,
   shieldInputsFromView,
 } from "./protectedShield.ts";
-import { TextIdIndex } from "./protectedTextIds.ts";
+import { TextIdIndex, textGroupId } from "./protectedTextIds.ts";
 import {
   type RowOps,
   type WalkAnswer,
@@ -463,6 +463,27 @@ export const HISTORY_UPDATE_TRIES = 3;
 const HISTORY_UPDATE_STATES_MAX = 64;
 
 /**
+ * The slow calls of `#freeFirstGroup` are spread over this long, by channel:
+ * an owner of many does not ask for all of them at once.
+ */
+export const FREE_FIRST_GROUP_SPREAD_MS = 2 * 60_000;
+
+/** Calls of `#freeFirstGroup` per group before it slows down. */
+export const FREE_FIRST_GROUP_TRIES = 3;
+
+/** Between two of its calls from then on, while there is no answer. */
+export const FREE_FIRST_GROUP_SLOW_MS = 15 * 60_000;
+
+/** Own Updates one `landHiddenHistory` starts before it gives up. */
+export const HIDDEN_HISTORY_TRIES = 3;
+
+/** The longest it takes, whatever the server or another commit does. */
+export const HIDDEN_HISTORY_WAIT_MS = 30_000;
+
+/** Between two looks at a group another commit flow is busy with. */
+const HIDDEN_HISTORY_BUSY_MS = 500;
+
+/**
  * S4 (design 9.2 "S4"): the owner flow's client reasons that L1s
  * `historyOwnerNotice` places (today: inline in the settings page).
  */
@@ -633,6 +654,21 @@ function serverFailure(r: TextApiResponse): TextFlowFailure {
   };
 }
 
+/** A channel's part of `FREE_FIRST_GROUP_SPREAD_MS`: always the same. */
+export function firstGroupSpreadMs(channelId: string): number {
+  let n = 0;
+  for (const c of channelId) n = (n * 31 + c.charCodeAt(0)) % 1_000_003;
+  return n % FREE_FIRST_GROUP_SPREAD_MS;
+}
+
+/**
+ * The server's own word that there is no such thing. A 404 without it, e.g.
+ * one a proxy gave, says nothing.
+ */
+function saysNotFound(r: TextApiResponse | null): boolean {
+  return r !== null && r.status === 404 && errorTypeOf(r.body) === "NotFound";
+}
+
 interface Deferred {
   promise: Promise<void>;
   resolve(): void;
@@ -652,6 +688,11 @@ function str(v: unknown): v is string {
 
 function int(v: unknown): v is number {
   return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+}
+
+/** Whether the served list is one whose group ids carry a salt. */
+function servedFormat2(seats: ProtectedSeatsResponse | null): boolean {
+  return seats?.list?.body.split("\n", 1)[0] === "sloga-seat-list-v2";
 }
 
 /** `GET .../seats` body, shape-checked (never trusted for anything else). */
@@ -1024,6 +1065,8 @@ interface ChannelRec {
   ownerChangePending: boolean;
   recreateAvailable: boolean;
   publishInFlight: boolean;
+  /** That publish is `setHistoryVisible`'s. */
+  savingHistory: boolean;
   maybeUnsent: boolean;
   /** The server stripped the flag of this pinned channel (D1). */
   stripped: boolean;
@@ -1192,8 +1235,16 @@ interface ChannelRec {
    * for (`group:epoch:setting`); never more than `HISTORY_UPDATE_TRIES`.
    */
   historyUpdateTries: Map<string, number>;
+  /** State reads native answered; a failed one keeps the state before it. */
+  stateReads: number;
   /** S4 (R-W4-41): an own Update of `#historyUpdateOwed` is running. */
   historyUpdateBusy: boolean;
+  /**
+   * An epoch this session's own Update began under a list that hides
+   * history, and that list's version. Null while none is known: nothing
+   * else tells whether the held epoch is hidden.
+   */
+  hiddenEpoch: { groupId: string; epoch: number; version: number } | null;
   /**
    * S4 (R-W4-39): the ULID time of the oldest row of this channel native
    * decrypted this session; the floor marker is never raised above it.
@@ -1216,7 +1267,12 @@ interface ChannelRec {
   /** The read-back timer of a guarded channel runs (`#watchRecovery`). */
   recoveryWatch: boolean;
   /** What the last recovery left to say; `key` null: until it changes. */
-  recoveryNotice: { notice: RecoveryNotice; key: string | null } | null;
+  recoveryNotice: {
+    notice: RecoveryNotice;
+    key: string | null;
+    /** The channel was seen out of order since (`#endSuperseded`). */
+    broken?: true;
+  } | null;
   /** `ProtectedRecoveryView.ownDevices`; never from a cached listing. */
   ownDevices: RecoveryOwnDevice[] | null;
   /** That listing is being read. */
@@ -1243,6 +1299,20 @@ type ProcessResult = "ok" | "held" | "parked" | "dropped";
 
 /** S4: where an outcome came from (decides the history link duty). */
 type OutcomeOrigin = "live" | "catch_up" | "won";
+
+/**
+ * What native was asked about a first group it is in the way of
+ * (`#freeFirstGroup`). `kept`: it keeps the group, which stands for the
+ * session; else asked again from `askAtMs` on.
+ */
+interface FirstGroupAsk {
+  tries: number;
+  askAtMs: number;
+  running: boolean;
+  kept: boolean;
+  /** `#watchFirstGroup` runs for it. */
+  watched: boolean;
+}
 
 type SubmitResult =
   | "won"
@@ -1322,6 +1392,8 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   readonly #forgotten = new Set<string>();
   /** Group ids whose create this manager POSTed or re-ran (D21 retry). */
   readonly #createPosted = new Set<string>();
+  /** What `#freeFirstGroup` was answered, per group. */
+  readonly #firstGroupAsks = new Map<string, FirstGroupAsk>();
   /**
    * Inherited L1s: a `key_packages/claim` answered `InSlowmode` (429) holds
    * admissions into that group until its `retry_after` (never a notice).
@@ -1397,6 +1469,11 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     this.#flowPort = withInvoke(
       port,
       <C extends TextCommand>(cmd: C, args: TextCommandArgs[C]) => {
+        if (cmd === "e2ee_text_encrypt") {
+          // Also here: a send waits (for a join, an Update, its files)
+          // between its first check and this.
+          return this.#encryptUnlessRecovering(cmd, args);
+        }
         const run = this.#gatedInvoke(cmd, args);
         if (cmd === "e2ee_text_decrypt") {
           // A4: registered before the flow's own handlers, so a refusal's
@@ -1427,6 +1504,8 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       catchUp: (channelId, toEpoch, groupId) =>
         this.catchUp(channelId, toEpoch, groupId),
       refresh: (channelId, reason) => this.refresh(channelId, reason),
+      landHiddenHistory: (channelId, openGroupId) =>
+        this.landHiddenHistory(channelId, openGroupId),
       stateOf: (channelId) => this.stateOf(channelId),
       pinHistory: (channelId) => this.#pinHistory(channelId),
       nativeState: (channelId) => this.#channels.get(channelId)?.native ?? null,
@@ -1730,10 +1809,11 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       rec.publishInFlight = false;
       this.#emit(rec);
       // S4: a boundary protect can reject after its genesis landed (the
-      // members' list failed), so the state is re-read whatever happened.
-      if (history) this.#background(this.refresh(channelId, "commit"));
+      // members' list failed), and a change that failed held back whatever
+      // group this device owed (`#createSuccessor`), so the state is re-read
+      // whatever happened.
+      this.#background(this.refresh(channelId, "commit"));
     }
-    if (!history) this.#background(this.refresh(channelId, "commit"));
   }
 
   /**
@@ -1745,6 +1825,10 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
    * under, so the first epoch under the new setting starts with that
    * commit (3.14.3). The same read covers a flow that rejected after its
    * list landed, a stored publish that lands later and a restart.
+   *
+   * Showing history again waits for such an Update that is still owed for
+   * the hiding, and is refused where it can't be made (`landHiddenHistory`,
+   * called by the flow over the list it has just read).
    */
   async setHistoryVisible(channelId: string, visible: boolean): Promise<void> {
     this.#requireHistory(channelId);
@@ -1756,6 +1840,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     if (rec.native === null) await this.#readState(rec);
     if (rec.publishInFlight) throw clientFailure("publish_in_flight");
     rec.publishInFlight = true;
+    rec.savingHistory = true;
     this.#emit(rec);
     try {
       await flow(this, this.#flowPort, channelId, visible);
@@ -1764,6 +1849,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       throw err;
     } finally {
       rec.publishInFlight = false;
+      rec.savingHistory = false;
       this.#emit(rec);
       this.#background(
         this.refresh(channelId, "commit").then(() => this.#readState(rec)),
@@ -1864,8 +1950,9 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     } finally {
       rec.publishInFlight = false;
       this.#emit(rec);
+      // A failed change too: see `protect`.
+      this.#background(this.refresh(channelId, "commit"));
     }
-    this.#background(this.refresh(channelId, "commit"));
   }
 
   /** S2: the owner flow re-signs the authority, then the list carrying it. */
@@ -1887,8 +1974,9 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     } finally {
       rec.publishInFlight = false;
       this.#emit(rec);
+      // A failed change too: see `protect`.
+      this.#background(this.refresh(channelId, "commit"));
     }
-    this.#background(this.refresh(channelId, "commit"));
   }
 
   /**
@@ -1911,8 +1999,9 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     } finally {
       rec.publishInFlight = false;
       this.#emit(rec);
+      // A failed change too: see `protect`.
+      this.#background(this.refresh(channelId, "commit"));
     }
-    this.#background(this.refresh(channelId, "commit"));
   }
 
   /** S2 F3: `OwnerFlows.pendingSeats` (the D7c store only). */
@@ -2019,6 +2108,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         },
         signing: (on) => {
           rec.recoverySigning = on;
+          this.#emit(rec);
         },
       });
       this.#checkAlive();
@@ -2078,6 +2168,9 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       this.#clearRecoveryRefused(rec);
     }
     switch (result.kind) {
+      case "superseded":
+        rec.recoveryNotice = { notice: { kind: "superseded" }, key: null };
+        return;
       case "other_device":
         rec.recoveryNotice = {
           notice: { kind: "other_device", deviceIds: [...result.deviceIds] },
@@ -2232,8 +2325,61 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
           rec.recoveryNotice = null;
         }
         if (s.kind === "landed") this.#clearRecoveryRefused(rec);
+        if (s.kind === "superseded") this.#noteSuperseded(rec);
         return { verify: true, settled: s.kind !== "none" };
     }
+  }
+
+  /**
+   * Another list won over this device's own while no run was there to say
+   * so. Said once, and kept on the owner's screens until the next run.
+   */
+  #noteSuperseded(rec: ChannelRec): void {
+    if (rec.recoveryNotice?.notice.kind === "superseded") return;
+    rec.recoveryNotice = { notice: { kind: "superseded" }, key: null };
+    this.#emit(rec);
+    try {
+      this.#port.notify("recovery_superseded");
+    } catch {
+      this.#log("error", "notify threw", { channelId: rec.id });
+    }
+  }
+
+  /**
+   * Marks that notice as over once a channel that was out of order works
+   * again: it then goes by itself, but not before the owner has seen it,
+   * since the toast names no channel (`ProtectedRecoveryCard`). Where the
+   * channel never was, only the owner takes it off.
+   */
+  #endSuperseded(rec: ChannelRec): void {
+    const held = rec.recoveryNotice;
+    if (held?.notice.kind !== "superseded") return;
+    const n = rec.native;
+    const g = rec.serverGroup;
+    const works =
+      n !== null &&
+      g !== null &&
+      holdsCurrentGroup(n) &&
+      n.group_id === g.group_id &&
+      n.verdict === "ok" &&
+      (g.signer_lost ?? null) === null &&
+      rec.seatListError === null &&
+      !this.#recoveryGuarded(rec);
+    // `recovery_superseded` is the answer the notice came with.
+    if (!works && rec.seatListError !== "recovery_superseded") {
+      held.broken = true;
+    }
+    const over = works && held.broken === true;
+    if (over === (held.notice.over === true)) return;
+    held.notice = { kind: "superseded", ...(over && { over: true as const }) };
+  }
+
+  /** `ProtectedUiApi.dismissRecoveryNotice`. */
+  dismissRecoveryNotice(channelId: string): void {
+    const rec = this.#channels.get(channelId);
+    if (rec?.recoveryNotice?.notice.kind !== "superseded") return;
+    rec.recoveryNotice = null;
+    this.#emit(rec);
   }
 
   /** The server's answer a definite refusal was given over. */
@@ -2383,12 +2529,36 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         rec.native?.recovery_pending === true,
       discardable: stored.discardable,
       noGroup: rec.serverGroup === null && rec.serverGroupMissing,
+      firstGroup: port.advertised() ? this.#firstGroupView(rec) : null,
       signerGone:
         unknownGone ||
         (rec.seatListError === "signer_gone" && l?.signer_user_id === self),
       ownDevices: own,
       notice: this.#recoveryNoticeOf(rec),
     };
+  }
+
+  /** `ProtectedRecoveryView.firstGroup`. */
+  #firstGroupView(rec: ChannelRec): "waiting" | "blocked" | null {
+    if (!this.#firstGroupLeft(rec)) return null;
+    const ask = this.#firstGroupAsks.get(rec.native?.group_id ?? "");
+    return ask?.kept === true ? "blocked" : "waiting";
+  }
+
+  /**
+   * This device manages a channel without a group and left the first one it
+   * made, from the last reads alone.
+   */
+  #firstGroupLeft(rec: ChannelRec): boolean {
+    return (
+      rec.serverGroup === null &&
+      rec.serverGroupMissing &&
+      rec.native?.state === "left" &&
+      rec.native.recovery_pending !== true &&
+      this.#isSigner(rec) &&
+      // A list another device signed since is not followed here yet.
+      ((rec.seats?.list ?? null) === null || this.#servesOwnList(rec))
+    );
   }
 
   /**
@@ -2601,11 +2771,13 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       this.#report(rec.id, g.group_id, g.generation, "text_group");
       rec.serverGroup = g;
       rec.serverGroupMissing = false;
-    } else if (r !== null && r.status === 404) {
+    } else if (saysNotFound(r)) {
       rec.serverGroup = null;
       rec.serverGroupMissing = true;
     } else {
-      return r === null || r.status === 429 || r.status >= 500;
+      return (
+        r === null || r.status === 404 || r.status === 429 || r.status >= 500
+      );
     }
     this.#refreshOwnDevices(rec);
     this.#emit(rec);
@@ -2995,6 +3167,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   ): Promise<ProtectedSendOutcome> {
     const rec = await this.#register(channelId);
     if (rec.stripped) throw clientFailure("flag_stripped");
+    this.#refuseWhileRecovering(rec);
     let rest: [ProtectedSendFiles?, ProtectedSendOptions?] = [];
     if (opts !== undefined) rest = [files, opts];
     else if (files !== undefined) rest = [files];
@@ -3281,12 +3454,16 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   /**
    * W4d X#5: a send answered `not_member`: `_mark_left(group,
    * "not_member")` in the lane (native still reports the group active, so
-   * a refresh alone would never rejoin), then the rejoin path.
+   * a refresh alone would never rejoin), then the rejoin path. Not while
+   * this device's own recovery of the channel is open.
    */
   async #leaveNotMember(rec: ChannelRec): Promise<void> {
     await this.#enqueue(rec.id, async () => {
       const n = await this.#readStateDirect(rec);
       if (!n || n.state !== "active" || n.group_id === null) return;
+      // The answer was about the group a recovery replaces, and the one held
+      // now may be its replacement. A send after it asks again.
+      if (this.#recoveryGuarded(rec)) return;
       const groupId = n.group_id;
       try {
         await this.#invoke("e2ee_text_mark_left", {
@@ -3389,6 +3566,43 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       source: "native",
       error: { type: "recovery_pending", channel_id: rec.id },
     } satisfies TextFlowFailure;
+  }
+
+  /**
+   * The same for a message's files, before one is encrypted or uploaded. A
+   * channel this manager does not know yet has no recovery it knows of.
+   */
+  refuseWhileRecovering(channelId: string): void {
+    const rec = this.#channels.get(channelId);
+    if (rec !== undefined) this.#refuseWhileRecovering(rec);
+  }
+
+  /**
+   * `e2ee_text_encrypt` for the message flows. Native gives the same answer
+   * when it knows of a recovery this manager does not: the state is read
+   * again then, so the composer says it too.
+   */
+  async #encryptUnlessRecovering<C extends TextCommand>(
+    cmd: C,
+    args: TextCommandArgs[C],
+  ): Promise<TextCommandResult[C]> {
+    const { channelId } = args as TextCommandArgs["e2ee_text_encrypt"];
+    this.refuseWhileRecovering(channelId);
+    try {
+      // Asked again whenever it is issued: a recovery can begin while the
+      // command waits its turn.
+      return await this.#gated(
+        cmd,
+        () => this.#port.invoke(cmd, args),
+        () => this.refuseWhileRecovering(channelId),
+      );
+    } catch (err) {
+      const rec = this.#channels.get(channelId);
+      if (viewTagOf(err) === "recovery_pending" && rec !== undefined) {
+        this.#background(this.#readState(rec).then(() => this.#emit(rec)));
+      }
+      throw err;
+    }
   }
 
   /**
@@ -4141,7 +4355,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         rec.serverGroupMissing = false;
         this.#noteOwnIntent(rec, g);
       }
-    } else if (groupRes !== null && groupRes.status === 404) {
+    } else if (saysNotFound(groupRes)) {
       rec.serverGroup = null;
       rec.serverGroupMissing = true;
     }
@@ -4151,6 +4365,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         : await this.#settleRecovery(rec, seatsRes?.body);
     if (fresh?.list && held.verify) await this.#verifySeats(rec, fresh, true);
     await this.#readState(rec);
+    this.#endSuperseded(rec);
     this.#refreshOwnDevices(rec);
     this.#emit(rec);
     this.#watchRecovery(rec);
@@ -4234,6 +4449,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         case "recovery_superseded":
           // Another list won and native dropped its own: this one is now
           // read as any served list.
+          this.#noteSuperseded(rec);
           if (!retried) {
             rec.confirmedSigner = confirmed;
             return this.#verifySeats(
@@ -4422,6 +4638,8 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     const unaccepted = this.#unacceptedCreate(rec);
     if (
       !outdated &&
+      // `#createSuccessor` says why.
+      !rec.publishInFlight &&
       unaccepted &&
       !rec.successorInFlight &&
       !rec.recreating &&
@@ -4436,6 +4654,9 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       });
       rec.recreating = run;
       this.#background(run);
+    }
+    if (!outdated && this.#firstGroupLeft(rec)) {
+      this.#background(this.#freeFirstGroup(rec));
     }
     // S2 (c): a superseded group (`active`, verdict `no_group`) is not held.
     const holds =
@@ -4674,13 +4895,18 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       } satisfies TextFlowFailure;
     }
     const unaccepted = this.#unacceptedCreate(rec);
+    const missing = !g && rec.serverGroupMissing && this.#isSigner(rec);
+    // As in `#afterRefresh`: the group is made after the list change.
+    if (rec.publishInFlight && (unaccepted !== null || missing)) {
+      throw clientFailure("publish_in_flight");
+    }
     if (unaccepted) {
       // D21: re-run the create instead (joining would be ChannelMismatch).
       await (rec.recreating ?? this.#recreateUnaccepted(rec, unaccepted));
       return;
     }
     if (!g) {
-      if (rec.serverGroupMissing && this.#isSigner(rec)) {
+      if (missing) {
         await this.createGroup(rec.id, null);
         return;
       }
@@ -6093,12 +6319,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         if (!n || !holdsCurrentGroup(n) || n.group_id === null) return;
         if (!force && !n.update_due && !n.update_required) return;
         if (this.#recoveryGuarded(rec)) return;
-        const groupId = n.group_id;
-        const r = await this.#staged(rec, groupId, () =>
-          this.#enqueue(rec.id, () =>
-            this.#invoke("e2ee_text_update", { groupId }),
-          ),
-        );
+        const r = await this.#ownUpdate(rec, n, n.group_id);
         if (r !== "restage") return;
         force = true;
       }
@@ -6110,6 +6331,136 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         });
       }
     }
+  }
+
+  /**
+   * Stages one self-Update of the group `before` holds and submits it. The
+   * epoch it begins is hidden when the list it carried hides history: the
+   * held list only ever moves up, so one version before and after is that
+   * list.
+   */
+  async #ownUpdate(
+    rec: ChannelRec,
+    before: TextChannelState,
+    groupId: string,
+  ): Promise<SubmitResult> {
+    const r = await this.#staged(rec, groupId, () =>
+      this.#enqueue(rec.id, () =>
+        this.#invoke("e2ee_text_update", { groupId }),
+      ),
+    );
+    const version = before.seat_list?.version;
+    if (r !== "won" || before.history_setting !== "hidden") return r;
+    const after = await this.#readState(rec);
+    if (
+      after !== null &&
+      after.group_id === groupId &&
+      int(after.epoch) &&
+      int(before.epoch) &&
+      after.epoch > before.epoch &&
+      int(version) &&
+      after.seat_list?.version === version
+    ) {
+      rec.hiddenEpoch = { groupId, epoch: after.epoch, version };
+    }
+    return r;
+  }
+
+  /**
+   * `GroupOps.landHiddenHistory`. Bounded: what does not land in time is
+   * refused, and a commit still on its way then goes on by itself.
+   */
+  async landHiddenHistory(
+    channelId: string,
+    openGroupId: string,
+  ): Promise<void> {
+    const rec = await this.#register(channelId);
+    let late = false;
+    const landed = await Promise.race([
+      this.#hiddenHistoryLanded(rec, openGroupId, () => late),
+      this.#sleep(HIDDEN_HISTORY_WAIT_MS).then(() => false),
+    ]);
+    late = true;
+    if (!landed) {
+      this.#log("warn", "hidden history not landed", { channelId });
+      throw clientFailure("history_hide_pending");
+    }
+  }
+
+  /**
+   * True once no message sent while history was hidden is left in an epoch
+   * that is not: this device's own Update began an epoch under the hiding
+   * list, whoever hid it and whichever session. A commit of another device
+   * is no proof here, so one that lost to it is followed by another.
+   */
+  async #hiddenHistoryLanded(
+    rec: ChannelRec,
+    groupId: string,
+    late: () => boolean,
+  ): Promise<boolean> {
+    for (let tries = 0; tries < HIDDEN_HISTORY_TRIES; ) {
+      while (rec.updating !== null) await rec.updating;
+      if (late()) return false;
+      this.#refuseWhileRecovering(rec);
+      const reads = rec.stateReads;
+      const n = await this.#readState(rec);
+      if (late() || n === null || rec.stateReads === reads) return false;
+      this.#refuseWhileRecovering(rec);
+      if (rec.updating !== null) continue;
+      // Shown already, or a list from before the setting: nothing sent under
+      // one is ever handed on.
+      if (n.history_setting !== "hidden") return true;
+      if (!holdsCurrentGroup(n) || n.group_id !== groupId) return false;
+      if (this.#epochHidden(rec, n)) return true;
+      if (this.#busy(groupId)) {
+        await this.#sleep(HIDDEN_HISTORY_BUSY_MS);
+        continue;
+      }
+      tries += 1;
+      const run = this.#hiddenUpdate(rec, n, groupId);
+      rec.updating = run;
+      try {
+        await run;
+      } finally {
+        if (rec.updating === run) rec.updating = null;
+      }
+    }
+    const n = await this.#readState(rec);
+    return n !== null && this.#epochHidden(rec, n);
+  }
+
+  /** One of its Updates (never rejects), after a stage left from before. */
+  async #hiddenUpdate(
+    rec: ChannelRec,
+    n: TextChannelState,
+    groupId: string,
+  ): Promise<void> {
+    try {
+      if (await this.#resumeStage(rec)) return;
+      await this.#ownUpdate(rec, n, groupId);
+    } catch (err) {
+      if (isDisposed(err)) return;
+      this.#log("warn", "update commit failed", {
+        channelId: rec.id,
+        type: viewTagOf(err),
+      });
+    }
+  }
+
+  /**
+   * Whether the held epoch is known to be hidden: it is the one an own
+   * Update began (`#ownUpdate`), or a later one under the same list.
+   */
+  #epochHidden(rec: ChannelRec, n: TextChannelState): boolean {
+    const h = rec.hiddenEpoch;
+    return (
+      h !== null &&
+      n.history_setting === "hidden" &&
+      h.groupId === n.group_id &&
+      int(n.epoch) &&
+      (n.epoch === h.epoch ||
+        (n.epoch > h.epoch && n.seat_list?.version === h.version))
+    );
   }
 
   /**
@@ -6180,6 +6531,18 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       }
       supersedes = g.group_id;
     }
+    // Its id follows from an earlier format of the list: native would refuse
+    // the re-run, and the server that id.
+    if (
+      this.#deps.owner.recovery !== undefined &&
+      c.generation === 0 &&
+      servedFormat2(rec.seats) &&
+      (await textGroupId(rec.id, 0)) === c.groupId
+    ) {
+      this.#createPosted.delete(c.groupId);
+      if (await this.#freeFirstGroup(rec)) return;
+      throw clientFailure("no_group");
+    }
     this.#log("info", "re-running an unaccepted group create", ids);
     const created = await this.createGroup(rec.id, supersedes);
     if (created.group_id !== c.groupId) {
@@ -6187,8 +6550,95 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     }
   }
 
+  /**
+   * The channel's first group was made under an earlier format of its list,
+   * the server never got it and makes none of that id any more: native may
+   * remove it (`RecoveryFlows.freeFirstGroup`), and the first group is made
+   * again. A group it keeps is not asked about again in this session. While
+   * there is no answer it is asked a few times in a row and then slowly.
+   * True once the new group is on the server.
+   */
+  async #freeFirstGroup(rec: ChannelRec): Promise<boolean> {
+    const flows = this.#deps.owner.recovery;
+    const groupId = rec.native?.group_id ?? null;
+    if (flows === undefined || groupId === null || rec.publishInFlight) {
+      return false;
+    }
+    const ask = this.#firstGroupAsks.get(groupId) ?? {
+      tries: 0,
+      askAtMs: 0,
+      running: false,
+      kept: false,
+      watched: false,
+    };
+    if (ask.kept || ask.running || this.#port.now() < ask.askAtMs) return false;
+    this.#firstGroupAsks.set(groupId, ask);
+    ask.running = true;
+    const asked = this.#port.now();
+    let answer: "freed" | "kept" | "retry";
+    try {
+      answer = await flows.freeFirstGroup(this, this.#flowPort, rec.id);
+    } finally {
+      ask.running = false;
+    }
+    this.#checkAlive();
+    if (answer === "retry") {
+      ask.tries += 1;
+      if (ask.tries >= FREE_FIRST_GROUP_TRIES) {
+        ask.askAtMs = asked + FREE_FIRST_GROUP_SLOW_MS;
+      }
+      this.#watchFirstGroup(rec, groupId, ask);
+      return false;
+    }
+    if (answer === "kept") {
+      ask.kept = true;
+      this.#emit(rec);
+      return false;
+    }
+    this.#firstGroupAsks.delete(groupId);
+    this.#log("info", "first group freed", { channelId: rec.id, groupId });
+    await this.#readState(rec);
+    await this.createGroup(rec.id, null);
+    return true;
+  }
+
+  /**
+   * Refreshes the channel at the slow pace until that is answered: one that
+   * nobody opens has no other timer. Ends with the session, the channel, the
+   * group, and this device's part in it.
+   */
+  #watchFirstGroup(
+    rec: ChannelRec,
+    groupId: string,
+    ask: FirstGroupAsk,
+  ): void {
+    if (ask.watched) return;
+    ask.watched = true;
+    this.#background(
+      (async () => {
+        try {
+          for (;;) {
+            await this.#sleep(
+              FREE_FIRST_GROUP_SLOW_MS + firstGroupSpreadMs(rec.id),
+            );
+            if (rec.stripped || ask.kept || rec.serverGroup !== null) return;
+            if (rec.native?.group_id !== groupId || !this.#isSigner(rec)) {
+              return;
+            }
+            if (this.#port.channelInfo(rec.id) === null) return;
+            await this.refresh(rec.id, "start");
+          }
+        } finally {
+          ask.watched = false;
+        }
+      })(),
+    );
+  }
+
   async #createSuccessor(rec: ChannelRec): Promise<void> {
-    if (rec.successorInFlight) return;
+    // A list change of this device is on its way: a group made now would
+    // start under the list it replaces. The refresh after it makes it.
+    if (rec.successorInFlight || rec.publishInFlight) return;
     rec.successorInFlight = true;
     try {
       // The held (poisoned) group's own id, never a derivation.
@@ -7110,6 +7560,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         ownerChangePending: false,
         recreateAvailable: false,
         publishInFlight: false,
+        savingHistory: false,
         maybeUnsent: false,
         stripped: false,
         parked: [],
@@ -7159,7 +7610,9 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         historyEpoch: null,
         historyLineKept: null,
         historyUpdateTries: new Map(),
+        stateReads: 0,
         historyUpdateBusy: false,
+        hiddenEpoch: null,
         oldestOkMs: null,
         policySent: null,
         rowInputs: null,
@@ -7289,6 +7742,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       const n = await this.#invoke("e2ee_text_state", { channelId: rec.id });
       this.#report(rec.id, n.group_id, n.generation, "state");
       rec.native = n;
+      rec.stateReads += 1;
       if (n.verdict === "roster_mismatch") {
         rec.rosterMismatchSinceMs ??= this.#port.now();
       } else {
@@ -7407,6 +7861,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       ownerChangePending: rec.ownerChangePending,
       recreateAvailable: rec.recreateAvailable,
       publishInFlight: rec.publishInFlight,
+      ...(rec.savingHistory ? { savingHistory: true as const } : {}),
       maybeUnsent: rec.maybeUnsent,
       capacity: rec.capacity,
       clientOutdated: rec.clientOutdated,
@@ -7418,6 +7873,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
           rec.ownerChangeUnlisted.deviceId,
       historyWalk: rec.historyWalk,
       ...(recovery === undefined ? {} : { recovery }),
+      ...(this.#recoveryGuarded(rec) ? { recoveryOpen: true as const } : {}),
     };
   }
 
@@ -9106,7 +9562,12 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     return this.#gated(cmd, () => this.#port.invoke(cmd, args));
   }
 
-  async #gated<T>(cmd: string, call: () => Promise<T>): Promise<T> {
+  /** `refuse` throws where the call must not be issued any more. */
+  async #gated<T>(
+    cmd: string,
+    call: () => Promise<T>,
+    refuse?: () => void,
+  ): Promise<T> {
     for (;;) {
       const step = protectorGateStep(
         this.#protector,
@@ -9122,6 +9583,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         await this.#sleep(step.waitMs);
         continue;
       }
+      refuse?.();
       const issued = this.#protector.failures;
       const probe = step.probe ? deferred() : null;
       if (probe) this.#protectorProbe = probe.promise;

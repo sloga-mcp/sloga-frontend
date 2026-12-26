@@ -56,6 +56,7 @@ interface Model {
   discard: boolean;
   check: boolean;
   notice: boolean;
+  dismiss: boolean;
 }
 interface Rules {
   recoveryCardModel(i: {
@@ -96,6 +97,8 @@ const OFFERS: RecoveryOffer[] = [
   { kind: "resume", discardable: false },
   { kind: "finish_change" },
   { kind: "change_unsettled" },
+  { kind: "no_group" },
+  { kind: "no_group_yet" },
   { kind: "other_device", devices: [{ deviceId: "D2", name: "Laptop" }] },
   { kind: "other_device", devices: [] },
 ];
@@ -136,6 +139,7 @@ test("C1 while a run goes on: its line and no button at all", () => {
         discard: false,
         check: false,
         notice: false,
+        dismiss: false,
       });
     }
   }
@@ -175,6 +179,44 @@ test("C1 what a recovery waits for shows with no offer too, never where the offe
   }
 });
 
+test("C1 a recovery that another list overtook is said whatever is offered, and never beside a run", () => {
+  const notice = "superseded";
+  for (const offer of [...OFFERS, { kind: "old" } as RecoveryOffer]) {
+    const m = recoveryCardModel({ offer, running: false, notice });
+    assert.equal(m.shown, true, offer.kind);
+    assert.equal(m.notice, true, offer.kind);
+    const without = recoveryCardModel({ offer, running: false, notice: null });
+    assert.equal(m.start, without.start, offer.kind);
+    assert.equal(m.body, without.body, offer.kind);
+    // It has been read: only this one can be taken off.
+    assert.equal(m.dismiss, true, offer.kind);
+    for (const other of [null, "other_device", "wait_until_tomorrow"]) {
+      const o = recoveryCardModel({ offer, running: false, notice: other });
+      assert.equal(o.dismiss, false, offer.kind);
+    }
+  }
+  const m = recoveryCardModel({ offer: RUNNING, running: false, notice });
+  assert.equal(m.notice, false);
+  assert.equal(m.dismiss, false);
+  // Over: gone with the screen that showed it, not before.
+  assert.match(
+    CODE,
+    /onCleanup\(\(\) => \{[\s\S]{0,200}if \(\s*notice\?\.kind === "superseded" &&\s*notice\.over === true &&\s*noticeText\(\) !== null\s*\) \{\s*ui\(\)\?\.dismissRecoveryNotice\(props\.channel\.id\);/,
+  );
+  // The keyboard goes on from the card, or from what is around it.
+  const dismiss = CODE.slice(CODE.indexOf("function dismiss() {"));
+  assert.match(
+    dismiss,
+    /^function dismiss\(\) \{\s*const around = box\?\.parentElement;\s*const held = box\?\.contains\(document\.activeElement\) === true;\s*ui\(\)\?\.dismissRecoveryNotice\(props\.channel\.id\);\s*if \(!held\) return;\s*const next = box\?\.isConnected \? box : around;\s*if \(!next\?\.isConnected\) return;\s*if \(!next\.hasAttribute\("tabindex"\)\) next\.tabIndex = -1;\s*next\.focus\(/,
+  );
+  assert.ok(CODE.includes("<Card ref={box} "));
+  // Said to a screen reader as well.
+  assert.match(
+    CODE,
+    /<Show when=\{noticeText\(\)\}>\s*\{\(text\) => <span role="status">\{text\(\)\}<\/span>\}\s*<\/Show>\s*<Show when=\{card\(\)\.dismiss\}>\s*<button\s*type="button"\s*class=\{quietButtonClass\}\s*onClick=\{dismiss\}\s*>\s*\{recoveryCopy\.dismiss\(\)\}/,
+  );
+});
+
 /** The bridge's reading of one channel, as `resecureInputs` hands it on. */
 function inputs(
   over: Record<string, unknown> = {},
@@ -201,6 +243,7 @@ function inputs(
       discardable: false,
       ownDevices: [{ deviceId: "D-HERE", name: null }],
       noGroup: false,
+      firstGroup: null,
       signerGone: false,
       notice: null,
       ...recovery,
@@ -338,7 +381,6 @@ test("C4 every end of a run is shown somewhere, but a cancel", () => {
   const kept = (r: unknown) => recoveryOutcomeKept(r as RecoveryResult);
   for (const kind of [
     "done",
-    "no_group",
     "busy",
     "not_needed",
     "asked_to_join",
@@ -349,6 +391,17 @@ test("C4 every end of a run is shown somewhere, but a cancel", () => {
   assert.equal(kept({ kind: "pending", why: "network" }), true);
   assert.equal(kept({ kind: "pending", why: "read_back" }), true);
   assert.equal(kept({ kind: "cancelled" }), false);
+  // The offer says it from then on, and stops when it is not true any more.
+  assert.equal(kept({ kind: "no_group" }), false);
+  assert.match(
+    CODE,
+    /<Match when=\{card\(\)\.body === "no_group"\}>\s*<span>\{recoveryCopy\.noGroup\(\)\}<\/span>/,
+  );
+  assert.match(
+    CODE,
+    /<Match when=\{card\(\)\.body === "no_group_yet"\}>\s*<span role="status">\{recoveryCopy\.noGroupYet\(\)\}<\/span>/,
+  );
+  assert.equal(kept({ kind: "superseded" }), false);
   // These three are notices on the channel's view as well.
   assert.equal(kept({ kind: "pending", why: "handovers_changed" }), false);
   assert.equal(kept({ kind: "other_device", deviceIds: ["D2"] }), false);
@@ -453,7 +506,7 @@ test("C6 the device is said to be gone from the list only when the list was read
 });
 
 test("C7 native buttons, string-tag styled, no use:floating, one offer reading", () => {
-  assert.equal(CODE.match(/<button\b/g)?.length, 3);
+  assert.equal(CODE.match(/<button\b/g)?.length, 4);
   assert.doesNotMatch(CODE, /<Button\b|use:floating/);
   for (const [, tag] of source.matchAll(/\bstyled\(([^,]+),/g)) {
     assert.match(tag, /^"[a-z]+"$/);
@@ -469,5 +522,18 @@ test("C7 native buttons, string-tag styled, no use:floating, one offer reading",
     assert.ok(!/\brecoveryOffer\(/.test(screen), file);
     assert.equal(screen.match(/\breadRecoveryOffer\(/g)?.length, 1, file);
     assert.equal(screen.match(/<ProtectedRecoveryCard\b/g)?.length, 1, file);
+  }
+  // The two that only name the way there ask it through the hook.
+  assert.match(
+    CODE,
+    /readRecoveryOffer\(protectedUiOf\(client\(\)\?\.e2ee\), id\)\.kind === "resume"/,
+  );
+  for (const file of [
+    "components/app/interface/channels/text/DraftMessage.tsx",
+    "src/interface/channels/text/Composition.tsx",
+  ]) {
+    const screen = strip(readFileSync(join(CLIENT, file), "utf8"));
+    assert.equal(screen.match(/\buseRecoveryStands\(/g)?.length, 1, file);
+    assert.ok(!/\breadRecoveryOffer\(|\bprotectedUiOf\(/.test(screen), file);
   }
 });

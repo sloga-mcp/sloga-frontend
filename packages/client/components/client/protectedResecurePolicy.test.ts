@@ -557,6 +557,7 @@ const rec = (over: Partial<Rec> = {}): Rec => ({
   resume: false,
   discardable: false,
   noGroup: false,
+  firstGroup: null,
   signerGone: false,
   ownDevices: [{ deviceId: OWNER_D2, name: "This PC", key: "S0Vy" }],
   notice: null,
@@ -803,6 +804,32 @@ test("servedOwnerDevices: an unreadable authority lists nobody", () => {
   ]);
 });
 
+test("recoveryOffer: a first group this device can't make is said on every shell, but not over a recovery", () => {
+  const kind = (over: Partial<Rec>) =>
+    recoveryOffer({
+      serverGroup: null,
+      selfUserId: OWNER_U,
+      selfDeviceId: OWNER_D2,
+      seats: listBy(OWNER_D2),
+      recovery: rec({ noGroup: true, ...over }),
+    }).kind;
+  const blocked = { firstGroup: "blocked" } as const;
+  assert.equal(kind({}), "none");
+  assert.equal(kind(blocked), "no_group");
+  assert.equal(kind({ ...blocked, available: false }), "no_group");
+  // No advice before the answer is there.
+  assert.equal(kind({ firstGroup: "waiting" }), "no_group_yet");
+  assert.equal(
+    kind({ firstGroup: "waiting", stored: "recovery", resume: true }),
+    "resume",
+  );
+  assert.equal(kind({ ...blocked, running: true }), "running");
+  assert.equal(
+    kind({ ...blocked, stored: "recovery", resume: true }),
+    "resume",
+  );
+});
+
 test("recoveryCovers: what the screens leave out for each offer; a run hides what it hid before", () => {
   const hides = (o: RecoveryOffer) => {
     const c = recoveryCovers(o);
@@ -811,6 +838,8 @@ test("recoveryCovers: what the screens leave out for each offer; a run hides wha
   for (const [o, want] of [
     [{ kind: "none" }, [false, false, false]],
     [{ kind: "old" }, [false, false, false]],
+    [{ kind: "no_group" }, [false, false, false]],
+    [{ kind: "no_group_yet" }, [false, false, false]],
     // There the ordinary change of the owner's devices is the way out, and
     // the stored change has its buttons.
     [{ kind: "finish_change" }, [true, false, false]],

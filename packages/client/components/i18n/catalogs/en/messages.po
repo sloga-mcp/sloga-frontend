@@ -8646,6 +8646,14 @@ msgid "Saving the member list. You can make more changes when this finishes."
 msgstr "Saving the member list. You can make more changes when this finishes."
 
 #: components/client/protectedCopy.ts
+msgid "Saving who can see older messages. This can take up to a minute."
+msgstr "Saving who can see older messages. This can take up to a minute."
+
+#: components/client/protectedCopy.ts
+msgid "Sloga is still finishing hiding older messages. Try again in a moment."
+msgstr "Sloga is still finishing hiding older messages. Try again in a moment."
+
+#: components/client/protectedCopy.ts
 msgid "Seats updated."
 msgstr "Seats updated."
 
@@ -12849,8 +12857,16 @@ msgid "This device now manages this channel."
 msgstr "This device now manages this channel."
 
 #: components/client/protectedCopy.ts
-msgid "Nobody can send messages here yet because this device can't finish setting up the channel. On another of your devices, remove this device in Settings > Encryption, then recover this channel there."
-msgstr "Nobody can send messages here yet because this device can't finish setting up the channel. On another of your devices, remove this device in Settings > Encryption, then recover this channel there."
+msgid "Nobody can send messages here yet. This channel's settings say what to do."
+msgstr "Nobody can send messages here yet. This channel's settings say what to do."
+
+#: components/client/protectedCopy.ts
+msgid "Nobody can send messages here yet. Sloga is still checking whether this device can finish setting up the channel."
+msgstr "Nobody can send messages here yet. Sloga is still checking whether this device can finish setting up the channel."
+
+#: components/client/protectedCopy.ts
+msgid "Nobody can send messages here yet because this device can't finish setting up the channel. You need the Sloga app on another computer. A phone or a browser won't work. If you have to set one up, choose Start fresh there, not a recovery code. On that computer, remove this device in Settings > Encryption, then recover this channel. Any other channels this device manages will pause until you recover them there too."
+msgstr "Nobody can send messages here yet because this device can't finish setting up the channel. You need the Sloga app on another computer. A phone or a browser won't work. If you have to set one up, choose Start fresh there, not a recovery code. On that computer, remove this device in Settings > Encryption, then recover this channel. Any other channels this device manages will pause until you recover them there too."
 
 #: components/client/protectedCopy.ts
 msgid "Another confirmation is open, or you just declined this one. Wait 30 seconds, then try again."
@@ -12867,6 +12883,22 @@ msgstr "Open this channel on another of your devices to let this one in."
 #: components/client/protectedCopy.ts
 msgid "The channel changed before the recovery finished. Start again."
 msgstr "The channel changed before the recovery finished. Start again."
+
+#: components/client/protectedCopy.ts
+msgid "A protected channel changed before its recovery was finished, so the recovery was canceled. To see which one, open the server's settings and choose Protected channels."
+msgstr "A protected channel changed before its recovery was finished, so the recovery was canceled. To see which one, open the server's settings and choose Protected channels."
+
+#: components/client/protectedCopy.ts
+msgid "This channel changed before the recovery was finished, so the recovery was canceled. If messages are still paused, recover the channel again."
+msgstr "This channel changed before the recovery was finished, so the recovery was canceled. If messages are still paused, recover the channel again."
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "This message is still waiting. You can send it again now."
+msgstr "This message is still waiting. You can send it again now."
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "This message is waiting until you can send in this channel again."
+msgstr "This message is waiting until you can send in this channel again."
 
 #: components/client/protectedCopy.ts
 msgid "Couldn't reach the server, so the recovery isn't finished. Continue it when you're back online."

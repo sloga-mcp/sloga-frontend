@@ -46,6 +46,7 @@
  * from `validReason` / `reasonRefusal`.
  */
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
 
@@ -355,6 +356,8 @@ const CLIENT_REFUSALS: Record<string, string> = {
     "Ownership can't be recovered on this device right now.",
   publish_in_flight:
     "Saving the member list. You can make more changes when this finishes.",
+  history_hide_pending:
+    "Sloga is still finishing hiding older messages. Try again in a moment.",
   client_outdated: "Update Sloga to use this protected channel.",
   invalid_reason: "This reason can't be used. Check it and try again.",
   create_predecessor_unknown:
@@ -401,7 +404,7 @@ test("S2 LOW-3: each client refusal has its own copy, with or without the failur
       assert.notEqual(ownerCopy(other), want, `${other.source} ${reason}`);
     }
   }
-  assert.equal(seen.size, 5, "five distinct texts");
+  assert.equal(seen.size, 6, "six distinct texts");
   // Reused wording, not a second msgid.
   assert.equal(CLIENT_REFUSALS.client_outdated, noticeCopy("client_outdated"));
   assert.equal(
@@ -693,6 +696,7 @@ const RECOVERY_NOTICES: RecoveryNotice[] = [
   { kind: "other_device", deviceIds: ["D-LAPTOP"] },
   { kind: "wait_until_tomorrow", retryAtMs: null },
   { kind: "handovers_changed" },
+  { kind: "superseded" },
 ];
 const RECOVERY_RESULTS: RecoveryResult[] = [
   { kind: "done" },
@@ -702,6 +706,7 @@ const RECOVERY_RESULTS: RecoveryResult[] = [
   { kind: "not_needed" },
   { kind: "asked_to_join" },
   { kind: "changed" },
+  { kind: "superseded" },
   { kind: "other_device", deviceIds: ["D-LAPTOP"] },
   { kind: "wait_until_tomorrow", retryAfterMs: 60_000 },
   { kind: "pending", why: "network" },
@@ -740,6 +745,10 @@ function recoveryStrings(): string[] {
     recoveryCopy.finishChange(),
     recoveryCopy.changeUnsettled(),
     recoveryCopy.checkAgain(),
+    recoveryCopy.openSettings(),
+    recoveryCopy.dismiss(),
+    recoveryCopy.noGroup(),
+    recoveryCopy.noGroupYet(),
     recoveryCopy.toast("general", "This device now manages this channel."),
     recoveryCopy.otherDevice(["Laptop"]),
     recoveryCopy.otherDevice([null]),
@@ -807,11 +816,36 @@ test("owner recovery: every result reads as something, but a cancel", () => {
   }
   // The way on is one that works: the ownership key moves only to a device in
   // the open group, and signing in again keeps this device.
-  const stuck = recoveryResultCopy({ kind: "no_group" }, []) ?? "";
+  const short = recoveryResultCopy({ kind: "no_group" }, []) ?? "";
+  assert.match(short, /Nobody can send messages here yet/);
+  const stuck = recoveryCopy.noGroup();
   assert.match(stuck, /Nobody can send messages here yet/);
-  assert.match(stuck, /another of your devices, remove this device/);
-  assert.match(stuck, /recover this channel there/);
+  assert.match(stuck, /Sloga app on another computer/);
+  assert.match(stuck, /If you have to set one up, choose Start fresh there/);
+  assert.match(stuck, /remove this device in Settings > Encryption/);
+  assert.match(stuck, /other channels this device manages will pause/);
+  assert.ok(
+    stuck.indexOf("set one up") < stuck.indexOf("remove this device"),
+    "a device to go on with comes first",
+  );
   assert.doesNotMatch(stuck, /\bkey\b|sign (?:in|out)/i);
+  // Before that is known there is nothing to do, and nothing to remove.
+  const yet = recoveryCopy.noGroupYet();
+  assert.match(yet, /Nobody can send messages here yet/);
+  assert.doesNotMatch(yet, /remove|computer|recover/i);
+  // No phone recovers a channel: iPhones have no such flow, and Android's is
+  // switched off in the plugin. Once it is on, this text has to change.
+  assert.match(stuck, /A phone or a browser won't work\./);
+  assert.match(
+    readFileSync(
+      new URL(
+        "../../android/app/src/main/java/com/acutest/app/e2ee/E2eePlugin.kt",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+    /^internal const val OWNER_RECOVERY_DIALOG_CHECKED = false$/m,
+  );
   // The two ways to be waiting for the server are told apart.
   assert.notEqual(
     recoveryResultCopy({ kind: "pending", why: "network" }, []),
@@ -966,6 +1000,8 @@ const TOASTS: Record<ProtectedToastKind, string> = {
     "History keys shared for a protected channel don't match. New members may not be able to read some earlier messages.",
   history_too_large:
     "Some earlier history in a protected channel can't be shared with new members: too many people joined or left at once.",
+  recovery_superseded:
+    "A protected channel changed before its recovery was finished, so the recovery was canceled. To see which one, open the server's settings and choose Protected channels.",
 };
 
 const ROW_NOTES = {
@@ -1012,6 +1048,8 @@ const SETTINGS_S1: Record<string, string> = {
   ownerBadge: "Owner",
   publishInFlight:
     "Saving the member list. You can make more changes when this finishes.",
+  savingHistory:
+    "Saving who can see older messages. This can take up to a minute.",
   seatsSaved: "Seats updated.",
   typeTogglesHidden:
     "Voice and announcement settings aren't available for protected channels.",
@@ -1123,6 +1161,7 @@ function settingsNow(): Record<string, string> {
     noSeats: settingsCopy.noSeats(),
     ownerBadge: settingsCopy.ownerBadge(),
     publishInFlight: settingsCopy.publishInFlight(),
+    savingHistory: settingsCopy.savingHistory(),
     seatsSaved: settingsCopy.seatsSaved(),
     typeTogglesHidden: settingsCopy.typeTogglesHidden(),
     protectWithHistory: settingsCopy.protectWithHistory("general"),
@@ -1257,7 +1296,7 @@ test("S4 timeline: a new device can read history only when the caller says histo
 
 test("S4 toasts: every toast kind has its own text and the S2 ones are unchanged", () => {
   const kinds = Object.keys(TOASTS) as ProtectedToastKind[];
-  assert.equal(kinds.length, 4);
+  assert.equal(kinds.length, 5);
   for (const kind of kinds) assert.equal(toastCopy(kind), TOASTS[kind], kind);
   assert.equal(new Set(kinds.map((k) => toastCopy(k))).size, kinds.length);
   for (const kind of ["history_mismatch", "history_too_large"] as const) {

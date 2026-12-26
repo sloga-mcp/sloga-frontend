@@ -31,6 +31,7 @@
 import { isPlainId, PROTECTED_MAX_FILES } from "./protectedAttachmentBridge.ts";
 import { type WalkGroupView, walkTrigger } from "./protectedHistoryWalk.ts";
 import { nativeHistoryInput, rowPolicy } from "./protectedRowPolicy.ts";
+import { isProtectedSendError } from "./protectedSendError.ts";
 import {
   type RowNote,
   protectedNoticeForError,
@@ -595,6 +596,12 @@ async function uploadFilesAgain(
   try {
     blobIds = await port.attachments?.reupload(channelId, localIds, signal);
   } catch (e) {
+    // The bridge's own answer to a send, e.g. that the channel is being
+    // recovered: it stays that answer.
+    if (isProtectedSendError(e) && isRecord(e.failure)) {
+      const cause = e.failure as unknown as TextFlowFailure;
+      if (typeof cause.source === "string") throw failure(cause);
+    }
     const flow = isRecord(e) && isRecord(e.flow) ? e.flow : e;
     if (isRecord(flow) && flow.source === "server") {
       throw failure(flow as unknown as TextFlowFailure);

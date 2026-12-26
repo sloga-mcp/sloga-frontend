@@ -29,6 +29,8 @@ export function SettingsModal(
       if (!cont || sDrawer) return;
       sDrawer = new SlideDrawer(cont, rootRef!);
       setDiagDrawer(sDrawer);
+      // Phones: over to the page that was asked for, as its row does
+      if (props.page) sDrawer.setShown(true);
     }),
   );
   onCleanup(() => {
@@ -69,6 +71,7 @@ export function SettingsModal(
                 list={config.list}
                 searchIndex={config.searchIndex}
                 context={props.context as never}
+                page={props.page}
                 contentRef={setContRef}
               />
             </Motion.div>

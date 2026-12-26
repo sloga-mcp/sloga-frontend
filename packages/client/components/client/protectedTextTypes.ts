@@ -595,11 +595,17 @@ export const TEXT_COMMANDS = [
 
 export type TextCommand = (typeof TEXT_COMMANDS)[number];
 
-/** Why the bridge moves a group to `left` (`e2ee_text_mark_left`). */
+/**
+ * Why the bridge moves a group to `left` (`e2ee_text_mark_left`).
+ * `id_refused`: the server makes no group of that id, so native may remove
+ * the group instead. Older shells do not know it (`protectedTextOwner.ts`
+ * `leaveRefused`, the only place that sends it).
+ */
 export const TEXT_LEFT_REASONS = [
   "not_member",
   "not_found",
   "catch_up_failed",
+  "id_refused",
 ] as const;
 
 export type TextLeftReason = (typeof TEXT_LEFT_REASONS)[number];
@@ -2070,6 +2076,8 @@ export interface ProtectedChannelView {
   recreateAvailable: boolean;
   /** An unresolved seat publish exists (signing refused meanwhile, D7). */
   publishInFlight: boolean;
+  /** It is a change of who can see older messages. */
+  savingHistory?: true;
   /** An orphan send could not be confirmed (D10 `maybe_unsent`). */
   maybeUnsent: boolean;
   /** S2 D35: this device's join was refused for capacity; null otherwise. */
@@ -2102,6 +2110,11 @@ export interface ProtectedChannelView {
    * anyone else). Read it through `recoveryOffer`.
    */
   recovery?: ProtectedRecoveryView;
+  /**
+   * This device signs a recovery of the channel, or has signed one that is
+   * not read back: nothing is sent into it from here until then.
+   */
+  recoveryOpen?: true;
 }
 
 /** A device of this account, as the owner's screens name it. */
@@ -2126,7 +2139,13 @@ export type RecoveryNotice =
    * The server serves this device's own list beside another handover chain.
    * Nothing is lost; it is read again later.
    */
-  | { kind: "handovers_changed" };
+  | { kind: "handovers_changed" }
+  /**
+   * Another list of the channel won over the one this device signed. Kept
+   * until the next run: nothing else says that the recovery is over. `over`:
+   * the channel works again, so it may go once the owner has seen it.
+   */
+  | { kind: "superseded"; over?: true };
 
 /** What the owner's screens need to know about recovery of one channel. */
 export interface ProtectedRecoveryView {
@@ -2162,6 +2181,13 @@ export interface ProtectedRecoveryView {
   discardable: boolean;
   /** The server answered that the channel has no open group. */
   noGroup: boolean;
+  /**
+   * This device manages the channel, there is no open group and it left the
+   * first one it made, so nobody can send. `waiting`: it is still asking
+   * whether it may make it again. `blocked`: it may not, and another device
+   * of the owner has to recover the channel. Null when none of that is so.
+   */
+  firstGroup: "waiting" | "blocked" | null;
   /**
    * The served list's signer is a device of this account that is no longer
    * registered (native said so, or a fresh listing lacks it while the server
@@ -2221,8 +2247,8 @@ export type RecoveryResult =
   | { kind: "done" }
   /**
    * The list landed, but the channel has no group and this device can't make
-   * its first one any more (`firstGroupBlocked`): nobody can send until
-   * another device of the owner recovers the channel.
+   * its first one any more. The view says so from then on
+   * (`ProtectedRecoveryView.firstGroup`).
    */
   | { kind: "no_group" }
   /** The owner closed the review screen or declined a native page. */
@@ -2240,6 +2266,8 @@ export type RecoveryResult =
    * changing: nothing is pending, start again.
    */
   | { kind: "changed" }
+  /** This device signed a list and another one won (`RecoveryNotice`). */
+  | { kind: "superseded" }
   /**
    * Signed and stored, not confirmed. `network`: no usable answer, offer
    * resume. `read_back`: the server took it, the app keeps checking.
@@ -2336,6 +2364,17 @@ export interface RecoveryFlows {
     channelId: string,
     retryBudget: number,
   ): Promise<void>;
+  /**
+   * Has native remove the first group this device made for the channel when
+   * the server makes no group of its id any more, so that another one can be
+   * made. `kept`: it is not such a group, or native keeps it. `retry`:
+   * nothing is known yet. Never creates a group.
+   */
+  freeFirstGroup(
+    ops: GroupOps,
+    port: ProtectedTextPort,
+    channelId: string,
+  ): Promise<"freed" | "kept" | "retry">;
 }
 
 /** Toasts the manager raises through `port.notify` (D22). */
@@ -2345,7 +2384,9 @@ export type ProtectedToastKind =
   /** S4: an owner-user device found a history link that differs from its own. */
   | "history_mismatch"
   /** S4: `_history_link_build` refused `too_large`. */
-  | "history_too_large";
+  | "history_too_large"
+  /** This device's own recovery of a channel was overtaken by another list. */
+  | "recovery_superseded";
 
 // ---------------------------------------------------------------------------
 // Port (plan 4.3) and manager-facing types
@@ -2515,6 +2556,14 @@ export interface GroupOps {
   ): Promise<void>;
   catchUp(channelId: string, toEpoch: number, groupId: string): Promise<void>;
   refresh(channelId: string, reason: TextRefreshReason): Promise<void>;
+  /**
+   * Resolves once this device knows that the epoch of `openGroupId`, the
+   * server's open group, began under a list that hides history, with a
+   * commit of its own where it has to. Until then messages sent while
+   * history was hidden could be shown with the rest. Rejects with
+   * `history_hide_pending` when that can't be done now.
+   */
+  landHiddenHistory(channelId: string, openGroupId: string): Promise<void>;
   stateOf(channelId: string): ManagerState | null;
 }
 
@@ -2934,6 +2983,8 @@ export interface ProtectedUiApi {
    * with a `TextFlowFailure`.
    */
   settleStoredChange(channelId: string): Promise<void>;
+  /** The owner has read that a recovery was overtaken. Nothing is sent. */
+  dismissRecoveryNotice(channelId: string): void;
   /** This shell offers owner recovery (its own answer; reactive). */
   protectedRecoveryCapable(): boolean;
   /**

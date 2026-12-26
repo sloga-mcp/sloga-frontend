@@ -185,6 +185,7 @@ const ERRORS = fixture<{
   design_8_4_rows: string[];
   design_8_4_existing: string[];
   text_left_reason: string[];
+  text_left_reason_appended: string[];
   seat_list_rejection: string[];
   history_link_invalid_reason: string[];
   transfer: {
@@ -1261,7 +1262,11 @@ test("TEXT_NATIVE_ERROR_TAGS = W3 variants + design 8.4 existing", () => {
 });
 
 test("TEXT_LEFT_REASONS equals the native TextLeftReason enum", () => {
-  assert.deepEqual([...TEXT_LEFT_REASONS], ERRORS.text_left_reason);
+  assert.deepEqual(
+    [...TEXT_LEFT_REASONS],
+    [...ERRORS.text_left_reason, ...ERRORS.text_left_reason_appended],
+  );
+  assert.deepEqual(ERRORS.text_left_reason_appended, ["id_refused"]);
 });
 
 /** Every `SeatListRejection`, written out (tsc refuses a missing or extra). */

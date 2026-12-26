@@ -332,7 +332,10 @@ import {
   routeMls,
   textSinkEnvelope,
 } from "./protectedRouter";
-import { toProtectedSendError } from "./protectedSendError";
+import {
+  isProtectedSendError,
+  toProtectedSendError,
+} from "./protectedSendError";
 import {
   type ProtectedShieldState,
   computeShieldState,
@@ -15414,6 +15417,12 @@ export class E2EEBridge implements E2EEAdapter {
     maxSize: number;
     maxCount: number;
   } {
+    // The message itself would be refused: its files wait with it.
+    try {
+      this.#ptManager?.refuseWhileRecovering(channelId);
+    } catch (error) {
+      throw toProtectedSendError(error);
+    }
     return requireAttach({
       decide: () =>
         canAttach({
@@ -15480,6 +15489,7 @@ export class E2EEBridge implements E2EEAdapter {
       }
     } catch (error) {
       if (error instanceof ProtectedAttachmentRefused) throw error;
+      if (isProtectedSendError(error)) throw error;
       throw toAttachmentError(error);
     }
     return prepared;
@@ -15520,6 +15530,7 @@ export class E2EEBridge implements E2EEAdapter {
       return blobId;
     } catch (error) {
       if (error instanceof ProtectedAttachmentRefused) throw error;
+      if (isProtectedSendError(error)) throw error;
       throw toAttachmentError(error);
     } finally {
       opts?.signal?.removeEventListener("abort", onAbort);
@@ -16650,6 +16661,11 @@ export class E2EEBridge implements E2EEAdapter {
   async settleStoredChange(channelId: string): Promise<void> {
     const manager = await this.#protectedManagerFor(channelId);
     return manager.settleStoredChange(channelId);
+  }
+
+  /** `ProtectedUiApi.dismissRecoveryNotice`. No manager = no-op. */
+  dismissRecoveryNotice(channelId: string): void {
+    this.#ptManager?.dismissRecoveryNotice(channelId);
   }
 
   /** `ProtectedUiApi.protectedReadGroup`. No manager = no-op. */

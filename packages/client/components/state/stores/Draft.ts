@@ -25,7 +25,10 @@ import {
 import { settleDmMarksFor } from "../../client/encryptedOnlyGuard.ts";
 import type { PreparedProtectedFile } from "../../client/protectedAttachmentBridge.ts";
 import { ProtectedAttachmentRefused } from "../../client/protectedAttachmentBridge.ts";
-import { isProtectedSendError } from "../../client/protectedSendError.ts";
+import {
+  isProtectedSendError,
+  waitsForRecovery,
+} from "../../client/protectedSendError.ts";
 import type { ProtectedNoticeKind } from "../../client/protectedShield.ts";
 import { protectedNoticeForError } from "../../client/protectedShield.ts";
 import { LEGACY_ONE_SHOT } from "../../common/lib/e2eeSizes.ts";
@@ -146,6 +149,12 @@ export type UnsentMessage = {
    * Count for the notice copy (seat or device cap), if any
    */
   protectedNoticeMax?: number | null;
+
+  /**
+   * Protected channels: an earlier try may have sent this message. Said
+   * beside whatever a later try ends with, and kept across a reload.
+   */
+  maybeSent?: true;
 
   /**
    * Set on the files half of a split first send once its text half was
@@ -1762,6 +1771,13 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
               // some: the stored send is the only one left for it
               if (message.hadFiles === true) msg.hadFiles = true;
               if (message.filesPosted === true) msg.filesPosted = true;
+              // `protectedNotice`: entries from before the mark had it
+              if (
+                message.maybeSent === true ||
+                message.protectedNotice === "maybe_unsent"
+              ) {
+                msg.maybeSent = true;
+              }
 
               // A refusal for not being encrypted stays on the entry with
               // its marker, so a reload keeps the words and sends nothing
@@ -3213,6 +3229,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
         ...(files && { files: [...files] }),
         ...(hadFiles && { hadFiles }),
         ...(retried?.filesPosted && { filesPosted: true }),
+        ...(retried?.maybeSent && { maybeSent: true }),
       } as UnsentMessage,
     ]);
 
@@ -3512,8 +3529,10 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
 
   /**
    * Mark a protected outbox entry as failed, with a notice kind as the
-   * reason. No `error` text: protected errors carry no display copy, and
-   * `describeSendError` would show their identifier.
+   * reason, or as unsent where it only has to wait for this device's own
+   * recovery of the channel: nothing was tried then, so what is known of an
+   * earlier try stays as it is. No `error` text: protected errors carry no
+   * display copy, and `describeSendError` would show their identifier.
    * @param channelId Channel ID
    * @param idempotencyKey Idempotency key
    * @param error Thrown value
@@ -3527,8 +3546,9 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     undelivered: boolean,
     files?: ProtectedFilesOutcome,
   ) {
+    const waits = waitsForRecovery(error);
     const [notice, max] =
-      files?.wasPosted && protectedSendUndelivered(error)
+      !waits && files?.wasPosted && protectedSendUndelivered(error)
         ? (["maybe_unsent", null] as const)
         : protectedSendNotice(error, undelivered, files?.hadFiles === true);
     this.set(
@@ -3538,12 +3558,13 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
         entry.idempotencyKey === idempotencyKey
           ? {
               ...entry,
-              status: "failed",
+              status: waits ? "unsent" : "failed",
               error: undefined,
               protectedNotice: notice,
               protectedNoticeMax: max,
               ...(files?.filesPosted && { filesPosted: true as const }),
               ...(files?.filesLost && { filesLost: true as const }),
+              ...(notice === "maybe_unsent" && { maybeSent: true as const }),
             }
           : entry,
       ),

@@ -420,6 +420,10 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
   /** D7: an unresolved publish refuses signing; so does our own call. */
   const busy = () => view()?.publishInFlight === true || pending() !== null;
 
+  /** What is being saved is the history setting, from here or before. */
+  const savingHistory = () =>
+    view()?.savingHistory === true || pending() === "history";
+
   /** Plan D17 answer for a rejected owner flow. */
   function errorUiOf(err: unknown): ProtectedErrorUi {
     if (
@@ -1325,7 +1329,11 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
               <Show when={busy()}>
                 <Progress aria-live="polite">
                   <CircularProgress size={20} />
-                  <span>{settingsCopy.publishInFlight()}</span>
+                  <span>
+                    {savingHistory()
+                      ? settingsCopy.savingHistory()
+                      : settingsCopy.publishInFlight()}
+                  </span>
                 </Progress>
               </Show>
 
@@ -1929,6 +1937,8 @@ const Progress = styled("div", {
     gap: "var(--gap-md)",
     fontSize: "0.85rem",
     color: "var(--md-sys-color-on-surface)",
+    // The spinner asks for the whole row; the words need it
+    "& > :first-child": { width: "auto", flexShrink: 0 },
   },
 });
 

@@ -19,6 +19,7 @@ import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 
 import { ulidTimeMs } from "./protectedRowPolicy.ts";
+import { ProtectedSendError } from "./protectedSendError.ts";
 import {
   type HistoryOps,
   type RowOps,
@@ -242,6 +243,9 @@ function harness(o: {
     },
     async refresh(ch, reason) {
       h.events.push(`refresh ${reason}`);
+    },
+    async landHiddenHistory() {
+      throw new Error("unused");
     },
     stateOf: () => null,
   };
@@ -2110,6 +2114,11 @@ test("control: no retry without the release; a cid bound to a message is deliver
   }
 });
 
+const RECOVERING = {
+  source: "native",
+  error: { type: "recovery_pending", channel_id: CH },
+};
+
 test("S3: a refused upload of the retry is the send's refusal; anything else says the files couldn't be sent", async () => {
   const full = {
     source: "server",
@@ -2123,6 +2132,9 @@ test("S3: a refused upload of the retry is the send's refusal; anything else say
     [Object.assign(new Error("x"), network), FILES_REFUSED],
     [{ source: "client", reason: "files_not_uploaded" }, FILES_REFUSED],
     [new Error("x"), FILES_REFUSED],
+    // The bridge's own answer to the send stays what it is: this one waits.
+    [new ProtectedSendError(RECOVERING), RECOVERING],
+    [new ProtectedSendError(null), FILES_REFUSED],
   ];
   for (const [error, expected] of cases) {
     _resetMessageFlowsForTest();

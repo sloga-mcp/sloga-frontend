@@ -298,7 +298,18 @@ const Blocked = styled(Row, {
     padding: "var(--gap-md)",
   },
   variants: {
-    noPad: { true: { padding: 0 } },
+    // The notice itself: its button goes below the text where both don't fit
+    noPad: { true: { padding: 0, flexWrap: "wrap", minWidth: 0 } },
+  },
+});
+
+/**
+ * Text of the blocked notice. Never squeezed under this width by the button.
+ */
+const BlockedText = styled("span", {
+  base: {
+    flex: "1 1 14rem",
+    minWidth: 0,
   },
 });
 
@@ -437,16 +448,18 @@ export function MessageBox(props: Props) {
     >
       <Match when={!props.sendingAllowed}>
         <Blocked align noPad>
-          <Show
-            when={props.blockedText}
-            fallback={
-              <Trans>
-                You don't have permission to send messages in this channel.
-              </Trans>
-            }
-          >
-            {props.blockedText}
-          </Show>
+          <BlockedText>
+            <Show
+              when={props.blockedText}
+              fallback={
+                <Trans>
+                  You don't have permission to send messages in this channel.
+                </Trans>
+              }
+            >
+              {props.blockedText}
+            </Show>
+          </BlockedText>
           <Show when={props.blockedAction}>
             {(action) => (
               <BlockedAction type="button" onClick={() => action().onClick()}>

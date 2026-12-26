@@ -42,7 +42,11 @@ import {
 import {
   type ProtectedTextPortExtensions,
   CHANNEL_CHANGED_COALESCE_MS,
+  firstGroupSpreadMs,
   FIRST_SIGHT_PER_MINUTE,
+  FREE_FIRST_GROUP_SLOW_MS,
+  FREE_FIRST_GROUP_SPREAD_MS,
+  FREE_FIRST_GROUP_TRIES,
   GROUP_READ_RETRY_MS,
   GROUP_READ_TRIES,
   HOLD_RETRY_BUDGET,
@@ -9501,7 +9505,7 @@ test("recovery at start: a record with nothing stored, or another session's publ
   }
 });
 
-test("recovery_pending: joins, removals and group creates are refused as something that passes; the shield stays", async () => {
+test("recovery_pending: joins, removals and group creates are refused as something that passes; the shield waits, and no alarm is raised", async () => {
   const env = new OwnerEnv({ lost: null });
   const m = makeOwner(env);
   silence(m.open(CH));
@@ -9511,7 +9515,10 @@ test("recovery_pending: joins, removals and group creates are refused as somethi
   await m.refresh(CH, "manual");
   await env.advance(0);
   assert.equal(env.views.get(CH)?.seatListError, null);
-  assert.deepEqual(env.explain(), before);
+  assert.equal(before?.state, "protected");
+  // Held back for the composer's sake: a message would be refused as well.
+  const waits = { state: "resecuring", notice: "recovering" };
+  assert.deepEqual(env.explain(), waits);
   const pending = { source: "native", error: { type: "recovery_pending", channel_id: CH } };
   await assert.rejects(m.ensureJoined(CH), pending);
   await assert.rejects(m.recreateGroup(CH), pending);
@@ -9521,8 +9528,689 @@ test("recovery_pending: joins, removals and group creates are refused as somethi
   await m.refresh(CH, "manual");
   await env.advance(0);
   assert.equal(env.calls("e2ee_text_update").length, 0);
-  assert.deepEqual(env.explain(), before);
+  assert.deepEqual(env.explain(), waits);
   m.dispose();
+});
+
+const RECOVERY_PENDING = {
+  source: "native",
+  error: { type: "recovery_pending", channel_id: CH },
+};
+const ENCRYPT_ARGS = {
+  channelId: CH,
+  userId: SELF,
+  text: "x",
+  replies: [],
+  attachments: [],
+};
+
+test("sending during this device's own recovery: refused before anything is encrypted, and allowed again once it is read back", async () => {
+  const env = new OwnerEnv({ lost: null });
+  const m = makeOwner(env);
+  silence(m.open(CH));
+  await env.advance(0);
+  await m.send(CH, "before", [], false, "k0");
+  env.storeRecovery();
+  await assert.rejects(m.send(CH, "during", [], false, "k1"), RECOVERY_PENDING);
+  assert.throws(() => m.refuseWhileRecovering(CH), RECOVERY_PENDING);
+  m.refuseWhileRecovering("01UNKNOWN");
+  assert.deepEqual(env.sends, ["before"]);
+  env.serve(OWN_LIST);
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.equal(env.stored(), false);
+  assert.equal(env.explain()?.state, "protected");
+  m.refuseWhileRecovering(CH);
+  await m.send(CH, "during", [], false, "k1");
+  assert.deepEqual(env.sends, ["before", "during"]);
+  m.dispose();
+});
+
+test("a send that was on its way when the recovery began never reaches native's encrypt", async () => {
+  const env = new OwnerEnv({ lost: null });
+  let encrypts = 0;
+  env.handlers.e2ee_text_encrypt = (() => {
+    encrypts++;
+    return {};
+  }) as never;
+  const m = make(
+    env,
+    fakeDeps(env, {
+      owner: { recovery: recoveryFlows },
+      messages: {
+        encryptAndSend: async (_ops, port) => {
+          await port.invoke("e2ee_text_encrypt", ENCRYPT_ARGS);
+          env.storeRecovery();
+          await port.invoke("e2ee_text_encrypt", ENCRYPT_ARGS);
+          return assert.fail("encrypted");
+        },
+      },
+    }),
+  );
+  silence(m.open(CH));
+  await env.advance(0);
+  await assert.rejects(m.send(CH, "x", [], false, "k"), RECOVERY_PENDING);
+  assert.equal(encrypts, 1);
+  m.dispose();
+});
+
+test("a recovery that begins while an encrypt waits for the locked store: it is not issued any more", async () => {
+  const env = new OwnerEnv({ lost: null });
+  let encrypts = 0;
+  env.handlers.e2ee_text_encrypt = (() => {
+    encrypts++;
+    return {};
+  }) as never;
+  let locked = false;
+  const lock = protectorLock(env, () => locked);
+  const m = make(
+    env,
+    fakeDeps(env, {
+      owner: { recovery: recoveryFlows },
+      messages: {
+        encryptAndSend: async (_ops, port) =>
+          (await port.invoke("e2ee_text_encrypt", ENCRYPT_ARGS)) as never,
+      },
+    }),
+  );
+  silence(m.open(CH));
+  await env.advance(0);
+  locked = true;
+  const sent = assert.rejects(
+    m.send(CH, "x", [], false, "k"),
+    RECOVERY_PENDING,
+  );
+  await env.advance(0);
+  assert.equal(lock.byCmd.get("e2ee_text_encrypt"), 1, "it waits");
+  env.storeRecovery();
+  locked = false;
+  await env.advance(60_000);
+  await sent;
+  assert.equal(encrypts, 0);
+  // What the app itself refused says nothing about the store.
+  assert.equal(lock.byCmd.get("e2ee_text_encrypt"), 1);
+  m.dispose();
+});
+
+test("native knows of a recovery the app does not: the send is refused with its answer and the composer waits", async () => {
+  const env = new OwnerEnv({ lost: null });
+  env.handlers.e2ee_text_encrypt = (() => {
+    env.keep(OWN_LIST);
+    throw { type: "recovery_pending", channel_id: CH };
+  }) as never;
+  const m = make(
+    env,
+    fakeDeps(env, {
+      owner: { recovery: recoveryFlows },
+      messages: {
+        encryptAndSend: async (_ops, port) =>
+          (await port.invoke("e2ee_text_encrypt", ENCRYPT_ARGS)) as never,
+      },
+    }),
+  );
+  silence(m.open(CH));
+  await env.advance(0);
+  assert.equal(env.views.get(CH)?.recoveryOpen, undefined);
+  await assert.rejects(m.send(CH, "x", [], false, "k"), {
+    type: "recovery_pending",
+  });
+  await env.advance(0);
+  assert.equal(env.views.get(CH)?.recoveryOpen, true);
+  assert.equal(env.explain()?.notice, "recovering");
+  m.dispose();
+});
+
+test("a not_member answer that arrives during a recovery leaves nothing: the group held now may be the replacement", async () => {
+  const refusal = {
+    source: "server",
+    status: 409,
+    type: "ProtectedChannelResecuring",
+    body: { type: "ProtectedChannelResecuring", reason: "not_member" },
+  };
+  for (const how of ["plain", "possibly delivered"] as const) {
+    const env = new OwnerEnv({ lost: null });
+    const m = make(
+      env,
+      fakeDeps(env, {
+        owner: { recovery: recoveryFlows },
+        messages: {
+          encryptAndSend: async () => {
+            env.storeRecovery();
+            throw refusal;
+          },
+        },
+      }),
+    );
+    silence(m.open(CH));
+    await env.advance(0);
+    await assert.rejects(m.send(CH, "x", [], false, "k"));
+    if (how === "possibly delivered") m.sendNotMember(CH);
+    await env.advance(1_000);
+    assert.equal(env.calls("e2ee_text_mark_left").length, 0, how);
+    // Afterwards the same answer is about the group held now.
+    env.serve(OWN_LIST);
+    await m.refresh(CH, "manual");
+    await env.advance(0);
+    assert.equal(env.stored(), false);
+    m.sendNotMember(CH);
+    await env.advance(1_000);
+    assert.equal(env.calls("e2ee_text_mark_left").length, 1, how);
+    m.dispose();
+  }
+});
+
+test("while the recovery is being signed the composer already waits", async () => {
+  const env = new OwnerEnv();
+  env.commitHangs = true;
+  const m = makeOwner(env);
+  await m.start();
+  silence(m.open(CH));
+  await env.advance(0);
+  assert.equal(env.views.get(CH)?.recoveryOpen, undefined);
+  const invoke = env.recovery.invoke;
+  const atCommit: unknown[] = [];
+  env.recovery.invoke = ((cmd: never, args: never) => {
+    if (/_commit$/.test(cmd)) {
+      atCommit.push(env.views.get(CH)?.recoveryOpen);
+    }
+    return invoke(cmd, args);
+  }) as ProtectedRecoveryPort["invoke"];
+  silence(m.recoverChannel(CH, keepAll));
+  await env.advance(60_000);
+  assert.deepEqual(atCommit, [true], "said before native asks anything");
+  assert.equal(env.stored(), false, "nothing is signed yet");
+  assert.equal(env.views.get(CH)?.recoveryOpen, true);
+  await assert.rejects(m.send(CH, "x", [], false, "k"), RECOVERY_PENDING);
+  m.dispose();
+});
+
+/** Native ends its record over another list, as it does once. */
+function supersedes(env: OwnerEnv) {
+  const verify = env.handlers.e2ee_text_seat_list_verify!;
+  env.handlers.e2ee_text_seat_list_verify = (a) => {
+    if (env.record !== null && a.list.signature === OTHER_LIST.signature) {
+      env.keep(null);
+      throw { type: "recovery_superseded", channel_id: CH };
+    }
+    return verify(a);
+  };
+}
+
+test("a recovery that another list overtook is said to the owner once, and stays on the screens until the next run", async () => {
+  const says = (env: OwnerEnv) =>
+    env.notified.filter((k) => k === "recovery_superseded").length;
+  // Read back in the background, by the recovery's own read.
+  const env = new OwnerEnv();
+  supersedes(env);
+  env.storeRecovery();
+  env.serve(OTHER_LIST);
+  const m = makeOwner(env);
+  await m.start();
+  m.channelProtected(CH);
+  await env.advance(0);
+  const notice = () => env.views.get(CH)?.recovery?.notice ?? null;
+  assert.equal(env.stored(), false);
+  assert.deepEqual(notice(), { kind: "superseded" });
+  assert.equal(says(env), 1);
+  assert.equal(env.puts(), 0);
+  await m.refresh(CH, "manual");
+  await env.advance(120_000);
+  assert.deepEqual(notice(), { kind: "superseded" });
+  assert.equal(says(env), 1);
+  // A new run is a new answer.
+  const p = m.recoverChannel(CH, async () => null);
+  await env.advance(60_000);
+  assert.deepEqual(await p, { kind: "cancelled" });
+  await env.advance(0);
+  assert.equal(notice(), null);
+  m.dispose();
+
+  // Native found out during an ordinary read of the list.
+  const plain = new OwnerEnv({ lost: null });
+  // Said again for the same read: still one toast.
+  let answers = 2;
+  const verify = plain.handlers.e2ee_text_seat_list_verify!;
+  plain.handlers.e2ee_text_seat_list_verify = (a) => {
+    if (answers > 0) {
+      answers--;
+      throw { type: "recovery_superseded", channel_id: CH };
+    }
+    return verify(a);
+  };
+  const n = makeOwner(plain);
+  await n.start();
+  silence(n.open(CH));
+  await plain.advance(0);
+  await n.refresh(CH, "manual");
+  await plain.advance(0);
+  assert.equal(answers, 0);
+  assert.deepEqual(plain.views.get(CH)?.recovery?.notice, {
+    kind: "superseded",
+  });
+  assert.equal(plain.views.get(CH)?.seatListError, null);
+  assert.equal(says(plain), 1);
+  n.dispose();
+
+  // In the owner's own run the run says it, so there is no toast.
+  const run = new OwnerEnv();
+  supersedes(run);
+  const r = makeOwner(run);
+  await r.start();
+  silence(r.open(CH));
+  await run.advance(0);
+  run.routes.unshift((method, path) => {
+    if (method !== "PUT" || !PUT_SEATS.test(path)) return undefined;
+    run.serve(OTHER_LIST);
+    return ok({});
+  });
+  const q = r.recoverChannel(CH, keepAll);
+  await run.advance(120_000);
+  assert.deepEqual(await q, { kind: "superseded" });
+  assert.equal(says(run), 0);
+  assert.deepEqual(run.views.get(CH)?.recovery?.notice, {
+    kind: "superseded",
+  });
+  r.dispose();
+});
+
+test("that a recovery was overtaken: marked as over once the channel works again, gone once the owner has read it", async () => {
+  const env = new OwnerEnv();
+  supersedes(env);
+  env.storeRecovery();
+  env.serve(OTHER_LIST);
+  const m = makeOwner(env);
+  await m.start();
+  silence(m.open(CH));
+  await env.advance(0);
+  const notice = (e = env) => e.views.get(CH)?.recovery?.notice ?? null;
+  assert.deepEqual(notice(), { kind: "superseded" });
+  // The device that managed it is still reported lost: nothing is healthy.
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.deepEqual(notice(), { kind: "superseded" });
+  env.group = groupBody();
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.equal(env.explain()?.state, "protected");
+  // The toast named no channel: it stays until the owner has seen it here.
+  assert.deepEqual(notice(), { kind: "superseded", over: true });
+  // Wrong again: no longer over.
+  env.group = null;
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.deepEqual(notice(), { kind: "superseded" });
+  env.group = groupBody();
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.deepEqual(notice(), { kind: "superseded", over: true });
+  m.dismissRecoveryNotice(CH);
+  assert.equal(notice(), null);
+  m.dispose();
+
+  // Read, on a channel where it never went wrong.
+  const fine = new OwnerEnv({ lost: null });
+  supersedes(fine);
+  fine.storeRecovery();
+  fine.serve(OTHER_LIST);
+  const n = makeOwner(fine);
+  await n.start();
+  silence(n.open(CH));
+  await fine.advance(0);
+  await n.refresh(CH, "manual");
+  await fine.advance(0);
+  assert.deepEqual(notice(fine), { kind: "superseded" });
+  n.dismissRecoveryNotice("01UNKNOWN");
+  n.dismissRecoveryNotice(CH);
+  assert.equal(notice(fine), null);
+  await n.refresh(CH, "manual");
+  await fine.advance(0);
+  assert.equal(notice(fine), null);
+  n.dispose();
+});
+
+test("a list change on its way holds back every group this device makes by itself, and none the change makes", async () => {
+  const signer = {
+    ...st().seat_list!,
+    signer_user_id: SELF,
+    signer_device_id: DEV,
+  };
+  const cases: [string, (env: Env) => void][] = [
+    [
+      "a poisoned group",
+      (env) =>
+        env.states.set(
+          CH,
+          st({ state: "poisoned", verdict: "poisoned", seat_list: signer }),
+        ),
+    ],
+    [
+      "no group",
+      (env) => {
+        env.group = null;
+        env.states.set(
+          CH,
+          noGroup(CH, {
+            seat_list: signer,
+            self_seated: true,
+            verdict: "no_group",
+          }),
+        );
+      },
+    ],
+    [
+      "one the server never got",
+      (env) => {
+        env.group = null;
+        env.states.set(
+          CH,
+          st({
+            group_id: G0,
+            generation: 0,
+            epoch: 0,
+            members: [mem(SELF, DEV)],
+            seat_list: signer,
+          }),
+        );
+      },
+    ],
+  ];
+  for (const [name, set] of cases) {
+    const env = new Env();
+    let finish: () => void = () => undefined;
+    const done = new Promise<void>((resolve) => (finish = resolve));
+    const m = make(
+      env,
+      fakeDeps(env, { owner: { setSeats: async () => done } }),
+    );
+    const change = m.setSeats(CH, [SELF], 5);
+    await env.advance(0);
+    set(env);
+    const creates = () => env.calls("e2ee_text_group_create").length;
+    for (const reason of ["open", "manual", "event"] as const) {
+      await m.refresh(CH, reason);
+      await env.advance(0);
+    }
+    // An untouched group of its own counts as joined.
+    if (name !== "one the server never got") {
+      await assert.rejects(m.ensureJoined(CH), name);
+    }
+    await env.advance(1_000);
+    assert.equal(creates(), 0, name);
+    finish();
+    await change;
+    await env.advance(0);
+    assert.equal(creates(), 1, `${name}: made right after it`);
+    m.dispose();
+  }
+  // Also after a change that came to nothing, whichever it was.
+  const fail = async () => {
+    await Promise.resolve();
+    throw { source: "native", error: { type: "declined" } };
+  };
+  const failing: [string, (m: ProtectedTextManager) => Promise<void>][] = [
+    ["protect", (m) => m.protect(CH, [SELF], 5)],
+    ["setSeats", (m) => m.setSeats(CH, [SELF], 5)],
+    ["authoritySign", (m) => m.authoritySign(CH, [DEV])],
+    ["moveOwnerKey", (m) => m.moveOwnerKey(CH, PEER_DEV)],
+  ];
+  for (const [name, change] of failing) {
+    const env = new Env();
+    const m = make(
+      env,
+      fakeDeps(env, {
+        owner: {
+          protect: fail,
+          setSeats: fail,
+          signOwnerDevices: fail,
+          moveOwnerKey: fail,
+        },
+      }),
+    );
+    cases[0][1](env);
+    await assert.rejects(change(m), { source: "native" }, name);
+    await env.advance(0);
+    assert.equal(env.calls("e2ee_text_group_create").length, 1, name);
+    m.dispose();
+  }
+  // The change's own.
+  const env = new Env();
+  const m = make(
+    env,
+    fakeDeps(env, {
+      owner: {
+        setSeats: async (ops) => {
+          await ops.createGroup(CH, null);
+        },
+      },
+    }),
+  );
+  await m.setSeats(CH, [SELF], 5);
+  assert.equal(env.calls("e2ee_text_group_create").length, 1);
+  m.dispose();
+});
+
+/**
+ * This device manages the channel under a list with a salt and still holds
+ * the first group it made before that, which the server never got.
+ */
+function staleFirstEnv(state: "active" | "left") {
+  const env = new OwnerEnv({ lost: null, signer: DEV, group: null });
+  const salted = G1;
+  const list = env.seats!.list as Record<string, unknown>;
+  env.seats = {
+    ...env.seats,
+    list: { ...list, body: "sloga-seat-list-v2\nR" },
+    as_of_epoch: null,
+    as_of_group_id: null,
+  };
+  env.states.set(CH, {
+    ...env.states.get(CH)!,
+    group_id: G0,
+    generation: 0,
+    epoch: 0,
+    state,
+    members: state === "active" ? [mem(SELF, DEV)] : [],
+    verdict: state === "active" ? "ok" : "no_group",
+  });
+  const reasons: string[] = [];
+  env.handlers.e2ee_text_mark_left = (a) => {
+    reasons.push(a.reason);
+    if (a.reason !== "id_refused") {
+      Object.assign(env.state(), { state: "left", verdict: "no_group" });
+      return null;
+    }
+    Object.assign(env.state(), {
+      group_id: null,
+      generation: null,
+      epoch: null,
+      state: "none",
+      members: [],
+      verdict: "no_group",
+    });
+    return null;
+  };
+  env.handlers.e2ee_text_group_create = (() => {
+    if (env.state().group_id === G0) {
+      throw { type: "invalid_argument", field: "supersedes" };
+    }
+    Object.assign(env.state(), {
+      group_id: salted,
+      generation: 0,
+      epoch: 0,
+      state: "active",
+      members: [mem(SELF, DEV)],
+      verdict: "ok",
+    });
+    return {
+      group_id: salted,
+      generation: 0,
+      payload: {
+        group_id: salted,
+        channel_id: CH,
+        device_id: DEV,
+        supersedes: null,
+        kind: "Text",
+        generation: 0,
+      },
+    };
+  }) as never;
+  const answers = { stale: "refuse" as "refuse" | "transport" };
+  env.routes.unshift((method, path, body) => {
+    if (method !== "POST" || path !== "/mls/groups") return undefined;
+    const id = (body as { group_id: string }).group_id;
+    if (id !== salted) {
+      return answers.stale === "transport"
+        ? "transport"
+        : ok(
+            {
+              type: "FailedValidation",
+              error: "group id does not derive from the channel and generation",
+            },
+            400,
+          );
+    }
+    env.group = groupBody({
+      group_id: salted,
+      current_epoch: 0,
+      members: [{ user_id: SELF, device_id: DEV }],
+    });
+    return ok({ result: "Created" });
+  });
+  const posted = () =>
+    env
+      .api$("POST", /^\/mls\/groups$/)
+      .map((c) => (c.body as { group_id: string }).group_id);
+  return { env, reasons, posted, salted, answers };
+}
+
+test("a first group made before the list had a salt: removed after the server's refusal, and the first group is made again", async () => {
+  for (const state of ["active", "left"] as const) {
+    const { env, reasons, posted, salted } = staleFirstEnv(state);
+    const m = makeOwner(env);
+    await m.start();
+    silence(m.open(CH));
+    await env.advance(0);
+    // At once, not when something happens to read the channel again.
+    assert.equal(env.state().group_id, salted, state);
+    await env.advance(60_000);
+    assert.deepEqual(reasons, ["id_refused"], state);
+    assert.deepEqual([...new Set(posted())], [G0, salted], state);
+    assert.equal(posted().indexOf(G0), 0);
+    assert.equal(env.state().group_id, salted, state);
+    assert.equal(env.views.get(CH)?.recovery?.firstGroup, null);
+    m.dispose();
+  }
+});
+
+test("a first group made before the list had a salt: an unanswered question is asked a few times and then slowly, a kept group once", async () => {
+  const asks = staleFirstEnv("left");
+  asks.answers.stale = "transport";
+  const m = makeOwner(asks.env);
+  await m.start();
+  silence(m.open(CH));
+  await asks.env.advance(0);
+  for (let i = 0; i < 8; i++) {
+    await m.refresh(CH, "manual");
+    await asks.env.advance(0);
+  }
+  assert.equal(asks.posted().length, FREE_FIRST_GROUP_TRIES);
+  assert.deepEqual(asks.reasons, []);
+  const said = () => asks.env.views.get(CH)?.recovery?.firstGroup;
+  assert.equal(said(), "waiting", "nobody said that it can't");
+  // Nobody opens the channel any more: it goes on asking, at that pace.
+  m.close(CH);
+  const pace = FREE_FIRST_GROUP_SLOW_MS + firstGroupSpreadMs(CH);
+  await asks.env.advance(pace - 1);
+  assert.equal(asks.posted().length, FREE_FIRST_GROUP_TRIES);
+  await asks.env.advance(1);
+  assert.equal(asks.posted().length, FREE_FIRST_GROUP_TRIES + 1);
+  await asks.env.advance(pace * 3);
+  assert.equal(asks.posted().length, FREE_FIRST_GROUP_TRIES + 4);
+  assert.equal(said(), "waiting");
+  // The server is back: the group is made, without a restart.
+  asks.answers.stale = "refuse";
+  await asks.env.advance(pace);
+  assert.equal(asks.env.state().group_id, asks.salted);
+  assert.equal(said(), null);
+  const made = asks.posted().length;
+  await asks.env.advance(pace * 3);
+  assert.equal(asks.posted().length, made, "asked no more");
+  m.dispose();
+  // One question without an answer, and nothing that reads the channel again.
+  const once = staleFirstEnv("left");
+  once.answers.stale = "transport";
+  const o = makeOwner(once.env);
+  await o.start();
+  silence(o.open(CH));
+  await once.env.advance(0);
+  o.close(CH);
+  assert.equal(once.posted().length, 1);
+  once.answers.stale = "refuse";
+  await once.env.advance(pace);
+  assert.equal(once.env.state().group_id, once.salted);
+  o.dispose();
+  // A shell that keeps it.
+  const kept = staleFirstEnv("left");
+  kept.env.handlers.e2ee_text_mark_left = (a) => {
+    kept.reasons.push(a.reason);
+    return null;
+  };
+  const n = makeOwner(kept.env);
+  await n.start();
+  silence(n.open(CH));
+  for (let i = 0; i < 4; i++) {
+    await n.refresh(CH, "manual");
+    await kept.env.advance(0);
+  }
+  assert.deepEqual(kept.reasons, ["id_refused"]);
+  assert.equal(kept.env.views.get(CH)?.recovery?.firstGroup, "blocked");
+  await kept.env.advance(pace * 3);
+  assert.deepEqual(kept.reasons, ["id_refused"], "not asked again");
+  n.dispose();
+});
+
+test("a first group that is asked about slowly: spread over the channels, and ended with the channel, this device's part in it and the session", async () => {
+  const spread = new Set<number>();
+  for (let i = 0; i < 50; i++) {
+    const ms = firstGroupSpreadMs(CH.slice(0, -2) + String(i).padStart(2, "0"));
+    assert.ok(ms >= 0 && ms < FREE_FIRST_GROUP_SPREAD_MS);
+    spread.add(ms);
+  }
+  assert.ok(spread.size > 25);
+  const pace = FREE_FIRST_GROUP_SLOW_MS + firstGroupSpreadMs(CH);
+  const ends: [string, (env: OwnerEnv, m: ProtectedTextManager) => void][] = [
+    ["the channel is gone", (env) => (env.channelInfo = () => null as never)],
+    [
+      "another device signs",
+      (env) => {
+        const n = env.state();
+        n.seat_list = { ...n.seat_list!, signer_device_id: PEER_DEV };
+      },
+    ],
+    ["signed out", (_env, m) => m.dispose()],
+  ];
+  for (const [name, end] of ends) {
+    const { env, answers, posted } = staleFirstEnv("left");
+    answers.stale = "transport";
+    const m = makeOwner(env);
+    await m.start();
+    silence(m.open(CH));
+    await env.advance(0);
+    m.close(CH);
+    const reads = () => env.api$("GET", /\/text_group$/).length;
+    const before = reads();
+    await env.advance(pace);
+    assert.ok(reads() > before, "it runs");
+    const asked = posted().length;
+    end(env, m);
+    // The one that finds out.
+    await env.advance(pace);
+    const last = reads();
+    await env.advance(pace * 4);
+    assert.equal(reads(), last, name);
+    assert.equal(posted().length, asked, name);
+    m.dispose();
+  }
 });
 
 test("recoverChannel: signs, publishes, reads back, and only then lets members in", async () => {
@@ -9609,6 +10297,97 @@ test("recoverChannel: without the shell's flow it is refused and nothing else ch
   m.dispose();
 });
 
+test("recovery view: a channel whose first group this device can't make says so for as long as that is true", async () => {
+  const blockedEnv = (signer = DEV) => {
+    const env = new OwnerEnv({ lost: null, signer, group: null });
+    env.states.set(CH, {
+      ...env.states.get(CH)!,
+      state: "left",
+      members: [],
+      verdict: "no_group",
+    });
+    return env;
+  };
+  const openOn = async (env: OwnerEnv) => {
+    const m = makeOwner(env);
+    await m.start();
+    silence(m.open(CH));
+    await env.advance(0);
+    return m;
+  };
+  const says = (env: OwnerEnv) => env.views.get(CH)?.recovery?.firstGroup;
+  // No run on this screen: a list that landed by a read-back, or a restart.
+  const env = blockedEnv();
+  const m = await openOn(env);
+  assert.equal(says(env), "blocked");
+  // What is known stands through a read that fails.
+  let offline = true;
+  env.routes.push((method, path) =>
+    offline && method === "GET" && path.endsWith("/text_group")
+      ? "transport"
+      : undefined,
+  );
+  await m.refresh(CH, "manual");
+  assert.equal(says(env), "blocked");
+  // Another device recovered the channel: its group is open.
+  offline = false;
+  env.group = groupBody();
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.equal(says(env), null);
+  m.dispose();
+  // Anything that is not known, or is not so, says nothing.
+  const quiet: [string, (e: OwnerEnv) => unknown, string?][] = [
+    [
+      "no answer about the group",
+      (e) =>
+        e.routes.push((method, path) =>
+          method === "GET" && path.endsWith("/text_group")
+            ? "transport"
+            : undefined,
+        ),
+    ],
+    ["never held a group", (e) => (e.states.get(CH)!.state = "none")],
+    [
+      "a recovery is not settled",
+      (e) => (e.states.get(CH)!.recovery_pending = true),
+    ],
+    ["another device manages it", () => undefined, GONE_DEV],
+    [
+      "another device manages it, by the list held here",
+      (e) => (e.seats = null as never),
+      GONE_DEV,
+    ],
+    [
+      "another device's list is served",
+      (e) => {
+        (e.seats as { list: Record<string, unknown> }).list = {
+          ...(e.seats as { list: Record<string, unknown> }).list,
+          version: 2,
+          signer_device_id: GONE_DEV,
+        };
+      },
+    ],
+    ["the server has no recovery", (e) => (e.advert = false)],
+    [
+      "a 404 that is not the server's own answer",
+      (e) =>
+        e.routes.push((method, path) =>
+          method === "GET" && path.endsWith("/text_group")
+            ? ok("<html>not found</html>", 404)
+            : undefined,
+        ),
+    ],
+  ];
+  for (const [name, change, signer] of quiet) {
+    const e = blockedEnv(signer);
+    change(e);
+    const n = await openOn(e);
+    assert.equal(says(e), null, name);
+    n.dispose();
+  }
+});
+
 test("recovery view: only on the owner's own devices, and its device list only from a fresh listing", async () => {
   const env = new OwnerEnv();
   const m = makeOwner(env);
@@ -9625,6 +10404,7 @@ test("recovery view: only on the owner's own devices, and its device list only f
     resume: false,
     discardable: false,
     noGroup: false,
+    firstGroup: null,
     signerGone: false,
     ownDevices: [{ deviceId: DEV, name: "This PC", key: "K1" }],
     notice: null,
@@ -9698,10 +10478,18 @@ test("recovery view: only a recovery is one that runs; every other owner change 
     const p = change();
     await env.advance(0);
     assert.deepEqual(now(), [false, true], name);
+    // The page says which of the two kinds of change is being saved.
+    const history = () => env.views.get(CH)?.savingHistory;
+    assert.equal(
+      history(),
+      name === "setHistoryVisible" ? true : undefined,
+      name,
+    );
     go();
     await p;
     await env.advance(0);
     assert.deepEqual(now(), [false, false], name);
+    assert.equal(history(), undefined, name);
   }
   // From the click, before the run signs or asks anything.
   const p = m.recoverChannel(CH, () => new Promise(() => undefined));
@@ -10485,9 +11273,18 @@ test("readGroupOnly: a rate limit, a server error or no network is asked again, 
   assert.equal(groups(), 2 * GROUP_READ_TRIES);
   m.dispose();
 
+  // A 404 that something on the way gave says nothing about the group.
+  await begin([ok({}, 404)]);
+  await env.advance(GROUP_READ_RETRY_MS);
+  assert.equal(groups(), 2);
+  assert.equal(lost(), GONE_DEV);
+  m.dispose();
+
   // An answer that would not change is not asked for twice.
+  // A 404 is one only in the server's own words.
   for (const status of [403, 404]) {
-    await begin([ok({}, status)]);
+    const type = status === 404 ? "NotFound" : "MissingPermission";
+    await begin([ok({ type }, status)]);
     await env.advance(3_600_000);
     assert.equal(groups(), 1, String(status));
     m.dispose();
