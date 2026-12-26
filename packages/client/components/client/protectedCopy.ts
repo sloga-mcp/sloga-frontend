@@ -872,6 +872,8 @@ export const CLIENT_REASONS_WITH_COPY = [
   "protected_members_unconfirmed",
   "wipe_not_done_members_pending",
   "wipe_not_done_members_unconfirmed",
+  // The signed change could not be written down, so it was not sent.
+  "publish_not_persisted",
 ] as const;
 
 export type ClientReasonWithCopy = (typeof CLIENT_REASONS_WITH_COPY)[number];
@@ -912,6 +914,9 @@ export function clientReasonCopy(reason: ClientReasonWithCopy): string {
       return protectedWipeNotDoneMembersPendingCopy();
     case "wipe_not_done_members_unconfirmed":
       return protectedWipeNotDoneMembersUnconfirmedCopy();
+    // The settings page's own line, word for word.
+    case "publish_not_persisted":
+      return t`This change couldn't be stored on this device, so it wasn't sent. Try again.`;
     default: {
       const _exhaustive: never = reason;
       return verifyChannelFailedCopy();

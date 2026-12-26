@@ -599,18 +599,18 @@ test("protect: a stored genesis that has not landed is re-sent with the SAME byt
   assert.equal(h.opsLog.filter((o) => o[0] === "createGroup").length, 1);
 });
 
-test("protect: an aborted loop keeps the D7c entry (also in memory when storage fails)", async () => {
+test("protect: an aborted loop keeps the D7c entry (also in memory when storage loses it)", async () => {
   const g = genesis();
   const h = harness({
     routes: protectRoutes(g, ["transport"]),
     invoke: { e2ee_text_seat_list_sign: () => g },
-    storeSetFails: true,
     sleepRejectsAfter: 2,
   });
   await assert.rejects(protect(h.ops, h.port, CH, [], 0), {
     reason: "aborted",
   });
-  // Next flow: the in-memory entry still blocks a fresh sign and is resumed.
+  // Next flow, over an empty store: the in-memory entry still blocks a fresh
+  // sign and is resumed.
   const h2 = harness({
     routes: protectRoutes(g, [res(200)]),
     invoke: { e2ee_text_seat_list_verify: () => verdict([ME]) },
@@ -4437,6 +4437,186 @@ test("a stored list that shows history again stays for the owner who asks for ju
   }
 });
 
+/** Nothing can be written from here on; answers how to let it work again. */
+function breakStore(h: Harness): () => void {
+  const { set } = h.port.store;
+  h.port.store.set = () => false;
+  return () => void (h.port.store.set = set);
+}
+const NOT_STORED = { source: "client", reason: "publish_not_persisted" };
+const sentAny = (h: Harness) => puts(h).length + posts(h).length;
+
+test("a stored list that shows history again: while its replacement can't be stored nothing is sent and nothing is said, and later only the replacement goes out", async () => {
+  type Change = (ops: GroupOps, h: Harness) => Promise<unknown>;
+  const changes: [string, Change, string[]][] = [
+    [
+      "a removal",
+      (ops, h) => setSeats(ops, h.port, CH, [ME], 5),
+      ["history_still_hidden"],
+    ],
+    [
+      "a wipe",
+      (ops, h) => wipeHistory(ops, h.port, CH),
+      ["history_still_hidden"],
+    ],
+    ["hiding it", (ops, h) => setHistory(ops, h.port, CH, false), []],
+    [
+      "a recovery",
+      (ops, h) =>
+        recoverOwnership(
+          ops,
+          h.port,
+          CH,
+          recoveryPlan(h, {
+            answer: () =>
+              signedFor({
+                serverList: { version: 2, body: heldHistory().body },
+                seats: [ME, BOB],
+                history: null,
+              }),
+          }).plan,
+        ),
+      ["history_still_hidden"],
+    ],
+  ];
+  for (const [name, change, says] of changes) {
+    for (const answer of ["sent", "unsent"] as const) {
+      const { h, signed, stuck, told } = storedShowing(answer);
+      const mend = breakStore(h);
+      for (let i = 0; i < 2; i++) {
+        await assert.rejects(change(stuck, h), NOT_STORED, name);
+        assert.equal(sentAny(h), 0, name);
+        assert.deepEqual(storedNow(h).signed, signed, name);
+        assert.deepEqual(told, [], name);
+        assert.equal(h.trace.includes("ensureLeaf"), false, name);
+      }
+      mend();
+      await change(stuck, h);
+      assert.equal(sentAny(h), 1, name);
+      const [out] = [...puts(h), ...posts(h)];
+      assert.notEqual((out.body as { body: string }).body, signed.body, name);
+      assert.deepEqual(told, says, name);
+      assert.equal(h.store.size, 0, name);
+    }
+  }
+});
+
+test("a store that takes the replacement only at the second try: a recovery still says that the old change is gone", async () => {
+  const { h, stuck, told } = storedShowing("unsent");
+  const { set } = h.port.store;
+  let writes = 0;
+  h.port.store.set = (k, v) => ++writes > 1 && set(k, v);
+  const { plan } = recoveryPlan(h, {
+    answer: () =>
+      signedFor({
+        serverList: { version: 2, body: heldHistory().body },
+        seats: [ME, BOB],
+        history: null,
+      }),
+  });
+  await recoverOwnership(stuck, h.port, CH, plan);
+  assert.deepEqual(told, ["history_still_hidden"]);
+});
+
+test("every signed list is stored before it goes out: with a store that takes nothing, or keeps something else, none does, and the next call signs again", async () => {
+  type Flow = (h: Harness) => Promise<unknown>;
+  const flows: [string, SignedSeatList | null, Flow][] = [
+    ["protect", null, (h) => protect(h.ops, h.port, CH, [BOB], 5)],
+    [
+      "protect over messages",
+      null,
+      (h) => protect(h.ops, h.port, CH, [], 5, KEPT),
+    ],
+    ["setSeats", heldHistory(), (h) => setSeats(h.ops, h.port, CH, [ME], 5)],
+    ["wipe", heldHistory(), (h) => wipeHistory(h.ops, h.port, CH)],
+  ];
+  for (const [name, list, flow] of flows) {
+    for (const how of ["fails", "keeps something else"] as const) {
+      _resetOwnerFlowsForTest();
+      const server = historyServer({ list });
+      const h = historyHarness(server);
+      const mend = breakStore(h);
+      if (how !== "fails") {
+        h.port.store.set = (k, v) => {
+          h.store.set(k, v.slice(1));
+          return true;
+        };
+      }
+      await assert.rejects(flow(h), NOT_STORED, name);
+      assert.equal(sentAny(h), 0, name);
+      assert.equal(count(h, SIGN), 1, name);
+      mend();
+      await flow(h);
+      assert.equal(count(h, SIGN), 2, `${name}: signed again`);
+      assert.equal(sentAny(h), 1, name);
+      assert.equal(h.store.size, 0, name);
+    }
+  }
+});
+
+test("a list that may have been sent stays in memory when the store loses it and takes nothing: not sent again, and nothing else is signed", async () => {
+  const flows: [
+    string,
+    Parameters<typeof historyServer>[0],
+    (h: Harness) => Promise<unknown>,
+  ][] = [
+    [
+      "setSeats",
+      { list: heldHistory(), seatPuts: [res(503), LAND] },
+      (h) => setSeats(h.ops, h.port, CH, [ME], 5),
+    ],
+    [
+      "protect",
+      { protectPuts: [res(503), LAND] },
+      (h) => protect(h.ops, h.port, CH, [], 5),
+    ],
+    [
+      "protect over messages",
+      { protectPuts: [res(503), LAND] },
+      (h) => protect(h.ops, h.port, CH, [], 5, KEPT),
+    ],
+  ];
+  for (const [name, server, flow] of flows) {
+    _resetOwnerFlowsForTest();
+    const h = historyHarness(historyServer(server), { sleepRejectsAfter: 0 });
+    await assert.rejects(flow(h), { reason: "aborted" }, name);
+    assert.equal(sentAny(h), 1, name);
+    h.store.clear();
+    const mend = breakStore(h);
+    await assert.rejects(flow(h), NOT_STORED, name);
+    assert.equal(sentAny(h), 1, name);
+    assert.equal(count(h, SIGN), 1, name);
+    mend();
+    await flow(h);
+    // Resumed; only a seat change then goes on to the one asked for now.
+    assert.equal(count(h, SIGN), name === "setSeats" ? 2 : 1, name);
+    assert.deepEqual(puts(h)[1].body, puts(h)[0].body, `${name}: SAME bytes`);
+  }
+});
+
+test("protect over messages: a new genesis that can't be stored is not sent, and an earlier one that landed counts", async () => {
+  for (const landed of [false, true]) {
+    _resetOwnerFlowsForTest();
+    const moved = res(409, { type: "ProtectHistoryMoved" });
+    const server = historyServer({
+      newest: [MSG1, MSG2],
+      protectPuts: [landed ? { land: moved } : moved, LAND],
+    });
+    const h = historyHarness(server, {
+      sign: (_a, n) => {
+        if (n === 1) breakStore(h);
+        return undefined;
+      },
+    });
+    const run = protect(h.ops, h.port, CH, [], 5, KEPT);
+    if (landed) await run;
+    else await assert.rejects(run, NOT_STORED);
+    assert.equal(count(h, SIGN), 2);
+    assert.equal(puts(h).length, 1, "only the first went out");
+    assert.equal(h.store.size, 0);
+  }
+});
+
 test("S4 setHistory: a declined dialog changes nothing; an answer without the asked history line is never published; a retry resumes the stored bytes", async () => {
   const declined = historyHarness(historyServer({ list: heldHistory() }), {
     sign: () => {
@@ -5396,6 +5576,20 @@ async function firstRead(w: World): Promise<void> {
   assert.deepEqual(await w.settle(), { kind: "waiting" });
   w.clock += RECOVERY_END_DELAY_MS;
 }
+
+test("recovery: a list that can't be stored makes no group and is not sent; it goes out once it can be", async () => {
+  for (const group of [undefined, null]) {
+    const w = world(group === null ? { group } : {});
+    const mend = breakStore(w.h);
+    await assert.rejects(w.run(), NOT_STORED);
+    assert.deepEqual(w.created, []);
+    assert.equal(puts(w.h).length, 0);
+    mend();
+    assert.deepEqual(await w.run(), { kind: "done" });
+    assert.equal(w.signs, 1, "the same list");
+    assert.equal(puts(w.h).length, 1);
+  }
+});
 
 /** This device made its replacement group and the server never got it. */
 async function groupNotSent(): Promise<World> {

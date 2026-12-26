@@ -735,7 +735,7 @@ export function ProtectedChannelPill(props: Props) {
       await action.call(api, channelId);
     } catch (error) {
       const answer = protectedNoticeForError(error, { op: "owner" });
-      const text = errorUiCopy(answer);
+      const text = errorUiCopy(answer, { failure: error });
       if (text) {
         console.error("[protected] owner action failed", {
           channelId,

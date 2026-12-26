@@ -222,8 +222,15 @@ test("authority_needs_v2: the owner UI shows its own copy, not the catch-all", (
       "protected_members_unconfirmed",
       "wipe_not_done_members_pending",
       "wipe_not_done_members_unconfirmed",
+      "publish_not_persisted",
     ],
   );
+  // Every owner screen says why nothing was sent, the recovery card included.
+  const unstored = { source: "client", reason: "publish_not_persisted" };
+  const NOT_STORED =
+    "This change couldn't be stored on this device, so it wasn't sent. Try again.";
+  assert.equal(ownerCopy(unstored), NOT_STORED);
+  assert.equal(recoveryFailure("publish_not_persisted"), NOT_STORED);
   const text = ownerCopy(authorityFailure);
   assert.equal(text, AUTHORITY_NEEDS_V2);
   assert.notEqual(text, CATCH_ALL);
@@ -370,8 +377,8 @@ test("S2 LOW-3: each client refusal has its own copy, with or without the failur
     const failure = { source: "client", reason };
     // The seat picker / settings / device-cap composition passes the failure.
     assert.equal(ownerCopy(failure), want, reason);
-    // The pill (`run`) and the server settings page call errorUiCopy(answer)
-    // without it: the shield's notice carries the copy on its own.
+    // A caller that reads the notice alone gets it too: the shield's notice
+    // carries the copy on its own.
     const answer = protectedNoticeForError(failure, { op: "owner" });
     assert.deepEqual(
       answer,

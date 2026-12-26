@@ -527,16 +527,37 @@ function persist(
       op: entry.op,
     });
   }
-  if (!ctx.passedOver) return;
-  // The change passed over is gone now, not before: a declined dialog keeps
-  // it. An owner who sets the history again has just seen how it stands.
+  // The change passed over is gone once this one is in its place, not before:
+  // a declined dialog keeps it, and so does a write that failed.
+  if (!ctx.passedOver || ctx.port.store.get(ctx.key) !== raw) return;
   ctx.passedOver = undefined;
   ctx.port.log("warn", "[protected] stored history change dropped", {
     channelId: ctx.channelId,
   });
+  // An owner who sets the history again has just seen how it stands.
   if (entry.op !== "seats" || entry.history === undefined) {
     ctx.port.notify("history_still_hidden");
   }
+}
+
+/**
+ * Stores what is about to be sent, and refuses unless the store, read back,
+ * holds exactly that. A write can fail (storage full), and whatever the store
+ * holds instead is what a later call would send: a second list of the same
+ * version. Every request with a signed list comes after this. Refused, nothing
+ * has left, and memory goes back to `before`: what an earlier request may have
+ * carried, or null, and then only the store counts.
+ */
+function storeBeforeSending(
+  ctx: Ctx,
+  entry: StoredPublish | ProtectJournalV2 | StoredWipe,
+  before: StoredPublish | ProtectJournalV2 | null,
+): void {
+  persist(ctx, entry);
+  if (ctx.port.store.get(ctx.key) === JSON.stringify(entry)) return;
+  if (before === null) memo.delete(ctx.key);
+  else memo.set(ctx.key, JSON.stringify(before));
+  throw clientFailure("publish_not_persisted");
 }
 
 function clearStored(ctx: StoreAt): void {
@@ -823,8 +844,15 @@ async function finishGenesis(
 /**
  * PUT the SAME genesis bytes until the answer is not a resend, then resolve
  * by read-back (2xx included: the self-pin needs the read-back verify).
+ * `resuming` as in `resolveProtect`.
  */
-async function publishProtect(ctx: Ctx, genesis: SignedSeatList) {
+async function publishProtect(
+  ctx: Ctx,
+  genesis: SignedSeatList,
+  resuming: boolean,
+) {
+  const entry: StoredPublish = { v: 1, op: "protect", signed: genesis };
+  storeBeforeSending(ctx, entry, resuming ? entry : null);
   for (let failures = 0; ; failures++) {
     const answer = await request(
       ctx,
@@ -859,7 +887,7 @@ async function resolveProtect(
     resuming &&
     (rb.reason === "not_protected" || rb.reason === "no_list")
   ) {
-    await publishProtect(ctx, genesis);
+    await publishProtect(ctx, genesis, true);
     return;
   }
   clearStored(ctx);
@@ -936,23 +964,24 @@ function refusedForReason(step: PublishStep, answer: PublishAnswer): boolean {
 
 /**
  * F3 write-ahead: record `"sent"` BEFORE a PUT goes out, so a crash or an
- * abort mid-PUT leaves the entry "maybe accepted". If the store write
- * failed and the store still says `"unsent"` / `"refused"` (what a later
- * session would read), nothing is sent: that stale record would let
- * `cancelPendingSeats` drop bytes the server may hold.
+ * abort mid-PUT leaves the entry "maybe accepted". If the store does not hold
+ * that (`storeBeforeSending`), nothing is sent: an entry that still says
+ * `"unsent"` / `"refused"` would let `cancelPendingSeats` drop bytes the
+ * server may hold, and another list would go out beside this one.
  */
 function writeAhead(ctx: Ctx, entry: StoredPublish): StoredPublish {
   const sent: StoredPublish = { ...entry, answer: "sent" };
-  persist(ctx, sent);
-  const now = readStored(ctx);
-  if (
-    now !== null &&
-    now !== "corrupt" &&
-    (now.answer === "unsent" || now.answer === "refused")
-  ) {
-    throw clientFailure("publish_not_persisted");
-  }
+  storeBeforeSending(ctx, sent, mayHaveLeft(entry));
   return sent;
+}
+
+/**
+ * The entry where memory has to keep it although it could not be stored: one
+ * that may have been sent, or a recovery native has a record of. Null for a
+ * list that never left: the next call signs a new one.
+ */
+function mayHaveLeft(entry: StoredPublish): StoredPublish | null {
+  return entry.answer === "unsent" && entry.flow === undefined ? null : entry;
 }
 
 /**
@@ -973,6 +1002,8 @@ async function publishSeats(
   const { signed } = entry;
   if (entry.recovery === true) {
     if (ctx.recovery === undefined) throw clientFailure("publish_in_flight");
+    // Before the successor is created for a list that then can't be sent
+    storeBeforeSending(ctx, entry, mayHaveLeft(entry));
     await ctx.recovery.ensureLeaf();
   }
   let current = entry;
@@ -1634,7 +1665,7 @@ async function protectFromBoundary(
 ): Promise<void> {
   let boundary = first;
   let geneses = [await signBoundaryGenesis(ctx, boundary, deviceCap, wipe)];
-  persist(ctx, { v: 2, op: "protect", geneses, wipe });
+  storeBeforeSending(ctx, { v: 2, op: "protect", geneses, wipe }, null);
   for (let failures = 0; ; failures++) {
     const signed = geneses[geneses.length - 1];
     const answer = await request(
@@ -1660,7 +1691,7 @@ async function protectFromBoundary(
       return;
     }
     if (step.kind !== "resign") break;
-    let fresh: SignedSeatList;
+    let signedAll: SignedSeatList[];
     let next: string | null;
     try {
       next = await newestMessageId(ctx);
@@ -1671,14 +1702,19 @@ async function protectFromBoundary(
       if (again.kind !== "resign" || next === null) {
         throw clientFailure("protect_busy");
       }
-      fresh = await signBoundaryGenesis(ctx, next, deviceCap, wipe);
+      const fresh = await signBoundaryGenesis(ctx, next, deviceCap, wipe);
+      signedAll = [...geneses, fresh];
+      storeBeforeSending(
+        ctx,
+        { v: 2, op: "protect", geneses: signedAll, wipe },
+        { v: 2, op: "protect", geneses, wipe },
+      );
     } catch (e) {
       await giveUp(ctx, geneses, e);
       return;
     }
     boundary = next;
-    geneses = [...geneses, fresh];
-    persist(ctx, { v: 2, op: "protect", geneses, wipe });
+    geneses = signedAll;
     failures = -1;
   }
   const rb = await journalReadBack(ctx, geneses);
@@ -1724,6 +1760,7 @@ async function resumeJournal(
       });
       return null;
     }
+    storeBeforeSending(ctx, journal, journal);
     const answer = await request(
       ctx,
       "PUT",
@@ -1743,17 +1780,13 @@ async function resumeJournal(
 }
 
 /**
- * F3's write-ahead for the wipe list: `sent` is stored BEFORE the POST. If
- * that write failed and the store still says unsent, nothing is sent: a
- * later flow would drop bytes the server may hold.
+ * F3's write-ahead for the wipe list: `sent` is stored BEFORE the POST, or
+ * nothing is sent (`storeBeforeSending`): a later flow would drop bytes the
+ * server may hold, or send what the store holds instead.
  */
 function wipeWriteAhead(ctx: Ctx, entry: StoredWipe): StoredWipe {
   const sent: StoredWipe = { ...entry, sent: true };
-  persist(ctx, sent);
-  const now = readHistoryEntry(ctx);
-  if (now !== null && now.op === "wipe" && !now.sent) {
-    throw clientFailure("publish_not_persisted");
-  }
+  storeBeforeSending(ctx, sent, null);
   return sent;
 }
 
@@ -1984,8 +2017,7 @@ export async function protect(
     if (signed === null || signed.version !== 1 || !isOwn(ctx, signed)) {
       throw clientFailure("protect_failed");
     }
-    persist(ctx, { v: 1, op: "protect", signed });
-    await publishProtect(ctx, signed);
+    await publishProtect(ctx, signed, false);
   }).catch((e: unknown) => {
     const list = flow.ctx?.landedUnfinished;
     if (list === undefined) throw e;
@@ -2477,7 +2509,8 @@ export async function recoverOwnership(
       answer: "unsent",
     };
     persist(base, entry);
-    await publishSeats(ctx, entry, null);
+    // From `base` as it is now, with what it passed over
+    await publishSeats({ ...base, recovery: plan }, entry, null);
   });
 }
 
@@ -4183,10 +4216,12 @@ async function replaceGroup(
   // another device's, and then the write itself is refused.
   if (e.group !== undefined && e.group.supersedes !== g.groupId) return null;
   assertOwnSession(ctx, e);
-  persist(ctx, {
-    ...e,
-    group: { supersedes: g.groupId, generation: g.generation },
-  });
+  // Before a group is created for a list that then can't be sent
+  storeBeforeSending(
+    ctx,
+    { ...e, group: { supersedes: g.groupId, generation: g.generation } },
+    e,
+  );
   try {
     await plan.createGroup(g.groupId, g.generation);
     return null;

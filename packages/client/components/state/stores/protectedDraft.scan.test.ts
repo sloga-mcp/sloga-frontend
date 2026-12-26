@@ -926,7 +926,7 @@ describe("protected Draft behaviour", () => {
         content: "hello",
         replies: [],
         status: "sending",
-        protectedSend: true,
+        protectedSend: "posting",
       },
     ]);
     assert.equal(data.drafts[P].content, "", "popped");
@@ -1377,7 +1377,7 @@ describe("protected Draft files (S3)", () => {
         content: "hello",
         replies,
         status: "sending",
-        protectedSend: true,
+        protectedSend: "posting",
         files: ids,
         hadFiles: true,
       },
@@ -1612,6 +1612,10 @@ describe("protected Draft files (S3)", () => {
     assert.equal(entry().status, "failed");
     assert.notEqual(entry().protectedNotice, "recovering");
     assert.equal(entry().maybeSent, true);
+    // A failure without a text of its own never says that it was not sent.
+    answer = fail({ source: "native", error: { type: "something_new" } });
+    await retry();
+    assert.equal(entry().protectedNotice, "maybe_unsent");
 
     // One that never got further than the refusal says nothing of the kind.
     const fresh = makeDraft();
@@ -1745,6 +1749,173 @@ describe("protected Draft files (S3)", () => {
     assert.equal(load({ ...stored, status: "failed" }).maybeSent, undefined);
     const { protectedSend: _mark, ...elsewhere } = stored;
     assert.equal(load(elsewhere).maybeSent, undefined);
+  });
+
+  it("B43: a message whose files were still uploading when the app closed was not sent, unless that could not be noted", async () => {
+    const notes = new Map<string, string>();
+    let full = false;
+    const before = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (key: string) => notes.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          if (full) throw new Error("QuotaExceededError");
+          notes.set(key, value);
+        },
+        removeItem: (key: string) => void notes.delete(key),
+      },
+    });
+    try {
+      /** What a reload makes of the entry and the notes as they are now */
+      const reload = (data: Data) => {
+        const { draft } = makeDraft();
+        return draft.clean(structuredClone(data) as never).outbox[P][0]
+          .maybeSent;
+      };
+      const start = async () => {
+        const made = makeDraft();
+        const plane = makeFileClient([P]);
+        await withFiles(made, plane.client, ["a"], "once");
+        return { ...made, ...plane };
+      };
+
+      // Uploading, then posting. The note is gone before the request is
+      // made; the entry's own word may reach the disk later.
+      const { draft, data, client, hold } = await start();
+      hold.uploads = true;
+      let during: { marked: unknown; late: unknown; notes: number } | undefined;
+      const stored: { early?: Data } = {};
+      const { channel, sent } = makeChannel(P, data, async () => {
+        during = {
+          marked: reload(data),
+          late: reload(stored.early!),
+          notes: notes.size,
+        };
+        return {};
+      });
+      const done = draft.sendDraft(client as never, channel as never);
+      await tick();
+      const early = structuredClone(data);
+      stored.early = early;
+      assert.equal(sent.length, 0);
+      assert.equal(data.outbox[P][0].status, "sending");
+      assert.equal(reload(data), undefined, "not sent");
+      hold.held.forEach((upload) => upload.done());
+      await done;
+      assert.deepEqual(during, { marked: true, late: true, notes: 0 });
+      assert.equal(notes.size, 0);
+
+      // Nothing could be noted: it counts as possibly sent.
+      full = true;
+      const other = await start();
+      other.hold.uploads = true;
+      const unnoted = other.draft.sendDraft(
+        other.client as never,
+        makeChannel(P, other.data).channel as never,
+      );
+      await tick();
+      assert.equal(reload(other.data), true);
+      other.hold.held.forEach((upload) => upload.done());
+      await unnoted;
+
+      // Refused before anything went out and uploading again: not sent. One
+      // that may have been sent before that stays so.
+      full = false;
+      for (const earlier of [false, true]) {
+        const again = await start();
+        let answer: unknown = earlier
+          ? new ProtectedSendError({ source: "transport" })
+          : null;
+        const target = makeChannel(P, again.data, async () => {
+          if (answer) throw answer;
+          return {};
+        });
+        if (earlier) {
+          await assert.rejects(
+            again.draft.sendDraft(
+              again.client as never,
+              target.channel as never,
+            ),
+          );
+          const { idempotencyKey } = again.data.outbox[P][0];
+          answer = null;
+          let retried: unknown;
+          const { sendMessage } = target.channel;
+          target.channel.sendMessage = (body, key) => {
+            retried = again.data.outbox[P][0].maybeSent;
+            return sendMessage(body, key);
+          };
+          again.draft.retrySend(
+            again.client as never,
+            target.channel as never,
+            idempotencyKey as string,
+          );
+          await tick();
+          assert.equal(retried, true);
+        } else {
+          answer = clientRefusal("files_not_uploaded");
+          const sending = again.draft.sendDraft(
+            again.client as never,
+            target.channel as never,
+          );
+          again.hold.uploads = false;
+          for (let i = 0; i < 50 && target.sent.length === 0; i++) {
+            await Promise.resolve();
+          }
+          again.hold.uploads = true;
+          answer = null;
+          await tick();
+          assert.equal(target.sent.length, 1);
+          assert.equal(reload(again.data), undefined, "uploading again");
+          again.hold.held.forEach((upload) => upload.done());
+          await sending;
+          assert.equal(target.sent.length, 2);
+        }
+        assert.equal(notes.size, 0);
+      }
+
+      // Deleted while it uploads, or failed there: nothing is left behind.
+      const gone = await start();
+      gone.hold.uploads = true;
+      const target = makeChannel(P, gone.data);
+      const stopped = gone.draft.sendDraft(
+        gone.client as never,
+        target.channel as never,
+      );
+      await tick();
+      assert.equal(notes.size, 1);
+      const [{ idempotencyKey }] = gone.data.outbox[P];
+      gone.draft.cancelSend(target.channel as never, idempotencyKey as string);
+      assert.equal(notes.size, 0);
+      gone.hold.held.forEach((upload) => upload.done());
+      await stopped;
+
+      const failed = await start();
+      failed.hold.uploads = true;
+      failed.failing.set("local-a-1", () => new Error("offline"));
+      const failing = failed.draft.sendDraft(
+        failed.client as never,
+        makeChannel(P, failed.data).channel as never,
+      );
+      await tick();
+      failed.data.drafts[P] = { content: "typed meanwhile" };
+      failed.hold.held.forEach((upload) => upload.done());
+      await assert.rejects(failing);
+      assert.equal(failed.data.outbox[P][0].status, "failed");
+      assert.equal(failed.data.outbox[P][0].maybeSent, undefined);
+      assert.equal(notes.size, 0);
+
+      // The next start uses the note up.
+      const late = makeDraft(false);
+      late.data.outbox = structuredClone(early).outbox;
+      notes.set(`protected-upload:${early.outbox[P][0].idempotencyKey}`, "1");
+      late.draft.hydrate();
+      assert.equal(notes.size, 0);
+    } finally {
+      if (before) Object.defineProperty(globalThis, "localStorage", before);
+      else delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
   });
 
   it("B16: one send for a double click, and one for a double retry", async () => {

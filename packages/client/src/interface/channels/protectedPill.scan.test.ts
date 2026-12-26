@@ -436,7 +436,7 @@ describe("P4 error path", () => {
       /protectedNoticeForError\(error, \{ op: "owner" \}\)/,
       "object ctx, op owner",
     );
-    assert.match(body, /errorUiCopy\(answer\)/);
+    assert.match(body, /errorUiCopy\(answer, \{ failure: error \}\)/);
     assert.doesNotMatch(PILL_CODE, /\.message\b/);
     assert.doesNotMatch(PILL_CODE, /String\(error\)/);
   });

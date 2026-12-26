@@ -157,10 +157,12 @@ export type UnsentMessage = {
   maybeSent?: true;
 
   /**
-   * Set on every message of a protected channel: nothing else in a stored
-   * one tells a reload that it is one.
+   * Set on every message of a protected channel: how far its send is, while
+   * it is `sending`. "uploading" until the message itself starts to go out.
+   * After a reload that word counts only together with `uploadNoted`, since
+   * this entry reaches the disk a moment late.
    */
-  protectedSend?: true;
+  protectedSend?: "uploading" | "posting";
 
   /**
    * Set on the files half of a split first send once its text half was
@@ -977,6 +979,40 @@ interface ProtectedSendCanceller {
 }
 
 /**
+ * Storage key prefix (`<prefix><idempotency key>`) of the note that only the
+ * files of a protected message are on their way, and the message itself is
+ * not. Kept apart from the outbox because it has to be gone before the request
+ * leaves. Without it (it could not be written, or was cleared) a message that
+ * was being sent counts as possibly sent.
+ */
+const PROTECTED_UPLOAD_KEY_PREFIX = "protected-upload:";
+
+function noteUpload(idempotencyKey: string) {
+  try {
+    localStorage.setItem(PROTECTED_UPLOAD_KEY_PREFIX + idempotencyKey, "1");
+  } catch {
+    // Storage full or unavailable: see above
+  }
+}
+
+function forgetUpload(idempotencyKey: string) {
+  try {
+    localStorage.removeItem(PROTECTED_UPLOAD_KEY_PREFIX + idempotencyKey);
+  } catch {
+    // Storage unavailable: nothing was noted either
+  }
+}
+
+function uploadNoted(idempotencyKey: string): boolean {
+  try {
+    const key = PROTECTED_UPLOAD_KEY_PREFIX + idempotencyKey;
+    return localStorage.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
+
+/**
  * What a failed protected send knows about its message's files
  */
 interface ProtectedFilesOutcome {
@@ -1383,6 +1419,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     // Timed entries kept from the last session go when their timer runs out
     for (const channelId of Object.keys(this.get().outbox ?? {})) {
       for (const entry of this.getPendingMessages(channelId)) {
+        forgetUpload(entry.idempotencyKey); // read by `clean`, used up
         this.armExpiry(channelId, entry);
       }
     }
@@ -1778,11 +1815,17 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
               if (message.hadFiles === true) msg.hadFiles = true;
               if (message.filesPosted === true) msg.filesPosted = true;
               // `protectedNotice`: entries from before the mark had it.
-              // One the app was still sending when it closed may be there too
+              // One the app was still sending when it closed may be there too,
+              // unless both records say that only its files were on their way
               if (
                 message.maybeSent === true ||
                 message.protectedNotice === "maybe_unsent" ||
-                (message.protectedSend === true && message.status === "sending")
+                (message.protectedSend !== undefined &&
+                  message.status === "sending" &&
+                  !(
+                    message.protectedSend === "uploading" &&
+                    uploadNoted(message.idempotencyKey)
+                  ))
               ) {
                 msg.maybeSent = true;
               }
@@ -3225,6 +3268,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     // reload (clean() keeps text entries). A retry reuses its key, never a
     // fresh ulid, so the bridge re-sends the ciphertext stored under it.
     const idempotencyKey = retryOf ?? ulid();
+    if (hadFiles) noteUpload(idempotencyKey);
     this.set("outbox", channel.id, [
       ...this.getPendingMessages(channel.id).filter(
         (entry) => entry.idempotencyKey !== idempotencyKey,
@@ -3234,10 +3278,13 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
         content: hadFiles ? (content ?? "") : content,
         replies,
         status: "sending",
-        protectedSend: true,
+        protectedSend: hadFiles ? "uploading" : "posting",
         ...(files && { files: [...files] }),
         ...(hadFiles && { hadFiles }),
         ...(retried?.filesPosted && { filesPosted: true }),
+        ...((retried?.maybeSent || retried?.filesPosted) && {
+          maybeSent: true,
+        }),
       } as UnsentMessage,
     ]);
 
@@ -3253,6 +3300,9 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     try {
       if (hadFiles) {
         for (let first = true; ; first = false) {
+          if (!first) {
+            this.setProtectedSend(channel.id, idempotencyKey, "uploading");
+          }
           const protectedFiles = await this.protectedFileIds(
             plane,
             channel.id,
@@ -3268,6 +3318,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
           }
 
           lost = protectedFiles.includes(LOST_PROTECTED_FILE);
+          this.setProtectedSend(channel.id, idempotencyKey, "posting");
           try {
             posted = true;
             await channel.sendMessage(
@@ -3525,6 +3576,32 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
   }
 
   /**
+   * Record how far a protected send is. Leaving "uploading" takes the note
+   * back at once, before the request goes out: the entry is written to the
+   * disk only a moment later.
+   * @param channelId Channel ID
+   * @param idempotencyKey Idempotency key
+   * @param phase What starts now
+   */
+  private setProtectedSend(
+    channelId: string,
+    idempotencyKey: string,
+    phase: "uploading" | "posting",
+  ) {
+    if (phase === "uploading") noteUpload(idempotencyKey);
+    else forgetUpload(idempotencyKey);
+    this.set(
+      "outbox",
+      channelId,
+      this.getPendingMessages(channelId).map((entry) =>
+        entry.idempotencyKey === idempotencyKey
+          ? { ...entry, protectedSend: phase }
+          : entry,
+      ),
+    );
+  }
+
+  /**
    * Whether an outbox entry still exists
    * @param channelId Channel ID
    * @param idempotencyKey Idempotency key
@@ -3555,6 +3632,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
     undelivered: boolean,
     files?: ProtectedFilesOutcome,
   ) {
+    forgetUpload(idempotencyKey);
     const waits = waitsForRecovery(error);
     const [notice, max] =
       !waits && files?.wasPosted && protectedSendUndelivered(error)
@@ -3780,6 +3858,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
         (entry) => entry.idempotencyKey !== idempotencyKey,
       ),
     );
+    forgetUpload(idempotencyKey);
 
     if (running) {
       const e2ee = this.boundClient?.e2ee as unknown as
