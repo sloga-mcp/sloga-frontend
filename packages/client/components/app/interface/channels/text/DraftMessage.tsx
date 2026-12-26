@@ -50,7 +50,10 @@ import {
 import { DisplayName } from "@revolt/ui/components/features/DisplayName";
 import { useRecoveryStands } from "@revolt/ui/components/features/protected/ProtectedRecoveryCard";
 
-import { DraftMessageContextMenu } from "../../../menus/DraftMessageContextMenu";
+import {
+  DraftMessageContextMenu,
+  useDraftRetry,
+} from "../../../menus/DraftMessageContextMenu";
 
 import {
   type LargeItemProgress,
@@ -63,6 +66,27 @@ interface Props {
   draft: UnsentMessage;
   channel: Channel;
   tail?: boolean;
+}
+
+/**
+ * Sends a waiting message again, as Retry in its menu does
+ */
+function RetryButton(
+  props: Pick<Props, "draft" | "channel"> & { busy: boolean },
+) {
+  const retrySend = useDraftRetry(props);
+  const busy = () => props.busy;
+
+  return (
+    <button
+      type="button"
+      class={uploadButton}
+      disabled={busy()}
+      onClick={() => retrySend()}
+    >
+      <Trans>Retry sending</Trans>
+    </button>
+  );
 }
 
 /**
@@ -161,14 +185,19 @@ export function DraftMessage(props: Props) {
     waiting() ? props.channel.id : undefined,
   );
 
+  /** The channel takes messages again, so a waiting one can go now */
+  const sendable = () => {
+    const state = waitingShield()?.state;
+    return !recoveryStands() && (state === "protected" || state === "grace");
+  };
+
   /** What a waiting message waits for */
   function waitingText() {
-    if (recoveryStands()) return recoveryCopy.resumeNote();
-    const shield = waitingShield();
-    if (shield?.state === "protected" || shield?.state === "grace") {
+    if (recoveryStands()) return recoveryCopy.unfinished();
+    if (sendable()) {
       return t`This message is still waiting. You can send it again now.`;
     }
-    return shield?.notice === "recovering"
+    return waitingShield()?.notice === "recovering"
       ? noticeCopy("recovering")
       : t`This message is waiting until you can send in this channel again.`;
   }
@@ -470,6 +499,15 @@ export function DraftMessage(props: Props) {
             </button>
           </div>
         </Show>
+        <Show when={sendable()}>
+          <div class={uploadRow}>
+            <RetryButton
+              draft={props.draft}
+              channel={props.channel}
+              busy={busy()}
+            />
+          </div>
+        </Show>
       </Show>
       {/* An earlier try may have sent it, whatever the last one ended with */}
       <Show
@@ -479,7 +517,9 @@ export function DraftMessage(props: Props) {
           props.draft.protectedNotice !== "maybe_unsent"
         }
       >
-        <SendError>{noticeCopy("maybe_unsent")}</SendError>
+        <SendError>
+          {t`This message may already have been sent. Check the channel before you write it again.`}
+        </SendError>
       </Show>
       {/* A protected send stores a notice kind, never error text. Where the
           files are gone for good, "Try again" would be wrong; one that may

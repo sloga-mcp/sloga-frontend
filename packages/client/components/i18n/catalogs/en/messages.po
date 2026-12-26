@@ -10189,6 +10189,7 @@ msgstr "Messages here can be translated on this device after you download a lang
 msgid "Language packs (beta)"
 msgstr "Language packs (beta)"
 
+#: components/app/interface/channels/text/DraftMessage.tsx
 #: components/app/menus/DraftMessageContextMenu.tsx
 msgid "Retry sending"
 msgstr "Retry sending"
@@ -12833,6 +12834,10 @@ msgid "Recovery of this channel isn't finished. Continue to send it again."
 msgstr "Recovery of this channel isn't finished. Continue to send it again."
 
 #: components/client/protectedCopy.ts
+msgid "Recovery of this channel isn't finished. Open channel settings to continue or discard it."
+msgstr "Recovery of this channel isn't finished. Open channel settings to continue or discard it."
+
+#: components/client/protectedCopy.ts
 msgid "Discard this recovery"
 msgstr "Discard this recovery"
 
@@ -12865,8 +12870,24 @@ msgid "Nobody can send messages here yet. Sloga is still checking whether this d
 msgstr "Nobody can send messages here yet. Sloga is still checking whether this device can finish setting up the channel."
 
 #: components/client/protectedCopy.ts
-msgid "Nobody can send messages here yet because this device can't finish setting up the channel. You need the Sloga app on another computer. A phone or a browser won't work. If you have to set one up, choose Start fresh there, not a recovery code. On that computer, remove this device in Settings > Encryption, then recover this channel. Any other channels this device manages will pause until you recover them there too."
-msgstr "Nobody can send messages here yet because this device can't finish setting up the channel. You need the Sloga app on another computer. A phone or a browser won't work. If you have to set one up, choose Start fresh there, not a recovery code. On that computer, remove this device in Settings > Encryption, then recover this channel. Any other channels this device manages will pause until you recover them there too."
+msgid "Nobody can send messages here yet because this device can't finish setting up the channel. You need the Sloga app on another computer. A phone or a browser won't work."
+msgstr "Nobody can send messages here yet because this device can't finish setting up the channel. You need the Sloga app on another computer. A phone or a browser won't work."
+
+#: components/client/protectedCopy.ts
+msgid "Open the Sloga app on the other computer. If you have to set it up first, choose Start fresh, not a recovery code."
+msgstr "Open the Sloga app on the other computer. If you have to set it up first, choose Start fresh, not a recovery code."
+
+#: components/client/protectedCopy.ts
+msgid "On that computer, remove this device in Settings > Encryption."
+msgstr "On that computer, remove this device in Settings > Encryption."
+
+#: components/client/protectedCopy.ts
+msgid "Recover this channel on that computer."
+msgstr "Recover this channel on that computer."
+
+#: components/client/protectedCopy.ts
+msgid "Any other channels this device manages will pause until you recover them there too."
+msgstr "Any other channels this device manages will pause until you recover them there too."
 
 #: components/client/protectedCopy.ts
 msgid "Another confirmation is open, or you just declined this one. Wait 30 seconds, then try again."
@@ -12892,9 +12913,21 @@ msgstr "A protected channel changed before its recovery was finished, so the rec
 msgid "This channel changed before the recovery was finished, so the recovery was canceled. If messages are still paused, recover the channel again."
 msgstr "This channel changed before the recovery was finished, so the recovery was canceled. If messages are still paused, recover the channel again."
 
+#: components/client/protectedCopy.ts
+msgid "This channel changed before the recovery was finished, so the recovery was canceled. The channel is working again."
+msgstr "This channel changed before the recovery was finished, so the recovery was canceled. The channel is working again."
+
+#: components/client/protectedCopy.ts
+msgid "New members of a protected channel still can't read earlier messages. If you want them to, turn that on again in the channel's settings."
+msgstr "New members of a protected channel still can't read earlier messages. If you want them to, turn that on again in the channel's settings."
+
 #: components/app/interface/channels/text/DraftMessage.tsx
 msgid "This message is still waiting. You can send it again now."
 msgstr "This message is still waiting. You can send it again now."
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "This message may already have been sent. Check the channel before you write it again."
+msgstr "This message may already have been sent. Check the channel before you write it again."
 
 #: components/app/interface/channels/text/DraftMessage.tsx
 msgid "This message is waiting until you can send in this channel again."

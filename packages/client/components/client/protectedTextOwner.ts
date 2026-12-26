@@ -382,6 +382,12 @@ interface Ctx {
    * `finishLanded` only, read by `protect` only.
    */
   landedUnfinished?: ServerList;
+  /**
+   * A stored change that shows history again was passed over
+   * (`giveUpShowing`): the next list this flow stores takes its place, and
+   * `persist` then says so.
+   */
+  passedOver?: true;
 }
 
 /**
@@ -520,6 +526,16 @@ function persist(
       channelId: ctx.channelId,
       op: entry.op,
     });
+  }
+  if (!ctx.passedOver) return;
+  // The change passed over is gone now, not before: a declined dialog keeps
+  // it. An owner who sets the history again has just seen how it stands.
+  ctx.passedOver = undefined;
+  ctx.port.log("warn", "[protected] stored history change dropped", {
+    channelId: ctx.channelId,
+  });
+  if (entry.op !== "seats" || entry.history === undefined) {
+    ctx.port.notify("history_still_hidden");
   }
 }
 
@@ -1026,8 +1042,8 @@ async function publishSeats(
 }
 
 /**
- * D7c crash rule for a stored seat publish: GET first. False: it was given
- * up (`giveUpShowing`), and the caller's own change may go on. `showing`:
+ * D7c crash rule for a stored seat publish: GET first. False: it was passed
+ * over (`giveUpShowing`), and the caller's own change may go on. `showing`:
  * the caller asks for the very change it holds.
  */
 async function resolveStoredSeats(
@@ -1037,7 +1053,6 @@ async function resolveStoredSeats(
   showing = false,
 ): Promise<boolean> {
   const { signed } = entry;
-  const readAt = ctx.port.now();
   const snap = await readSeats(ctx);
   const l = snap.list;
   if (holdsSigned(l, signed)) {
@@ -1053,7 +1068,7 @@ async function resolveStoredSeats(
         await ctx.ops.landHiddenHistory(ctx.channelId, snap.asOfGroupId);
       } catch (e) {
         if (showing || !hidePending(e)) throw e;
-        return giveUpShowing(ctx, entry, readAt);
+        return giveUpShowing(ctx, entry);
       }
     }
     // not landed: re-send the SAME bytes (with the reason, if given now)
@@ -1087,19 +1102,21 @@ function hidePending(e: unknown): boolean {
 /**
  * A stored list that shows history again, which can't be sent yet and stands
  * in the way of another change: a removal must not wait for it. Bytes that
- * went out are let go as a recovery's are: only once a second read, long
- * enough after the first, says that the server does not have them, so no two
- * lists of one version can still be on their way. History stays hidden.
- * True: they had landed after all.
+ * went out are passed over as a recovery's are: only once a second read, a
+ * full `RECOVERY_END_DELAY_MS` after the first, says that the server does not
+ * have them. The wait is a timer of its own, never a difference of clock
+ * readings: a clock can be set. History stays hidden, and the list stays
+ * stored until the caller's own takes its place (`persist`), so a dialog the
+ * owner declines loses nothing. True: it had landed after all.
+ *
+ * What the wait can't rule out: a request that is held up on its way for even
+ * longer may still land, since the app can't take back one that has left. Then
+ * the server keeps whichever of the two lists of this version came first and
+ * refuses the other, and history is shown only if the owner's earlier list won.
  */
-async function giveUpShowing(
-  ctx: Ctx,
-  entry: StoredPublish,
-  readAt: number,
-): Promise<boolean> {
+async function giveUpShowing(ctx: Ctx, entry: StoredPublish): Promise<boolean> {
   if (maybeSent(entry)) {
-    const waited = ctx.port.now() - readAt;
-    await pause(ctx, Math.max(0, RECOVERY_END_DELAY_MS - Math.max(0, waited)));
+    await pause(ctx, RECOVERY_END_DELAY_MS);
     const { list } = await readSeats(ctx);
     if (holdsSigned(list, entry.signed)) {
       clearStored(ctx);
@@ -1111,10 +1128,7 @@ async function giveUpShowing(
       throw clientFailure("publish_refused");
     }
   }
-  clearStored(ctx);
-  ctx.port.log("warn", "[protected] stored history change given up", {
-    channelId: ctx.channelId,
-  });
+  ctx.passedOver = true;
   return false;
 }
 
@@ -1143,7 +1157,7 @@ function carriesReason(e: StoredPublish): boolean {
  * re-PUT only (`carriesReason`). S4: a stored boundary protect that landed
  * answers as a protect entry; a stored wipe list is finished or dropped
  * (`settleStoredWipe`), never sent, and never answers as an entry. Nor does
- * a history list that was given up (`resolveStoredSeats`, also `showing`).
+ * a history list that was passed over (`resolveStoredSeats`, also `showing`).
  */
 async function resumeStored(
   ctx: Ctx,
@@ -1225,9 +1239,12 @@ function nextFormat(
  * persisted in this session and not yet resolved, and the store holds one
  * from an earlier session. `ManagerState.publishInFlight` is NOT read: the
  * manager raises it around its own call into these flows, so reading it
- * here would refuse every sign. Concurrent flows are refused by `run`.
+ * here would refuse every sign. Concurrent flows are refused by `run`. A
+ * change this flow has just passed over is in no one's way: it is resolved,
+ * and only stays stored until the list signed now replaces it.
  */
 function assertSignAllowed(ctx: Ctx): void {
+  if (ctx.passedOver) return;
   const ok = signAllowed({
     publishInFlight: memo.has(ctx.key),
     storedPublish: ctx.port.store.get(ctx.key),

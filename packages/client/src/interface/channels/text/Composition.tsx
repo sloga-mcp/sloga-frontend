@@ -1107,8 +1107,8 @@ export function MessageComposition(props: Props) {
         return composerCopy.sendingBlocked();
       case "recovery":
         return line.draftKept
-          ? `${recoveryCopy.resumeNote()} ${composerCopy.draftKept()}`
-          : recoveryCopy.resumeNote();
+          ? `${recoveryCopy.unfinished()} ${composerCopy.draftKept()}`
+          : recoveryCopy.unfinished();
       case "notice": {
         const notice = noticeCopy(
           line.notice,

@@ -1,4 +1,5 @@
 import {
+  For,
   Match,
   Show,
   Switch,
@@ -224,11 +225,12 @@ export function ProtectedRecoveryCard(props: Props) {
 
   /**
    * Takes the notice off. Its button goes with it, and often the card: the
-   * keyboard then goes on from here, not from the top of the page.
+   * keyboard then goes on from here, not from the top of the page. The card
+   * may be in a chat window of its own, which has its own document.
    */
   function dismiss() {
     const around = box?.parentElement;
-    const held = box?.contains(document.activeElement) === true;
+    const held = box?.contains(box.ownerDocument.activeElement) === true;
     ui()?.dismissRecoveryNotice(props.channel.id);
     if (!held) return;
     const next = box?.isConnected ? box : around;
@@ -427,7 +429,13 @@ export function ProtectedRecoveryCard(props: Props) {
             <span>{recoveryCopy.changeUnsettled()}</span>
           </Match>
           <Match when={card().body === "no_group"}>
-            <span>{recoveryCopy.noGroup()}</span>
+            <span>{recoveryCopy.noGroup().why}</span>
+            <ol class={stepsClass}>
+              <For each={recoveryCopy.noGroup().steps}>
+                {(step) => <li>{step}</li>}
+              </For>
+            </ol>
+            <span>{recoveryCopy.noGroup().after}</span>
           </Match>
           <Match when={card().body === "no_group_yet"}>
             <span role="status">{recoveryCopy.noGroupYet()}</span>
@@ -626,6 +634,15 @@ const OutcomeLine = styled("span", {
   base: {
     fontWeight: 600,
   },
+});
+
+const stepsClass = css({
+  display: "flex",
+  flexDirection: "column",
+  gap: "4px",
+  margin: 0,
+  paddingInlineStart: "1.5em",
+  listStyleType: "decimal",
 });
 
 const buttonClass = css({

@@ -2088,8 +2088,8 @@ test("a recovery that stands still is what the composer says, whatever else the 
   assert.ok(
     all.includes(
       'case "recovery": return line.draftKept ' +
-        "? `${recoveryCopy.resumeNote()} ${composerCopy.draftKept()}` " +
-        ": recoveryCopy.resumeNote();",
+        "? `${recoveryCopy.unfinished()} ${composerCopy.draftKept()}` " +
+        ": recoveryCopy.unfinished();",
     ),
   );
 });

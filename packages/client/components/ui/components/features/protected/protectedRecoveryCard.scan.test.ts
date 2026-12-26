@@ -207,7 +207,7 @@ test("C1 a recovery that another list overtook is said whatever is offered, and 
   const dismiss = CODE.slice(CODE.indexOf("function dismiss() {"));
   assert.match(
     dismiss,
-    /^function dismiss\(\) \{\s*const around = box\?\.parentElement;\s*const held = box\?\.contains\(document\.activeElement\) === true;\s*ui\(\)\?\.dismissRecoveryNotice\(props\.channel\.id\);\s*if \(!held\) return;\s*const next = box\?\.isConnected \? box : around;\s*if \(!next\?\.isConnected\) return;\s*if \(!next\.hasAttribute\("tabindex"\)\) next\.tabIndex = -1;\s*next\.focus\(/,
+    /^function dismiss\(\) \{\s*const around = box\?\.parentElement;\s*const held = box\?\.contains\(box\.ownerDocument\.activeElement\) === true;\s*ui\(\)\?\.dismissRecoveryNotice\(props\.channel\.id\);\s*if \(!held\) return;\s*const next = box\?\.isConnected \? box : around;\s*if \(!next\?\.isConnected\) return;\s*if \(!next\.hasAttribute\("tabindex"\)\) next\.tabIndex = -1;\s*next\.focus\(/,
   );
   assert.ok(CODE.includes("<Card ref={box} "));
   // Said to a screen reader as well.
@@ -395,7 +395,7 @@ test("C4 every end of a run is shown somewhere, but a cancel", () => {
   assert.equal(kept({ kind: "no_group" }), false);
   assert.match(
     CODE,
-    /<Match when=\{card\(\)\.body === "no_group"\}>\s*<span>\{recoveryCopy\.noGroup\(\)\}<\/span>/,
+    /<Match when=\{card\(\)\.body === "no_group"\}>\s*<span>\{recoveryCopy\.noGroup\(\)\.why\}<\/span>\s*<ol class=\{stepsClass\}>\s*<For each=\{recoveryCopy\.noGroup\(\)\.steps\}>\s*\{\(step\) => <li>\{step\}<\/li>\}\s*<\/For>\s*<\/ol>\s*<span>\{recoveryCopy\.noGroup\(\)\.after\}<\/span>\s*<\/Match>/,
   );
   assert.match(
     CODE,

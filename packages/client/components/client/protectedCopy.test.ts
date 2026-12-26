@@ -697,6 +697,7 @@ const RECOVERY_NOTICES: RecoveryNotice[] = [
   { kind: "wait_until_tomorrow", retryAtMs: null },
   { kind: "handovers_changed" },
   { kind: "superseded" },
+  { kind: "superseded", over: true },
 ];
 const RECOVERY_RESULTS: RecoveryResult[] = [
   { kind: "done" },
@@ -740,6 +741,7 @@ function recoveryStrings(): string[] {
     noticeCopy("recovery_refused"),
     recoveryCopy.resume(),
     recoveryCopy.resumeNote(),
+    recoveryCopy.unfinished(),
     recoveryCopy.discard(),
     recoveryCopy.running(),
     recoveryCopy.finishChange(),
@@ -747,7 +749,9 @@ function recoveryStrings(): string[] {
     recoveryCopy.checkAgain(),
     recoveryCopy.openSettings(),
     recoveryCopy.dismiss(),
-    recoveryCopy.noGroup(),
+    recoveryCopy.noGroup().why,
+    ...recoveryCopy.noGroup().steps,
+    recoveryCopy.noGroup().after,
     recoveryCopy.noGroupYet(),
     recoveryCopy.toast("general", "This device now manages this channel."),
     recoveryCopy.otherDevice(["Laptop"]),
@@ -818,14 +822,17 @@ test("owner recovery: every result reads as something, but a cancel", () => {
   // the open group, and signing in again keeps this device.
   const short = recoveryResultCopy({ kind: "no_group" }, []) ?? "";
   assert.match(short, /Nobody can send messages here yet/);
-  const stuck = recoveryCopy.noGroup();
+  const { why, steps, after } = recoveryCopy.noGroup();
+  assert.equal(steps.length, 3);
+  const stuck = [why, ...steps, after].join(" ");
   assert.match(stuck, /Nobody can send messages here yet/);
   assert.match(stuck, /Sloga app on another computer/);
-  assert.match(stuck, /If you have to set one up, choose Start fresh there/);
+  assert.match(stuck, /If you have to set it up first, choose Start fresh/);
   assert.match(stuck, /remove this device in Settings > Encryption/);
+  assert.match(stuck, /Recover this channel on that computer/);
   assert.match(stuck, /other channels this device manages will pause/);
   assert.ok(
-    stuck.indexOf("set one up") < stuck.indexOf("remove this device"),
+    stuck.indexOf("set it up") < stuck.indexOf("remove this device"),
     "a device to go on with comes first",
   );
   assert.doesNotMatch(stuck, /\bkey\b|sign (?:in|out)/i);
@@ -846,6 +853,14 @@ test("owner recovery: every result reads as something, but a cancel", () => {
     ),
     /^internal const val OWNER_RECOVERY_DIALOG_CHECKED = false$/m,
   );
+  // Overtaken: "recover it again" only while that may be needed.
+  const lost = (over?: true) =>
+    recoveryNoticeCopy({ kind: "superseded", ...(over && { over }) }, []);
+  assert.match(lost(), /If messages are still paused, recover the channel/);
+  assert.match(lost(true), /canceled\. The channel is working again\.$/);
+  assert.equal(recoveryResultCopy({ kind: "superseded" }, []), lost());
+  // Away from the card's buttons the text says where they are.
+  assert.match(recoveryCopy.unfinished(), /Open channel settings/);
   // The two ways to be waiting for the server are told apart.
   assert.notEqual(
     recoveryResultCopy({ kind: "pending", why: "network" }, []),
@@ -1002,6 +1017,8 @@ const TOASTS: Record<ProtectedToastKind, string> = {
     "Some earlier history in a protected channel can't be shared with new members: too many people joined or left at once.",
   recovery_superseded:
     "A protected channel changed before its recovery was finished, so the recovery was canceled. To see which one, open the server's settings and choose Protected channels.",
+  history_still_hidden:
+    "New members of a protected channel still can't read earlier messages. If you want them to, turn that on again in the channel's settings.",
 };
 
 const ROW_NOTES = {
@@ -1296,7 +1313,7 @@ test("S4 timeline: a new device can read history only when the caller says histo
 
 test("S4 toasts: every toast kind has its own text and the S2 ones are unchanged", () => {
   const kinds = Object.keys(TOASTS) as ProtectedToastKind[];
-  assert.equal(kinds.length, 5);
+  assert.equal(kinds.length, 6);
   for (const kind of kinds) assert.equal(toastCopy(kind), TOASTS[kind], kind);
   assert.equal(new Set(kinds.map((k) => toastCopy(k))).size, kinds.length);
   for (const kind of ["history_mismatch", "history_too_large"] as const) {

@@ -157,6 +157,12 @@ export type UnsentMessage = {
   maybeSent?: true;
 
   /**
+   * Set on every message of a protected channel: nothing else in a stored
+   * one tells a reload that it is one.
+   */
+  protectedSend?: true;
+
+  /**
    * Set on the files half of a split first send once its text half was
    * accepted: how the text went out. The text is never sent again from
    * this entry. Not kept across a reload (files are not either).
@@ -1771,10 +1777,12 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
               // some: the stored send is the only one left for it
               if (message.hadFiles === true) msg.hadFiles = true;
               if (message.filesPosted === true) msg.filesPosted = true;
-              // `protectedNotice`: entries from before the mark had it
+              // `protectedNotice`: entries from before the mark had it.
+              // One the app was still sending when it closed may be there too
               if (
                 message.maybeSent === true ||
-                message.protectedNotice === "maybe_unsent"
+                message.protectedNotice === "maybe_unsent" ||
+                (message.protectedSend === true && message.status === "sending")
               ) {
                 msg.maybeSent = true;
               }
@@ -3226,10 +3234,10 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
         content: hadFiles ? (content ?? "") : content,
         replies,
         status: "sending",
+        protectedSend: true,
         ...(files && { files: [...files] }),
         ...(hadFiles && { hadFiles }),
         ...(retried?.filesPosted && { filesPosted: true }),
-        ...(retried?.maybeSent && { maybeSent: true }),
       } as UnsentMessage,
     ]);
 
@@ -3326,6 +3334,12 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
       // A file that was not prepared or uploaded is a send never posted.
       const undelivered =
         !retryOf && (!posted || protectedSendUndelivered(error));
+      // Whether this try, or one before it, may have sent the message. A
+      // retry that failed on its own way out says nothing new about it.
+      const inDoubt =
+        resend ||
+        retried?.maybeSent === true ||
+        (posted && !protectedSendUndelivered(error));
       if (
         undelivered &&
         !existingDraft &&
@@ -3333,19 +3347,13 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
       ) {
         this.cancelSend(channel, idempotencyKey);
       } else {
-        this.markProtectedFailed(
-          channel.id,
-          idempotencyKey,
-          error,
-          undelivered,
-          {
-            hadFiles,
-            filesPosted,
-            wasPosted: resend,
-            // Nothing stored under the key, and no files to start over with
-            filesLost: (lost || resend) && filesRefusalOf(error) !== null,
-          },
-        );
+        this.markProtectedFailed(channel.id, idempotencyKey, error, !inDoubt, {
+          hadFiles,
+          filesPosted,
+          wasPosted: resend,
+          // Nothing stored under the key, and no files to start over with
+          filesLost: (lost || resend) && filesRefusalOf(error) !== null,
+        });
       }
       throw error;
     } finally {
@@ -3536,7 +3544,8 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
    * @param channelId Channel ID
    * @param idempotencyKey Idempotency key
    * @param error Thrown value
-   * @param undelivered Whether the send is known undelivered
+   * @param undelivered False when this try, or one before it, may have sent
+   * the message; an entry marked so by an earlier one stays marked
    * @param files What is known about the message's files
    */
   private markProtectedFailed(
@@ -3564,7 +3573,9 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
               protectedNoticeMax: max,
               ...(files?.filesPosted && { filesPosted: true as const }),
               ...(files?.filesLost && { filesLost: true as const }),
-              ...(notice === "maybe_unsent" && { maybeSent: true as const }),
+              ...((!undelivered || notice === "maybe_unsent") && {
+                maybeSent: true as const,
+              }),
             }
           : entry,
       ),

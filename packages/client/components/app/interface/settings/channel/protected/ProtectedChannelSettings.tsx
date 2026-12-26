@@ -1222,7 +1222,7 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
               <Switch>
                 <Match when={pending() === "protect"}>
                   <Progress aria-live="polite">
-                    <CircularProgress size={20} />
+                    <CircularProgress size={40} />
                     <span>{settingsCopy.protecting()}</span>
                   </Progress>
                 </Match>
@@ -1328,7 +1328,7 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
 
               <Show when={busy()}>
                 <Progress aria-live="polite">
-                  <CircularProgress size={20} />
+                  <CircularProgress size={40} />
                   <span>
                     {savingHistory()
                       ? settingsCopy.savingHistory()
@@ -1937,7 +1937,8 @@ const Progress = styled("div", {
     gap: "var(--gap-md)",
     fontSize: "0.85rem",
     color: "var(--md-sys-color-on-surface)",
-    // The spinner asks for the whole row; the words need it
+    // The spinner asks for the whole row; the words need it. It keeps 40px
+    // free whatever its size, and a smaller one there is hardly seen.
     "& > :first-child": { width: "auto", flexShrink: 0 },
   },
 });

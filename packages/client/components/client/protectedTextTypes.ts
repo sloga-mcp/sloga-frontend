@@ -2386,7 +2386,9 @@ export type ProtectedToastKind =
   /** S4: `_history_link_build` refused `too_large`. */
   | "history_too_large"
   /** This device's own recovery of a channel was overtaken by another list. */
-  | "recovery_superseded";
+  | "recovery_superseded"
+  /** A stored change that shows history again was dropped for a later one. */
+  | "history_still_hidden";
 
 // ---------------------------------------------------------------------------
 // Port (plan 4.3) and manager-facing types

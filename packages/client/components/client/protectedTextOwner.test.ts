@@ -4304,12 +4304,15 @@ function storedShowing(answer: "sent" | "unsent" | undefined = "sent") {
   const stuck = landing(h, async () => {
     throw { source: "client", reason: "history_hide_pending" };
   });
-  return { server, h, signed, stuck };
+  const told: string[] = [];
+  h.port.notify = (kind) => void told.push(kind);
+  return { server, h, signed, stuck, told };
 }
 
 test("a stored list that shows history again: the hiding is landed before it goes out, whichever change resumes it", async () => {
-  const { server, h, signed } = storedShowing();
+  const { server, h, signed, told } = storedShowing();
   await setSeats(h.ops, h.port, CH, [ME], 5);
+  assert.deepEqual(told, [], "it went out, so nothing was dropped");
   const at = h.trace.indexOf("landHiddenHistory");
   assert.ok(at >= 0 && at < h.trace.indexOf(SEATS_PUT));
   assert.deepEqual(puts(h)[0].body, wireOf(signed), "the SAME bytes");
@@ -4326,8 +4329,9 @@ test("a stored list that shows history again: the hiding is landed before it goe
 
 test("a stored list that shows history again, where the hiding can't be landed: a removal goes through without it and history stays hidden", async () => {
   for (const answer of ["sent", undefined, "unsent"] as const) {
-    const { server, h, stuck } = storedShowing(answer);
+    const { server, h, stuck, told } = storedShowing(answer);
     await setSeats(stuck, h.port, CH, [ME], 5);
+    assert.deepEqual(told, ["history_still_hidden"], "said once");
     // Only bytes that may be on their way are waited for.
     const waits = answer === "unsent" ? [] : [RECOVERY_END_DELAY_MS];
     assert.deepEqual(h.sleeps, waits, answer);
@@ -4338,6 +4342,42 @@ test("a stored list that shows history again, where the hiding can't be landed: 
     assert.equal(lineOf(list.body, "seats"), ME);
     assert.equal(h.store.size, 0);
   }
+});
+
+test("a stored list that shows history again: a declined dialog keeps it, and the wait is not shortened by the clock", async () => {
+  const { h, stuck, signed, told } = storedShowing();
+  // The clock moves on by an hour with every reading, and is set back once.
+  let at = h.port.now();
+  let reads = 0;
+  h.port.now = () => (at += ++reads === 3 ? -86_400_000 : 3_600_000);
+  const invoke = h.port.invoke;
+  let decline = true;
+  h.port.invoke = (async (command: string, args: never) => {
+    if (decline && command === SIGN) throw { type: "declined" };
+    return invoke(command as never, args);
+  }) as typeof invoke;
+  for (let i = 1; i <= 2; i++) {
+    await assert.rejects(setSeats(stuck, h.port, CH, [ME], 5), {
+      error: { type: "declined" },
+    });
+    assert.deepEqual(h.sleeps, Array(i).fill(RECOVERY_END_DELAY_MS));
+    assert.deepEqual(storedNow(h).signed, signed, "still to be sent");
+    assert.deepEqual(told, []);
+  }
+  decline = false;
+  await setSeats(stuck, h.port, CH, [ME], 5);
+  assert.deepEqual(told, ["history_still_hidden"]);
+  assert.equal(h.store.size, 0);
+  // The next change has nothing to say of it.
+  await setSeats(h.ops, h.port, CH, [ME, BOB], 5);
+  assert.equal(told.length, 1);
+
+  // An owner who hides the history is not told that it is hidden.
+  const hides = storedShowing();
+  await setHistory(hides.stuck, hides.h.port, CH, false);
+  assert.equal(count(hides.h, SIGN), 1);
+  assert.deepEqual(hides.told, []);
+  assert.equal(hides.h.store.size, 0);
 });
 
 test("a stored list that shows history again is never replaced by another one of its version while the server may have it", async () => {

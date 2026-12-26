@@ -215,8 +215,9 @@ test("paused: label, reason, resumable, then Resume and Discard", () => {
 
 test("native buttons with class names, never a styled component", () => {
   const buttons = ROW.match(/<button\b[^>]*>/g) ?? [];
-  // Cancel, Resume, Discard, and the way to a channel's recovery.
-  assert.equal(buttons.length, 4);
+  // Cancel, Resume, Discard, the way to a channel's recovery, and Retry on a
+  // message that waited for one.
+  assert.equal(buttons.length, 5);
   for (const button of buttons) {
     assert.ok(button.includes('type="button"'), button);
     assert.ok(button.includes("class={uploadButton}"), button);

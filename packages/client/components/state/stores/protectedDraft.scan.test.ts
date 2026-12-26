@@ -306,7 +306,7 @@ describe("protected Draft source scans", () => {
     );
     assert.match(
       body,
-      /if \(\s*undelivered &&\s*!existingDraft &&\s*this\.restoreProtectedText\(channel\.id, content \?\? "", replies, files\)\s*\) \{\s*this\.cancelSend\(channel, idempotencyKey\);\s*\} else \{\s*this\.markProtectedFailed\(\s*channel\.id,\s*idempotencyKey,\s*error,\s*undelivered,\s*\{[^}]*\},?\s*\);\s*\}/,
+      /if \(\s*undelivered &&\s*!existingDraft &&\s*this\.restoreProtectedText\(channel\.id, content \?\? "", replies, files\)\s*\) \{\s*this\.cancelSend\(channel, idempotencyKey\);\s*\} else \{\s*this\.markProtectedFailed\(\s*channel\.id,\s*idempotencyKey,\s*error,\s*!inDoubt,\s*\{[^}]*\},?\s*\);\s*\}/,
       "restore + delete, or failed entry under the same key",
     );
     assert.equal(count(body, "restoreProtectedText("), 1);
@@ -576,11 +576,25 @@ describe("protected Draft source scans", () => {
       view,
       /<Show when=\{waiting\(\)\}>\s*<Text class="label">\{waitingText\(\)\}<\/Text>\s*<Show when=\{recoveryStands\(\)\}>\s*<div class=\{uploadRow\}>\s*<button\s*type="button"\s*class=\{uploadButton\}\s*disabled=\{busy\(\)\}\s*onClick=\{openRecovery\}\s*>\s*\{recoveryCopy\.openSettings\(\)\}/,
     );
+    // Beside "you can send it again now", a button that does it: the menu's
+    // own retry, which asks about its files first
+    assert.match(
+      view,
+      /<Show when=\{sendable\(\)\}>\s*<div class=\{uploadRow\}>\s*<RetryButton\s*draft=\{props\.draft\}\s*channel=\{props\.channel\}\s*busy=\{busy\(\)\}\s*\/>\s*<\/div>\s*<\/Show>\s*<\/Show>/,
+    );
+    assert.match(
+      view,
+      /const retrySend = useDraftRetry\(props\);\s*const busy = \(\) => props\.busy;\s*return \(\s*<button\s*type="button"\s*class=\{uploadButton\}\s*disabled=\{busy\(\)\}\s*onClick=\{\(\) => retrySend\(\)\}\s*>\s*<Trans>Retry sending<\/Trans>/,
+    );
     // "Send it again now" only where the composer takes a message as well;
     // a recovery that stands still is said first, with the way to it
     assert.match(
       view,
-      /function waitingText\(\) \{\s*if \(recoveryStands\(\)\) return recoveryCopy\.resumeNote\(\);\s*const shield = waitingShield\(\);\s*if \(shield\?\.state === "protected" \|\| shield\?\.state === "grace"\) \{\s*return t`This message is still waiting\. You can send it again now\.`;\s*\}\s*return shield\?\.notice === "recovering"\s*\? noticeCopy\("recovering"\)\s*: t`This message is waiting until you can send in this channel again\.`;\s*\}/,
+      /const sendable = \(\) => \{\s*const state = waitingShield\(\)\?\.state;\s*return !recoveryStands\(\) && \(state === "protected" \|\| state === "grace"\);\s*\};/,
+    );
+    assert.match(
+      view,
+      /function waitingText\(\) \{\s*if \(recoveryStands\(\)\) return recoveryCopy\.unfinished\(\);\s*if \(sendable\(\)\) \{\s*return t`This message is still waiting\. You can send it again now\.`;\s*\}\s*return waitingShield\(\)\?\.notice === "recovering"\s*\? noticeCopy\("recovering"\)\s*: t`This message is waiting until you can send in this channel again\.`;\s*\}/,
     );
     assert.equal(view.split("You can send it again now").length, 2);
     for (const state of PROTECTED_SHIELD_STATES) {
@@ -601,7 +615,7 @@ describe("protected Draft source scans", () => {
     // What an earlier try may have done is said beside all of that
     assert.match(
       view,
-      /<Show\s*when=\{\s*props\.draft\.maybeSent &&\s*props\.draft\.status !== "sending" &&\s*props\.draft\.protectedNotice !== "maybe_unsent"\s*\}\s*>\s*<SendError>\{noticeCopy\("maybe_unsent"\)\}<\/SendError>/,
+      /<Show\s*when=\{\s*props\.draft\.maybeSent &&\s*props\.draft\.status !== "sending" &&\s*props\.draft\.protectedNotice !== "maybe_unsent"\s*\}\s*>\s*<SendError>\s*\{t`This message may already have been sent\. Check the channel before you write it again\.`\}\s*<\/SendError>/,
     );
     assert.match(view, /paused\(\) \|\|\s*waiting\(\)\s*\? "sending"/);
     // F1m: a file picked for a protected channel reads its own upload flag
@@ -640,6 +654,7 @@ describe("protected Draft source scans", () => {
       menu,
       /state\.draft\.retrySend\(\s*client\(\),\s*channel,\s*props\.draft\.idempotencyKey,/,
     );
+    assert.match(menu, /const retrySend = useDraftRetry\(props\);/);
     const failed = member(SRC, /\n {2}private markProtectedFailed\(/);
     assert.match(
       failed,
@@ -906,7 +921,13 @@ describe("protected Draft behaviour", () => {
     assert.deepEqual(Object.keys(body).sort(), ["content", "replies"]);
     assert.equal(body.content, "hello");
     assert.deepEqual(outbox, [
-      { idempotencyKey: key, content: "hello", replies: [], status: "sending" },
+      {
+        idempotencyKey: key,
+        content: "hello",
+        replies: [],
+        status: "sending",
+        protectedSend: true,
+      },
     ]);
     assert.equal(data.drafts[P].content, "", "popped");
     assert.deepEqual(data.outbox[P], [], "delivered entry removed");
@@ -1356,6 +1377,7 @@ describe("protected Draft files (S3)", () => {
         content: "hello",
         replies,
         status: "sending",
+        protectedSend: true,
         files: ids,
         hadFiles: true,
       },
@@ -1607,6 +1629,124 @@ describe("protected Draft files (S3)", () => {
     assert.equal(fresh.data.outbox[P][0].maybeSent, undefined);
   });
 
+  it("B40: a message is said to be possibly sent only where a try may have sent it", async () => {
+    const refusal = {
+      source: "server",
+      status: 403,
+      type: "NotSeated",
+      body: { type: "NotSeated" },
+    };
+    /** One send, its text kept from going back, then a retry of it */
+    async function twice(first: unknown, second: unknown) {
+      const { draft, data } = makeDraft();
+      const { client } = makeClient([P]);
+      let error = first;
+      const { channel } = makeChannel(P, data, () => {
+        data.drafts[P] = { content: "typed meanwhile" };
+        return Promise.reject(error);
+      });
+      data.drafts[P] = { content: "once" };
+      await assert.rejects(draft.sendDraft(client as never, channel as never));
+      const [before] = structuredClone(data.outbox[P]);
+      error = second;
+      draft.retrySend(
+        client as never,
+        channel as never,
+        before.idempotencyKey,
+        () => {},
+      );
+      await tick();
+      return [before, data.outbox[P][0]];
+    }
+    const failed = (failure: unknown) => new ProtectedSendError(failure);
+    const unheard = [
+      { source: "transport" },
+      { source: "client", reason: "unexpected_error" },
+    ];
+    const refusals = [
+      refusal,
+      { source: "server", status: 418, type: "NewRefusal", body: {} },
+      { source: "client", reason: "no_group" },
+    ];
+
+    // Refused each time: nothing says that it was sent.
+    for (const first of refusals) {
+      for (const second of refusals) {
+        for (const entry of await twice(failed(first), failed(second))) {
+          assert.equal(entry.status, "failed");
+          assert.equal(entry.maybeSent, undefined, JSON.stringify(first));
+          assert.notEqual(entry.protectedNotice, "maybe_unsent");
+        }
+      }
+    }
+    // No answer: it may have been, and a refusal of the next try doesn't
+    // take that back.
+    for (const first of unheard) {
+      for (const entry of await twice(failed(first), failed(refusal))) {
+        assert.equal(entry.maybeSent, true, JSON.stringify(first));
+      }
+      const [before, after] = await twice(failed(refusal), failed(first));
+      assert.equal(before.maybeSent, undefined);
+      assert.equal(after.maybeSent, true);
+    }
+  });
+
+  it("B41: a retry that fails before anything goes out leaves a refused message refused", async () => {
+    const made = makeDraft();
+    const { draft, data } = made;
+    const { client, refuse } = makeFileClient([P]);
+    await withFiles(made, client, ["a"], "once");
+    const { channel, sent } = makeChannel(P, data, () => {
+      data.drafts[P] = { content: "typed meanwhile" };
+      return Promise.reject(
+        new ProtectedSendError({
+          source: "server",
+          status: 403,
+          type: "NotSeated",
+          body: { type: "NotSeated" },
+        }),
+      );
+    });
+    await assert.rejects(draft.sendDraft(client as never, channel as never));
+    const entry = () => data.outbox[P][0];
+    assert.equal(entry().maybeSent, undefined);
+    // Its files can't be made ready this time, and nothing says why.
+    refuse.budget = () => new TypeError("unexpected");
+    draft.retrySend(
+      client as never,
+      channel as never,
+      entry().idempotencyKey,
+      () => {},
+    );
+    await tick();
+    assert.equal(sent.length, 1, "nothing was posted");
+    assert.equal(entry().status, "failed");
+    assert.notEqual(entry().protectedNotice, "maybe_unsent");
+    assert.equal(entry().maybeSent, undefined);
+  });
+
+  it("B42: a message the app was still sending when it closed may have been sent", async () => {
+    const { draft, data } = makeDraft();
+    const { client } = makeClient([P]);
+    let during: { outbox: Record<string, unknown[]> } | undefined;
+    const { channel } = makeChannel(P, data, async () => {
+      during = structuredClone(data) as never;
+      return {};
+    });
+    data.drafts[P] = { content: "once" };
+    await draft.sendDraft(client as never, channel as never);
+    const [stored] = during!.outbox[P] as Record<string, unknown>[];
+    assert.equal(stored.status, "sending");
+    const load = (entry: object) =>
+      draft.clean({ outbox: { [P]: [entry] } } as never).outbox[P][0];
+    assert.equal(load(stored).status, "unsent");
+    assert.equal(load(stored).maybeSent, true);
+    // Not one that had ended, nor one of any other chat.
+    assert.equal(load({ ...stored, status: "failed" }).maybeSent, undefined);
+    const { protectedSend: _mark, ...elsewhere } = stored;
+    assert.equal(load(elsewhere).maybeSent, undefined);
+  });
+
   it("B16: one send for a double click, and one for a double retry", async () => {
     const made = makeDraft();
     const { draft, data } = made;
@@ -1659,6 +1799,7 @@ describe("protected Draft files (S3)", () => {
           status: "unsent",
           hadFiles: true,
           filesPosted: true,
+          maybeSent: true, // the server never answered
         },
       ]);
       const again = makeFileClient([P]);

@@ -730,6 +730,8 @@ export function toastCopy(kind: ProtectedToastKind): string {
       return t`Some earlier history in a protected channel can't be shared with new members: too many people joined or left at once.`;
     case "recovery_superseded":
       return t`A protected channel changed before its recovery was finished, so the recovery was canceled. To see which one, open the server's settings and choose Protected channels.`;
+    case "history_still_hidden":
+      return t`New members of a protected channel still can't read earlier messages. If you want them to, turn that on again in the channel's settings.`;
     default: {
       const _exhaustive: never = kind;
       return verifyChannelFailedCopy();
@@ -1002,8 +1004,14 @@ function recoveryHandoversCopy(): string {
   return t`The server's record of this channel doesn't match this device yet. Sloga will check again.`;
 }
 
-/** Another member list of the channel won over this device's own. */
-function recoverySupersededCopy(): string {
+/**
+ * Another member list of the channel won over this device's own. `works`: the
+ * channel is known to work again.
+ */
+function recoverySupersededCopy(works: boolean): string {
+  if (works) {
+    return t`This channel changed before the recovery was finished, so the recovery was canceled. The channel is working again.`;
+  }
   return t`This channel changed before the recovery was finished, so the recovery was canceled. If messages are still paused, recover the channel again.`;
 }
 
@@ -1013,6 +1021,9 @@ export const recoveryCopy = {
   /** Above the resume button. */
   resumeNote: (): string =>
     t`Recovery of this channel isn't finished. Continue to send it again.`,
+  /** The same away from those buttons: in place of the composer and on a row. */
+  unfinished: (): string =>
+    t`Recovery of this channel isn't finished. Open channel settings to continue or discard it.`,
   /** Opens the place with those two buttons. */
   openSettings: (): string => t`Open channel settings`,
   /** Takes a notice off that has been read. */
@@ -1032,8 +1043,15 @@ export const recoveryCopy = {
    * and a browser can't recover a channel. A recovery code can bring back the
    * record that is in the way here, so a new device starts without one.
    */
-  noGroup: (): string =>
-    t`Nobody can send messages here yet because this device can't finish setting up the channel. You need the Sloga app on another computer. A phone or a browser won't work. If you have to set one up, choose Start fresh there, not a recovery code. On that computer, remove this device in Settings > Encryption, then recover this channel. Any other channels this device manages will pause until you recover them there too.`,
+  noGroup: (): { why: string; steps: string[]; after: string } => ({
+    why: t`Nobody can send messages here yet because this device can't finish setting up the channel. You need the Sloga app on another computer. A phone or a browser won't work.`,
+    steps: [
+      t`Open the Sloga app on the other computer. If you have to set it up first, choose Start fresh, not a recovery code.`,
+      t`On that computer, remove this device in Settings > Encryption.`,
+      t`Recover this channel on that computer.`,
+    ],
+    after: t`Any other channels this device manages will pause until you recover them there too.`,
+  }),
   /** The same before it is known whether this device can. */
   noGroupYet: (): string =>
     t`Nobody can send messages here yet. Sloga is still checking whether this device can finish setting up the channel.`,
@@ -1065,7 +1083,7 @@ export function recoveryNoticeCopy(
     case "handovers_changed":
       return recoveryHandoversCopy();
     case "superseded":
-      return recoverySupersededCopy();
+      return recoverySupersededCopy(notice.over === true);
     default: {
       const _exhaustive: never = notice;
       return verifyChannelFailedCopy();
@@ -1101,7 +1119,7 @@ export function recoveryResultCopy(
     case "changed":
       return t`The channel changed before the recovery finished. Start again.`;
     case "superseded":
-      return recoverySupersededCopy();
+      return recoverySupersededCopy(false);
     case "pending":
       switch (result.why) {
         case "network":
