@@ -23,10 +23,11 @@ import { createInterface } from "node:readline";
 import { type TestContext, after, test } from "node:test";
 
 import type {
-  MlsCommitInfo,
   MlsJoinRequest,
   MlsMemberDevice,
   MlsPublishKeyPackages,
+  MlsRemovalReason,
+  MlsRemovedReason,
 } from "./e2ee";
 import {
   HIDDEN_HISTORY_WAIT_MS,
@@ -73,6 +74,7 @@ import type {
   TextCommand,
   TextCommandArgs,
   TextCommandResult,
+  TextCommitInfo,
   TextEncrypted,
   TextEnvelope,
   TextLogIds,
@@ -300,9 +302,12 @@ interface Group {
     epoch: number;
     at: string;
   }[];
-  commits: MlsCommitInfo[];
-  intents: (MlsJoinRequest & { created_at: string })[];
+  commits: TextCommitInfo[];
+  intents: StoredRequest[];
 }
+
+/** A join request as the server keeps it. */
+type StoredRequest = MlsJoinRequest & { created_at: string };
 
 interface Caller {
   userId: string;
@@ -437,8 +442,11 @@ function textGroupIdV2(channelId: string, generation: number, salt: string) {
  * - the v2 authority rules (`check_seat_list_authority`, model.rs:2577) and
  *   the format rule (model.rs:2518) beyond "a v2 list needs `formats_v2` or a
  *   stored v2 list";
- * - a commit's own checks (its binding to the list, who may be added or
- *   removed, pending removals): only the epoch race is decided;
+ * - a commit's own checks (its binding to the list, who may be added,
+ *   pending removals and removals for a device long idle): the epoch race is
+ *   decided, and which device may be removed;
+ * - the age at which a stored join request no longer counts (24 hours,
+ *   ops.rs:763) and the pause between two of one device;
  * - what the server checks of a history link before it stores one
  *   (delta/src/routes/mls/history_links.rs:141): the writer, its signature,
  *   and that the epochs it joins were visible ones, so the refusal of a link
@@ -478,6 +486,8 @@ class Server {
    */
   readonly linksDropped = new Set<string>();
   readonly droppedLinks: HistoryLinkWire[] = [];
+  /** Every join request is handed on as one of a device not in the group. */
+  rejoinsUnmarked = false;
 
   register(userId: string, keys: Listing, packages: MlsPublishKeyPackages) {
     const own = this.identities.get(userId) ?? new Map<string, Listing>();
@@ -924,6 +934,16 @@ class Server {
       member_added: structuredClone(open.member_added),
       join_requests: open.intents
         .filter((i) => this.seated.has(i.user_id))
+        // v0.rs:2981: a request from before the device was added is done with
+        .filter(
+          (i) =>
+            !open.member_added.some(
+              (a) =>
+                a.user_id === i.user_id &&
+                a.device_id === i.device_id &&
+                a.at >= i.created_at,
+            ),
+        )
         .map((i) => ({
           user_id: i.user_id,
           device_id: i.device_id,
@@ -932,7 +952,8 @@ class Server {
           signature: i.signature,
           issued_at: i.issued_at,
           created_at: i.created_at,
-          rejoin: false,
+          // v0.rs:2989
+          rejoin: this.#rejoins(open, i),
         })),
       pending_device_removals: [],
     };
@@ -1063,6 +1084,21 @@ class Server {
     return ok({ result: "Created" });
   }
 
+  /**
+   * Whether who asks to join is a member already, so that its old place has
+   * to go first: the server says so from its own list of members
+   * (delta/src/routes/mls/join_intent.rs:354).
+   */
+  #rejoins(group: Group, asks: MlsMemberDevice): boolean {
+    return (
+      !this.rejoinsUnmarked &&
+      group.members.some(
+        (m) => m.user_id === asks.user_id && m.device_id === asks.device_id,
+      )
+    );
+  }
+
+  /** `text_join_intent` (delta/src/routes/mls/join_intent.rs:332). */
   #joinIntent(caller: Caller, group: Group, data: unknown): TextApiResponse {
     if (!group.open) return refusal(404, "NotFound");
     if (!this.seated.has(caller.userId)) return refusal(403, "NotSeated");
@@ -1087,12 +1123,16 @@ class Server {
         ? { issued_at: data.issued_at }
         : {}),
     };
+    const rejoin = this.#rejoins(group, request);
     group.intents = group.intents.filter(
       (i) => i.device_id !== caller.deviceId,
     );
     group.intents.push({ ...request, created_at: this.#stamp() });
+    // join_intent.rs:408
     for (const member of group.members) {
-      this.devices.get(member.device_id)?.manager.onJoinRequest(request, false);
+      this.devices
+        .get(member.device_id)
+        ?.manager.onJoinRequest(request, rejoin);
     }
     return ok();
   }
@@ -1127,7 +1167,57 @@ class Server {
     return ok({ results });
   }
 
-  /** The epoch race only (delta/src/routes/mls/commits_submit.rs:360). */
+  /**
+   * Why the server lets `committer` remove `device`, null where it does not,
+   * and the stored request of the device that asks for it, if there is one
+   * (core/database/src/models/mls/ops.rs:703-774).
+   */
+  #removal(
+    group: Group,
+    committer: MlsMemberDevice,
+    device: MlsMemberDevice,
+  ): { reason: MlsRemovalReason | null; request: StoredRequest | null } {
+    const same = (d: MlsMemberDevice) =>
+      d.user_id === device.user_id && d.device_id === device.device_id;
+    // ops.rs:751-767: newer than the device's own place, and no place on
+    // record means no
+    const placed = group.member_added.find(same);
+    const request =
+      group.intents.find(
+        (i) => same(i) && placed !== undefined && i.created_at > placed.at,
+      ) ?? null;
+    // The strongest reason is the one on record (mls/model.rs:330)
+    if (request !== null) return { reason: "rejoin", request };
+    const list = this.list === null ? null : parseList(this.list.body);
+    // ops.rs:720: only a request of its own moves the device that signs
+    if (
+      list === null ||
+      (list.signerUserId === device.user_id &&
+        list.signerDeviceId === device.device_id)
+    ) {
+      return { reason: null, request };
+    }
+    if (device.user_id === committer.user_id) {
+      return { reason: "own_user", request };
+    }
+    if (this.identities.get(device.user_id)?.has(device.device_id) !== true) {
+      return { reason: "revoked", request };
+    }
+    return {
+      reason:
+        committer.user_id === list.signerUserId &&
+        committer.device_id === list.signerDeviceId &&
+        !list.seats.includes(device.user_id)
+          ? "off_list"
+          : null,
+      request,
+    };
+  }
+
+  /**
+   * The epoch race (delta/src/routes/mls/commits_submit.rs:360), and what
+   * becomes of the devices the commit adds and removes.
+   */
   #commit(caller: Caller, group: Group, data: unknown): TextApiResponse {
     if (!isRecord(data) || typeof data.commit !== "string") {
       return invalid("commit");
@@ -1148,13 +1238,37 @@ class Server {
     if (epoch !== group.current_epoch + 1) return invalid("commit epoch");
     const added = (data.added ?? []) as MlsMemberDevice[];
     const removed = (data.removed ?? []) as MlsMemberDevice[];
-    const row: MlsCommitInfo = {
+    const requests: StoredRequest[] = [];
+    const reasons: MlsRemovedReason[] = [];
+    for (const { user_id, device_id } of removed) {
+      const device = { user_id, device_id };
+      // ops.rs:707-713
+      if (!group.members.some((m) => m.device_id === device_id)) {
+        return invalid("removed device is not a member");
+      }
+      if (device_id === caller.deviceId) {
+        return invalid("a device cannot remove itself");
+      }
+      const { reason, request } = this.#removal(group, committer, device);
+      // ops.rs:772
+      if (reason === null) return invalid("removal not permitted");
+      reasons.push({ ...device, reason });
+      if (request !== null) requests.push(request);
+    }
+    // ops.rs:932: the requests go into the row as they were signed, without
+    // the server's own time (v0.rs:2796)
+    const rejoins = requests.map(
+      ({ created_at: _, ...request }): MlsJoinRequest => request,
+    );
+    const row: TextCommitInfo = {
       group_id: group.id,
       epoch,
       committer,
       commit: data.commit,
       added,
       removed,
+      rejoin_intents: rejoins,
+      ...(reasons.length > 0 ? { removed_reasons: reasons } : {}),
     };
     const before = group.members;
     group.commits.push(row);
@@ -1162,11 +1276,19 @@ class Server {
     group.members = before
       .filter((m) => !removed.some((r) => r.device_id === m.device_id))
       .concat(added);
+    // ops.rs:843
+    group.member_added = group.member_added.filter(
+      (entry) => !removed.some((r) => r.device_id === entry.device_id),
+    );
     for (const device of added) {
       group.member_added.push({ ...device, epoch, at: this.#stamp() });
     }
+    // ops.rs:921-926: gone with the commit are the requests of the devices
+    // it adds and the ones it carries
     group.intents = group.intents.filter(
-      (i) => !added.some((a) => a.device_id === i.device_id),
+      (i) =>
+        !added.some((a) => a.device_id === i.device_id) &&
+        !requests.includes(i),
     );
     const envelope = (
       to: MlsMemberDevice,
@@ -1185,9 +1307,12 @@ class Server {
     });
     for (const member of before) {
       if (member.device_id === caller.deviceId) continue;
-      this.devices
-        .get(member.device_id)
-        ?.manager.onEnvelope(envelope(member, "mls_commit", data.commit));
+      // commits_submit.rs:687: what the row has, every member is told
+      this.devices.get(member.device_id)?.manager.onEnvelope({
+        ...envelope(member, "mls_commit", data.commit),
+        rejoin_intents: rejoins,
+        removed_reasons: reasons,
+      });
     }
     if (typeof data.welcome === "string") {
       for (const device of added) {
@@ -1272,6 +1397,12 @@ class Port implements ProtectedTextPort {
    * it limits has had one answer from the engine.
    */
   limit: number | null = null;
+  /**
+   * Set by a scenario that looks at how often the app asks: its waits run
+   * this many times faster than real ones, instead of ending at once. The
+   * others then still have the time to answer that the app gives them.
+   */
+  pace: number | null = null;
   readonly recovery: ProtectedRecoveryPort;
   readonly server: Server;
   readonly engine: Engine;
@@ -1408,7 +1539,8 @@ class Port implements ProtectedTextPort {
       // The wait for a commit of this device is a real one too: it ends with
       // an answer that takes real time.
       const real = ms === this.limit || ms === OWN_COMMIT_WAIT_MS;
-      const timer = setTimeout(resolve, real ? ms : 5);
+      const short = this.pace === null ? 5 : ms / this.pace;
+      const timer = setTimeout(resolve, real ? ms : short);
       signal.addEventListener("abort", () => {
         clearTimeout(timer);
         reject(new Error("aborted"));
@@ -2127,6 +2259,144 @@ async function stagedInTheOlderGroup(
 test("a commit left staged in the group before: the server has it, and a later recovery signs", { skip: SKIP }, (t) => stagedInTheOlderGroup(t, true));
 
 test("a commit left staged in the group before: the server never got it, and a later recovery signs", { skip: SKIP }, (t) => stagedInTheOlderGroup(t, false));
+
+/** What the server got to see since `gone` gave its place up. */
+interface Left {
+  /** Join requests `gone` sent. */
+  requests: () => number;
+  /** The commits since that removed or added a device, oldest first. */
+  moves: () => {
+    removed: string[];
+    added: string[];
+    reasons: string[];
+    /** The devices whose request the commit carries. */
+    requested: string[];
+  }[];
+}
+
+/**
+ * The engine of `gone` gives its place up, as the app has it do where the
+ * device cannot follow the group any more, and its app sees that. For the
+ * server and for everybody else it is still a member.
+ */
+async function givesUpItsPlace(w: World, gone: Device): Promise<Left> {
+  const { server } = w;
+  // A device that joined owes an Update of its own, which is no part of this.
+  await until("the joins have settled", () => quiet(server, w.all), w.all);
+  // The minute the app gives an answer is 1.2 seconds here, many times what
+  // the engine takes for one.
+  for (const device of w.all) device.port.pace = 50;
+  const group = server.openGroup()!;
+  assert.equal(group.members.length, 3);
+  const commits = group.commits.length;
+  const asked = gone.port.journal.length;
+  await gone.engine.call("e2ee_text_mark_left", {
+    groupId: group.id,
+    reason: "not_member",
+  });
+  assert.equal((await gone.native()).state, "left");
+  assert.ok(group.members.some((m) => m.device_id === gone.id));
+  const ids = (devices: MlsMemberDevice[]) => devices.map((d) => d.device_id);
+  const request = `api POST /mls/groups/${group.id}/join_intent`;
+  return {
+    requests: () =>
+      gone.port.journal.slice(asked).filter((what) => what === request).length,
+    moves: () =>
+      group.commits
+        .slice(commits)
+        .filter((c) => c.removed.length > 0 || c.added.length > 0)
+        .map((c) => ({
+          removed: ids(c.removed),
+          added: ids(c.added),
+          reasons: (c.removed_reasons ?? []).map((r) => r.reason),
+          requested: ids(c.rejoin_intents ?? []),
+        })),
+  };
+}
+
+/**
+ * `gone` is back in the group it left: its old place was taken away once, at
+ * its own request, it was let in once, and everybody reads everybody.
+ */
+async function comesBack(w: World, gone: Device): Promise<void> {
+  const { server } = w;
+  const id = server.openGroup()!.id;
+  const left = await givesUpItsPlace(w, gone);
+  await gone.refresh();
+  // Nothing is read again for the devices here: they do it by themselves.
+  await until("the device holds a place again", () => holdsPlace(gone, server));
+  await until("the group is at rest again", () => quiet(server, w.all));
+  assert.equal(server.openGroup()!.id, id, "the same group");
+  assert.deepEqual(left.moves(), [
+    {
+      removed: [gone.id],
+      added: [],
+      reasons: ["rejoin"],
+      requested: [gone.id],
+    },
+    { removed: [], added: [gone.id], reasons: [], requested: [] },
+  ]);
+  // One to have the old place taken away and one to be let in; each may have
+  // to be said twice.
+  assert.ok(left.requests() >= 2, `${left.requests()} requests`);
+  assert.ok(left.requests() <= 4, `${left.requests()} requests`);
+  const rest = w.all.filter((device) => device !== gone);
+  let n = 0;
+  for (const [from, readers] of [
+    [gone, rest] as const,
+    ...rest.map((device) => [device, [gone]] as const),
+  ]) {
+    const row = await sends(from, `from ${from.id}`, ++n);
+    for (const reader of readers) {
+      const view = await reads(reader, row);
+      assert.ok(view.status === "ok", JSON.stringify(view));
+      assert.equal(view.text, `from ${from.id}`);
+    }
+  }
+}
+
+test("a member's device gave its place up: the old one is taken away and it is let in again", { skip: SKIP }, async () => {
+  const w = await world();
+  try {
+    await comesBack(w, w.m);
+  } finally {
+    stopAll(w.all);
+  }
+});
+
+test("the device that signs the list gave its place up: the old one is taken away and it is let in again", { skip: SKIP }, async () => {
+  const w = await world();
+  try {
+    assert.equal(w.server.list?.signer_device_id, w.a.id);
+    const version = w.server.list?.version;
+    await comesBack(w, w.a);
+    assert.equal(w.server.list?.version, version, "no new list for it");
+    assert.equal(w.server.list?.signer_device_id, w.a.id);
+  } finally {
+    stopAll(w.all);
+  }
+});
+
+// The same with a server that hands the request on as one of a device that is
+// not in the group: the two cases above must not pass over that.
+test("control: its request is not marked as one of a member, and it does not come back", { skip: SKIP }, async () => {
+  const w = await world();
+  try {
+    const left = await givesUpItsPlace(w, w.m);
+    w.server.rejoinsUnmarked = true;
+    await w.m.refresh();
+    await until("it has asked three times", () => left.requests() >= 3, w.all);
+    // The others get to the last request too.
+    await Promise.all([w.a.refresh(), w.b.refresh()]);
+    assert.deepEqual(left.moves(), []);
+    assert.equal(await holdsPlace(w.m, w.server), false);
+    for (const device of [w.a, w.b]) {
+      assert.ok(!device.port.journal.includes("native e2ee_text_remove"));
+    }
+  } finally {
+    stopAll(w.all);
+  }
+});
 
 test("an ordinary key move after a recovery, and the member follows it", { skip: SKIP }, async () => {
   const w = await world();
