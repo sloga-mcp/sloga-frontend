@@ -2829,8 +2829,16 @@ const RECOVERY_RESTARTS = 3;
 const RECOVERY_READ_BACKS = 4;
 /** Between two looks at a commit of this device a recovery waits for. */
 export const OWN_COMMIT_WAIT_MS = 400;
-/** Such waits in one run, about ten seconds in all. */
-export const OWN_COMMIT_WAITS = 25;
+/**
+ * How long one run waits like that in all. Each look can take a refresh and
+ * reads of its own, so it is time that counts, not looks; the look under way
+ * then is finished.
+ */
+export const OWN_COMMIT_WAIT_MAX_MS = 10_000;
+/** Such looks at most, also where the clock is set back meanwhile. */
+const OWN_COMMIT_WAITS = 25;
+/** Between two rounds of settling older groups' commits while it waits. */
+export const OWN_COMMIT_SETTLE_MS = 2_000;
 /**
  * How long a list that went out without an answer is waited for once it is
  * given up: the server retries one write for up to 10 s, so a read after
@@ -3499,13 +3507,15 @@ type RecoveryStep =
   | RecoveryResult
   /**
    * `refused`: a list that was already signed was refused by the server.
-   * `overtaken`: the channel changed after the owner had reviewed it.
+   * `overtaken`: the channel changed after the owner had reviewed it, over
+   * the list of version `reviewed`.
    * `refusal`: native's answer that said so, for when it says it again.
    */
   | {
       kind: "restart";
       refused?: true;
       overtaken?: true;
+      reviewed?: number;
       refusal?: unknown;
     };
 
@@ -3552,6 +3562,7 @@ async function recoverySteps(
 
   let restarted = false;
   let overtaken = false;
+  let reviewed: number | null = null;
   const before = await settleOnce(ctx);
   switch (before.kind) {
     case "landed":
@@ -3579,7 +3590,13 @@ async function recoverySteps(
 
   let outdated = false;
   for (let n = 0; n < RECOVERY_RESTARTS; n++) {
-    const step = await signAndPublish(ctx, plan, restarted, overtaken);
+    const step = await signAndPublish(
+      ctx,
+      plan,
+      restarted,
+      overtaken,
+      reviewed,
+    );
     if (step.kind !== "restart") return step;
     if (step.refusal !== undefined) {
       if (outdated) throw step.refusal;
@@ -3587,6 +3604,7 @@ async function recoverySteps(
     }
     restarted ||= step.refused === true;
     overtaken ||= restarted || step.overtaken === true;
+    reviewed = step.reviewed ?? reviewed;
   }
   return { kind: "changed" };
 }
@@ -3948,7 +3966,10 @@ async function signWhenFree(
   ctx: Ctx,
   sign: () => Promise<RecoverSigned>,
 ): Promise<{ out: RecoverSigned } | { busy: RecoveryResult }> {
+  const { port } = ctx;
   let waits = 0;
+  let waitedMs = 0;
+  let settledAt: number | null = null;
   for (let askAgain = true; ; ) {
     try {
       return { out: await sign() };
@@ -3956,15 +3977,25 @@ async function signWhenFree(
       if (nativeTag(e) !== "busy") throw e;
     }
     let waited = false;
+    // The time the owner takes over the pages is none of it.
+    const from = port.now();
     while (await ownCommitOpen(ctx)) {
-      if (waits === OWN_COMMIT_WAITS) {
+      const now = port.now();
+      if (
+        waits === OWN_COMMIT_WAITS ||
+        waitedMs + now - from >= OWN_COMMIT_WAIT_MAX_MS
+      ) {
         return { busy: { kind: "busy", settling: true } };
       }
       waits += 1;
       waited = true;
-      await ctx.ops.settleOlderStages(ctx.channelId);
+      if (settledAt === null || now - settledAt >= OWN_COMMIT_SETTLE_MS) {
+        await ctx.ops.settleOlderStages(ctx.channelId);
+        settledAt = port.now();
+      }
       await pause(ctx, OWN_COMMIT_WAIT_MS);
     }
+    waitedMs += port.now() - from;
     if (waited) continue;
     // It may have ended between native's answer and the look at it.
     if (!askAgain) return { busy: { kind: "busy" } };
@@ -3975,12 +4006,15 @@ async function signWhenFree(
 /**
  * Preview, review, the native pages, then store and publish. `overtaken`:
  * the owner went through a review in this run and the channel changed since.
+ * `reviewed`: the version of the list that review was over. The next one says
+ * that the list changed only where it did: a token can be dropped without.
  */
 async function signAndPublish(
   ctx: Ctx,
   plan: RecoverChannelPlan,
   restarted: boolean,
   overtaken: boolean,
+  reviewed: number | null,
 ): Promise<RecoveryStep> {
   const { port } = ctx;
   const recovery = port.recovery;
@@ -4049,7 +4083,8 @@ async function signAndPublish(
               : [review.held_signer_device_id]),
           ]),
         ].map(device),
-        restarted,
+        restarted:
+          restarted || (reviewed !== null && review.base_version !== reviewed),
       }),
     );
   } catch (e) {
@@ -4107,7 +4142,11 @@ async function signAndPublish(
         err?.type === "seat_list_behind" ||
         (err?.type === "invalid_argument" && err.field === "token")
       ) {
-        return { kind: "restart", overtaken: true };
+        return {
+          kind: "restart",
+          overtaken: true,
+          reviewed: review.base_version,
+        };
       }
       // This device followed a newer list since the review, so the one that
       // was reviewed looks like an old one to native. The next preview is made
@@ -4117,7 +4156,12 @@ async function signAndPublish(
         err?.type === "recovery_refused_rollback" ||
         err?.type === "recovery_refused_changed"
       ) {
-        return { kind: "restart", overtaken: true, refusal: e };
+        return {
+          kind: "restart",
+          overtaken: true,
+          reviewed: review.base_version,
+          refusal: e,
+        };
       }
       throw e;
     }

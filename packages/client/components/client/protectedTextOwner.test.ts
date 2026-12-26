@@ -20,8 +20,9 @@ import {
   discardRecovery,
   freeFirstGroup,
   moveOwnerKey,
+  OWN_COMMIT_SETTLE_MS,
+  OWN_COMMIT_WAIT_MAX_MS,
   OWN_COMMIT_WAIT_MS,
-  OWN_COMMIT_WAITS,
   ownerKeyMoveTargets,
   pendingSeats,
   proposedOwnerDevices,
@@ -6723,7 +6724,61 @@ test("recovery: declined, busy and a dropped token leave nothing behind", async 
   });
   assert.deepEqual(await w.run(), { kind: "done" });
   assert.equal(w.reviews.length, 2);
-  assert.equal(w.reviews[1].restarted, false, "nothing was refused");
+  assert.equal(w.reviews[1].restarted, false, "the list is the same one");
+});
+
+test("recovery: a review shown again says that the list changed where it did, and only there", async () => {
+  for (const [error, moved, said] of [
+    [{ type: "seat_list_behind", channel_id: CH, have: 4, need: 3 }, 1, true],
+    [{ type: "recovery_refused_rollback" }, 1, true],
+    [{ type: "recovery_refused_changed" }, 1, true],
+    [{ type: "invalid_argument", field: "token" }, 1, true],
+    // The store moved otherwise, or the token was dropped.
+    [{ type: "seat_list_behind", channel_id: CH, have: 3, need: 3 }, 0, false],
+    [{ type: "invalid_argument", field: "token" }, 0, false],
+  ] as const) {
+    const name = `${JSON.stringify(error)} ${moved}`;
+    const w: World = world({
+      over: {
+        [RECOVER.commit]: (n) => {
+          if (n > 1) return undefined;
+          w.list = {
+            ...w.list,
+            version: w.list.version + moved,
+            body: moved === 0 ? w.list.body : `${w.list.body}\nmoved`,
+          };
+          throw error;
+        },
+      },
+    });
+    assert.deepEqual(await w.run(), { kind: "done" }, name);
+    assert.deepEqual(
+      w.reviews.map((r) => r.restarted),
+      [false, said],
+      name,
+    );
+  }
+  // Said once: the review after that one is over the same list.
+  const w: World = world({
+    over: {
+      [RECOVER.commit]: (n) => {
+        if (n > 2) return undefined;
+        if (n === 1) {
+          w.list = {
+            ...w.list,
+            version: w.list.version + 1,
+            body: `${w.list.body}\nmoved`,
+          };
+        }
+        throw { type: "invalid_argument", field: "token" };
+      },
+    },
+  });
+  assert.deepEqual(await w.run(), { kind: "done" });
+  assert.deepEqual(
+    w.reviews.map((r) => r.restarted),
+    [false, true, false],
+  );
 });
 
 test("recovery: a commit of this device that is still on its way is waited for, then the pages are asked for again", async () => {
@@ -6826,7 +6881,108 @@ test("recovery: a commit staged in an older group is settled before the engine i
     },
   });
   assert.deepEqual(await never.run(), { kind: "busy", settling: true });
-  assert.equal(count(never.h, "settleOlderStages"), OWN_COMMIT_WAITS + 1);
+  // Before the preview, at the start of the wait, then not in every look.
+  assert.equal(
+    count(never.h, "settleOlderStages"),
+    2 + OWN_COMMIT_WAIT_MAX_MS / OWN_COMMIT_SETTLE_MS - 1,
+  );
+});
+
+test("recovery: the wait for a commit of this device is ten seconds of the clock, however long each look takes", async () => {
+  // How long a read of the engine's state takes, and a round of settling.
+  for (const [read, settle] of [
+    [0, 0],
+    [900, 0],
+    [0, 3_000],
+    [700, 1_500],
+  ]) {
+    let first: number | null = null;
+    const settled: number[] = [];
+    const w: World = world({
+      over: {
+        state: () => {
+          if (first !== null) w.clock += read;
+          return stagedState(G_FIRST);
+        },
+        [RECOVER.commit]: () => {
+          first ??= w.clock;
+          throw { type: "busy" };
+        },
+      },
+    });
+    w.h.ops.settleOlderStages = async () => {
+      if (first === null) return;
+      settled.push(w.clock);
+      w.clock += settle;
+    };
+    assert.deepEqual(await w.run(), { kind: "busy", settling: true });
+    const took = w.clock - first!;
+    const look = read + settle + OWN_COMMIT_WAIT_MS;
+    const name = `${read} ${settle}: ${took}`;
+    assert.ok(took >= OWN_COMMIT_WAIT_MAX_MS, name);
+    assert.ok(took <= OWN_COMMIT_WAIT_MAX_MS + look + read, name);
+    assert.ok(settled.length >= 2, name);
+    for (let i = 1; i < settled.length; i++) {
+      assert.ok(
+        settled[i] - settled[i - 1] >= settle + OWN_COMMIT_SETTLE_MS,
+        name,
+      );
+    }
+  }
+  // The owner's time over the pages is none of it.
+  let open = false;
+  const slow: World = world({
+    over: {
+      state: () => (open ? stagedState(G_FIRST) : undefined),
+      [RECOVER.commit]: (n) => {
+        if (n > 3) return undefined;
+        w0();
+        open = true;
+        throw { type: "busy" };
+      },
+    },
+  });
+  const w0 = () => void (slow.clock += 60_000);
+  const { sleep } = slow.h.port;
+  slow.h.port.sleep = async (ms, signal) => {
+    open = false;
+    await sleep(ms, signal);
+  };
+  assert.deepEqual(await slow.run(), { kind: "done" });
+  assert.equal(cmds(slow.h, RECOVER.commit).length, 4);
+  // One commit after another: the ten seconds are for all of them.
+  let from: number | null = null;
+  let seen = 0;
+  const many: World = world({
+    over: {
+      state: () => {
+        if (from === null) return undefined;
+        many.clock += 500;
+        return ++seen % 3 === 0 ? undefined : stagedState(G_FIRST);
+      },
+      [RECOVER.commit]: () => {
+        from ??= many.clock;
+        throw { type: "busy" };
+      },
+    },
+  });
+  assert.deepEqual(await many.run(), { kind: "busy", settling: true });
+  assert.ok(many.clock - from! <= OWN_COMMIT_WAIT_MAX_MS + 2_000);
+  // A clock that is set back does not make it endless.
+  let looks = 0;
+  const back: World = world({
+    over: {
+      state: () => {
+        back.clock -= 1_000;
+        if (++looks > 100) back.abort.abort();
+        return stagedState(G_FIRST);
+      },
+      [RECOVER.commit]: () => {
+        throw { type: "busy" };
+      },
+    },
+  });
+  assert.deepEqual(await back.run(), { kind: "busy", settling: true });
 });
 
 test("recovery: a commit left staged in a poisoned group is not waited for", async () => {
@@ -6861,7 +7017,7 @@ test("recovery: a commit that stays on its way ends the wait, and the owner is t
   assert.deepEqual(await w.run(), { kind: "busy", settling: true });
   assert.equal(
     w.h.sleeps.filter((ms) => ms === OWN_COMMIT_WAIT_MS).length,
-    OWN_COMMIT_WAITS,
+    OWN_COMMIT_WAIT_MAX_MS / OWN_COMMIT_WAIT_MS,
   );
   assert.equal(cmds(w.h, RECOVER.commit).length, 1);
   assert.equal(w.entry(), null);

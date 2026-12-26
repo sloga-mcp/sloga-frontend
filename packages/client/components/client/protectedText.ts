@@ -570,10 +570,13 @@ function nativeErrorOf(err: unknown): NativeError | null {
 }
 
 /**
- * What ends a stage of an older group without the server's word on it, the
- * second time it happens (`#settleOlderStage`).
+ * What ends a stage of an older group without the server's word on it, once
+ * it is seen again (`#settleOlderStage`).
  */
 type OlderStageEnd = "won_refused" | "group_refused";
+
+/** At least this long after it was first seen. */
+const OLDER_STAGE_END_MS = 5_000;
 
 /** The view tag of an error: a known native tag, else "unknown". */
 function viewTagOf(err: unknown): ViewErrorTag {
@@ -1412,8 +1415,8 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       epoch: number;
       failures: number;
       atMs: number;
-      /** What has happened once, in an earlier refresh. */
-      once: ReadonlySet<OlderStageEnd>;
+      /** What has happened already, and when it was first seen. */
+      seen: ReadonlyMap<OlderStageEnd, number>;
     }
   >();
   /** Deleted message ids (`forget`): a late decrypt never re-adds them. */
@@ -6699,7 +6702,9 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   /**
    * One commit flow: stage (native, in the lane) + submit loop, counted in
    * `#commitBusy` from BEFORE the stage until the loop settles, so a
-   * concurrent resume never submits the same stage twice (W4d X#2).
+   * concurrent resume never submits the same stage twice (W4d X#2). It is a
+   * count, not a lock: two flows of one group can overlap, and only native
+   * keeps the second from staging, as long as the first one's stage is there.
    */
   async #staged(
     rec: ChannelRec,
@@ -6881,6 +6886,33 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   }
 
   /**
+   * `_commit_lost` for the one commit that lost, inside the channel lane.
+   * Native drops whatever the group has staged, and that can be a newer
+   * commit: once the winner is applied from its envelope another flow may
+   * stage, while the loop that lost has not got here yet. So the stage has to
+   * be the lost one, by epoch and bytes. Answers the stage that is left
+   * there, null when there is none. Rejects when native does not say, and
+   * nothing is dropped then: a refresh resumes what is still staged.
+   */
+  async #dropLost(
+    groupId: string,
+    epoch: number,
+    commitB64: string,
+  ): Promise<TextCommandResult["e2ee_text_pending_commit"]> {
+    const staged = await this.#invoke("e2ee_text_pending_commit", { groupId });
+    if (staged?.epoch === epoch && staged.commit_b64 === commitB64) {
+      await this.#invoke("e2ee_text_commit_lost", { groupId });
+      return null;
+    }
+    this.#log("info", "lost commit not staged any more", {
+      groupId,
+      epoch,
+      staged: staged?.epoch ?? null,
+    });
+    return staged;
+  }
+
+  /**
    * `fromSubmit`: `first` classifies a commit POST answer (not a refetch).
    * Tracked per action, so a `won` knows whether it is a plain 2xx.
    * `firstResponse`: that POST answer (null after a transport failure);
@@ -6953,10 +6985,12 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         }
         case "lost": {
           const lost = action;
+          let kept = false;
           await this.#enqueue(rec.id, async () => {
             try {
-              await this.#invoke("e2ee_text_commit_lost", { groupId });
+              await this.#dropLost(groupId, ctx.epoch, payload.commit);
             } catch (err) {
+              kept = true;
               this.#log("warn", "commit_lost failed", {
                 ...ids,
                 type: viewTagOf(err),
@@ -6967,16 +7001,29 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
               if (wire) await this.#processWire(rec, wire, 0);
             }
           });
+          // What could not be dropped is resumed by the refresh. A resume that
+          // could not drop it either leaves it to a later one: asked for at
+          // once, one would follow the other without an end.
+          const refresh = () => {
+            if (kept && !fromSubmit) return;
+            this.#background(this.refresh(rec.id, "commit"));
+          };
           switch (lost.then) {
             case "reverify_restage":
+              if (kept) {
+                // Native takes no other stage over it. The refresh that
+                // resumes it has to come after this flow, not inside it.
+                refresh();
+                return "lost";
+              }
               await this.refresh(rec.id, "commit");
               return "restage";
             case "await_removal":
-              this.#background(this.refresh(rec.id, "commit"));
+              refresh();
               return "await_removal";
             case "process_winner":
             case "refresh":
-              this.#background(this.refresh(rec.id, "commit"));
+              refresh();
               return "lost";
             case "refused":
               // W2c cap refusal (DeviceCapReached / MlsCallFull): the stage
@@ -6986,7 +7033,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
                 ...ids,
                 type: lastPost ? errorTypeOf(lastPost.body) : null,
               });
-              this.#background(this.refresh(rec.id, "commit"));
+              refresh();
               throw lastPost !== null
                 ? serverFailure(lastPost)
                 : clientFailure("commit_refused");
@@ -7043,17 +7090,20 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
             // row is absent, so drop the stage and let the normal flows
             // re-derive it. A bare body is NEVER POSTed.
             this.#log("warn", "stage without its full body dropped", ids);
+            let kept = false;
             await this.#enqueue(rec.id, async () => {
               try {
-                await this.#invoke("e2ee_text_commit_lost", { groupId });
+                await this.#dropLost(groupId, ctx.epoch, payload.commit);
               } catch (err) {
+                kept = true;
                 this.#log("warn", "commit_lost failed", {
                   ...ids,
                   type: viewTagOf(err),
                 });
               }
             });
-            this.#background(this.refresh(rec.id, "commit"));
+            // Kept: a later refresh, as for a lost one.
+            if (!kept) this.#background(this.refresh(rec.id, "commit"));
             return "lost";
           }
           await this.#sleep(action.delayMs);
@@ -7272,13 +7322,17 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   /**
    * One of them: the server's row for its epoch decides. Its bytes are never
    * POSTed. Of a won commit nothing but the committer's link is used, its
-   * roster is nobody's any more. True once native holds no stage there;
+   * roster is nobody's any more. True once native no longer holds this one;
    * otherwise it is asked for again, backed off.
    *
    * Two ends so that it does not hold a recovery up for good: a group the
    * server refuses while it serves the open one (`openShown`) is gone, and a
    * won commit whose merge can never succeed is no use. Either is given up
-   * the second time, which is a later refresh (`#olderStageDue`).
+   * when it is seen again, at least `OLDER_STAGE_END_MS` after the first time.
+   *
+   * `epoch` is from the state last read, which a failed read leaves behind:
+   * where native has another commit staged by now, nothing is asked or ended
+   * for this one, and the state is read again.
    */
   async #settleOlderStage(
     rec: ChannelRec,
@@ -7286,18 +7340,23 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     epoch: number,
     openShown: () => Promise<boolean>,
   ): Promise<boolean> {
-    const again = (why: OlderStageEnd) =>
-      this.#olderStageRetry.get(groupId)?.once.has(why) === true;
+    const again = (why: OlderStageEnd) => {
+      const first = this.#olderStageRetry.get(groupId)?.seen.get(why);
+      return (
+        first !== undefined && this.#port.now() - first >= OLDER_STAGE_END_MS
+      );
+    };
     const retry = (waitMs: number | null) => {
       const last = this.#olderStageRetry.get(groupId);
       const failures = last?.failures ?? 0;
+      const seen = new Map(last?.seen);
+      if (end !== null && !seen.has(end)) seen.set(end, this.#port.now());
       this.#olderStageRetry.set(groupId, {
         channelId: rec.id,
         epoch,
         failures: failures + 1,
         atMs: this.#port.now() + (waitMs ?? publishBackoffMs(failures)),
-        // Its second time need not be the next refresh.
-        once: new Set([...(last?.once ?? []), ...(end === null ? [] : [end])]),
+        seen,
       });
       return false;
     };
@@ -7306,6 +7365,8 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       const pending = await this.#enqueue(rec.id, () =>
         this.#invoke("e2ee_text_pending_commit", { groupId }),
       );
+      if (pending !== null && pending.epoch !== epoch) return true;
+      let another = false;
       if (pending !== null) {
         const r = await this.#api(
           "GET",
@@ -7364,9 +7425,12 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
               if (!again(end)) throw err;
             }
           }
-          await this.#invoke("e2ee_text_commit_lost", { groupId });
+          const left = await this.#dropLost(groupId, epoch, pending.commit_b64);
+          another = left !== null;
         });
       }
+      // The state read that follows names it, and it gets its own answer.
+      if (another) return true;
     } catch (err) {
       if (isDisposed(err)) throw err;
       this.#log("warn", "older group's stage not settled", {

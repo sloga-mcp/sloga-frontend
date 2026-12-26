@@ -3298,6 +3298,8 @@ test("a commit staged in an older group that native will not merge is given up t
     ...gone,
     staged_groups: [{ group_id: G0, generation: 0, epoch: 5 }],
   });
+  env.handlers.e2ee_text_pending_commit = ({ groupId }) =>
+    groupId === G0 ? { epoch: 5, commit_b64: "NEXT" } : null;
   await pass();
   assert.equal(env.calls("e2ee_text_commit_won").at(-1)?.wonEpoch, 5);
   assert.equal(env.calls("e2ee_text_commit_lost").length, 0);
@@ -3550,6 +3552,347 @@ test("a commit left staged in a poisoned group is not looked at, and the newest 
   assert.equal(env.api$("POST", /\/commits$/).length, 1, "sent again");
   assert.equal(env.calls("e2ee_text_commit_lost").length, 0);
   assert.equal(env.calls("e2ee_text_commit_won").length, 1);
+  m.dispose();
+});
+
+test("a commit staged in an older group: after a failed state read nothing is asked or ended by the epoch it left behind", async () => {
+  const env = new Env();
+  stagedInOlder(env);
+  let stage: PendingCommit | null = { epoch: 4, commit_b64: "OLD" };
+  let deaf = false;
+  const read = env.handlers.e2ee_text_state!;
+  env.handlers.e2ee_text_state = (a) => {
+    if (deaf) throw { type: "busy" };
+    return read(a);
+  };
+  env.handlers.e2ee_text_pending_commit = ({ groupId }) =>
+    groupId === G0 ? stage : null;
+  env.handlers.e2ee_text_commit_lost = () => {
+    stage = null;
+    env.state().staged_groups = undefined;
+    return null;
+  };
+  // The first time the server does not say.
+  let answer = ok({ type: "InternalError" }, 500);
+  env.routes.push((method, path) =>
+    method === "GET" && path.includes(`${G0}/commits`) ? answer : undefined,
+  );
+  const m = make(env);
+  await m.refresh(CH, "open");
+  await env.advance(60_000);
+  const asked = (epoch: number) =>
+    env.api$("GET", new RegExp(`${G0}/commits\\?from_epoch=${epoch}$`)).length;
+  assert.equal(asked(4), 1);
+  // Another commit is staged there by now, and the state can't be read.
+  stage = { epoch: 5, commit_b64: "NEXT" };
+  env.state().staged_groups = [{ group_id: G0, generation: 0, epoch: 5 }];
+  deaf = true;
+  answer = ok({ commits: [], current_epoch: 3 });
+  await m.refresh(CH, "interval");
+  await env.advance(0);
+  assert.equal(asked(4), 1, "not asked for with the old epoch");
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 0);
+  assert.equal(env.storeMap.has(stageKey()), true);
+  deaf = false;
+  await m.refresh(CH, "interval");
+  await env.advance(0);
+  assert.equal(asked(4), 1);
+  assert.equal(asked(5), 1);
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 1);
+  assert.equal(env.storeMap.has(stageKey()), false);
+  m.dispose();
+});
+
+test("a commit staged in an older group is given up at least five seconds after its end was first seen, however often it was seen since", async () => {
+  const refused = (env: Env) =>
+    void env.routes.push((method, path) =>
+      path.includes(`${G0}/commits`)
+        ? ok({ type: "NotFound" }, 404)
+        : undefined,
+    );
+  const unmergeable = (env: Env) => {
+    env.rows.push(ownRow(4, "STORED"));
+    env.handlers.e2ee_text_commit_won = () => {
+      throw { type: "mls", code: "epoch" };
+    };
+  };
+  for (const end of [refused, unmergeable]) {
+    const env = new Env();
+    stagedInOlder(env);
+    end(env);
+    const m = make(env);
+    let at = 0;
+    for (const [ms, given] of [
+      [0, 0],
+      [1_000, 0],
+      [3_000, 0],
+      [4_900, 0],
+      [7_000, 1],
+    ]) {
+      await env.advance(ms - at);
+      at = ms;
+      await m.refresh(CH, "manual");
+      await env.advance(0);
+      const n = env.calls("e2ee_text_commit_lost").length;
+      assert.equal(n, given, `${end.name} ${ms}`);
+    }
+    m.dispose();
+
+    // As a recovery asks for it: before its preview, then every two seconds
+    // of its wait. One click is enough.
+    const click = new Env();
+    stagedInOlder(click);
+    end(click);
+    const c = make(click);
+    await c.settleOlderStages(CH);
+    for (let ms = 0; ms < 10_000; ms += 2_000) {
+      await c.settleOlderStages(CH);
+      await click.advance(2_000);
+    }
+    assert.equal(click.calls("e2ee_text_commit_lost").length, 1, end.name);
+    c.dispose();
+  }
+});
+
+/** What can be staged by the time a lost commit is dropped: never that one. */
+const STAGED_SINCE: [string, PendingCommit | null][] = [
+  ["a newer commit", { epoch: 5, commit_b64: "UPD" }],
+  ["the same bytes at another epoch", { epoch: 5, commit_b64: "ADM" }],
+  ["other bytes at the same epoch", { epoch: 4, commit_b64: "OTHER" }],
+  ["nothing", null],
+];
+
+/** Another device's commit at epoch 4. */
+const theirRow = () => ({
+  ...ownRow(4, "THEIRS"),
+  committer: { user_id: OWNER, device_id: OWNER_DEV },
+});
+
+test("a lost commit is dropped by epoch and bytes: what was staged since stays, and the winner is still processed", async () => {
+  for (const [name, since] of STAGED_SINCE) {
+    const env = new Env();
+    env.rows.push(theirRow());
+    env.routes.push((method, path) => {
+      if (method !== "POST" || !path.endsWith("/commits")) return undefined;
+      // Its envelope was here first, and another flow has staged since.
+      env.state().epoch = 4;
+      env.pending = since;
+      return ok({ result: "Lost", winning: theirRow() }, 409);
+    });
+    const seen: unknown[] = [];
+    env.handlers.e2ee_text_process = (a) => {
+      seen.push({
+        epoch: a.envelope.epoch,
+        staged: env.pending,
+        dropped: env.calls("e2ee_text_commit_lost").length,
+      });
+      return outcome({ kind: "duplicate", epoch: 4 });
+    };
+    const m = make(env);
+    await m.refresh(CH, "open");
+    m.onJoinRequest(newDeviceRequest("S"), false);
+    await env.advance(10_000);
+    assert.equal(env.calls("e2ee_text_admit").length, 1, name);
+    assert.deepEqual(seen[0], { epoch: 4, staged: since, dropped: 0 }, name);
+    assert.ok(
+      env.logs.some(
+        (l) =>
+          l.msg === "[protected] lost commit not staged any more" &&
+          l.ids.epoch === 4 &&
+          l.ids.staged === (since?.epoch ?? null),
+      ),
+      name,
+    );
+    m.dispose();
+  }
+});
+
+test("a lost commit is kept while native does not say what is staged; the refresh after it drops it", async () => {
+  const env = new Env();
+  env.rows.push(theirRow());
+  let deaf = false;
+  env.routes.push((method, path) => {
+    if (method !== "POST" || !path.endsWith("/commits")) return undefined;
+    deaf = true;
+    return ok({ result: "Lost", winning: theirRow() }, 409);
+  });
+  env.handlers.e2ee_text_pending_commit = () => {
+    if (!deaf) return env.pending;
+    deaf = false;
+    throw { type: "storage", code: "x" };
+  };
+  const dropped: number[] = [];
+  env.handlers.e2ee_text_process = (a) => {
+    dropped.push(env.calls("e2ee_text_commit_lost").length);
+    env.state().epoch = a.envelope.epoch;
+    return outcome({ epoch: a.envelope.epoch });
+  };
+  const m = make(env);
+  await m.refresh(CH, "open");
+  m.onJoinRequest(newDeviceRequest("S"), false);
+  await env.advance(10_000);
+  assert.equal(dropped[0], 0, "the winner is processed over it");
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 1);
+  assert.equal(env.pending, null);
+  assert.equal(env.api$("POST", /\/commits$/).length, 1, "never sent again");
+  m.dispose();
+});
+
+test("a refused commit native would not say about is not staged over: the flow ends, and the refresh after it drops the stage", async () => {
+  const env = new Env();
+  let deaf = false;
+  env.routes.push((method, path) => {
+    if (method !== "POST" || !path.endsWith("/commits")) return undefined;
+    deaf = true;
+    return ok(
+      { type: "ProtectedChannelResecuring", reason: "stale_seat_list" },
+      409,
+    );
+  });
+  env.handlers.e2ee_text_pending_commit = () => {
+    if (!deaf) return env.pending;
+    deaf = false;
+    throw { type: "storage", code: "x" };
+  };
+  const m = make(env);
+  await m.refresh(CH, "open");
+  m.onJoinRequest(newDeviceRequest("S"), false);
+  await env.advance(10_000);
+  assert.equal(env.calls("e2ee_text_admit").length, 1, "not staged over");
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 1);
+  assert.equal(env.pending, null);
+  m.dispose();
+});
+
+test("a commit native will not drop is asked about once by each refresh, not without an end", async () => {
+  for (const [name, rows, sent] of [
+    ["another device's row", [theirRow()], false],
+    ["no row", [], false],
+    ["another device's row, sent here", [theirRow()], true],
+  ] as const) {
+    const env = new Env();
+    env.rows.push(...rows);
+    if (!sent) env.pending = { epoch: 4, commit_b64: "ADM" };
+    env.routes.push((method, path) =>
+      method === "POST" && path.endsWith("/commits")
+        ? ok({ result: "Lost", winning: theirRow() }, 409)
+        : undefined,
+    );
+    // The winner can't be processed here either.
+    env.handlers.e2ee_text_process = () => {
+      throw { type: "busy" };
+    };
+    const drop = env.handlers.e2ee_text_commit_lost!;
+    env.handlers.e2ee_text_commit_lost = (a) => {
+      if (env.calls("e2ee_text_commit_lost").length > 20) return drop(a);
+      throw { type: "mls", code: "clear-pending" };
+    };
+    const m = make(env);
+    if (sent) {
+      await m.refresh(CH, "open");
+      m.onJoinRequest(newDeviceRequest("S"), false);
+    } else {
+      m.channelProtected(CH);
+      await env.advance(0);
+      await m.start();
+    }
+    await env.advance(5_000);
+    // By the flow that sent it, and by the one refresh after it.
+    const first = env.calls("e2ee_text_commit_lost").length;
+    assert.ok(first >= 1 && first <= 2, `${name}: ${first}`);
+    await m.refresh(CH, "interval");
+    await env.advance(5_000);
+    const later = env.calls("e2ee_text_commit_lost").length;
+    assert.equal(later, first + 1, `${name}: tried again`);
+    m.dispose();
+  }
+});
+
+test("a resumed commit that can't be sent again is dropped by epoch and bytes: what was staged since stays", async () => {
+  for (const [name, since] of STAGED_SINCE) {
+    const env = new Env();
+    env.pending = { epoch: 4, commit_b64: "ADM" };
+    let asked = false;
+    env.routes.push((method, path) => {
+      if (method !== "GET" || !path.endsWith("from_epoch=4") || asked) {
+        return undefined;
+      }
+      asked = true;
+      env.pending = since;
+      if (since !== null) env.rows.push(ownRow(since.epoch, since.commit_b64));
+      return ok({ commits: [], current_epoch: 3 });
+    });
+    const m = make(env);
+    m.channelProtected(CH);
+    await env.advance(0);
+    await m.start();
+    await env.advance(10_000);
+    assert.equal(asked, true, name);
+    assert.equal(env.calls("e2ee_text_commit_lost").length, 0, name);
+    assert.deepEqual(
+      env
+        .calls("e2ee_text_commit_won")
+        .map((c) => ({ epoch: c.wonEpoch, commit_b64: c.storedCommitB64 })),
+      since === null ? [] : [since],
+      `${name}: it gets its own answer`,
+    );
+    m.dispose();
+  }
+});
+
+test("a commit staged in an older group is dropped by epoch and bytes: what is there instead stays, with its body", async () => {
+  for (const [name, since] of STAGED_SINCE) {
+    const env = new Env();
+    stagedInOlder(env);
+    let stage: PendingCommit | null = { epoch: 4, commit_b64: "ADM" };
+    env.handlers.e2ee_text_pending_commit = ({ groupId }) =>
+      groupId === G0 ? stage : null;
+    const body = JSON.stringify({
+      device_id: DEV,
+      epoch: since?.epoch,
+      commit: since?.commit_b64,
+    });
+    let asked = false;
+    env.routes.push((method, path) => {
+      if (method !== "GET" || !path.includes(`${G0}/commits`)) return undefined;
+      if (asked) return ok({ type: "InternalError" }, 500);
+      asked = true;
+      stage = since;
+      env.storeMap.set(stageKey(), body);
+      env.state().staged_groups = since
+        ? [{ group_id: G0, generation: 0, epoch: since.epoch }]
+        : undefined;
+      return ok({ commits: [], current_epoch: 3 });
+    });
+    const m = make(env);
+    await m.refresh(CH, "open");
+    await env.advance(0);
+    assert.equal(env.calls("e2ee_text_commit_lost").length, 0, name);
+    assert.equal(env.storeMap.get(stageKey()), since ? body : undefined, name);
+    m.dispose();
+  }
+
+  // Native does not say what is staged: nothing is dropped, and it is not
+  // counted; asked again at a later refresh.
+  const env = new Env();
+  stagedInOlder(env);
+  const read = env.handlers.e2ee_text_pending_commit!;
+  let reads = 0;
+  env.handlers.e2ee_text_pending_commit = (a) => {
+    if (a.groupId === G0 && ++reads === 2) throw { type: "mls", code: "x" };
+    return read(a);
+  };
+  const m = make(env);
+  await m.refresh(CH, "open");
+  await env.advance(0);
+  assert.equal(reads, 2);
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 0);
+  assert.equal(env.storeMap.has(stageKey()), true);
+  await env.advance(5_000);
+  await m.refresh(CH, "interval");
+  await env.advance(0);
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 1);
+  assert.equal(env.storeMap.has(stageKey()), false);
   m.dispose();
 });
 

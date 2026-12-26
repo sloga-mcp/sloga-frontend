@@ -2243,7 +2243,8 @@ export interface RecoveryReviewRequest {
   devices: RecoveryOwnDevice[];
   /**
    * This run started over because the server refused what was signed before
-   * (people were removed meanwhile, or another list landed).
+   * (people were removed meanwhile, or another list landed), or because this
+   * device took over another list since the last review.
    */
   restarted: boolean;
 }

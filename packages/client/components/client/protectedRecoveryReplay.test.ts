@@ -1249,6 +1249,8 @@ class Port implements ProtectedTextPort {
   afterCommit: (() => void | Promise<void>) | null = null;
   /** What this run of the app asked for, in order: `api` and `native`. */
   readonly journal: string[] = [];
+  /** The groups whose commit the engine merged as won, or dropped as lost. */
+  readonly ended: string[] = [];
   /** The body of every list a recovery commit of this run signed. */
   readonly signed: string[] = [];
   #closed = false;
@@ -1332,6 +1334,10 @@ class Port implements ProtectedTextPort {
   ): Promise<TextCommandResult[C]> {
     if (this.#closed) return never();
     if (cmd !== "e2ee_text_state") this.journal.push(`native ${cmd}`);
+    if (cmd === "e2ee_text_commit_won" || cmd === "e2ee_text_commit_lost") {
+      const { groupId } = args as TextCommandArgs["e2ee_text_commit_lost"];
+      this.ended.push(`${cmd} ${groupId}`);
+    }
     if (this.failCreates && cmd === "e2ee_text_group_create") {
       return Promise.reject(new AppClosed("closed before the create"));
     }
@@ -2054,6 +2060,11 @@ async function stagedInTheOlderGroup(
       { group_id: old.id, generation: old.generation, epoch: update.epoch },
     ];
     if ((await b.native()).staged_groups === undefined) {
+      if (process.env.SLOGA_REPLAY_REQUIRE_STAGED_GROUPS === "1") {
+        assert.fail(
+          "this engine does not name the groups with a staged commit (staged_groups)",
+        );
+      }
       return t.skip(
         "NOT RUN: this engine does not name the groups with a staged commit (staged_groups); build a newer replay harness",
       );
@@ -2102,9 +2113,11 @@ async function stagedInTheOlderGroup(
     assert.ok(
       !b.port.journal.includes(`api POST /mls/groups/${old.id}/commits`),
     );
-    const asked = await b.engine.call<Record<string, number>>("replay_counts");
     const ended = taken ? "e2ee_text_commit_won" : "e2ee_text_commit_lost";
-    assert.ok((asked[ended] ?? 0) >= 1, ended);
+    assert.deepEqual(
+      b.port.ended.filter((e) => e.endsWith(` ${old.id}`)),
+      [`${ended} ${old.id}`],
+    );
     await until("the device follows its own list", () => follows(b, server), [b]);
   } finally {
     stopAll(all);
