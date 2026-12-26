@@ -324,7 +324,7 @@ export function ProtBanner(props: { channel: Channel }) {
     if (tank.stage === "Terminated") {
       return t`This Protected channel was deleted from Sloga's servers.`;
     }
-    return t`This Protected channel was deleted from Sloga's servers because it ran out of Prot.`;
+    return t`This channel ran out of Prot, so its protected messages were deleted from Sloga's servers.`;
   }
 
   function lowCopy(tank: ProtTankSummary): string {
