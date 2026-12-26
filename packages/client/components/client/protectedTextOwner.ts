@@ -4054,6 +4054,14 @@ async function signAndPublish(
   }
   if (answer.kind !== "review") return answer;
   const { review } = answer;
+  // This shell's own pages say less than the owner has to know.
+  if (
+    review.served_device_cap === undefined ||
+    (review.held_version !== undefined && review.held_device_cap === undefined)
+  ) {
+    recovery.cancel();
+    throw clientFailure("client_outdated");
+  }
 
   let kept: readonly string[] | null;
   // People this device knew on the list and the server's list no longer has.
@@ -4061,6 +4069,12 @@ async function signAndPublish(
   const missing = review.missing ?? [];
   const everyone = [...review.seats, ...missing];
   const names = await readPeople(ctx, everyone);
+  // The server says nothing about someone who left; the app may still have
+  // the name. Not the username: nothing says that it still is theirs.
+  const gone = missing.filter((id) => !names.has(id));
+  for (const { user_id, name } of port.displayNames(gone)) {
+    if (name !== "") names.set(user_id, { name, username: null });
+  }
   const named = (userId: string): RecoveryNamed => ({
     userId,
     name: names.get(userId)?.name ?? null,

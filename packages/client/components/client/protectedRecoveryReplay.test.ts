@@ -2345,6 +2345,8 @@ test("a person whom only the recovering device's own list has is shown apart, na
     assert.equal(review.row, 8);
     assert.equal(review.signer_known, false);
     assert.equal(review.held_version, held);
+    assert.equal(review.held_device_cap, CAP);
+    assert.equal(review.served_device_cap, CAP);
     assert.equal(review.base_version, base.version);
     assert.deepEqual(review.seats, [OWNER]);
     assert.deepEqual(people.map((p) => p.userId), [OWNER]);

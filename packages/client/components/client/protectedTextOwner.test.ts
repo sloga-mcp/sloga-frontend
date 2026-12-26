@@ -5266,6 +5266,10 @@ interface World {
   seats: string[];
   /** The people native says the server's list no longer has. */
   missing: string[] | null;
+  /** What native says of the list it holds, over the default. */
+  review: Record<string, unknown>;
+  /** The names the app still knows of people it asked nobody about. */
+  cached: Record<string, string>;
   created: [string, number][];
   createFails: unknown[];
   reviews: RecoveryReviewRequest[];
@@ -5341,6 +5345,8 @@ function world(over: Partial<World> = {}): World {
     listing: { listing: [deviceRow(MY_DEV, "This PC")] },
     seats: [ME, BOB],
     missing: null,
+    review: {},
+    cached: {},
     created: [],
     createFails: [],
     reviews: [],
@@ -5522,11 +5528,18 @@ function world(over: Partial<World> = {}): World {
             added: [],
             ...(w.missing === null
               ? {}
-              : { row: 8, held_version: 1, missing: w.missing }),
+              : {
+                  row: 8,
+                  held_version: 1,
+                  held_device_cap: 5,
+                  missing: w.missing,
+                }),
             this_device_id: MY_DEV,
             device_cap: 5,
+            served_device_cap: 5,
             history_hidden: false,
             format: 2,
+            ...w.review,
           };
         }
         if (cmd === RECOVER.commit) {
@@ -5563,6 +5576,10 @@ function world(over: Partial<World> = {}): World {
       if (w.listing instanceof Error) throw w.listing;
       return { hash: "h", ...w.listing };
     },
+    displayNames: (ids: string[]) =>
+      ids.flatMap((user_id) =>
+        user_id in w.cached ? [{ user_id, name: w.cached[user_id] }] : [],
+      ),
     now: () => w.clock,
     sleep: async (ms: number) => {
       w.h.sleeps.push(ms);
@@ -6691,6 +6708,76 @@ test("recovery: people only the device's own list has are named and shown, and c
   const old = world();
   await old.run();
   assert.deepEqual(old.reviews[0].missing, []);
+});
+
+test("recovery: a missing person the server says nothing about has the name the app still knows, and no username", async () => {
+  const CAT = "01USERCAT00000000000000000";
+  const DAN = "01USERDAN00000000000000000";
+  const labels = (w: World) =>
+    (cmds(w.h, RECOVER.commit)[0].args.input as { display_names: unknown })
+      .display_names;
+  const me = { user_id: ME, name: "Me", username: "me#0001" };
+  const w = world({
+    seats: [ME],
+    missing: [BOB, CAT, DAN],
+    users: { [CAT]: res(403), [DAN]: res(404) },
+    // The server's own answer wins over what the app remembers of Bob.
+    cached: { [BOB]: "Bob before", [CAT]: "Cat before", [DAN]: "" },
+  });
+  assert.deepEqual(await w.run(), { kind: "done" });
+  assert.deepEqual(w.reviews[0].missing, [
+    { userId: BOB, name: "bob", username: "bob#0002" },
+    { userId: CAT, name: "Cat before", username: null },
+    { userId: DAN, name: null, username: null },
+  ]);
+  assert.deepEqual(labels(w), [
+    me,
+    { user_id: BOB, name: "bob", username: "bob#0002" },
+    { user_id: CAT, name: "Cat before" },
+  ]);
+  // A person on the server's list is named by the server or not at all.
+  const seat = world({ seats: [ME, CAT], cached: { [CAT]: "Cat before" } });
+  await seat.run();
+  assert.equal(seat.reviews[0].people[1].name, null);
+  assert.deepEqual(labels(seat), [me]);
+});
+
+test("recovery: a shell that does not name the device limits is too old, whether this device holds a list or not", async () => {
+  for (const review of [
+    { row: 7, served_device_cap: undefined },
+    { row: 9, served_device_cap: undefined, signer_known: false },
+    {
+      row: 5,
+      served_device_cap: undefined,
+      held_version: 1,
+      held_device_cap: 5,
+    },
+    { row: 5, held_version: 1 },
+    { row: 8, held_version: 1, missing: [BOB] },
+  ]) {
+    const w = world({ review });
+    await assert.rejects(w.run(), {
+      source: "client",
+      reason: "client_outdated",
+    });
+    assert.equal(w.reviews.length, 0, "no screen");
+    assert.equal(cmds(w.h, RECOVER.commit).length, 0, "nothing signed");
+    assert.equal(w.cancels, 1);
+    assert.equal(w.entry(), null);
+    assert.ok(
+      !w.h.calls.some((c) => /\/members$|\/users\//.test(c.path)),
+      "and nobody looked up",
+    );
+  }
+  // No limit is a limit it names, and a device without a list has none.
+  for (const review of [
+    { row: 5, held_version: 1, held_device_cap: 0, served_device_cap: 0 },
+    { row: 7 },
+  ]) {
+    const w = world({ review });
+    assert.deepEqual(await w.run(), { kind: "done" });
+    assert.equal(w.reviews.length, 1);
+  }
 });
 
 test("recovery: a read of a missing person that says nothing stops the run like a seat's", async () => {

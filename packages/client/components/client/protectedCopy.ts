@@ -43,6 +43,7 @@ import type {
   BAN_REASON_MAX_CHARS,
   RemovalReasonProblem,
 } from "./protectedRemovalReasonPolicy";
+import type { RecoveryShared } from "./protectedRecoveryLabels";
 import type {
   ProtectedErrorUi,
   ProtectedNoticeKind,
@@ -55,6 +56,7 @@ import type {
   PreHistorySetting,
   ProtectedMarkerKind,
   ProtectedToastKind,
+  RecoveryLowerThan,
   RecoveryNotice,
   RecoveryResult,
   TimelineMarker,
@@ -1229,14 +1231,30 @@ export const recoveryReviewCopy = {
   /** Heading over people this device's list has and the server's has not. */
   missing: (): string => t`Not on the server's list now`,
   missingNote: (): string =>
-    t`These people were on the list this device last checked. The server's list doesn't have them now, so they won't have access after the recovery. To give someone access again, add them to the channel afterward.`,
+    t`These people were on the list this device last checked. The server's list doesn't have them now, so they won't have access after the recovery. To give someone access again, add them to the channel afterward. They may have to join the server again first. If you didn't expect this, cancel and check.`,
   you: (): string => t`You`,
   unknownUser: (): string => t`Unknown user`,
-  /** Under a name that two or more rows show; native marks them the same. */
-  sameName: (): string => t`Same name as another person on these pages`,
+  /** Above the rows. */
+  namesNote: (): string =>
+    t`Names and usernames come from the app and the Sloga server and can be copied or look alike. Check the id.`,
+  /** Under what two or more rows show; native marks them the same. */
+  same: (shared: RecoveryShared): string => {
+    switch (shared) {
+      case "name":
+        return t`Same or nearly the same name as another person in this list`;
+      case "username":
+        return t`Same or nearly the same username as another person in this list`;
+      case "both":
+        return t`Same or nearly the same name and username as another person in this list`;
+      default: {
+        const _exhaustive: never = shared;
+        return "";
+      }
+    }
+  },
   /** Why a person starts unchecked. */
   released: (): string =>
-    t`Starts unchecked because this person no longer has a seat.`,
+    t`Starts unchecked because the server says this person no longer has a seat.`,
   /** How many people are unchecked now. */
   losing: (count: number): string => t`People who will lose access: ${count}`,
   /** In its place while the server's list lacks people this device knew. */
@@ -1246,6 +1264,22 @@ export const recoveryReviewCopy = {
   },
   /** While everyone is checked and nobody is missing from the list. */
   everyoneStays: (): string => t`Everyone on the list keeps access.`,
+  /** In its place when the device limit goes down. */
+  nobodyRemoved: (): string => t`Nobody is removed from the member list.`,
+  /** The new device limit and what it is lower than; 0 is no limit. */
+  lowerLimit: (devices: number, than: RecoveryLowerThan): string => {
+    const limit = (n: number) => (n === 0 ? t`any number` : `${n}`);
+    if (than.held === null) {
+      const listed = limit(than.served);
+      return t`Devices each person can read the channel on: ${devices} (the server's list says ${listed}). Anyone who uses more devices will lose access on some of them.`;
+    }
+    const before = limit(than.held);
+    if (than.served === null) {
+      return t`Devices each person can read the channel on: ${devices} (${before} before). Anyone who uses more devices will lose access on some of them.`;
+    }
+    const listed = limit(than.served);
+    return t`Devices each person can read the channel on: ${devices} (${before} before, the server's list says ${listed}). Anyone who uses more devices will lose access on some of them.`;
+  },
   cancel: (): string => t`Cancel`,
   confirm: (): string => t`Continue`,
 };

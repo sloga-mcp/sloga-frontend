@@ -6,7 +6,13 @@ import { styled } from "styled-system/jsx";
 
 import { useClient } from "@revolt/client";
 import { recoveryReviewCopy } from "@revolt/client/protectedCopy";
+import {
+  recoveryLabel,
+  recoveryLabels,
+  recoverySharedLabels,
+} from "@revolt/client/protectedRecoveryLabels";
 import type {
+  RecoveryLowerThan,
   RecoveryNamed,
   RecoveryPerson,
   RecoveryReviewRequest,
@@ -38,8 +44,8 @@ export interface ProtectedRecoveryReviewProps {
  *
  * Nobody is left off the screen: a person without a name is "Unknown user"
  * with their id, and people this device knew on the list whom the server's
- * list no longer has are a group of their own, without a tick box. The run that opened it always gets exactly one answer,
- * however the screen goes away.
+ * list no longer has are a group of their own, without a tick box. The run
+ * that opened it always gets exactly one answer, however the screen goes away.
  */
 export function ProtectedRecoveryReviewModal(
   props: DialogProps & ProtectedRecoveryReviewProps,
@@ -54,9 +60,11 @@ export function ProtectedRecoveryReviewModal(
 
   const [kept, setKept] = createSignal(recoveryInitialKept(people));
   const sections = recoverySections(people, review.held_version !== undefined);
-  const shared = recoverySharedNames([...people, ...missing]);
-  const signerName =
-    devices.find((d) => d.deviceId === review.signer_device_id)?.name ?? null;
+  const shared = recoverySharedLabels([...people, ...missing]);
+  const lowerThan = recoveryLowerThan(review);
+  const signerName = recoveryLabel(
+    devices.find((d) => d.deviceId === review.signer_device_id)?.name ?? null,
+  );
 
   let answered = false;
   function answer(ids: readonly string[] | null) {
@@ -80,32 +88,40 @@ export function ProtectedRecoveryReviewModal(
     );
   };
 
-  const avatar = (person: RecoveryNamed) => (
-    <Avatar
-      src={avatarOf(person.userId)}
-      fallback={
-        recoveryPersonNames(person).name ?? recoveryReviewCopy.unknownUser()
-      }
-      size={24}
-    />
-  );
+  /** Nobody named, no picture: it would say who the row says is unknown. */
+  const avatar = (person: RecoveryNamed) => {
+    const { name, username } = recoveryLabels(person);
+    return (
+      <Avatar
+        src={(name ?? username) ? avatarOf(person.userId) : undefined}
+        fallback={name ?? recoveryReviewCopy.unknownUser()}
+        size={24}
+      />
+    );
+  };
 
   /** What every row says about its person: name, username and the full id. */
   const lines = (person: RecoveryNamed) => {
-    const names = recoveryPersonNames(person);
+    const names = recoveryLabels(person);
     return (
       <>
         <PersonName dir="auto">
           {names.name ?? recoveryReviewCopy.unknownUser()}
         </PersonName>
         <Show when={names.username}>
-          {(username) => <PersonNote dir="auto">@{username()}</PersonNote>}
+          {(username) => (
+            <PersonNote>
+              @<bdi>{username()}</bdi>
+            </PersonNote>
+          )}
         </Show>
         <PersonId>{person.userId}</PersonId>
-        <Show when={shared.has(person.userId)}>
-          <PersonNote data-same-name>
-            {recoveryReviewCopy.sameName()}
-          </PersonNote>
+        <Show when={shared.get(person.userId)}>
+          {(same) => (
+            <PersonNote data-same={same()}>
+              {recoveryReviewCopy.same(same())}
+            </PersonNote>
+          )}
         </Show>
       </>
     );
@@ -152,6 +168,7 @@ export function ProtectedRecoveryReviewModal(
             {recoveryReviewCopy.unknownSigner(signerName)}
           </Warning>
         </Show>
+        <Text>{recoveryReviewCopy.namesNote()}</Text>
         <Rows>
           <For each={sections}>
             {(section) => (
@@ -219,8 +236,17 @@ export function ProtectedRecoveryReviewModal(
             ? recoveryReviewCopy.notStaying(losing(), missing.length)
             : losing() > 0
               ? recoveryReviewCopy.losing(losing())
-              : recoveryReviewCopy.everyoneStays()}
+              : lowerThan !== null
+                ? recoveryReviewCopy.nobodyRemoved()
+                : recoveryReviewCopy.everyoneStays()}
         </Text>
+        <Show when={lowerThan}>
+          {(than) => (
+            <Text data-lower-limit>
+              {recoveryReviewCopy.lowerLimit(review.device_cap, than())}
+            </Text>
+          )}
+        </Show>
         <Text>{recoveryReviewCopy.onlyThisDevice()}</Text>
       </Column>
     </Dialog>
@@ -290,53 +316,26 @@ export function recoverySections(
   ];
 }
 
-/** A name as it is read: no hidden characters, single spaces, no case. */
-function readAs(name: string | null): string {
-  return (name ?? "")
-    .replace(/[\p{C}\p{Default_Ignorable_Code_Point}]/gu, (c) =>
-      /\s/.test(c) ? " " : "",
-    )
-    .replace(/\s+/g, " ")
-    .trim()
-    .toLowerCase();
-}
-
 /**
- * The name and the username of a row. A name with nothing to read in it is
- * none: `name` is null and the row says "Unknown user". Characters that turn
- * the reading direction around are left out, or a name could look like another.
+ * The device limits the new list goes below, null when there is none. The new
+ * one is the lowest of the held list's, the served list's and the channel's
+ * own, so either list can be above it. The same number is said once, as that
+ * of the list this device holds.
  */
-export function recoveryPersonNames(p: {
-  name: string | null;
-  username: string | null;
-}): { name: string | null; username: string | null } {
-  const text = (v: string | null) =>
-    v === null || readAs(v) === ""
-      ? null
-      : v.replace(/[\u202a-\u202e\u2066-\u2069]/g, "").trim();
-  return { name: text(p.name), username: text(p.username) };
-}
-
-/**
- * The ids of everyone whose name another row shows too, whichever group the
- * rows are in. "Unknown user" is not a name.
- */
-export function recoverySharedNames(
-  everyone: readonly { userId: string; name: string | null }[],
-): ReadonlySet<string> {
-  const rows = new Map<string, number>();
-  for (const { name } of everyone) {
-    const key = readAs(name);
-    rows.set(key, (rows.get(key) ?? 0) + 1);
-  }
-  return new Set(
-    everyone
-      .filter(({ name }) => {
-        const key = readAs(name);
-        return key !== "" && (rows.get(key) ?? 0) > 1;
-      })
-      .map((p) => p.userId),
-  );
+export function recoveryLowerThan(review: {
+  device_cap: number;
+  held_device_cap?: number;
+  served_device_cap?: number;
+}): RecoveryLowerThan | null {
+  const { device_cap: next } = review;
+  const above = (limit: number | undefined) =>
+    limit !== undefined && next !== 0 && (limit === 0 || next < limit)
+      ? limit
+      : null;
+  const held = above(review.held_device_cap);
+  const served = above(review.served_device_cap);
+  if (held !== null) return { held, served: served === held ? null : served };
+  return served === null ? null : { held, served };
 }
 
 // protected-pure:end

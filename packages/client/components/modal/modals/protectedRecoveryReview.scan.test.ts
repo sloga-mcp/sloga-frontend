@@ -13,8 +13,9 @@
 //      with this user;
 //  V3  every person is on the screen exactly once, whatever the device holds;
 //  V4  a person without a name reads "Unknown user", never nothing; every row
-//      shows name, username and the full id, and a name two rows share is
-//      marked on each of them;
+//      shows name, username and the full id, and a name or username two rows
+//      share is marked on each of them. What is shown and marked is worked
+//      out in protectedRecoveryLabels.ts, which has a spec of its own;
 //  V5  the run gets exactly one answer however the screen goes away, and
 //      only the confirm button answers with people;
 //  V6  an unknown signing device is an alert, on that condition alone;
@@ -22,7 +23,9 @@
 //  V8  copy through protectedCopy only; string-tag styled only;
 //  V9  people the server's list no longer has are a group of their own after
 //      everyone who can be kept, with nothing to press, never in the answer,
-//      and the total counts them.
+//      and the total counts them;
+//  V10 a device limit that goes down is shown with what it is lower than,
+//      and then nothing says that everyone keeps access.
 //
 // `PROTECTED_RECOVERY_REVIEW_FILE` points at another copy (a known-bad
 // control); it must fail.
@@ -34,7 +37,10 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import type { RecoveryPerson } from "../../client/protectedTextTypes.ts";
+import type {
+  RecoveryLowerThan,
+  RecoveryPerson,
+} from "../../client/protectedTextTypes.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(
@@ -61,13 +67,11 @@ interface Rules {
     kept: ReadonlySet<string>,
   ): string[];
   recoverySections(p: readonly RecoveryPerson[], holds: boolean): Section[];
-  recoveryPersonNames(p: { name: string | null; username: string | null }): {
-    name: string | null;
-    username: string | null;
-  };
-  recoverySharedNames(
-    p: readonly { userId: string; name: string | null }[],
-  ): ReadonlySet<string>;
+  recoveryLowerThan(review: {
+    device_cap: number;
+    held_device_cap?: number;
+    served_device_cap?: number;
+  }): RecoveryLowerThan | null;
 }
 
 async function loadRules(): Promise<Rules> {
@@ -190,23 +194,12 @@ test("V3 every person is on the screen exactly once", () => {
   );
 });
 
-test("V4 names: the name with the username under it, or an honest unknown", () => {
-  const names = (name: string | null, username: string | null) =>
-    rules.recoveryPersonNames({ name, username });
-  assert.deepEqual(names("Ann", "ann#1"), { name: "Ann", username: "ann#1" });
-  assert.deepEqual(names(" ann ", " ann#1 "), {
-    name: "ann",
-    username: "ann#1",
-  });
-  assert.deepEqual(names(null, "ann#1"), { name: null, username: "ann#1" });
-  for (const blank of [null, "", "  ", "\u200b\u2060", "\u202e"]) {
-    assert.deepEqual(names(blank, blank), { name: null, username: null });
-  }
-  assert.equal(names("\u202eecilA\u202c", null).name, "ecilA");
-  // One place writes the lines, and every row uses it.
+test("V4 a row: the name with the username under it, the id, and what it shares", () => {
+  // One place writes the lines, and every row uses it. The username has a
+  // direction of its own, so the "@" stays before it.
   assert.match(
     CODE,
-    /<PersonName dir="auto">\s*\{names\.name \?\? recoveryReviewCopy\.unknownUser\(\)\}\s*<\/PersonName>\s*<Show when=\{names\.username\}>\s*\{\(username\) => <PersonNote dir="auto">@\{username\(\)\}<\/PersonNote>\}\s*<\/Show>\s*<PersonId>\{person\.userId\}<\/PersonId>/,
+    /const names = recoveryLabels\(person\);\s*return \(\s*<>\s*<PersonName dir="auto">\s*\{names\.name \?\? recoveryReviewCopy\.unknownUser\(\)\}\s*<\/PersonName>\s*<Show when=\{names\.username\}>\s*\{\(username\) => \(\s*<PersonNote>\s*@<bdi>\{username\(\)\}<\/bdi>\s*<\/PersonNote>\s*\)\}\s*<\/Show>\s*<PersonId>\{person\.userId\}<\/PersonId>/,
   );
   assert.equal(count("<PersonId>{person.userId}</PersonId>"), 1);
   assert.equal(count("{lines(person)}"), 2);
@@ -214,29 +207,30 @@ test("V4 names: the name with the username under it, or an honest unknown", () =
     CODE,
     /<Show when=\{person\.released\}>\s*<PersonNote>\s*\{recoveryReviewCopy\.released\(\)\}/,
   );
+  // Compared over every group.
+  assert.match(
+    CODE,
+    /const shared = recoverySharedLabels\(\[\.\.\.people, \.\.\.missing\]\);/,
+  );
+  assert.match(
+    CODE,
+    /<Show when=\{shared\.get\(person\.userId\)\}>\s*\{\(same\) => \(\s*<PersonNote data-same=\{same\(\)\}>\s*\{recoveryReviewCopy\.same\(same\(\)\)\}\s*<\/PersonNote>/,
+  );
+  assert.match(
+    CODE,
+    /<Text>\{recoveryReviewCopy\.namesNote\(\)\}<\/Text>\s*<Rows>/,
+  );
 });
 
-test("V4 a name two rows share is marked on each of them, in whichever group they are", () => {
-  const shared = (...names: (string | null)[]) => [
-    ...rules.recoverySharedNames(
-      names.map((name, i) => ({ userId: `U${i}`, name })),
-    ),
-  ];
-  assert.deepEqual(shared("Ann", "Bob", "Cat"), []);
-  assert.deepEqual(shared("Ann", "Bob", "ANN"), ["U0", "U2"]);
-  // The same to read: spaces at the ends and characters nobody sees.
-  assert.deepEqual(shared("Ann  Lee", " ann\u200b lee\u2060"), ["U0", "U1"]);
-  assert.deepEqual(shared("Ann", "Ann\u202e"), ["U0", "U1"]);
-  // "Unknown user" is not a name.
-  assert.deepEqual(shared(null, null, "", "\u200b", "Ann"), []);
+test("V4 no label reaches the screen as it was sent, and nobody unknown has a picture", () => {
+  assert.doesNotMatch(CODE, /(?:person|p)\.(?:name|username)\b/);
   assert.match(
     CODE,
-    /const shared = recoverySharedNames\(\[\.\.\.people, \.\.\.missing\]\);/,
+    /const \{ name, username \} = recoveryLabels\(person\);\s*return \(\s*<Avatar\s+src=\{\(name \?\? username\) \? avatarOf\(person\.userId\) : undefined\}\s+fallback=\{name \?\? recoveryReviewCopy\.unknownUser\(\)\}/,
   );
-  assert.match(
-    CODE,
-    /<Show when=\{shared\.has\(person\.userId\)\}>\s*<PersonNote data-same-name>\s*\{recoveryReviewCopy\.sameName\(\)\}\s*<\/PersonNote>/,
-  );
+  assert.equal(count("avatarOf(person.userId)"), 1);
+  // The signing device's name is a label as well.
+  assert.match(CODE, /const signerName = recoveryLabel\(/);
 });
 
 test("V5 one answer, and only the confirm button answers with people", () => {
@@ -324,8 +318,44 @@ test("V9 people the server's list no longer has: their own group, nothing to pre
   // While somebody is missing the only total is the one that counts them.
   assert.match(
     CODE,
-    /\{missing\.length > 0\s*\? recoveryReviewCopy\.notStaying\(losing\(\), missing\.length\)\s*: losing\(\) > 0\s*\? recoveryReviewCopy\.losing\(losing\(\)\)\s*: recoveryReviewCopy\.everyoneStays\(\)\}/,
+    /\{missing\.length > 0\s*\? recoveryReviewCopy\.notStaying\(losing\(\), missing\.length\)\s*: losing\(\) > 0\s*\? recoveryReviewCopy\.losing\(losing\(\)\)\s*: lowerThan !== null\s*\? recoveryReviewCopy\.nobodyRemoved\(\)\s*: recoveryReviewCopy\.everyoneStays\(\)\}/,
   );
   assert.equal(count("recoveryReviewCopy.everyoneStays()"), 1);
   assert.equal(count("recoveryReviewCopy.losing("), 1);
+});
+
+test("V10 a lower device limit is shown with what it is lower than, and nobody is told that everyone keeps access", () => {
+  const than = (next: number, served: number, held?: number) =>
+    rules.recoveryLowerThan({
+      device_cap: next,
+      served_device_cap: served,
+      held_device_cap: held,
+    });
+  // Lower than the held list alone, than the server's alone, than both.
+  assert.deepEqual(than(2, 2, 5), { held: 5, served: null });
+  assert.deepEqual(than(2, 5, 2), { held: null, served: 5 });
+  assert.deepEqual(than(2, 3, 5), { held: 5, served: 3 });
+  assert.deepEqual(than(2, 5, 5), { held: 5, served: null });
+  // A device without a list has only the server's to compare with.
+  assert.deepEqual(than(2, 5), { held: null, served: 5 });
+  // 0 is no limit: from none to one is a fall, from one to none is not.
+  assert.deepEqual(than(3, 3, 0), { held: 0, served: null });
+  assert.deepEqual(than(3, 0, 3), { held: null, served: 0 });
+  assert.deepEqual(than(3, 0, 0), { held: 0, served: null });
+  assert.deepEqual(than(3, 0, 5), { held: 5, served: 0 });
+  for (const [next, served, held] of [
+    [2, 2, 2],
+    [0, 0, 0],
+    [0, 5, 5],
+    [2, 2],
+    [0, 0],
+  ]) {
+    assert.equal(than(next, served, held), null);
+  }
+  assert.match(CODE, /const lowerThan = recoveryLowerThan\(review\);/);
+  // Whoever is unchecked or missing, the limit is said.
+  assert.match(
+    CODE,
+    /<Show when=\{lowerThan\}>\s*\{\(than\) => \(\s*<Text data-lower-limit>\s*\{recoveryReviewCopy\.lowerLimit\(review\.device_cap, than\(\)\)\}\s*<\/Text>\s*\)\}\s*<\/Show>/,
+  );
 });

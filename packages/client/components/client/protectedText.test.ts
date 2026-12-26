@@ -10380,6 +10380,7 @@ class OwnerEnv extends Env {
                 added: [],
                 this_device_id: DEV,
                 device_cap: 5,
+                served_device_cap: 5,
                 history_hidden: false,
                 format: 2,
               };

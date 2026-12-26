@@ -781,7 +781,14 @@ function recoveryStrings(): string[] {
     recoveryReviewCopy.everyoneStays(),
     recoveryReviewCopy.missing(),
     recoveryReviewCopy.missingNote(),
-    recoveryReviewCopy.sameName(),
+    recoveryReviewCopy.namesNote(),
+    recoveryReviewCopy.same("name"),
+    recoveryReviewCopy.same("username"),
+    recoveryReviewCopy.same("both"),
+    recoveryReviewCopy.nobodyRemoved(),
+    recoveryReviewCopy.lowerLimit(2, { held: 5, served: null }),
+    recoveryReviewCopy.lowerLimit(2, { held: null, served: 0 }),
+    recoveryReviewCopy.lowerLimit(2, { held: 5, served: 3 }),
     recoveryReviewCopy.notStaying(1, 2),
     dateUncheckedCopy(),
   ];
@@ -965,6 +972,44 @@ test("people the server's list no longer has: counted, and never as if nobody lo
   }
   assert.match(missingNote(), /the list this device last checked/);
   assert.match(missingNote(), /won't have access after the recovery/);
+  assert.match(
+    missingNote(),
+    /They may have to join the server again first\. If you didn't expect this, cancel and check\.$/,
+  );
+});
+
+test("the review screen: a lower device limit names both limits, and a mark says what is the same", () => {
+  const { lowerLimit, nobodyRemoved, same, released, namesNote } =
+    recoveryReviewCopy;
+  // 0 is no limit, not a limit of zero devices; what the server's list says
+  // is not said as if this device had checked it.
+  for (const [than, said] of [
+    [{ held: 5, served: null }, "5 before"],
+    [{ held: 0, served: null }, "any number before"],
+    [{ held: null, served: 5 }, "the server's list says 5"],
+    [{ held: null, served: 0 }, "the server's list says any number"],
+    [{ held: 5, served: 3 }, "5 before, the server's list says 3"],
+    [{ held: 0, served: 5 }, "any number before, the server's list says 5"],
+  ] as const) {
+    assert.equal(
+      lowerLimit(2, than),
+      `Devices each person can read the channel on: 2 (${said}). Anyone who uses more devices will lose access on some of them.`,
+    );
+  }
+  assert.doesNotMatch(nobodyRemoved(), /access|everyone|keeps/i);
+  assert.deepEqual(
+    [same("name"), same("username"), same("both")],
+    [
+      "Same or nearly the same name as another person in this list",
+      "Same or nearly the same username as another person in this list",
+      "Same or nearly the same name and username as another person in this list",
+    ],
+  );
+  assert.match(released(), /because the server says/);
+  assert.equal(
+    namesNote(),
+    "Names and usernames come from the app and the Sloga server and can be copied or look alike. Check the id.",
+  );
 });
 
 test("a stored change nothing here can finish is not said to have a button", () => {

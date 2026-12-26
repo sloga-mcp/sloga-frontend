@@ -13003,12 +13003,24 @@ msgid "Not on the server's list now"
 msgstr "Not on the server's list now"
 
 #: components/client/protectedCopy.ts
-msgid "These people were on the list this device last checked. The server's list doesn't have them now, so they won't have access after the recovery. To give someone access again, add them to the channel afterward."
-msgstr "These people were on the list this device last checked. The server's list doesn't have them now, so they won't have access after the recovery. To give someone access again, add them to the channel afterward."
+msgid "These people were on the list this device last checked. The server's list doesn't have them now, so they won't have access after the recovery. To give someone access again, add them to the channel afterward. They may have to join the server again first. If you didn't expect this, cancel and check."
+msgstr "These people were on the list this device last checked. The server's list doesn't have them now, so they won't have access after the recovery. To give someone access again, add them to the channel afterward. They may have to join the server again first. If you didn't expect this, cancel and check."
 
 #: components/client/protectedCopy.ts
-msgid "Same name as another person on these pages"
-msgstr "Same name as another person on these pages"
+msgid "Names and usernames come from the app and the Sloga server and can be copied or look alike. Check the id."
+msgstr "Names and usernames come from the app and the Sloga server and can be copied or look alike. Check the id."
+
+#: components/client/protectedCopy.ts
+msgid "Same or nearly the same name as another person in this list"
+msgstr "Same or nearly the same name as another person in this list"
+
+#: components/client/protectedCopy.ts
+msgid "Same or nearly the same username as another person in this list"
+msgstr "Same or nearly the same username as another person in this list"
+
+#: components/client/protectedCopy.ts
+msgid "Same or nearly the same name and username as another person in this list"
+msgstr "Same or nearly the same name and username as another person in this list"
 
 #. Protected channel state
 #: components/client/protectedCopy.ts
@@ -15146,8 +15158,8 @@ msgid "Unknown user"
 msgstr "Unknown user"
 
 #: components/client/protectedCopy.ts
-msgid "Starts unchecked because this person no longer has a seat."
-msgstr "Starts unchecked because this person no longer has a seat."
+msgid "Starts unchecked because the server says this person no longer has a seat."
+msgstr "Starts unchecked because the server says this person no longer has a seat."
 
 #: components/client/protectedCopy.ts
 msgid "People who will lose access: {count}"
@@ -15160,6 +15172,26 @@ msgstr "People who won't have access afterward: {total} ({unchecked} unchecked, 
 #: components/client/protectedCopy.ts
 msgid "Everyone on the list keeps access."
 msgstr "Everyone on the list keeps access."
+
+#: components/client/protectedCopy.ts
+msgid "Nobody is removed from the member list."
+msgstr "Nobody is removed from the member list."
+
+#: components/client/protectedCopy.ts
+msgid "any number"
+msgstr "any number"
+
+#: components/client/protectedCopy.ts
+msgid "Devices each person can read the channel on: {devices} ({before} before). Anyone who uses more devices will lose access on some of them."
+msgstr "Devices each person can read the channel on: {devices} ({before} before). Anyone who uses more devices will lose access on some of them."
+
+#: components/client/protectedCopy.ts
+msgid "Devices each person can read the channel on: {devices} (the server's list says {listed}). Anyone who uses more devices will lose access on some of them."
+msgstr "Devices each person can read the channel on: {devices} (the server's list says {listed}). Anyone who uses more devices will lose access on some of them."
+
+#: components/client/protectedCopy.ts
+msgid "Devices each person can read the channel on: {devices} ({before} before, the server's list says {listed}). Anyone who uses more devices will lose access on some of them."
+msgstr "Devices each person can read the channel on: {devices} ({before} before, the server's list says {listed}). Anyone who uses more devices will lose access on some of them."
 
 #: components/app/interface/channels/text/SoftResMessage.tsx
 msgid "Unlock"

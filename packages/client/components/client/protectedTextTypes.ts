@@ -1058,15 +1058,33 @@ export interface RecoverReview {
   this_device_id: string;
   /** The device limit the new list will carry; 0 is no limit. */
   device_cap: number;
+  /**
+   * That of the list the server shows; 0 is no limit. Every shell to recover
+   * with names it, so one that does not is too old.
+   */
+  served_device_cap?: number;
   /** The new list hides older messages from people added later. */
   history_hidden: boolean;
   history_boundary?: string;
   history_boundary_at?: number;
   pre_history?: PreHistorySetting;
+  /** The list this device holds, when it holds one. */
   held_version?: number;
   held_signer_device_id?: string;
+  /** Its device limit; 0 is no limit. Present when `held_version` is. */
+  held_device_cap?: number;
   format: number;
 }
+
+/**
+ * The device limits a recovery's new list is lower than: that of the list
+ * this device holds, and that of the server's list, which only the server
+ * vouches for. Null: not lower than that one, or the same number as the
+ * other. 0 is no limit.
+ */
+export type RecoveryLowerThan =
+  | { held: number; served: number | null }
+  | { held: null; served: number };
 
 /** A list a recovery signed and the reason text it is published with. */
 export interface RecoverSigned {
