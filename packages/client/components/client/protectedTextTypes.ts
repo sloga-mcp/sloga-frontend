@@ -348,6 +348,21 @@ export interface TextChannelState {
    * list, so nothing here checked the date messages were shared from.
    */
   boundary_unchecked?: true;
+  /**
+   * Every `active` group of the channel in which a commit of this device is
+   * staged, oldest first, the newest group included. A recovery is answered
+   * `busy` as long as there is one. Absent when there is none, and from a
+   * shell that does not know the field.
+   */
+  staged_groups?: StagedGroup[];
+}
+
+/** An entry of `TextChannelState.staged_groups`. */
+export interface StagedGroup {
+  group_id: string;
+  generation: number;
+  /** The epoch the staged commit would begin. */
+  epoch: number;
 }
 
 export type SeatListStatus = "accepted" | "unchanged";
@@ -2570,6 +2585,12 @@ export interface GroupOps {
    * `history_hide_pending` when that can't be done now.
    */
   landHiddenHistory(channelId: string, openGroupId: string): Promise<void>;
+  /**
+   * Ends what this device left staged in groups of the channel that a newer
+   * one has replaced: each is asked for on the server once. What could not be
+   * ended stays for the next refresh and is no rejection.
+   */
+  settleOlderStages(channelId: string): Promise<void>;
   stateOf(channelId: string): ManagerState | null;
 }
 

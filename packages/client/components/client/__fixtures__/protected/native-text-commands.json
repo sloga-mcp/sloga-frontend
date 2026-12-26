@@ -376,5 +376,5 @@
     "e2ee_text_seat_list_recover_cancel",
     "e2ee_text_recovery_capability"
   ],
-  "recovery_state_fields": ["boundary_unchecked", "recovery_pending"]
+  "recovery_state_fields": ["boundary_unchecked", "recovery_pending", "staged_groups"]
 }

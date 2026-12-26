@@ -1143,6 +1143,67 @@ function classifyRefetch(
   }
 }
 
+/**
+ * What the server says of a commit staged in a group that is not the
+ * channel's open one. `refused`: it does not show the group to this device.
+ */
+export type OlderStageOutcome =
+  | Extract<SubmitAction, { kind: "won" }>
+  | { kind: "lost" }
+  | { kind: "refused" }
+  | { kind: "unknown" };
+
+/**
+ * The server's answer for the `{group}:{epoch}` row of such a commit (null
+ * after a transport failure). Only a 200 that parses says what became of it:
+ * the group takes no commit any more, so no row at that epoch is `lost`,
+ * never a resubmit. A 403 or 404 may come from a group that is gone as well
+ * as from a channel this device can't see at the moment: the caller finds out
+ * which. Every other answer, the maintenance one included (a 400), says
+ * nothing.
+ */
+export function olderStageOutcome(
+  response: TextApiResponse | null,
+  ctx: SubmitContext,
+): OlderStageOutcome {
+  if (response === null) return { kind: "unknown" };
+  const { status, body } = response;
+  if (status === 403 || status === 404) return { kind: "refused" };
+  const rows = is2xx(status) ? commitPage(body) : null;
+  if (rows === null) return { kind: "unknown" };
+  const row = rows.find((r) => r.epoch === ctx.epoch);
+  if (row === undefined) return { kind: "lost" };
+  if (row.group_id !== ctx.groupId) return { kind: "unknown" };
+  const rule = committerRule(row, ctx);
+  return rule.kind === "won" ? rule : { kind: "lost" };
+}
+
+/** A whole `ResponseFetchMlsCommits`: its rows, or null when malformed. */
+export function commitPage(body: unknown): TextCommitInfo[] | null {
+  return isRecord(body) && isEpoch(body.current_epoch)
+    ? parseCommitRows(body)
+    : null;
+}
+
+/**
+ * Native errors of `_commit_won` after which the merge can never succeed on
+ * this store, whatever their code. Any other one may pass and decides
+ * nothing: a full or locked disk is a `storage` error.
+ */
+export const WON_COUNTED_ERRORS: readonly string[] = [
+  "store_corrupt",
+  "mls",
+  "crypto_failure",
+];
+
+/** Whether `err` counts towards giving a won commit up. */
+export function wonErrorCounts(err: unknown): boolean {
+  const native = isRecord(err) && err.source === "native" ? err.error : err;
+  if (!isRecord(native) || native.source !== undefined) return false;
+  const { type } = native;
+  return typeof type === "string" && WON_COUNTED_ERRORS.includes(type);
+}
+
 /** Classify one commit submit or `{group}:{epoch}` refetch answer (D20). */
 export function classifySubmit(
   answer: SubmitAnswer,

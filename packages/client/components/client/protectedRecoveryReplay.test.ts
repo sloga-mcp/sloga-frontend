@@ -20,7 +20,7 @@ import {
 import { createHash, createPublicKey, verify } from "node:crypto";
 import { appendFileSync, existsSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { after, test } from "node:test";
+import { type TestContext, after, test } from "node:test";
 
 import type {
   MlsCommitInfo,
@@ -1257,6 +1257,11 @@ class Port implements ProtectedTextPort {
   /** Set by a scenario: this device's own Updates fail, and are counted. */
   failUpdates = false;
   failedUpdates = 0;
+  /**
+   * Set by a scenario: what this device asks about the commits of this group
+   * does not get through.
+   */
+  deafTo: string | null = null;
   /** Set by a scenario: this device's Updates are kept back. */
   update: UpdateGate | null = null;
   /**
@@ -1371,6 +1376,12 @@ class Port implements ProtectedTextPort {
   ): Promise<TextApiResponse> {
     if (this.#closed) return never();
     this.journal.push(`api ${method} ${path}`);
+    if (
+      this.deafTo !== null &&
+      path.startsWith(`/mls/groups/${this.deafTo}/commits`)
+    ) {
+      throw new Error("no connection");
+    }
     return this.server.handle(
       { userId: this.selfUserId, deviceId: this.selfDeviceId },
       method,
@@ -1963,6 +1974,146 @@ test("two devices recover at once: one list, one group, the loser follows at epo
     stopAll([w.b, c, w.m]);
   }
 });
+
+// The loser has its review open while the winner's whole run goes by, and its
+// owner says yes to the winner before finishing that review.
+test("a review finished after another device recovered: the owner is told who has the channel, and nothing is signed", { skip: SKIP }, async () => {
+  const w = await world();
+  const c = await Device.start(w.server, OWNER);
+  try {
+    await c.manager.open(CH);
+    await until("the third owner device holds a place", () => holdsPlace(c, w.server), [w.a, c]);
+    const before = w.server.list?.version ?? 0;
+    const writes = w.server.listWrites;
+    w.a.lose();
+    const finish = latch();
+    let reviews = 0;
+    const late = c.manager.recoverChannel(CH, async (request) => {
+      reviews += 1;
+      await finish.wait;
+      return request.review.seats;
+    });
+    await until("the review is open", () => reviews === 1, [w.b]);
+    assert.deepEqual(await recoverToTheEnd(w.b), { kind: "done" });
+    await until(
+      "the other device follows the winner's list",
+      async () => {
+        if (c.manager.stateOf(CH)?.ownerChangePending === true) {
+          await c.manager.confirmOwnerChange(CH).catch(() => undefined);
+        }
+        return follows(c, w.server);
+      },
+      [w.b, c],
+    );
+    assert.equal(reviews, 1, "and its review is still open");
+    finish.open();
+    assert.deepEqual(await late, { kind: "other_device", deviceIds: [] });
+    assert.equal(reviews, 1, "not asked again");
+    const asked = await c.engine.call<Record<string, number>>("replay_counts");
+    assert.ok(
+      (asked.e2ee_text_seat_list_recover_commit ?? 0) >= 1,
+      "the engine was asked to sign, and refused",
+    );
+    assert.equal(c.port.signed.length, 0);
+    assert.equal((await c.native()).recovery_pending, undefined);
+    assert.equal(w.server.list?.version, before + 1);
+    assert.equal(w.server.list?.signer_device_id, w.b.id);
+    assert.equal(w.server.listWrites, writes + 1, "one list");
+  } finally {
+    stopAll([w.b, c, w.m]);
+  }
+});
+
+/**
+ * A commit of B is on its way when another owner device recovers and opens the
+ * next group; B joins that, and its app is closed before it heard what became
+ * of the commit. Then the second device is lost too. `taken`: the server has
+ * the commit.
+ */
+async function stagedInTheOlderGroup(
+  t: TestContext,
+  taken: boolean,
+): Promise<void> {
+  const w = await world();
+  const { b, server } = w;
+  const c = await Device.start(server, OWNER);
+  const all = [b, c, w.m];
+  const staged = () =>
+    b.engine.call("e2ee_text_pending_commit", { groupId: old.id });
+  let old = server.openGroup()!;
+  try {
+    await c.manager.open(CH);
+    await until("the third owner device holds a place", () => holdsPlace(c, server), [w.a, c]);
+    await until("the joins have settled", () => quiet(server, [w.a, ...all]), [w.a, ...all]);
+    old = server.openGroup()!;
+    b.port.deafTo = old.id;
+    const update = await b.engine.call<{ epoch: number }>("e2ee_text_update", {
+      groupId: old.id,
+    });
+    const named = [
+      { group_id: old.id, generation: old.generation, epoch: update.epoch },
+    ];
+    if ((await b.native()).staged_groups === undefined) {
+      return t.skip(
+        "NOT RUN: this engine does not name the groups with a staged commit (staged_groups); build a newer replay harness",
+      );
+    }
+    assert.deepEqual((await b.native()).staged_groups, named);
+    if (taken) {
+      const answer = server.handle(
+        { userId: OWNER, deviceId: b.id },
+        "POST",
+        `/mls/groups/${old.id}/commits`,
+        update,
+        null,
+      );
+      assert.equal(answer.status, 200);
+    }
+    w.a.lose();
+    assert.deepEqual(await recoverToTheEnd(c), { kind: "done" });
+    await until(
+      "the device holds a place in the next group",
+      async () => {
+        if (b.manager.stateOf(CH)?.ownerChangePending === true) {
+          await b.manager.confirmOwnerChange(CH).catch(() => undefined);
+        }
+        return (await follows(b, server)) && (await holdsPlace(b, server));
+      },
+      [b, c],
+    );
+    const open = server.openGroup()!;
+    assert.notEqual(open.id, old.id);
+    const n = await b.native();
+    assert.equal(n.group_id, open.id);
+    assert.deepEqual(
+      n.staged_groups?.filter((s) => s.group_id === old.id),
+      named,
+      "the older group still holds it",
+    );
+    const commits = old.commits.length;
+    await b.relaunch();
+    c.lose();
+    assert.deepEqual(await recoverToTheEnd(b), { kind: "done" });
+    assert.equal(b.port.signed.length, 1);
+    assert.equal(await staged(), null);
+    assert.equal(server.list?.signer_device_id, b.id);
+    assert.equal(server.openGroup()!.generation, old.generation + 2);
+    assert.equal(old.commits.length, commits, "nothing more was sent there");
+    assert.ok(
+      !b.port.journal.includes(`api POST /mls/groups/${old.id}/commits`),
+    );
+    const asked = await b.engine.call<Record<string, number>>("replay_counts");
+    const ended = taken ? "e2ee_text_commit_won" : "e2ee_text_commit_lost";
+    assert.ok((asked[ended] ?? 0) >= 1, ended);
+    await until("the device follows its own list", () => follows(b, server), [b]);
+  } finally {
+    stopAll(all);
+  }
+}
+
+test("a commit left staged in the group before: the server has it, and a later recovery signs", { skip: SKIP }, (t) => stagedInTheOlderGroup(t, true));
+
+test("a commit left staged in the group before: the server never got it, and a later recovery signs", { skip: SKIP }, (t) => stagedInTheOlderGroup(t, false));
 
 test("an ordinary key move after a recovery, and the member follows it", { skip: SKIP }, async () => {
   const w = await world();

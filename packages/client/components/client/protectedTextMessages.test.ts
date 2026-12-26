@@ -247,6 +247,9 @@ function harness(o: {
     async landHiddenHistory() {
       throw new Error("unused");
     },
+    async settleOlderStages() {
+      throw new Error("unused");
+    },
     stateOf: () => null,
   };
   return { ...h, port, ops };

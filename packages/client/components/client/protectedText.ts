@@ -131,6 +131,7 @@ import {
   classifySubmit,
   classifyTextEnvelopeError,
   coalescedRefreshReason,
+  commitPage,
   errorTypeOf,
   holdsCurrentGroup,
   isCatchUpDesync,
@@ -145,6 +146,7 @@ import {
   leafMissingSpent,
   leafStaggerMs,
   mergeRefusalPaceEntry,
+  olderStageOutcome,
   ownAddedEntry,
   parkedReplay,
   parseCommitInfo,
@@ -169,6 +171,7 @@ import {
   welcomePending,
   welcomeRefusalOf,
   welcomeRefusalRejoin,
+  wonErrorCounts,
 } from "./protectedTextPolicy.ts";
 import type {
   CancelPendingSeatsResult,
@@ -565,6 +568,12 @@ function nativeErrorOf(err: unknown): NativeError | null {
   if (err.source === "native") return nativeErrorOf(err.error);
   return typeof err.type === "string" ? (err as unknown as NativeError) : null;
 }
+
+/**
+ * What ends a stage of an older group without the server's word on it, the
+ * second time it happens (`#settleOlderStage`).
+ */
+type OlderStageEnd = "won_refused" | "group_refused";
 
 /** The view tag of an error: a known native tag, else "unknown". */
 function viewTagOf(err: unknown): ViewErrorTag {
@@ -1053,6 +1062,11 @@ interface ChannelRec {
   serverGroup: ProtectedTextGroupResponse | null;
   /** The last text_group GET answered a definitive 404. */
   serverGroupMissing: boolean;
+  /**
+   * Whether the latest refresh read the open group (`serverGroup`). A 404 is
+   * no such answer: it covers a channel this device can't see right now too.
+   */
+  openGroupRead: boolean;
   seats: ProtectedSeatsResponse | null;
   rosterMismatchSinceMs: number | null;
   signerLeafMissingRetries: number;
@@ -1163,6 +1177,8 @@ interface ChannelRec {
   welcomeFetch: Promise<StoredWelcomeResult> | null;
   /** S2-D28: the admission pass over stored `join_requests` in flight. */
   storedAdmit: Promise<void> | null;
+  /** The pass over the stages of older groups in flight. */
+  settlingOlder: Promise<void> | null;
   /** F-L13: `port.now()` when this device's last join intent was taken. */
   lastIntentAtMs: number | null;
   /** F-L13: the KeyPackage ref of that intent (FXT2: its exact window). */
@@ -1388,6 +1404,18 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   readonly #stagedPayloads = new Map<string, TextSubmitCommitPayload>();
   /** W4d N4: the resume in flight per group; staging flows await it. */
   readonly #resuming = new Map<string, Promise<boolean>>();
+  /** `#settleOlder`, per group: when it is asked for again. */
+  readonly #olderStageRetry = new Map<
+    string,
+    {
+      channelId: string;
+      epoch: number;
+      failures: number;
+      atMs: number;
+      /** What has happened once, in an earlier refresh. */
+      once: ReadonlySet<OlderStageEnd>;
+    }
+  >();
   /** Deleted message ids (`forget`): a late decrypt never re-adds them. */
   readonly #forgotten = new Set<string>();
   /** Group ids whose create this manager POSTed or re-ran (D21 retry). */
@@ -1506,6 +1534,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       refresh: (channelId, reason) => this.refresh(channelId, reason),
       landHiddenHistory: (channelId, openGroupId) =>
         this.landHiddenHistory(channelId, openGroupId),
+      settleOlderStages: (channelId) => this.settleOlderStages(channelId),
       stateOf: (channelId) => this.stateOf(channelId),
       pinHistory: (channelId) => this.#pinHistory(channelId),
       nativeState: (channelId) => this.#channels.get(channelId)?.native ?? null,
@@ -4344,9 +4373,11 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         rec.seats = fresh;
       }
     }
+    rec.openGroupRead = false;
     if (groupRes !== null && is2xx(groupRes.status)) {
       const g = parseTextGroup(groupRes.body);
       if (g) {
+        rec.openGroupRead = true;
         // (h) A create's 409 names `open_group_id` without a generation
         // (v0/mls.rs `Conflict`); it is indexed here, by the refresh that
         // path runs before any join.
@@ -4605,6 +4636,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       // a routine Update would re-stage over the pending stage.
       this.#maintain(rec);
     }
+    this.#background(this.#settleOlder(rec));
     // Nothing is created, joined or admitted for a channel whose recovery
     // is not read back; the pass that settles it does all of it.
     if (this.#recoveryGuarded(rec)) return;
@@ -4817,6 +4849,9 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       this.#background(this.#firstSightWorker());
     } else if (rec.native.state === "left") {
       // A device that lost its leaf rejoins without waiting for an open.
+      this.#background(this.refresh(rec.id, "start"));
+    } else if (rec.native.staged_groups !== undefined) {
+      // Which of the groups is the open one is for the server to say.
       this.#background(this.refresh(rec.id, "start"));
     }
   }
@@ -7105,19 +7140,31 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
    */
   #resumeStage(rec: ChannelRec): Promise<boolean> {
     const n = rec.native;
+    if (n?.staged_groups?.some((s) => s.group_id === n.group_id)) {
+      // Only in the group the server names as open. Until it has said so,
+      // and where it names another one (`#settleOlder`), the stage stays.
+      const open = this.#openGroup(rec)?.group_id;
+      return open !== undefined && open === n.group_id
+        ? this.#resumeStageOf(rec, open)
+        : Promise.resolve(true);
+    }
     if (
-      this.#disposed ||
-      rec.stripped ||
       !n ||
       n.state !== "active" ||
       n.group_id === null ||
-      this.#busy(n.group_id) ||
       // D21: an unaccepted create's stage is the re-run's to refuse.
       this.#unacceptedCreate(rec) !== null
     ) {
       return Promise.resolve(false);
     }
-    const groupId = n.group_id;
+    return this.#resumeStageOf(rec, n.group_id);
+  }
+
+  /** `#resumeStage` for `groupId`, which native holds as `active`. */
+  #resumeStageOf(rec: ChannelRec, groupId: string): Promise<boolean> {
+    if (this.#disposed || rec.stripped || this.#busy(groupId)) {
+      return Promise.resolve(false);
+    }
     // Counted synchronously, before any await: one resume per group.
     this.#busyEnter(groupId);
     const run = this.#resumeStageInner(rec, groupId).finally(() => {
@@ -7127,6 +7174,230 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     // N4: a staging flow arriving meanwhile waits for this resume.
     this.#resuming.set(groupId, run);
     return run;
+  }
+
+  /**
+   * `GroupOps.settleOlderStages`: a refresh where native names a group that
+   * may be an older one and is due, for the server has to say which is open;
+   * then the end of the pass it began, or of one under way.
+   */
+  async settleOlderStages(channelId: string): Promise<void> {
+    const rec = await this.#register(channelId);
+    const n = await this.#readState(rec);
+    const due = (n?.staged_groups ?? []).some(
+      ({ group_id: id }) =>
+        (id !== n?.group_id || id !== rec.serverGroup?.group_id) &&
+        !this.#busy(id) &&
+        this.#olderStageDue(id),
+    );
+    if (due) await this.refresh(channelId, "commit");
+    if (rec.settlingOlder !== null) await rec.settlingOlder;
+  }
+
+  /**
+   * The channel's open group, as the latest refresh read it. The server says
+   * which it is, not the local generation: the newest group held may be a
+   * create it never took. Null when that refresh did not learn it: nothing
+   * can be told apart as older then, and nothing is resumed or ended.
+   */
+  #openGroup(rec: ChannelRec): ProtectedTextGroupResponse | null {
+    return rec.openGroupRead ? rec.serverGroup : null;
+  }
+
+  /**
+   * Ends the commits this device left staged in groups that are not open any
+   * more. A device that joins a newer group keeps the older one `active` with
+   * its stage, and native signs no recovery while there is one. Only what
+   * native names is looked at: a stage in a `poisoned` group is not named and
+   * holds nothing up. The open group's own stage is resumed as ever, also
+   * where a newer one is held here. One pass per channel at a time, one
+   * question per group; a group with a commit flow or a resume of its own is
+   * left to that. Never rejects except on dispose.
+   */
+  #settleOlder(rec: ChannelRec): Promise<void> {
+    if (rec.settlingOlder !== null) return rec.settlingOlder;
+    const open = this.#openGroup(rec);
+    if (this.#disposed || rec.stripped || open === null) {
+      return Promise.resolve();
+    }
+    const staged = rec.native?.staged_groups ?? [];
+    const older = staged.filter((s) => s.group_id !== open.group_id);
+    if (
+      open.group_id !== rec.native?.group_id &&
+      older.length < staged.length
+    ) {
+      this.#background(this.#resumeStageOf(rec, open.group_id));
+    }
+    if (older.length === 0) return Promise.resolve();
+    const run = (async () => {
+      // Asked at most once, and only after a refusal (`#settleOlderStage`).
+      let shown: Promise<boolean> | null = null;
+      const openShown = () => (shown ??= this.#showsCommits(open));
+      let settled = false;
+      for (const { group_id: groupId, epoch } of older) {
+        if (this.#busy(groupId) || !this.#olderStageDue(groupId)) continue;
+        this.#busyEnter(groupId);
+        const one = this.#settleOlderStage(
+          rec,
+          groupId,
+          epoch,
+          openShown,
+        ).finally(() => {
+          this.#busyLeave(groupId);
+          this.#resuming.delete(groupId);
+        });
+        // N4, as in `#resumeStageOf`.
+        this.#resuming.set(groupId, one);
+        if (await one) settled = true;
+      }
+      if (!settled) return;
+      await this.#readState(rec);
+      this.#emit(rec);
+    })().finally(() => {
+      rec.settlingOlder = null;
+    });
+    rec.settlingOlder = run;
+    return run;
+  }
+
+  /** Whether the server serves this device the open group's commits now. */
+  async #showsCommits(open: ProtectedTextGroupResponse): Promise<boolean> {
+    const r = await this.#api(
+      "GET",
+      `/mls/groups/${open.group_id}/commits?from_epoch=${open.current_epoch}`,
+    );
+    return r !== null && is2xx(r.status) && commitPage(r.body) !== null;
+  }
+
+  /**
+   * One of them: the server's row for its epoch decides. Its bytes are never
+   * POSTed. Of a won commit nothing but the committer's link is used, its
+   * roster is nobody's any more. True once native holds no stage there;
+   * otherwise it is asked for again, backed off.
+   *
+   * Two ends so that it does not hold a recovery up for good: a group the
+   * server refuses while it serves the open one (`openShown`) is gone, and a
+   * won commit whose merge can never succeed is no use. Either is given up
+   * the second time, which is a later refresh (`#olderStageDue`).
+   */
+  async #settleOlderStage(
+    rec: ChannelRec,
+    groupId: string,
+    epoch: number,
+    openShown: () => Promise<boolean>,
+  ): Promise<boolean> {
+    const again = (why: OlderStageEnd) =>
+      this.#olderStageRetry.get(groupId)?.once.has(why) === true;
+    const retry = (waitMs: number | null) => {
+      const last = this.#olderStageRetry.get(groupId);
+      const failures = last?.failures ?? 0;
+      this.#olderStageRetry.set(groupId, {
+        channelId: rec.id,
+        epoch,
+        failures: failures + 1,
+        atMs: this.#port.now() + (waitMs ?? publishBackoffMs(failures)),
+        // Its second time need not be the next refresh.
+        once: new Set([...(last?.once ?? []), ...(end === null ? [] : [end])]),
+      });
+      return false;
+    };
+    let end: OlderStageEnd | null = null;
+    try {
+      const pending = await this.#enqueue(rec.id, () =>
+        this.#invoke("e2ee_text_pending_commit", { groupId }),
+      );
+      if (pending !== null) {
+        const r = await this.#api(
+          "GET",
+          `/mls/groups/${groupId}/commits?from_epoch=${epoch}`,
+        );
+        const outcome = olderStageOutcome(
+          r,
+          this.#submitCtx(
+            groupId,
+            {
+              device_id: this.#port.selfDeviceId,
+              epoch,
+              commit: pending.commit_b64,
+            },
+            false,
+            null,
+          ),
+        );
+        this.#log("info", "commit staged in an older group", {
+          groupId,
+          epoch,
+          outcome: outcome.kind,
+        });
+        if (outcome.kind === "refused" && (await openShown())) {
+          end = "group_refused";
+        }
+        if (
+          outcome.kind === "unknown" ||
+          (outcome.kind === "refused" && (end === null || !again(end)))
+        ) {
+          return retry(r === null ? null : retryAfterMs(r));
+        }
+        await this.#enqueue(rec.id, async () => {
+          if (outcome.kind === "won") {
+            try {
+              const out = await this.#invoke("e2ee_text_commit_won", {
+                groupId,
+                wonEpoch: epoch,
+                storedCommitB64: outcome.storedCommitB64,
+                rejoinIntents: outcome.rejoinIntents,
+                removedReasons: outcome.removedReasons,
+              });
+              this.#putWonLink(rec, out);
+              return;
+            } catch (err) {
+              const tag = viewTagOf(err);
+              // With these two native has moved the group on.
+              if (
+                tag === "own_commit_mismatch" ||
+                tag === "replayed_rejoin_intent"
+              ) {
+                return;
+              }
+              if (!wonErrorCounts(err)) throw err;
+              end = "won_refused";
+              if (!again(end)) throw err;
+            }
+          }
+          await this.#invoke("e2ee_text_commit_lost", { groupId });
+        });
+      }
+    } catch (err) {
+      if (isDisposed(err)) throw err;
+      this.#log("warn", "older group's stage not settled", {
+        groupId,
+        type: viewTagOf(err),
+      });
+      return retry(null);
+    }
+    this.#olderStageRetry.delete(groupId);
+    this.#stagedPayloads.delete(groupId);
+    this.#port.store.delete(this.#stageKey(groupId));
+    return true;
+  }
+
+  #olderStageDue(groupId: string): boolean {
+    const retry = this.#olderStageRetry.get(groupId);
+    return retry === undefined || this.#port.now() >= retry.atMs;
+  }
+
+  /** What was noted for a stage ends with it. */
+  #dropOlderStageRetries(rec: ChannelRec, n: TextChannelState): void {
+    for (const [groupId, retry] of this.#olderStageRetry) {
+      if (
+        retry.channelId === rec.id &&
+        !n.staged_groups?.some(
+          (s) => s.group_id === groupId && s.epoch === retry.epoch,
+        )
+      ) {
+        this.#olderStageRetry.delete(groupId);
+      }
+    }
   }
 
   /** N1: the persisted full body of this stage, or null (never guessed). */
@@ -7552,6 +7823,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         native: null,
         serverGroup: null,
         serverGroupMissing: false,
+        openGroupRead: false,
         seats: null,
         rosterMismatchSinceMs: null,
         signerLeafMissingRetries: 0,
@@ -7596,6 +7868,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         joinEventResetAtMs: null,
         welcomeFetch: null,
         storedAdmit: null,
+        settlingOlder: null,
         lastIntentAtMs: null,
         lastIntentRef: null,
         ownIntentSeen: null,
@@ -7748,6 +8021,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       } else {
         rec.rosterMismatchSinceMs = null;
       }
+      this.#dropOlderStageRetries(rec, n);
       this.#replayIfSettled(rec);
       // S4: only here, on a state native just answered; a failed read
       // (below) reports no history policy at all.

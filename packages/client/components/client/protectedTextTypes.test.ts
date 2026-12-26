@@ -1436,6 +1436,7 @@ const S4_STRUCTS: {
       history_time_limit: true,
       recovery_pending: true,
       boundary_unchecked: true,
+      staged_groups: true,
     },
     {
       owner_alert: true,
@@ -1446,6 +1447,7 @@ const S4_STRUCTS: {
       history_time_limit: true,
       recovery_pending: true,
       boundary_unchecked: true,
+      staged_groups: true,
     },
   ],
   HistoryFloor: [{ group_id: true, epoch: true, stopped: true }, {}],

@@ -2989,8 +2989,8 @@ async function settleOnce(
  * server makes under no circumstances, still held.
  *
  * - `mls_group_not_found`: the open group is a newer one (native derived its
- *   id itself), so the held one is over. It is left, as the ordinary join of
- *   the newer group would have it.
+ *   id itself), so the held one is over. It is left here: a join of the newer
+ *   group does not do that, the held one would stay `active` beside it.
  * - `malformed_text_payload` without an open group: the server never got the
  *   first group this device made (text groups are only ever replaced, never
  *   closed). It is sent now, by the owner's own run only. The server may
@@ -3500,8 +3500,14 @@ type RecoveryStep =
   /**
    * `refused`: a list that was already signed was refused by the server.
    * `overtaken`: the channel changed after the owner had reviewed it.
+   * `refusal`: native's answer that said so, for when it says it again.
    */
-  | { kind: "restart"; refused?: true; overtaken?: true };
+  | {
+      kind: "restart";
+      refused?: true;
+      overtaken?: true;
+      refusal?: unknown;
+    };
 
 /**
  * `RecoveryFlows.run`: owner recovery on this device, or the resume of one
@@ -3571,9 +3577,14 @@ async function recoverySteps(
       break;
   }
 
+  let outdated = false;
   for (let n = 0; n < RECOVERY_RESTARTS; n++) {
     const step = await signAndPublish(ctx, plan, restarted, overtaken);
     if (step.kind !== "restart") return step;
+    if (step.refusal !== undefined) {
+      if (outdated) throw step.refusal;
+      outdated = true;
+    }
     restarted ||= step.refused === true;
     overtaken ||= restarted || step.overtaken === true;
   }
@@ -3899,22 +3910,23 @@ async function readPeople(
   return names;
 }
 
-/** A group of the channel holds a commit of this device with no answer yet. */
-async function ownCommitOpen(
-  ctx: Ctx,
-  group: OpenGroup | null,
-): Promise<boolean> {
+/**
+ * A group of the channel holds a commit of this device with no answer yet:
+ * native names those groups. A shell that names none may not know the field,
+ * so the newest group is looked at too, while it is `active`: in a
+ * `poisoned` one such a commit never ends and holds nothing up.
+ */
+async function ownCommitOpen(ctx: Ctx): Promise<boolean> {
   try {
     const n = await ctx.port.invoke("e2ee_text_state", {
       channelId: ctx.channelId,
     });
-    for (const groupId of new Set([n.group_id, group?.groupId])) {
-      if (typeof groupId !== "string") continue;
-      const staged = await ctx.port.invoke("e2ee_text_pending_commit", {
-        groupId,
-      });
-      if (staged !== null) return true;
-    }
+    if (n.staged_groups !== undefined) return n.staged_groups.length > 0;
+    if (n.group_id === null || n.state !== "active") return false;
+    const staged = await ctx.port.invoke("e2ee_text_pending_commit", {
+      groupId: n.group_id,
+    });
+    return staged !== null;
   } catch {
     // Not known: native is asked again and says what it says
   }
@@ -3925,12 +3937,15 @@ async function ownCommitOpen(
  * Asks native to sign, once no commit of this device is on its way. Native
  * says `busy` to three things alike: such a commit, another open dialog, and
  * the pause after a declined one. It keeps only the first where the app can
- * read it, and that one ends by itself, so it is waited for. Native shows no
- * page before it says `busy`, and the token stays good.
+ * read it, and that one ends by itself, so it is waited for. The token stays
+ * good. Native looks for such a commit before its first page and again after
+ * the last one: said then, the owner sees the pages a second time.
+ *
+ * One in the newest group ends with the app's own work on that group. One in
+ * an older group has no such work left, so it is settled from here.
  */
 async function signWhenFree(
   ctx: Ctx,
-  group: OpenGroup | null,
   sign: () => Promise<RecoverSigned>,
 ): Promise<{ out: RecoverSigned } | { busy: RecoveryResult }> {
   let waits = 0;
@@ -3941,12 +3956,13 @@ async function signWhenFree(
       if (nativeTag(e) !== "busy") throw e;
     }
     let waited = false;
-    while (await ownCommitOpen(ctx, group)) {
+    while (await ownCommitOpen(ctx)) {
       if (waits === OWN_COMMIT_WAITS) {
         return { busy: { kind: "busy", settling: true } };
       }
       waits += 1;
       waited = true;
+      await ctx.ops.settleOlderStages(ctx.channelId);
       await pause(ctx, OWN_COMMIT_WAIT_MS);
     }
     if (waited) continue;
@@ -3976,6 +3992,7 @@ async function signAndPublish(
   if (sessionId === null || sessionId === "") {
     throw clientFailure("recovery_unavailable");
   }
+  await ctx.ops.settleOlderStages(ctx.channelId);
   const own = await freshOwnDevices(ctx);
   const group = await readOpenGroup(ctx);
   const snap = await readSeats(ctx);
@@ -3987,13 +4004,14 @@ async function signAndPublish(
     return { kind: "restart" };
   }
   if (
-    answer.kind === "not_needed" &&
+    (answer.kind === "not_needed" || answer.kind === "asked_to_join") &&
     overtaken &&
     snap.list !== null &&
     !isOwn(ctx, snap.list)
   ) {
     // Another device of this account got there first: that is what the owner
-    // is told, not that there was nothing to do.
+    // is told, not that there was nothing to do, nor that this device has no
+    // place yet in the group of the other one, which lets it in by itself.
     return { kind: "other_device", deviceIds: [] };
   }
   if (answer.kind !== "review") return answer;
@@ -4057,7 +4075,7 @@ async function signAndPublish(
   try {
     let out: RecoverSigned;
     try {
-      const signed = await signWhenFree(ctx, group, () =>
+      const signed = await signWhenFree(ctx, () =>
         recovery.invoke("e2ee_text_seat_list_recover_commit", {
           userId: port.selfUserId,
           input: {
@@ -4090,6 +4108,16 @@ async function signAndPublish(
         (err?.type === "invalid_argument" && err.field === "token")
       ) {
         return { kind: "restart", overtaken: true };
+      }
+      // This device followed a newer list since the review, so the one that
+      // was reviewed looks like an old one to native. The next preview is made
+      // over a fresh read: a server that does serve an old list is refused
+      // there, and the owner is told that.
+      if (
+        err?.type === "recovery_refused_rollback" ||
+        err?.type === "recovery_refused_changed"
+      ) {
+        return { kind: "restart", overtaken: true, refusal: e };
       }
       throw e;
     }

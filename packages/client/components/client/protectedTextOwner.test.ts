@@ -57,6 +57,7 @@ import type {
   SignedSeatList,
   TextApiResponse,
   TextChannelState,
+  TextGroupState,
 } from "./protectedTextTypes.ts";
 import { NATIVE_ERROR_TAGS } from "./protectedTextTypes.ts";
 
@@ -298,6 +299,10 @@ function harness(opts: {
     async landHiddenHistory(ch, openGroupId) {
       h.opsLog.push(["landHiddenHistory", ch, openGroupId]);
       h.trace.push("landHiddenHistory");
+    },
+    async settleOlderStages(ch) {
+      h.opsLog.push(["settleOlderStages", ch]);
+      h.trace.push("settleOlderStages");
     },
     stateOf: () =>
       opts.state === null || opts.state === undefined
@@ -5651,7 +5656,10 @@ test("recovery read-back: this device's own list in its own group that moved on 
     w.h.trace.filter((t) => t === "e2ee_text_seat_list_verify").length,
     2,
   );
-  assert.deepEqual(w.h.opsLog, [["catchUp", CH, 3, G_NEXT]]);
+  assert.deepEqual(
+    w.h.opsLog.filter(([name]) => name !== "settleOlderStages"),
+    [["catchUp", CH, 3, G_NEXT]],
+  );
   assert.equal(w.broken, 0);
 });
 
@@ -6719,23 +6727,29 @@ test("recovery: declined, busy and a dropped token leave nothing behind", async 
 });
 
 test("recovery: a commit of this device that is still on its way is waited for, then the pages are asked for again", async () => {
-  // The group held here, or the open one: they differ.
-  for (const staged of [G_LOST, G_NEXT]) {
+  // Named by the engine, in any group; or by a shell that names none, read
+  // from the newest one.
+  for (const named of [true, false]) {
     let looks = 0;
-    const w = world({
+    const w: World = world({
       over: {
         [RECOVER.commit]: () => {
           if (looks < 4) throw { type: "busy" };
           return undefined;
         },
+        state: () => {
+          if (!named || cmds(w.h, RECOVER.commit).length === 0) {
+            return undefined;
+          }
+          return ++looks < 4 ? stagedState(G_FIRST) : undefined;
+        },
         [PENDING_COMMIT]: () => {
-          const { groupId } = w.h.invokes.at(-1)!.args;
-          if (groupId !== staged) return null;
+          if (named) return null;
+          assert.deepEqual(w.h.invokes.at(-1)!.args, { groupId: G_LOST });
           return ++looks < 4 ? { epoch: 2, commit_b64: "C" } : null;
         },
       },
     });
-    w.group!.group_id = G_NEXT;
     assert.deepEqual(await w.run(), { kind: "done" });
     assert.equal(cmds(w.h, RECOVER.commit).length, 2);
     assert.equal(
@@ -6747,6 +6761,92 @@ test("recovery: a commit of this device that is still on its way is waited for, 
     // Nobody is let in while it waits.
     assert.deepEqual(w.signing, [true, false]);
   }
+});
+
+/** The engine's state naming `groupId` as holding a staged commit. */
+const stagedState = (groupId: string, state: TextGroupState = "active") => ({
+  ...nativeState([{ user_id: ME, device_id: MY_DEV }]),
+  group_id: G_LOST,
+  generation: 2,
+  state,
+  staged_groups: [{ group_id: groupId, generation: 0, epoch: 5 }],
+});
+
+test("recovery: a commit staged in an older group is settled before the engine is asked, and while the run waits for it", async () => {
+  // Before the preview: it is settled there and the pages come once.
+  const w: World = world({
+    over: {
+      state: () => (open ? stagedState(G_FIRST) : undefined),
+      [RECOVER.commit]: () => {
+        if (open) throw { type: "busy" };
+        return undefined;
+      },
+    },
+  });
+  let open = true;
+  w.h.ops.settleOlderStages = async (ch) => {
+    assert.equal(ch, CH);
+    w.h.trace.push("settleOlderStages");
+    open = false;
+  };
+  assert.deepEqual(await w.run(), { kind: "done" });
+  assert.equal(cmds(w.h, RECOVER.commit).length, 1);
+  assert.equal(count(w.h, "settleOlderStages"), 1);
+  assert.ok(
+    w.h.trace.indexOf("settleOlderStages") < w.h.trace.indexOf(RECOVER.preview),
+  );
+  assert.equal(w.h.sleeps.includes(OWN_COMMIT_WAIT_MS), false);
+
+  // The server did not answer at first: asked again while it waits.
+  let tries = 0;
+  const late: World = world({
+    over: {
+      state: () => (tries < 3 ? stagedState(G_FIRST) : undefined),
+      [RECOVER.commit]: () => {
+        if (tries < 3) throw { type: "busy" };
+        return undefined;
+      },
+    },
+  });
+  late.h.ops.settleOlderStages = async () => {
+    tries += 1;
+  };
+  assert.deepEqual(await late.run(), { kind: "done" });
+  assert.equal(tries, 3);
+  assert.equal(cmds(late.h, RECOVER.commit).length, 2);
+  assert.equal(late.reviews.length, 1);
+
+  // Never settled: the wait ends as for any commit on its way.
+  const never = world({
+    over: {
+      state: () => stagedState(G_FIRST),
+      [RECOVER.commit]: () => {
+        throw { type: "busy" };
+      },
+    },
+  });
+  assert.deepEqual(await never.run(), { kind: "busy", settling: true });
+  assert.equal(count(never.h, "settleOlderStages"), OWN_COMMIT_WAITS + 1);
+});
+
+test("recovery: a commit left staged in a poisoned group is not waited for", async () => {
+  const w = world({
+    over: {
+      state: () => {
+        const { staged_groups: _, ...poisoned } = stagedState(
+          G_LOST,
+          "poisoned",
+        );
+        return poisoned;
+      },
+      [PENDING_COMMIT]: () => ({ epoch: 2, commit_b64: "C" }),
+      [RECOVER.commit]: () => {
+        throw { type: "busy" };
+      },
+    },
+  });
+  assert.deepEqual(await w.run(), { kind: "busy" }, "a dialog, not a commit");
+  assert.equal(w.h.sleeps.includes(OWN_COMMIT_WAIT_MS), false);
 });
 
 test("recovery: a commit that stays on its way ends the wait, and the owner is told that, not of a dialog", async () => {
@@ -6817,6 +6917,8 @@ test("recovery: overtaken after the review, the owner is told that another devic
     if (n > 1) throw { type: "recovery_not_needed" };
     return undefined;
   };
+  // The other device has not let this one into its group yet.
+  const noPlace = (n: number) => (n > 1 ? { outcome: "ask_admit" } : undefined);
   for (const own of [false, true]) {
     const other = lostList({
       version: 5,
@@ -6839,17 +6941,41 @@ test("recovery: overtaken after the review, the owner is told that another devic
     assert.deepEqual(await refused.run(), want);
     assert.equal(refused.signs, 1);
     assert.equal(refused.entry(), null);
-    // Followed here while the native pages were open.
-    const during = world({
+    // Followed here while the review or the native pages were open, or the
+    // token is gone.
+    for (const error of [
+      { type: "recovery_refused_rollback", channel_id: CH },
+      { type: "recovery_refused_changed", channel_id: CH },
+      { type: "seat_list_behind", channel_id: CH, have: 4, need: 5 },
+      { type: "invalid_argument", field: "token" },
+    ]) {
+      const during = world({
+        over: {
+          [RECOVER.preview]: notNeeded,
+          [RECOVER.commit]: () => {
+            during.list = other;
+            throw error;
+          },
+        },
+      });
+      assert.deepEqual(await during.run(), want, error.type);
+      assert.equal(during.reviews.length, 1);
+      assert.equal(during.entry(), null);
+      assert.equal(puts(during.h).length, 0);
+    }
+    const outside = world({
       over: {
-        [RECOVER.preview]: notNeeded,
+        [RECOVER.preview]: noPlace,
         [RECOVER.commit]: () => {
-          during.list = other;
-          throw { type: "seat_list_behind", channel_id: CH, have: 4, need: 5 };
+          outside.list = other;
+          throw { type: "recovery_refused_rollback", channel_id: CH };
         },
       },
     });
-    assert.deepEqual(await during.run(), want);
+    assert.deepEqual(
+      await outside.run(),
+      own ? { kind: "asked_to_join" } : want,
+    );
     // Signed in an earlier run, and refused when this one sent it again.
     const resumed = world({
       createFails: [{ source: "transport" }],
@@ -6877,6 +7003,55 @@ test("recovery: overtaken after the review, the owner is told that another devic
     },
   });
   assert.deepEqual(await first.run(), { kind: "not_needed" });
+});
+
+test("recovery: a refusal of the reviewed list starts over once; an old list that is really served is refused with its own reason", async () => {
+  for (const type of [
+    "recovery_refused_rollback",
+    "recovery_refused_changed",
+  ]) {
+    const refused = { type, channel_id: CH };
+    const said = { source: "native", error: refused };
+    // The fresh preview refuses what the server serves: no second review.
+    const served = world({
+      over: {
+        [RECOVER.preview]: (n) => {
+          if (n > 1) throw refused;
+          return undefined;
+        },
+        [RECOVER.commit]: () => {
+          throw refused;
+        },
+      },
+    });
+    await assert.rejects(served.run(), said);
+    assert.equal(served.reviews.length, 1);
+    // Refused after a second review too: said, not asked without end.
+    const again = world({
+      over: {
+        [RECOVER.commit]: () => {
+          throw refused;
+        },
+      },
+    });
+    await assert.rejects(again.run(), said);
+    assert.equal(again.reviews.length, 2);
+    // The list changed and can still be recovered here.
+    const once = world({
+      over: {
+        [RECOVER.commit]: (n) => {
+          if (n === 1) throw refused;
+          return undefined;
+        },
+      },
+    });
+    assert.deepEqual(await once.run(), { kind: "done" });
+    assert.equal(once.reviews.length, 2);
+    for (const w of [served, again]) {
+      assert.equal(puts(w.h).length, 0);
+      assert.equal(w.entry(), null);
+    }
+  }
 });
 
 test("recovery: what the engine answers instead of a review", async () => {

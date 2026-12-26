@@ -81,6 +81,7 @@ import {
   SIGNER_LEAF_MISSING_BUDGET,
   WELCOME_FETCH_AFTER_MS,
   WELCOME_PIN_DEVICES_MAX,
+  wonErrorCounts,
 } from "./protectedTextPolicy.ts";
 import type {
   FileMeta,
@@ -2860,6 +2861,696 @@ test("W4d N1 (C-N1a): a stage without its persisted full body is NEVER resubmitt
   ]);
   assert.equal(env2.api$("POST", /\/commits$/).length, 0);
   m2.dispose();
+});
+
+/**
+ * This device holds G1, and G0 is still `active` with a commit staged at
+ * epoch 4, as after a join of the newer group.
+ */
+function stagedInOlder(env: Env, staged = { epoch: 4, commit_b64: "OLD" }) {
+  let stage: PendingCommit | null = staged;
+  const newer = (over: Partial<TextChannelState> = {}) =>
+    st({ group_id: G1, generation: 1, epoch: 1, ...over });
+  env.states.set(
+    CH,
+    newer({ staged_groups: [{ group_id: G0, generation: 0, epoch: 4 }] }),
+  );
+  env.group = groupBody({ group_id: G1, generation: 1, current_epoch: 1 });
+  env.seats = seatsBody({ as_of_group_id: G1, as_of_epoch: 1 });
+  env.storeMap.set(
+    stageKey(),
+    JSON.stringify({ device_id: DEV, epoch: 4, commit: "OLD", added: [] }),
+  );
+  const end = () => {
+    stage = null;
+    env.states.set(CH, newer());
+  };
+  env.handlers.e2ee_text_pending_commit = ({ groupId }) =>
+    groupId === G0 ? stage : null;
+  env.handlers.e2ee_text_commit_won = (a) => {
+    assert.equal(a.groupId, G0);
+    end();
+    // Of a roster nobody uses any more.
+    return outcome({
+      epoch: a.wonEpoch,
+      added: [{ user_id: PEER, device_id: "dev-old" }],
+      new_devices: [{ user_id: PEER, device_id: "dev-old" }],
+      off_list: [PEER],
+      removed_self: true,
+    });
+  };
+  env.handlers.e2ee_text_commit_lost = ({ groupId }) => {
+    assert.equal(groupId, G0);
+    end();
+    return null;
+  };
+  return { end };
+}
+
+const BUSY_ERROR = { type: "busy" };
+
+/** Requests for the older group's rows; nothing else of it is asked for. */
+const olderReads = (env: Env) => {
+  const all = env.apiCalls.filter((c) => c.path.includes(G0));
+  for (const c of all) {
+    assert.equal(
+      `${c.method} ${c.path}`,
+      `GET /mls/groups/${G0}/commits?from_epoch=4`,
+    );
+  }
+  return all.length;
+};
+
+test("a commit staged in an older group: this device's row on the server is merged with the row's own values, at start and on a refresh", async () => {
+  const intent = joinRequest("REJOIN");
+  const label = { user_id: PEER, device_id: PEER_DEV, reason: "rejoin" };
+  for (const how of ["start", "refresh", "called"] as const) {
+    const env = new Env();
+    stagedInOlder(env);
+    env.rows.push({
+      ...ownRow(4, "STORED"),
+      rejoin_intents: [intent],
+      removed_reasons: [label],
+    });
+    const m = make(env);
+    if (how === "start") {
+      m.channelProtected(CH);
+      await env.advance(0);
+      await m.start();
+    } else if (how === "refresh") {
+      await m.refresh(CH, "open");
+    } else {
+      // Beside the pass the refresh began.
+      await m.refresh(CH, "open");
+      await Promise.all([m.settleOlderStages(CH), m.settleOlderStages(CH)]);
+    }
+    await env.advance(0);
+    assert.deepEqual(
+      env.calls("e2ee_text_commit_won"),
+      [
+        {
+          groupId: G0,
+          wonEpoch: 4,
+          storedCommitB64: "STORED",
+          rejoinIntents: [intent],
+          removedReasons: [label],
+        },
+      ],
+      how,
+    );
+    assert.equal(olderReads(env), 1, how);
+    assert.equal(env.calls("e2ee_text_commit_lost").length, 0, how);
+    assert.equal(env.storeMap.has(stageKey()), false, "its body is dropped");
+    // Nothing of that roster is acted on.
+    assert.equal(env.calls("e2ee_text_join").length, 0, how);
+    assert.equal(env.calls("e2ee_text_remove").length, 0, how);
+    assert.equal(m.stateOf(CH)?.native?.staged_groups, undefined, how);
+    await m.refresh(CH, "interval");
+    await env.advance(0);
+    assert.equal(olderReads(env), 1, "over");
+    m.dispose();
+  }
+});
+
+test("a commit staged in an older group: native's two refusals that moved the group on end it too, a passing one is tried again", async () => {
+  for (const type of ["own_commit_mismatch", "replayed_rejoin_intent"]) {
+    const env = new Env();
+    const { end } = stagedInOlder(env);
+    env.rows.push(ownRow(4, "STORED"));
+    env.handlers.e2ee_text_commit_won = () => {
+      end();
+      throw { type, group_id: G0, epoch: 4 };
+    };
+    const m = make(env);
+    await m.refresh(CH, "open");
+    await env.advance(0);
+    assert.equal(env.storeMap.has(stageKey()), false, type);
+    assert.equal(env.calls("e2ee_text_join").length, 0, type);
+    assert.equal(m.stateOf(CH)?.native?.staged_groups, undefined, type);
+    m.dispose();
+  }
+  const env = new Env();
+  stagedInOlder(env);
+  env.rows.push(ownRow(4, "STORED"));
+  const won = env.handlers.e2ee_text_commit_won!;
+  env.handlers.e2ee_text_commit_won = (a) => {
+    if (env.calls("e2ee_text_commit_won").length === 1) throw { type: "busy" };
+    return won(a);
+  };
+  const m = make(env);
+  await m.refresh(CH, "open");
+  await env.advance(0);
+  assert.equal(env.storeMap.has(stageKey()), true);
+  await env.advance(60_000);
+  await m.refresh(CH, "interval");
+  await env.advance(0);
+  assert.equal(env.calls("e2ee_text_commit_won").length, 2);
+  assert.equal(env.storeMap.has(stageKey()), false);
+  m.dispose();
+});
+
+test("a commit staged in an older group is given up, never sent, where the server shows another device's row or none", async () => {
+  const answers: [string, (env: Env) => void][] = [
+    [
+      "another device's row",
+      (env) =>
+        env.rows.push({
+          ...ownRow(4, "THEIRS"),
+          committer: { user_id: OWNER, device_id: OWNER_DEV },
+        }),
+    ],
+    [
+      "another device of this user",
+      (env) =>
+        env.rows.push({
+          ...ownRow(4, "THEIRS"),
+          committer: { user_id: SELF, device_id: "dev-self-2" },
+        }),
+    ],
+    ["no row", () => undefined],
+    ["only later rows are kept", (env) => env.rows.push(ownRow(6, "LATER"))],
+  ];
+  for (const [name, answer] of answers) {
+    const env = new Env();
+    stagedInOlder(env);
+    answer(env);
+    const m = make(env);
+    await m.refresh(CH, "open");
+    await env.advance(0);
+    assert.deepEqual(
+      env.calls("e2ee_text_commit_lost"),
+      [{ groupId: G0 }],
+      name,
+    );
+    assert.equal(env.calls("e2ee_text_commit_won").length, 0, name);
+    assert.equal(env.calls("e2ee_text_process").length, 0, "no winner is fed");
+    assert.equal(env.calls("e2ee_text_mark_left").length, 0, name);
+    assert.equal(olderReads(env), 1, name);
+    assert.equal(env.storeMap.has(stageKey()), false, name);
+    m.dispose();
+  }
+});
+
+test("a commit staged in an older group is kept while the server does not say: asked again at a later refresh, not before its wait", async () => {
+  const answers: [string, TextApiResponse | "transport"][] = [
+    ["transport", "transport"],
+    ["500", ok({ type: "InternalError" }, 500)],
+    ["maintenance", ok({ type: "FeatureDisabled", feature: "e2ee" }, 400)],
+    ["invalid", ok({ type: "FailedValidation" }, 400)],
+    ["signed out", ok({ type: "InvalidSession" }, 401)],
+    ["malformed", ok({ commits: "none", current_epoch: 4 })],
+    ["malformed epoch", ok({ commits: [], current_epoch: "4" })],
+    ["malformed row", ok({ commits: [{ epoch: 4 }], current_epoch: 4 })],
+    [
+      "another group's row",
+      ok({
+        commits: [{ ...ownRow(4, "OLD"), group_id: G1 }],
+        current_epoch: 4,
+      }),
+    ],
+    ["429", { ...ok({ retry_after: 30_000 }, 429), resetAfterMs: 30_000 }],
+  ];
+  for (const [name, answer] of answers) {
+    const env = new Env();
+    stagedInOlder(env);
+    let down = true;
+    env.routes.push((method, path) =>
+      down && path.includes(G0) ? answer : undefined,
+    );
+    env.rows.push(ownRow(4, "STORED"));
+    const m = make(env);
+    await m.refresh(CH, "open");
+    await env.advance(0);
+    await m.refresh(CH, "manual");
+    await env.advance(0);
+    assert.equal(olderReads(env), 1, `${name}: not again at once`);
+    if (name === "429") {
+      await env.advance(20_000);
+      await m.refresh(CH, "manual");
+      await env.advance(0);
+      assert.equal(olderReads(env), 1, "the server said when");
+    }
+    // However often it says so.
+    for (let i = 2; i <= 4; i++) {
+      await env.advance(60_000);
+      await m.refresh(CH, "interval");
+      await env.advance(0);
+      assert.equal(olderReads(env), i, name);
+    }
+    assert.equal(env.calls("e2ee_text_commit_lost").length, 0, name);
+    assert.equal(env.calls("e2ee_text_commit_won").length, 0, name);
+    assert.equal(env.storeMap.has(stageKey()), true, name);
+    down = false;
+    await env.advance(60_000);
+    await m.refresh(CH, "interval");
+    await env.advance(0);
+    assert.equal(olderReads(env), 5, name);
+    assert.equal(env.calls("e2ee_text_commit_won").length, 1, name);
+    assert.equal(env.calls("e2ee_text_commit_lost").length, 0, name);
+    m.dispose();
+  }
+  // Each failure in a row waits longer than the one before.
+  const env = new Env();
+  stagedInOlder(env);
+  env.routes.push((method, path) =>
+    path.includes(G0) ? "transport" : undefined,
+  );
+  const m = make(env);
+  for (let i = 0; i < 40; i++) {
+    await m.refresh(CH, "manual");
+    await env.advance(1_000);
+  }
+  assert.ok(olderReads(env) <= 8, `asked ${olderReads(env)} times in 40 s`);
+  m.dispose();
+});
+
+test("a commit staged in an older group the server refuses: given up only while it serves the open group's commits", async () => {
+  const at0 = `/mls/groups/${G0}/commits?from_epoch=4`;
+  const at1 = `/mls/groups/${G1}/commits?from_epoch=1`;
+  for (const [status, type] of [
+    [404, "NotFound"],
+    [403, "NotSeated"],
+  ] as const) {
+    for (const [name, open] of [
+      ["refused too", ok({ type }, status)],
+      ["maintenance", ok({ type: "FeatureDisabled", feature: "e2ee" }, 400)],
+      ["transport", "transport"],
+      ["malformed", ok({ commits: null, current_epoch: 1 })],
+    ] as [string, TextApiResponse | "transport"][]) {
+      const env = new Env();
+      stagedInOlder(env);
+      let hidden = true;
+      env.routes.push((method, path) => {
+        if (path === at0) return ok({ type }, status);
+        return path === at1 && hidden ? open : undefined;
+      });
+      const m = make(env);
+      await m.refresh(CH, "open");
+      await env.advance(0);
+      assert.equal(env.api$("GET", /from_epoch=1$/).length, 1, name);
+      assert.equal(env.calls("e2ee_text_commit_lost").length, 0, name);
+      hidden = false;
+      // The first time is no proof yet; the second is a later refresh.
+      for (const reason of ["interval", "manual"] as const) {
+        await env.advance(60_000);
+        await m.refresh(CH, reason);
+        await m.refresh(CH, reason);
+        await env.advance(0);
+        assert.equal(
+          env.calls("e2ee_text_commit_lost").length,
+          reason === "interval" ? 0 : 1,
+          `${name} ${reason}`,
+        );
+      }
+      assert.deepEqual(env.calls("e2ee_text_commit_lost"), [{ groupId: G0 }]);
+      assert.equal(env.calls("e2ee_text_commit_won").length, 0, name);
+      assert.equal(env.storeMap.has(stageKey()), false, name);
+      m.dispose();
+    }
+  }
+  // A pass with another answer for it does not count and does not reset.
+  const env = new Env();
+  stagedInOlder(env);
+  let answer = ok({ type: "NotFound" }, 404);
+  env.routes.push((method, path) => (path === at0 ? answer : undefined));
+  const m = make(env);
+  for (const [i, status] of [404, 500, 404].entries()) {
+    answer = ok({ type: "x" }, status);
+    assert.equal(env.calls("e2ee_text_commit_lost").length, 0);
+    await m.refresh(CH, "manual");
+    await env.advance(60_000);
+    assert.equal(olderReads(env), i + 1);
+  }
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 1);
+  m.dispose();
+});
+
+test("a commit staged in an older group that native will not merge is given up the second time, not for a passing reason", async () => {
+  const MLS = { type: "mls", code: "epoch" };
+  const mls = (code: string) => ({ type: "mls", code });
+  const BUSY = { type: "busy" };
+  const store = (code: string) => ({ type: "storage", code });
+  for (const [name, errors, gives] of [
+    ["twice", [MLS, MLS], [false, true]],
+    ["busy", [BUSY, BUSY, BUSY], [false, false, false]],
+    ["full disk", [store("DiskFull"), store("DiskFull")], [false, false]],
+    ["locked", [store("DatabaseLocked"), BUSY], [false, false]],
+    ["storage", [store("ConstraintViolation"), store("x")], [false, false]],
+    ["mls, any code", [mls("merge-pending"), mls("storage")], [false, true]],
+    ["unknown", [{ type: "new_error" }, { type: "new_error" }], [false, false]],
+    ["no answer", [new Error("ipc"), new Error("ipc")], [false, false]],
+    [
+      "corrupt",
+      [{ type: "store_corrupt" }, { type: "store_corrupt" }],
+      [false, true],
+    ],
+    [
+      "crypto",
+      [{ type: "crypto_failure" }, { type: "crypto_failure" }],
+      [false, true],
+    ],
+    ["busy between", [MLS, BUSY, MLS], [false, false, true]],
+  ] as [string, unknown[], boolean[]][]) {
+    const env = new Env();
+    stagedInOlder(env);
+    env.rows.push(ownRow(4, "STORED"));
+    env.handlers.e2ee_text_commit_won = () => {
+      throw errors[env.calls("e2ee_text_commit_won").length - 1];
+    };
+    const m = make(env);
+    for (const [i, given] of gives.entries()) {
+      await m.refresh(CH, "manual");
+      await env.advance(0);
+      // Not a second time in the same moment.
+      await m.refresh(CH, "manual");
+      await env.advance(0);
+      assert.equal(env.calls("e2ee_text_commit_won").length, i + 1, name);
+      assert.equal(
+        env.calls("e2ee_text_commit_lost").length,
+        given ? 1 : 0,
+        `${name} ${i}`,
+      );
+      await env.advance(60_000);
+    }
+    assert.equal(env.storeMap.has(stageKey()), !gives.at(-1), name);
+    m.dispose();
+  }
+  // A store that can't be opened now, and both shapes native errors have.
+  for (const type of ["protector", "protector_locked"]) {
+    assert.equal(wonErrorCounts({ type }), false);
+  }
+  const wrapped = (error: unknown) => ({ source: "native", error });
+  assert.equal(wonErrorCounts(wrapped(MLS)), true);
+  assert.equal(wonErrorCounts(wrapped(store("DatabaseCorrupt"))), false);
+  assert.equal(wonErrorCounts({ source: "server", type: "mls" }), false);
+
+  // Giving up can fail as well: tried again at the next refresh, and no
+  // count towards anything.
+  const lost = new Env();
+  stagedInOlder(lost);
+  const giveUp = lost.handlers.e2ee_text_commit_lost!;
+  lost.handlers.e2ee_text_commit_lost = () => {
+    throw MLS;
+  };
+  lost.handlers.e2ee_text_commit_won = () => {
+    throw MLS;
+  };
+  const l = make(lost);
+  for (let i = 1; i <= 3; i++) {
+    await l.refresh(CH, "manual");
+    await lost.advance(60_000);
+    assert.equal(lost.calls("e2ee_text_commit_lost").length, i);
+    assert.equal(lost.storeMap.has(stageKey()), true);
+  }
+  lost.rows.push(ownRow(4, "STORED"));
+  await l.refresh(CH, "manual");
+  await lost.advance(60_000);
+  assert.equal(lost.calls("e2ee_text_commit_won").length, 1);
+  assert.equal(lost.calls("e2ee_text_commit_lost").length, 3, "its first time");
+  await l.refresh(CH, "manual");
+  await lost.advance(60_000);
+  assert.equal(lost.calls("e2ee_text_commit_lost").length, 4);
+  assert.equal(lost.storeMap.has(stageKey()), true, "and that failed");
+  lost.handlers.e2ee_text_commit_lost = giveUp;
+  await l.refresh(CH, "manual");
+  await lost.advance(0);
+  assert.equal(lost.calls("e2ee_text_commit_lost").length, 5);
+  assert.equal(lost.storeMap.has(stageKey()), false);
+  l.dispose();
+
+  // What was noted goes with the stage: another commit staged there since
+  // starts at its first time.
+  const env = new Env();
+  stagedInOlder(env);
+  const gone = env.states.get(CH)!;
+  env.rows.push(ownRow(4, "STORED"), ownRow(5, "NEXT"));
+  env.handlers.e2ee_text_commit_won = () => {
+    throw MLS;
+  };
+  const m = make(env);
+  const pass = async () => {
+    await m.refresh(CH, "manual");
+    await env.advance(60_000);
+  };
+  await pass();
+  assert.equal(env.calls("e2ee_text_commit_won").length, 1);
+  env.states.set(CH, {
+    ...gone,
+    staged_groups: [{ group_id: G0, generation: 0, epoch: 5 }],
+  });
+  await pass();
+  assert.equal(env.calls("e2ee_text_commit_won").at(-1)?.wonEpoch, 5);
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 0);
+  // Gone from the list for one state read, and back with the same epoch.
+  const { staged_groups: _, ...none } = gone;
+  env.states.set(CH, none);
+  await pass();
+  env.states.set(CH, {
+    ...gone,
+    staged_groups: [{ group_id: G0, generation: 0, epoch: 5 }],
+  });
+  await pass();
+  assert.equal(env.calls("e2ee_text_commit_won").length, 3);
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 0);
+  await pass();
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 1);
+  m.dispose();
+});
+
+test("which group is the open one is the server's to say: a stage there is resumed under a newer create it never took, and one in the newest group held is ended where another is open", async () => {
+  // The server never took G1: G0 is open, and its commit is sent again.
+  const env = new Env();
+  stagedInOlder(env);
+  const own = [mem(SELF, DEV)];
+  const s = env.state();
+  s.epoch = 0;
+  s.members = own;
+  s.seat_list = {
+    ...s.seat_list!,
+    signer_user_id: SELF,
+    signer_device_id: DEV,
+  };
+  env.group = groupBody();
+  env.handlers.e2ee_text_group_create = () => {
+    throw BUSY_ERROR;
+  };
+  const m = make(env);
+  await m.refresh(CH, "open");
+  await env.advance(1_000);
+  const sent = env.api$("POST", /\/commits$/);
+  assert.deepEqual(
+    sent.map((c) => c.path),
+    [`/mls/groups/${G0}/commits`],
+  );
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 0);
+  assert.equal(env.calls("e2ee_text_commit_won").length, 1);
+  m.dispose();
+
+  // G0 is the newest group held; the server has gone on to G1.
+  const env2 = new Env();
+  env2.pending = { epoch: 4, commit_b64: "OLD" };
+  env2.state().staged_groups = [{ group_id: G0, generation: 0, epoch: 4 }];
+  env2.storeMap.set(
+    stageKey(),
+    JSON.stringify({ device_id: DEV, epoch: 4, commit: "OLD" }),
+  );
+  env2.group = groupBody({ group_id: G1, generation: 1, current_epoch: 1 });
+  env2.seats = seatsBody({ as_of_group_id: G1, as_of_epoch: 1 });
+  env2.handlers.e2ee_text_commit_lost = () => {
+    env2.pending = null;
+    delete env2.state().staged_groups;
+    return null;
+  };
+  const m2 = make(env2);
+  await m2.refresh(CH, "open");
+  await env2.advance(1_000);
+  assert.equal(env2.api$("POST", /\/commits$/).length, 0, "never sent");
+  assert.deepEqual(env2.calls("e2ee_text_commit_lost"), [{ groupId: G0 }]);
+  m2.dispose();
+
+  // G1's create was refused and the group left: G0 is still the open one.
+  const env4 = new Env();
+  stagedInOlder(env4);
+  env4.state().state = "left";
+  env4.state().verdict = "no_group";
+  env4.group = groupBody();
+  const m4 = make(env4);
+  await m4.refresh(CH, "open");
+  await env4.advance(1_000);
+  assert.deepEqual(
+    env4.api$("POST", /\/commits$/).map((c) => c.path),
+    [`/mls/groups/${G0}/commits`],
+  );
+  assert.equal(env4.calls("e2ee_text_commit_won").length, 1);
+  assert.equal(env4.calls("e2ee_text_commit_lost").length, 0);
+  m4.dispose();
+});
+
+test("a commit staged in an older group is not touched by a refresh that did not learn which group is open", async () => {
+  for (const [name, answer] of [
+    ["transport", "transport"],
+    ["500", ok({ type: "InternalError" }, 500)],
+    ["maintenance", ok({ type: "FeatureDisabled", feature: "e2ee" }, 400)],
+    ["no group, or no sight of it", ok({ type: "NotFound" }, 404)],
+    ["malformed", ok({ group_id: G1 })],
+    ["empty", ok(null)],
+  ] as [string, TextApiResponse | "transport"][]) {
+    // Never learned, or learned by an earlier refresh only.
+    for (const before of [false, true]) {
+      const env = new Env();
+      const staged = before ? env.state() : null;
+      if (staged === null) stagedInOlder(env);
+      const m = make(env);
+      if (before) {
+        env.group = groupBody({
+          group_id: G1,
+          generation: 1,
+          current_epoch: 1,
+        });
+        await m.refresh(CH, "open");
+        await env.advance(0);
+        stagedInOlder(env);
+      }
+      let down = true;
+      env.routes.push((method, path) =>
+        down && path.endsWith("/text_group") ? answer : undefined,
+      );
+      await m.refresh(CH, "manual");
+      await m.settleOlderStages(CH);
+      await env.advance(0);
+      assert.equal(olderReads(env), 0, `${name} ${before}`);
+      assert.equal(env.calls("e2ee_text_commit_lost").length, 0, name);
+      down = false;
+      await m.settleOlderStages(CH);
+      assert.equal(env.calls("e2ee_text_commit_lost").length, 1, name);
+      m.dispose();
+    }
+    // The newest group's own stage is not sent again either: it may be an
+    // older one by now.
+    const env = new Env();
+    env.pending = { epoch: 4, commit_b64: "OLD" };
+    env.state().staged_groups = [{ group_id: G0, generation: 0, epoch: 4 }];
+    env.state().update_due = true;
+    env.storeMap.set(
+      stageKey(),
+      JSON.stringify({ device_id: DEV, epoch: 4, commit: "OLD" }),
+    );
+    let down = true;
+    env.routes.push((method, path) =>
+      down && path.endsWith("/text_group") ? answer : undefined,
+    );
+    const m = make(env);
+    m.channelProtected(CH);
+    await env.advance(0);
+    await m.start();
+    await env.advance(1_000);
+    assert.equal(env.api$("GET", /\/commits\?/).length, 0, name);
+    assert.equal(env.api$("POST", /\/commits$/).length, 0, name);
+    assert.equal(env.calls("e2ee_text_update").length, 0, name);
+    down = false;
+    await m.refresh(CH, "interval");
+    await env.advance(1_000);
+    assert.equal(env.api$("POST", /\/commits$/).length, 1, name);
+    assert.equal(env.calls("e2ee_text_commit_won").length, 1, name);
+    m.dispose();
+    // Nor is another one made over it, with the group known from before.
+    const env2 = new Env();
+    const m2 = make(env2);
+    await m2.refresh(CH, "open");
+    await env2.advance(1_000);
+    env2.pending = { epoch: 4, commit_b64: "OLD" };
+    env2.state().staged_groups = [{ group_id: G0, generation: 0, epoch: 4 }];
+    env2.state().update_due = true;
+    env2.routes.push((method, path) =>
+      path.endsWith("/text_group") ? answer : undefined,
+    );
+    await m2.refresh(CH, "interval");
+    await env2.advance(1_000);
+    assert.equal(env2.calls("e2ee_text_update").length, 0, name);
+    m2.dispose();
+  }
+});
+
+test("a commit staged in an older group is left alone while its own submit loop runs", async () => {
+  const env = new Env();
+  let release: () => void = () => undefined;
+  const held = new Promise<void>((r) => {
+    release = r;
+  });
+  const api = env.api.bind(env);
+  env.api = async (method: string, path: string, body?: unknown) => {
+    const answer = await api(method, path, body);
+    if (method === "POST" && path.endsWith("/commits")) await held;
+    return answer;
+  };
+  env.handlers.e2ee_text_pending_commit = ({ groupId }) =>
+    groupId === G0 ? env.pending : null;
+  const m = make(env);
+  await m.refresh(CH, "open");
+  m.onJoinRequest(newDeviceRequest("S"), false);
+  for (let i = 0; i < 100; i++) {
+    if (env.api$("POST", /\/commits$/).length > 0) break;
+    await env.advance(100);
+  }
+  assert.equal(env.api$("POST", /\/commits$/).length, 1, "on its way");
+  // The newer group is joined meanwhile.
+  env.states.set(
+    CH,
+    st({
+      group_id: G1,
+      generation: 1,
+      epoch: 1,
+      staged_groups: [{ group_id: G0, generation: 0, epoch: 4 }],
+    }),
+  );
+  env.group = groupBody({ group_id: G1, generation: 1, current_epoch: 1 });
+  env.seats = seatsBody({ as_of_group_id: G1, as_of_epoch: 1 });
+  await m.refresh(CH, "interval");
+  await m.settleOlderStages(CH);
+  await env.advance(0);
+  assert.equal(env.api$("GET", new RegExp(`${G0}/commits`)).length, 0);
+  assert.equal(env.calls("e2ee_text_commit_won").length, 0);
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 0);
+  release();
+  await env.advance(1_000);
+  assert.equal(env.calls("e2ee_text_commit_won").length, 1, "by the loop");
+  m.dispose();
+});
+
+test("a commit left staged in a poisoned group is not looked at, and the newest group's own stage is resumed as before", async () => {
+  // Poisoned: native has the bytes and does not name the group.
+  for (const newest of [
+    st({ group_id: G1, generation: 1, epoch: 1 }),
+    st({ state: "poisoned", verdict: "poisoned" }),
+  ]) {
+    const env = new Env();
+    stagedInOlder(env);
+    env.states.set(CH, newest);
+    if (newest.group_id === G0) env.group = groupBody();
+    const m = make(env);
+    await m.refresh(CH, "open");
+    await m.settleOlderStages(CH);
+    await env.advance(0);
+    assert.equal(env.api$("GET", /\/commits\?/).length, 0);
+    assert.equal(env.calls("e2ee_text_commit_lost").length, 0);
+    assert.equal(env.calls("e2ee_text_commit_won").length, 0);
+    m.dispose();
+  }
+  // The newest is named like any other, and sent again by its resume.
+  const env = new Env();
+  env.pending = { epoch: 4, commit_b64: "PERSISTED" };
+  env.state().staged_groups = [{ group_id: G0, generation: 0, epoch: 4 }];
+  env.storeMap.set(
+    stageKey(),
+    JSON.stringify({ device_id: DEV, epoch: 4, commit: "PERSISTED" }),
+  );
+  const m = make(env);
+  await m.refresh(CH, "open");
+  await env.advance(1_000);
+  assert.equal(env.api$("POST", /\/commits$/).length, 1, "sent again");
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 0);
+  assert.equal(env.calls("e2ee_text_commit_won").length, 1);
+  m.dispose();
 });
 
 test("W4d N4 (C-N4): while a resume holds the group, no routine commit or staging flow re-stages over the pending stage", async () => {
