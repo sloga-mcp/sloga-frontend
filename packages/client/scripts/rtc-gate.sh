@@ -287,7 +287,7 @@ EXPECTED=(
   # A camera that stops by itself: when it is retried, when that ends and what
   # is shown. First measured at 19. The media-access spec it leans on ran in
   # no gate before; first measured here at 7.
-  "components/rtc/cameraRecovery.test.ts 19 0"
+  "components/rtc/cameraRecovery.test.ts 20 0"
   "components/rtc/playCapture.test.ts 3 0"
   "components/rtc/mediaAccessPolicy.test.ts 7 0"
   # The server's ring length, read from the root fetch.

@@ -17726,15 +17726,32 @@ MUTATIONS += [
         id='state-camfx-loss-press-toggles',
         what='a press while a lost camera is being retried turns it on instead of off',
         file=STATE,
-        search="""    if (!recovering) return this.#toggleCameraOnce();""",
-        replace="""    if (!attempting) return this.#toggleCameraOnce();""",
+        search="""    if (!recovering && !away) return this.#toggleCameraOnce();""",
+        replace="""    if (!attempting && !away) return this.#toggleCameraOnce();""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id='state-camfx-loss-press-in-republish',
+        what='a press while livekit republishes the camera is taken for a camera-on, and the camera comes back',
+        file=STATE,
+        search="""    if (!recovering && !away) return this.#toggleCameraOnce();""",
+        replace="""    if (!recovering) return this.#toggleCameraOnce();""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id='state-camfx-loss-forgets-old-camera',
+        what='a new camera takes over while the old one may still be open',
+        file=STATE,
+        search="""      if (this.#cameraTrack !== pub.track) this.#abandonCamera();
+""",
+        replace="""""",
         specs=[STATE_WIRING_SPEC],
     ),
     Mutation(
         id='state-camfx-loss-press-leaves-attempt',
         what='a press leaves the attempt in flight on the call',
         file=STATE,
-        search="""    if (attempting) await this.#endLostCamera(true);
+        search="""    if (attempting || away) await this.#endLostCamera(true);
 """,
         replace="""""",
         specs=[STATE_WIRING_SPEC],

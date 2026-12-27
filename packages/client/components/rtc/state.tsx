@@ -5659,6 +5659,8 @@ class Voice {
         void this.#unpublishAbandonedCamera(room, pub.track);
         return;
       }
+      // Another camera takes over: nothing may leave the old one open.
+      if (this.#cameraTrack !== pub.track) this.#abandonCamera();
       this.#cameraTrack = pub.track as LocalVideoTrack;
       pub.track.off(TrackEvent.Ended, this.#cameraEnded);
       pub.track.on(TrackEvent.Ended, this.#cameraEnded);
@@ -9379,15 +9381,19 @@ class Voice {
   /**
    * One press of the camera button. While a lost camera is being recovered
    * the button reads as on, so the press means "off": the recovery ends and
-   * the camera stays off. Every other press is a toggle, and either way the
-   * recovery stands down first, so nothing of it can act after a press.
+   * the camera stays off. So does a press while livekit has a camera that is
+   * on off the call to put it back (a full reconnect, an encryption change):
+   * a toggle would read it as off, and livekit would bring it back. Every
+   * other press is a toggle, and either way the recovery stands down first,
+   * so nothing of it can act after a press.
    */
   async #pressCamera(): Promise<boolean> {
     const recovering = this.#cameraRecovery.loss === "recovering";
     const attempting = this.#cameraRecovery.attempting;
+    const away = this.#cameraRecovery.wanted && !this.#publishedCameraTrack();
     this.#cameraRecovery.turnedOff();
-    if (!recovering) return this.#toggleCameraOnce();
-    if (attempting) await this.#endLostCamera(true);
+    if (!recovering && !away) return this.#toggleCameraOnce();
+    if (attempting || away) await this.#endLostCamera(true);
     return false;
   }
 
@@ -9463,6 +9469,8 @@ class Voice {
       });
       return;
     }
+    this.#noteCameraOff();
+    this.#setVideo(false);
     const track = this.#abandonCamera();
     // Nothing of it is on its way back any more, so the next press must not
     // be refused for the rest of the mark's time.
@@ -9528,14 +9536,19 @@ class Voice {
   #noteCameraLoss(loss: CameraLoss | undefined, on: boolean): void {
     if (loss) {
       console.warn(`[rtc] the camera stopped by itself (${loss})`);
-      this.#cameraEffects.onTrackMuted();
-      this.#setCameraBackgroundStatus("idle");
-      this.#setCameraFaceFilterStatus("idle");
+      this.#noteCameraOff();
     }
     batch(() => {
       this.#setVideo(on);
       this.#setCameraLoss(loss);
     });
+  }
+
+  /** The effects of a camera that is off: kept for its return, not running. */
+  #noteCameraOff(): void {
+    this.#cameraEffects.onTrackMuted();
+    this.#setCameraBackgroundStatus("idle");
+    this.#setCameraFaceFilterStatus("idle");
   }
 
   /** The user has read that the camera is off. */

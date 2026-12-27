@@ -688,6 +688,48 @@ for (const effect of [false, true]) {
     return after;
   });
 
+  // Turned off in the moment a reconnect has a working camera off the call:
+  // that is an "off" too, whether or not livekit can reopen it.
+  for (const fail of [undefined, "NotReadableError"])
+    scenario(
+      `${prefix}press-in-reconnect${fail ? "-that-fails" : ""}`,
+      async (open) => {
+        const call = await open({ effect });
+        await call.rig((fail) => {
+          window.__rig.fail = fail;
+          const room = window.__voice.room();
+          const off = new Promise((done) =>
+            room.on("localTrackUnpublished", (pub) => {
+              if (pub.source !== "camera" || window.__rig.pressed) return;
+              window.__rig.pressed = true;
+              [...document.querySelectorAll("button")]
+                .find((one) => one.textContent.trim() === "camera_video")
+                .click();
+              done();
+            }),
+          );
+          void room.simulateScenario("full-reconnect");
+          return off;
+        }, fail);
+        await call.page.waitForFunction(
+          () => window.__voice.room().state === "connected",
+        );
+        await sleep(8_000);
+        const after = await call.read();
+        assert.deepEqual(
+          [after.button, after.frames, after.capturing, after.notice],
+          [false, 0, 0, null],
+        );
+        never(after);
+        // One press still turns it on again.
+        await call.rig(() => (window.__rig.fail = undefined));
+        await call.press();
+        const again = await call.until("on again", (now) => now.frames > 0);
+        never(again);
+        return again;
+      },
+    );
+
   scenario(`${prefix}leave-during-recovery`, async (open) => {
     const call = await open({ effect });
     await call.rig(() => window.__rig.unplug("NotFoundError"));

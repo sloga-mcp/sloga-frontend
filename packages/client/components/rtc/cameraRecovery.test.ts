@@ -344,6 +344,20 @@ test("a camera that is sending always shows as on", () => {
   assert.deepEqual(state.shown.at(-1), [undefined, true]);
 });
 
+test("the camera counts as wanted until it is turned off or given up on", async () => {
+  const { recovery, advance } = rig();
+  assert.equal(recovery.wanted, false);
+  recovery.turnedOn();
+  assert.equal(recovery.wanted, true);
+  recovery.muted(true);
+  assert.equal(recovery.wanted, true, "while it is being retried");
+  await advance(CAMERA_RECOVERY_LIMIT_MS * 2);
+  assert.deepEqual([recovery.loss, recovery.wanted], ["lost", false]);
+  recovery.turnedOn();
+  recovery.turnedOff();
+  assert.equal(recovery.wanted, false);
+});
+
 test("dismiss clears a lost camera's notice and nothing else", () => {
   const { recovery, state } = rig();
   recovery.turnedOn();

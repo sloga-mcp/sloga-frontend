@@ -131,6 +131,11 @@ export class CameraRecovery {
     return this.#loss;
   }
 
+  /** The camera is supposed to be on, whether or not it is on the call. */
+  get wanted(): boolean {
+    return this.#wanted;
+  }
+
   /** An attempt is opening the camera right now. */
   get attempting(): boolean {
     return this.#attempting;

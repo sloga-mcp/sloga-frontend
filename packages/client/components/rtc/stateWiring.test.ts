@@ -4781,9 +4781,10 @@ test("source pin (camera fx): a camera that stopped by itself is only ever unmut
     bodyOf(`async #pressCamera(): Promise<boolean> {`),
     codeOf(`const recovering = this.#cameraRecovery.loss === "recovering";
       const attempting = this.#cameraRecovery.attempting;
+      const away = this.#cameraRecovery.wanted && !this.#publishedCameraTrack();
       this.#cameraRecovery.turnedOff();
-      if (!recovering) return this.#toggleCameraOnce();
-      if (attempting) await this.#endLostCamera(true);
+      if (!recovering && !away) return this.#toggleCameraOnce();
+      if (attempting || away) await this.#endLostCamera(true);
       return false`),
     "#pressCamera",
   );
@@ -4855,6 +4856,7 @@ test("source pin (camera fx): a camera that stopped by itself is only ever unmut
           void this.#unpublishAbandonedCamera(room, pub.track);
           return;
         }
+        if (this.#cameraTrack !== pub.track) this.#abandonCamera();
         this.#cameraTrack = pub.track as LocalVideoTrack;
         pub.track.off(TrackEvent.Ended, this.#cameraEnded);
         pub.track.on(TrackEvent.Ended, this.#cameraEnded);
