@@ -46,6 +46,23 @@ export function isPermissionDeniedError(error: unknown): boolean {
   return name === "NotAllowedError" || name === "PermissionDeniedError";
 }
 
+/**
+ * Whether the camera can be opened without asking the user: granted, and
+ * said so by the browser. An engine that cannot answer counts as no.
+ */
+export async function cameraAccessGranted(
+  permissions: Pick<Permissions, "query"> | undefined = navigator.permissions,
+): Promise<boolean> {
+  try {
+    const status = await permissions?.query({
+      name: "camera" as PermissionName,
+    });
+    return status?.state === "granted";
+  } catch {
+    return false;
+  }
+}
+
 export type DeviceListVerdict =
   /** At least one selectable device: render the list as usual. */
   | "ok"

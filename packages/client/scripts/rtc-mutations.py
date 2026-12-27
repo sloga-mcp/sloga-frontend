@@ -17652,5 +17652,208 @@ MUTATIONS += [
     ),
 ]
 
+# --- A camera that stops by itself (`cameraRecovery.ts` and its wiring) -------
+#
+# The rules are in the module and run against fake timers; the `state-*`
+# entries are text pins with the limits given above. What a real call does is
+# measured by `scripts/leg/camera-drop`, which nothing here runs.
+CAMERA_RECOVERY = "cameraRecovery.ts"
+CAMERA_RECOVERY_SPEC = "components/rtc/cameraRecovery.test.ts"
+
+MUTATIONS += [
+    Mutation(
+        id='camera-recovery-undoes-server-mute',
+        what='a camera muted from outside is treated as a lost device and turned back on',
+        file=CAMERA_RECOVERY,
+        search="""    if (captureEnded) this.#lose();
+    else this.#giveUp();""",
+        replace="""    this.#lose();""",
+        specs=[CAMERA_RECOVERY_SPEC],
+    ),
+    Mutation(
+        id='camera-recovery-after-off',
+        what='a mute that follows the user turning the camera off starts a recovery',
+        file=CAMERA_RECOVERY,
+        search="""    if (!this.#wanted || this.#attempting) return;""",
+        replace="""    if (this.#attempting) return;""",
+        specs=[CAMERA_RECOVERY_SPEC],
+    ),
+    Mutation(
+        id='camera-recovery-off-does-not-cancel',
+        what='turning the camera off leaves an attempt in flight in charge of the outcome',
+        file=CAMERA_RECOVERY,
+        search="""    this.#run++;
+""",
+        replace="""""",
+        specs=[CAMERA_RECOVERY_SPEC],
+    ),
+    Mutation(
+        id='camera-recovery-unbounded',
+        what='a camera that keeps dropping is retried without end',
+        file=CAMERA_RECOVERY,
+        search="""    if (this.#spent >= CAMERA_RETRY_DELAYS_MS.length) return this.#giveUp();
+""",
+        replace="""""",
+        specs=[CAMERA_RECOVERY_SPEC],
+    ),
+    Mutation(
+        id='camera-recovery-wait-forever',
+        what='an attempt that can never start keeps the notice up for good',
+        file=CAMERA_RECOVERY,
+        search="""      this.#deps.now() - this.#startedAt + delay > CAMERA_RECOVERY_LIMIT_MS""",
+        replace="""      false""",
+        specs=[CAMERA_RECOVERY_SPEC],
+    ),
+    Mutation(
+        id='camera-recovery-retries-on-phone',
+        what='a camera is reopened where that needs a press',
+        file=CAMERA_RECOVERY,
+        search="""    if (!this.#deps.mayRetry()) return this.#giveUp();
+""",
+        replace="""""",
+        specs=[CAMERA_RECOVERY_SPEC],
+    ),
+    Mutation(
+        id='camera-recovery-hung-left-open',
+        what='an attempt that never settles is given up on with its camera still on the call',
+        file=CAMERA_RECOVERY,
+        search="""        this.#giveUp();
+        await this.#deps.turnOff(true);""",
+        replace="""        this.#giveUp();""",
+        specs=[CAMERA_RECOVERY_SPEC],
+    ),
+    Mutation(
+        id='state-camfx-loss-press-toggles',
+        what='a press while a lost camera is being retried turns it on instead of off',
+        file=STATE,
+        search="""    if (!recovering) return this.#toggleCameraOnce();""",
+        replace="""    if (!attempting) return this.#toggleCameraOnce();""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id='state-camfx-loss-press-leaves-attempt',
+        what='a press leaves the attempt in flight on the call',
+        file=STATE,
+        search="""    if (attempting) await this.#endLostCamera(true);
+""",
+        replace="""""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id='state-camfx-loss-ignores-background',
+        what='a lost camera is unmuted without its wanted background',
+        file=STATE,
+        search="""        this.#cameraBackgroundHealthy(track) &&
+        this.#cameraEffects.canRestartBackground(track)""",
+        replace="""        true""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id='state-camfx-loss-ignores-plan',
+        what='the last check of gate, republish and background before the unmute is gone',
+        file=STATE,
+        search="""    if (!this.#cameraOnPlanHolds(room, { kind: "unmute", track }))
+      return "wait";
+""",
+        replace="""""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id='state-camfx-loss-overtaken-attempt-runs',
+        what='an attempt that was cancelled while it asked for the permission still opens the camera',
+        file=STATE,
+        search="""    if (this.room() !== room || !this.#cameraRecovery.attempting) return "stop";""",
+        replace="""    if (this.room() !== room) return "stop";""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id='state-camfx-loss-leaves-capture-open',
+        what='a camera turned off during an attempt stays open in the background',
+        file=STATE,
+        search="""      if (this.#cameraAbandoned.has(track) || this.room() !== room)
+        track.stop();
+""",
+        replace="""""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id='state-camfx-loss-no-gate-sweep',
+        what='the gate is not swept after the unmute, which resumes a camera whatever had paused it',
+        file=STATE,
+        search="""      if (this.room() === room) this.#reassertPublishGate();
+    }
+    if (this.room() !== room || this.#cameraAbandoned.has(track)) return "stop";""",
+        replace="""    }
+    if (this.room() !== room || this.#cameraAbandoned.has(track)) return "stop";""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id='state-camfx-loss-server-mute-taken-for-device',
+        what='every camera mute is reported as a lost device',
+        file=STATE,
+        search="""        !!pub.track && pub.track === this.#cameraCaptureEnded,""",
+        replace="""        !!pub.track,""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id='state-camfx-loss-abandoned-lands',
+        what='a camera that was given up on is left on the call when livekit publishes it late',
+        file=STATE,
+        search="""        void this.#unpublishAbandonedCamera(room, pub.track);
+        return;
+""",
+        replace="""""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id='state-camfx-loss-abandoned-reopens',
+        what='a camera that was given up on stays open when livekit reopens it late',
+        file=STATE,
+        search="""    if (this.#cameraAbandoned.has(track)) return track.stop();
+""",
+        replace="""""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id='camera-recovery-gone-left-open',
+        what='a camera that is gone from the call is declared off without closing its device',
+        file=CAMERA_RECOVERY,
+        search="""      void this.#deps.turnOff(true);
+      return;
+""",
+        replace="""      return;
+""",
+        specs=[CAMERA_RECOVERY_SPEC],
+    ),
+    Mutation(
+        id='camera-recovery-sending-shows-off',
+        what='a camera that starts sending with no loss on show leaves the button off',
+        file=CAMERA_RECOVERY,
+        search="""    this.#deps.onChange(undefined, true);
+""",
+        replace="""""",
+        specs=[CAMERA_RECOVERY_SPEC],
+    ),
+    Mutation(
+        id='camera-restart-no-frames-left-open',
+        what='a restarted camera that sends no frames is given up on without closing it',
+        file="playCapture.ts",
+        search="""    capture.stop();
+""",
+        replace="""""",
+        specs=["components/rtc/playCapture.test.ts"],
+    ),
+    Mutation(
+        id='state-camfx-loss-survives-leave',
+        what='a recovery outlives the call it belongs to',
+        file=STATE,
+        search="""      this.#cameraRecovery.turnedOff();
+      this.#cameraCaptureEnded = undefined;
+""",
+        replace="""""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+]
+
 if __name__ == "__main__":
     sys.exit(main())

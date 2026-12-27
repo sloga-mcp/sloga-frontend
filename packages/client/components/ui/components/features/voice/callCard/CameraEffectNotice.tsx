@@ -7,7 +7,7 @@ import { useVoice } from "@revolt/rtc";
 import { Button } from "@revolt/ui/components/design";
 
 /**
- * Says that a camera effect could not start, and what was done about it.
+ * Says that a camera effect could not start or stopped working, and what was done about it.
  *
  * A background (blur or a picture) that cannot start turns the camera off
  * instead of sending the plain picture, so the user has to be told why the
@@ -63,7 +63,8 @@ export function CameraEffectNotice() {
               }
             >
               <Trans>
-                Background effect could not start. Your camera was turned off.
+                Your background effect is not working. Your camera was turned
+                off.
               </Trans>
             </Show>
           </Text>
@@ -95,7 +96,7 @@ export function CameraEffectNotice() {
 // Same shape as the other call strips, so it stacks with them wherever they
 // are stacked. It wraps instead of truncating: on the 300px floating card
 // the text takes the first row and the buttons the second.
-const Banner = styled("div", {
+export const Banner = styled("div", {
   base: {
     display: "flex",
     flexWrap: "wrap",
@@ -121,7 +122,7 @@ const Banner = styled("div", {
   },
 });
 
-const Text = styled("div", {
+export const Text = styled("div", {
   base: {
     flex: "1 1 160px",
     minWidth: 0,
@@ -130,7 +131,7 @@ const Text = styled("div", {
   },
 });
 
-const Actions = styled("div", {
+export const Actions = styled("div", {
   base: {
     display: "flex",
     flexWrap: "wrap",
