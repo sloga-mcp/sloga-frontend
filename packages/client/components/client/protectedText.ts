@@ -126,6 +126,7 @@ import {
   type WelcomeRefusal,
   ADMIT_REFUSED_CAP,
   admitRefusalKey,
+  admitHasRoom,
   admitRefusedByNative,
   classifySendAnswer,
   classifySubmit,
@@ -6129,6 +6130,19 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         // Before the claim: it uses up a KeyPackage of the joiner, and the
         // commit it is for would be refused.
         if (this.#recoveryGuarded(rec)) return;
+        // Nor for a device that has no room. Not remembered as refused: a
+        // later sweep admits the same request once a device has left.
+        const now = rec.native;
+        if (
+          now?.group_id === req.group_id &&
+          now.seat_list &&
+          !admitHasRoom(now.members, req.user_id, now.seat_list.device_cap)
+        ) {
+          this.#log("info", "join request without room", {
+            groupId: req.group_id,
+          });
+          return;
+        }
         const claimed = await this.#claim(req);
         if (!claimed) return;
         const r = await this.#staged(rec, req.group_id, () =>

@@ -6911,6 +6911,33 @@ test("FXJ2 NEW-2: fabricated member_added epochs on every event never buy a rejo
   m.dispose();
 });
 
+// Controls: the check dropped; the request remembered as refused.
+test("a stored request without room claims nothing, and is admitted once a device has left", async () => {
+  const fill = (n: number, user: string) =>
+    Array.from({ length: n }, (_, i) => mem(user, `fill-${i}`));
+  for (const [name, cap, extra] of [
+    ["a full group", 0, fill(97, OWNER)],
+    ["the user's own cap", 2, fill(1, PEER)],
+  ] as const) {
+    const env = new Env();
+    rosterGrowsOnWin(env);
+    const s = env.state();
+    s.seat_list!.device_cap = cap;
+    s.members.push(...extra);
+    env.group = groupBody({ join_requests: [storedRequest("dev-new")] });
+    const m = make(env);
+    await m.open(CH);
+    await env.advance(61_000);
+    assert.deepEqual(claimedDevices(env), [], name);
+    assert.equal(env.calls("e2ee_text_admit").length, 0, name);
+    s.members.pop();
+    await env.advance(61_000);
+    assert.deepEqual(claimedDevices(env), ["dev-new"], name);
+    assert.equal(env.calls("e2ee_text_admit").length, 1, name);
+    m.dispose();
+  }
+});
+
 test("FXJ2 NEW-3: a stored request native _admit refuses is never claimed again from the stored list this session; a busy answer is claimed again; a new KeyPackage ref is a new request", async () => {
   const env = new Env();
   env.handlers.e2ee_text_admit = () => {

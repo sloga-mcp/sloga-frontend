@@ -31,6 +31,7 @@ import {
   type TextEnvelopeVerdict,
   ADMIT_REFUSED_CAP,
   admitRefusalKey,
+  admitHasRoom,
   admitRefusedByNative,
   classifySendAnswer,
   classifySubmit,
@@ -2168,6 +2169,18 @@ test("S2 joinRefusal: DeviceCapReached 400 is device_cap; MlsCallFull 409 is gro
   assert.deepEqual(joinRefusal(failure(full)), GROUP_FULL);
   // The commit transaction's typed refusals are unchanged.
   assert.deepEqual(COMMIT_CAP_REFUSALS, ["DeviceCapReached", "MlsCallFull"]);
+});
+
+// Controls: `>` for `>=`; the cap counted over all users; 0 read as a cap.
+test("admitHasRoom: 100 leaves are full, a user's own cap counts only their leaves, 0 is unlimited", () => {
+  const of = (user_id: string, n: number) =>
+    Array.from({ length: n }, () => ({ user_id }));
+  assert.equal(admitHasRoom(of("a", 99), "b", 4), true);
+  assert.equal(admitHasRoom(of("a", 100), "b", 4), false);
+  assert.equal(admitHasRoom(of("a", 100), "b", 0), false);
+  assert.equal(admitHasRoom([...of("a", 9), ...of("b", 3)], "b", 4), true);
+  assert.equal(admitHasRoom([...of("a", 9), ...of("b", 4)], "b", 4), false);
+  assert.equal(admitHasRoom(of("b", 40), "b", 0), true);
 });
 
 test("S2 joinRefusal: native text_group_full is device_cap below the 100-leaf ceiling, else group_full", () => {
