@@ -81,10 +81,12 @@ export default defineConfig({
             background: "transparent",
           },
           "5%": {
-            background: "var(--md-sys-color-primary-container)",
+            background:
+              "color-mix(in srgb, var(--md-sys-color-primary) 30%, transparent)",
           },
           "95%": {
-            background: "var(--md-sys-color-primary-container)",
+            background:
+              "color-mix(in srgb, var(--md-sys-color-primary) 30%, transparent)",
           },
           "100%": {
             background: "transparent",

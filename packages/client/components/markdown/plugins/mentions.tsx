@@ -197,8 +197,10 @@ export const mention = cva({
     fontWeight: 600,
     borderRadius: "var(--borderRadius-lg)",
 
-    color: "var(--md-sys-color-on-primary-container)",
-    background: "var(--md-sys-color-primary-container)",
+    // A tint, not the solid accent, which hid names in a role colour
+    color: "var(--md-sys-color-on-surface)",
+    background:
+      "color-mix(in srgb, var(--md-sys-color-primary) 25%, transparent)",
   },
   variants: {
     isLink: {

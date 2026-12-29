@@ -165,7 +165,11 @@ const base = cva({
     },
     mentioned: {
       true: {
-        background: "var(--md-sys-color-primary-container)",
+        // A tint, not the solid accent: the time and coloured names are
+        // picked to be read on the chat background
+        background:
+          "color-mix(in srgb, var(--md-sys-color-primary) 15%, transparent)",
+        boxShadow: "inset 3px 0 0 var(--md-sys-color-primary)",
       },
     },
     highlight: {
