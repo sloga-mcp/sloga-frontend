@@ -9,6 +9,39 @@ import type { ChangelogResponse } from "./Changelog";
  */
 export const CHANGELOGS: ChangelogResponse[] = [
   // ==========================================================================
+  // v0.81.0 (written 2026-12-29 by the merge steward, /home/mcp/sweep0810/
+  // notes0810.md). Same copy constraints as below. Protected channels are
+  // staff only, so their changes in this release are not announced.
+  {
+    id: "sloga-2026-12-29",
+    title: "Patch Notes",
+    published_at: "2026-12-29T12:00:00.000Z",
+    web_version: "0.81.0",
+    markdown_content: `## v0.81.0: Camera and Phone Fixes
+
+### 🎧 Calls
+- **A camera that stops by itself now tries to come back.** If it can't, Sloga tells you it's off. Before, the button could still show it as on. On phones you get the message, and you turn it back on yourself.
+- **Pressing the camera button while a call reconnects now turns the camera off.** Before, it could come back on.
+- **Choosing an entrance sound for one server works again,** and so does going back to the one for all servers.
+- Making the call bigger or smaller no longer gets stuck when you drag over a video.
+
+### 📱 Phones
+- **The keyboard no longer pops up** when you open the emoji, GIF or sticker window. Tap the search field when you want it.
+- **The calendar button now opens a server's events right away.** Before, you had to swipe to see them.
+- User settings now open on the list of pages.
+
+### 💬 Chat
+- **Messages that mention you are easier to read.** Names, times and links no longer blend into the background.
+- **@everyone and @online now show up in the list when you type @,** if you're allowed to use them.
+- **Switching channels quickly on a slow connection** no longer leaves a channel blank.
+- The status menu closes once you pick a status.
+
+### 💻 Linux and Mac
+- If something other than your own click tries to open a link, Sloga now asks first and shows you the site.
+- The Mac app now needs macOS 13 or newer.
+`,
+  },
+  // ==========================================================================
   // v0.80.1 (written 2026-12-25 by the merge steward, /home/mcp/sweep0801/
   // notes0801.md). Same copy constraints as below. Protected channels are
   // staff only, so their changes in this release are not announced.
