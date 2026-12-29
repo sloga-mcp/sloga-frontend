@@ -2,8 +2,8 @@
   "_about": "Backend `GET /` advert shape: RevoltConfig.features.protected_channels = ProtectedChannelsFeature. Generated from the backend worktree source.",
   "sources": [
     {
-      "file": "wt-protected-s3-be@2e36c7cc20:crates/delta/src/routes/root.rs",
-      "sha256": "9c155154d0c21417e03718d19e09894a3bc60e8b05d473ff6cb07124bc393c84"
+      "file": "acutest@bd60fced1d:crates/delta/src/routes/root.rs",
+      "sha256": "452d681ae434c629cad6f8f68b85ec23adc205861e9d2392ed88b28b19cd409e"
     }
   ],
   "advert_path": ["features", "protected_channels"],
@@ -15,6 +15,7 @@
     "ios: bool",
     "attachments: bool",
     "attachment_max_size: Option<u64>",
-    "attachments_per_message: Option<usize>"
+    "attachments_per_message: Option<usize>",
+    "owner_recovery: bool"
   ]
 }
