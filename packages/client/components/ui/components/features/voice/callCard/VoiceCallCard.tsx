@@ -586,11 +586,15 @@ function VoiceCallCard(props: { channel: Channel }) {
     resizePid = e.pointerId;
     resizeTop = viewRef?.getBoundingClientRect().top ?? 0;
     setResizing(true);
+    // Keeps the drag here when the pointer crosses an embedded player, whose
+    // frame would otherwise take the moves and the release
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     resizeEvents?.abort();
     resizeEvents = new AbortController();
     const opt = { passive: false, signal: resizeEvents.signal };
     document.addEventListener("pointermove", resizeMove, opt);
     document.addEventListener("pointerup", resizeUp, opt);
+    document.addEventListener("pointercancel", resizeUp, opt);
   }
 
   onCleanup(() => resizeEvents?.abort());
