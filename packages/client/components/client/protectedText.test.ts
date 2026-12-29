@@ -42,7 +42,13 @@ import {
 import {
   type ProtectedTextPortExtensions,
   CHANNEL_CHANGED_COALESCE_MS,
+  firstGroupSpreadMs,
   FIRST_SIGHT_PER_MINUTE,
+  FREE_FIRST_GROUP_SLOW_MS,
+  FREE_FIRST_GROUP_SPREAD_MS,
+  FREE_FIRST_GROUP_TRIES,
+  GROUP_READ_RETRY_MS,
+  GROUP_READ_TRIES,
   HOLD_RETRY_BUDGET,
   JOIN_ADMIT_WINDOW_MS,
   joinIntentHeld,
@@ -51,6 +57,9 @@ import {
   PROTECTED_REFUSAL_PACE_KEY_PREFIX,
   ProtectedTextManager,
   RECOVERY_PUT_RETRY_BUDGET,
+  RECOVERY_WATCH_MAX_MS,
+  REPLACED_GROUPS_MAX,
+  RECOVERY_WATCH_START_MS,
   recoverySeats,
   REFETCH_403_PARK_BUDGET,
   STALE_SEATS_REFETCH_BUDGET,
@@ -63,6 +72,7 @@ import {
   _resetOwnerFlowsForTest,
   publishStoreKey,
   recoverOwnership,
+  recoveryFlows,
 } from "./protectedTextOwner.ts";
 import {
   JOIN_RETRIES,
@@ -71,6 +81,7 @@ import {
   SIGNER_LEAF_MISSING_BUDGET,
   WELCOME_FETCH_AFTER_MS,
   WELCOME_PIN_DEVICES_MAX,
+  wonErrorCounts,
 } from "./protectedTextPolicy.ts";
 import type {
   FileMeta,
@@ -78,12 +89,15 @@ import type {
   OwnerDeviceNotice,
   OwnerFlows,
   PendingCommit,
+  PendingSeats,
   ProtectedChannelView,
   ProtectedMessageRow,
   ProtectedMessageView,
+  ProtectedRecoveryPort,
   ProtectedTextManagerCtor,
   ProtectedTextManagerDeps,
   ProtectedTextPort,
+  RecoveryReviewer,
   TextApiResponse,
   TextChannelState,
   TextCommand,
@@ -2847,6 +2861,1039 @@ test("W4d N1 (C-N1a): a stage without its persisted full body is NEVER resubmitt
   ]);
   assert.equal(env2.api$("POST", /\/commits$/).length, 0);
   m2.dispose();
+});
+
+/**
+ * This device holds G1, and G0 is still `active` with a commit staged at
+ * epoch 4, as after a join of the newer group.
+ */
+function stagedInOlder(env: Env, staged = { epoch: 4, commit_b64: "OLD" }) {
+  let stage: PendingCommit | null = staged;
+  const newer = (over: Partial<TextChannelState> = {}) =>
+    st({ group_id: G1, generation: 1, epoch: 1, ...over });
+  env.states.set(
+    CH,
+    newer({ staged_groups: [{ group_id: G0, generation: 0, epoch: 4 }] }),
+  );
+  env.group = groupBody({ group_id: G1, generation: 1, current_epoch: 1 });
+  env.seats = seatsBody({ as_of_group_id: G1, as_of_epoch: 1 });
+  env.storeMap.set(
+    stageKey(),
+    JSON.stringify({ device_id: DEV, epoch: 4, commit: "OLD", added: [] }),
+  );
+  const end = () => {
+    stage = null;
+    env.states.set(CH, newer());
+  };
+  env.handlers.e2ee_text_pending_commit = ({ groupId }) =>
+    groupId === G0 ? stage : null;
+  env.handlers.e2ee_text_commit_won = (a) => {
+    assert.equal(a.groupId, G0);
+    end();
+    // Of a roster nobody uses any more.
+    return outcome({
+      epoch: a.wonEpoch,
+      added: [{ user_id: PEER, device_id: "dev-old" }],
+      new_devices: [{ user_id: PEER, device_id: "dev-old" }],
+      off_list: [PEER],
+      removed_self: true,
+    });
+  };
+  env.handlers.e2ee_text_commit_lost = ({ groupId }) => {
+    assert.equal(groupId, G0);
+    end();
+    return null;
+  };
+  return { end };
+}
+
+const BUSY_ERROR = { type: "busy" };
+
+/** Requests for the older group's rows; nothing else of it is asked for. */
+const olderReads = (env: Env) => {
+  const all = env.apiCalls.filter((c) => c.path.includes(G0));
+  for (const c of all) {
+    assert.equal(
+      `${c.method} ${c.path}`,
+      `GET /mls/groups/${G0}/commits?from_epoch=4`,
+    );
+  }
+  return all.length;
+};
+
+test("a commit staged in an older group: this device's row on the server is merged with the row's own values, at start and on a refresh", async () => {
+  const intent = joinRequest("REJOIN");
+  const label = { user_id: PEER, device_id: PEER_DEV, reason: "rejoin" };
+  for (const how of ["start", "refresh", "called"] as const) {
+    const env = new Env();
+    stagedInOlder(env);
+    env.rows.push({
+      ...ownRow(4, "STORED"),
+      rejoin_intents: [intent],
+      removed_reasons: [label],
+    });
+    const m = make(env);
+    if (how === "start") {
+      m.channelProtected(CH);
+      await env.advance(0);
+      await m.start();
+    } else if (how === "refresh") {
+      await m.refresh(CH, "open");
+    } else {
+      // Beside the pass the refresh began.
+      await m.refresh(CH, "open");
+      await Promise.all([m.settleOlderStages(CH), m.settleOlderStages(CH)]);
+    }
+    await env.advance(0);
+    assert.deepEqual(
+      env.calls("e2ee_text_commit_won"),
+      [
+        {
+          groupId: G0,
+          wonEpoch: 4,
+          storedCommitB64: "STORED",
+          rejoinIntents: [intent],
+          removedReasons: [label],
+        },
+      ],
+      how,
+    );
+    assert.equal(olderReads(env), 1, how);
+    assert.equal(env.calls("e2ee_text_commit_lost").length, 0, how);
+    assert.equal(env.storeMap.has(stageKey()), false, "its body is dropped");
+    // Nothing of that roster is acted on.
+    assert.equal(env.calls("e2ee_text_join").length, 0, how);
+    assert.equal(env.calls("e2ee_text_remove").length, 0, how);
+    assert.equal(m.stateOf(CH)?.native?.staged_groups, undefined, how);
+    await m.refresh(CH, "interval");
+    await env.advance(0);
+    assert.equal(olderReads(env), 1, "over");
+    m.dispose();
+  }
+});
+
+test("a commit staged in an older group: native's two refusals that moved the group on end it too, a passing one is tried again", async () => {
+  for (const type of ["own_commit_mismatch", "replayed_rejoin_intent"]) {
+    const env = new Env();
+    const { end } = stagedInOlder(env);
+    env.rows.push(ownRow(4, "STORED"));
+    env.handlers.e2ee_text_commit_won = () => {
+      end();
+      throw { type, group_id: G0, epoch: 4 };
+    };
+    const m = make(env);
+    await m.refresh(CH, "open");
+    await env.advance(0);
+    assert.equal(env.storeMap.has(stageKey()), false, type);
+    assert.equal(env.calls("e2ee_text_join").length, 0, type);
+    assert.equal(m.stateOf(CH)?.native?.staged_groups, undefined, type);
+    m.dispose();
+  }
+  const env = new Env();
+  stagedInOlder(env);
+  env.rows.push(ownRow(4, "STORED"));
+  const won = env.handlers.e2ee_text_commit_won!;
+  env.handlers.e2ee_text_commit_won = (a) => {
+    if (env.calls("e2ee_text_commit_won").length === 1) throw { type: "busy" };
+    return won(a);
+  };
+  const m = make(env);
+  await m.refresh(CH, "open");
+  await env.advance(0);
+  assert.equal(env.storeMap.has(stageKey()), true);
+  await env.advance(60_000);
+  await m.refresh(CH, "interval");
+  await env.advance(0);
+  assert.equal(env.calls("e2ee_text_commit_won").length, 2);
+  assert.equal(env.storeMap.has(stageKey()), false);
+  m.dispose();
+});
+
+test("a commit staged in an older group is given up, never sent, where the server shows another device's row or none", async () => {
+  const answers: [string, (env: Env) => void][] = [
+    [
+      "another device's row",
+      (env) =>
+        env.rows.push({
+          ...ownRow(4, "THEIRS"),
+          committer: { user_id: OWNER, device_id: OWNER_DEV },
+        }),
+    ],
+    [
+      "another device of this user",
+      (env) =>
+        env.rows.push({
+          ...ownRow(4, "THEIRS"),
+          committer: { user_id: SELF, device_id: "dev-self-2" },
+        }),
+    ],
+    ["no row", () => undefined],
+    ["only later rows are kept", (env) => env.rows.push(ownRow(6, "LATER"))],
+  ];
+  for (const [name, answer] of answers) {
+    const env = new Env();
+    stagedInOlder(env);
+    answer(env);
+    const m = make(env);
+    await m.refresh(CH, "open");
+    await env.advance(0);
+    assert.deepEqual(
+      env.calls("e2ee_text_commit_lost"),
+      [{ groupId: G0 }],
+      name,
+    );
+    assert.equal(env.calls("e2ee_text_commit_won").length, 0, name);
+    assert.equal(env.calls("e2ee_text_process").length, 0, "no winner is fed");
+    assert.equal(env.calls("e2ee_text_mark_left").length, 0, name);
+    assert.equal(olderReads(env), 1, name);
+    assert.equal(env.storeMap.has(stageKey()), false, name);
+    m.dispose();
+  }
+});
+
+test("a commit staged in an older group is kept while the server does not say: asked again at a later refresh, not before its wait", async () => {
+  const answers: [string, TextApiResponse | "transport"][] = [
+    ["transport", "transport"],
+    ["500", ok({ type: "InternalError" }, 500)],
+    ["maintenance", ok({ type: "FeatureDisabled", feature: "e2ee" }, 400)],
+    ["invalid", ok({ type: "FailedValidation" }, 400)],
+    ["signed out", ok({ type: "InvalidSession" }, 401)],
+    ["malformed", ok({ commits: "none", current_epoch: 4 })],
+    ["malformed epoch", ok({ commits: [], current_epoch: "4" })],
+    ["malformed row", ok({ commits: [{ epoch: 4 }], current_epoch: 4 })],
+    [
+      "another group's row",
+      ok({
+        commits: [{ ...ownRow(4, "OLD"), group_id: G1 }],
+        current_epoch: 4,
+      }),
+    ],
+    ["429", { ...ok({ retry_after: 30_000 }, 429), resetAfterMs: 30_000 }],
+  ];
+  for (const [name, answer] of answers) {
+    const env = new Env();
+    stagedInOlder(env);
+    let down = true;
+    env.routes.push((method, path) =>
+      down && path.includes(G0) ? answer : undefined,
+    );
+    env.rows.push(ownRow(4, "STORED"));
+    const m = make(env);
+    await m.refresh(CH, "open");
+    await env.advance(0);
+    await m.refresh(CH, "manual");
+    await env.advance(0);
+    assert.equal(olderReads(env), 1, `${name}: not again at once`);
+    if (name === "429") {
+      await env.advance(20_000);
+      await m.refresh(CH, "manual");
+      await env.advance(0);
+      assert.equal(olderReads(env), 1, "the server said when");
+    }
+    // However often it says so.
+    for (let i = 2; i <= 4; i++) {
+      await env.advance(60_000);
+      await m.refresh(CH, "interval");
+      await env.advance(0);
+      assert.equal(olderReads(env), i, name);
+    }
+    assert.equal(env.calls("e2ee_text_commit_lost").length, 0, name);
+    assert.equal(env.calls("e2ee_text_commit_won").length, 0, name);
+    assert.equal(env.storeMap.has(stageKey()), true, name);
+    down = false;
+    await env.advance(60_000);
+    await m.refresh(CH, "interval");
+    await env.advance(0);
+    assert.equal(olderReads(env), 5, name);
+    assert.equal(env.calls("e2ee_text_commit_won").length, 1, name);
+    assert.equal(env.calls("e2ee_text_commit_lost").length, 0, name);
+    m.dispose();
+  }
+  // Each failure in a row waits longer than the one before.
+  const env = new Env();
+  stagedInOlder(env);
+  env.routes.push((method, path) =>
+    path.includes(G0) ? "transport" : undefined,
+  );
+  const m = make(env);
+  for (let i = 0; i < 40; i++) {
+    await m.refresh(CH, "manual");
+    await env.advance(1_000);
+  }
+  assert.ok(olderReads(env) <= 8, `asked ${olderReads(env)} times in 40 s`);
+  m.dispose();
+});
+
+test("a commit staged in an older group the server refuses: given up only while it serves the open group's commits", async () => {
+  const at0 = `/mls/groups/${G0}/commits?from_epoch=4`;
+  const at1 = `/mls/groups/${G1}/commits?from_epoch=1`;
+  for (const [status, type] of [
+    [404, "NotFound"],
+    [403, "NotSeated"],
+  ] as const) {
+    for (const [name, open] of [
+      ["refused too", ok({ type }, status)],
+      ["maintenance", ok({ type: "FeatureDisabled", feature: "e2ee" }, 400)],
+      ["transport", "transport"],
+      ["malformed", ok({ commits: null, current_epoch: 1 })],
+    ] as [string, TextApiResponse | "transport"][]) {
+      const env = new Env();
+      stagedInOlder(env);
+      let hidden = true;
+      env.routes.push((method, path) => {
+        if (path === at0) return ok({ type }, status);
+        return path === at1 && hidden ? open : undefined;
+      });
+      const m = make(env);
+      await m.refresh(CH, "open");
+      await env.advance(0);
+      assert.equal(env.api$("GET", /from_epoch=1$/).length, 1, name);
+      assert.equal(env.calls("e2ee_text_commit_lost").length, 0, name);
+      hidden = false;
+      // The first time is no proof yet; the second is a later refresh.
+      for (const reason of ["interval", "manual"] as const) {
+        await env.advance(60_000);
+        await m.refresh(CH, reason);
+        await m.refresh(CH, reason);
+        await env.advance(0);
+        assert.equal(
+          env.calls("e2ee_text_commit_lost").length,
+          reason === "interval" ? 0 : 1,
+          `${name} ${reason}`,
+        );
+      }
+      assert.deepEqual(env.calls("e2ee_text_commit_lost"), [{ groupId: G0 }]);
+      assert.equal(env.calls("e2ee_text_commit_won").length, 0, name);
+      assert.equal(env.storeMap.has(stageKey()), false, name);
+      m.dispose();
+    }
+  }
+  // A pass with another answer for it does not count and does not reset.
+  const env = new Env();
+  stagedInOlder(env);
+  let answer = ok({ type: "NotFound" }, 404);
+  env.routes.push((method, path) => (path === at0 ? answer : undefined));
+  const m = make(env);
+  for (const [i, status] of [404, 500, 404].entries()) {
+    answer = ok({ type: "x" }, status);
+    assert.equal(env.calls("e2ee_text_commit_lost").length, 0);
+    await m.refresh(CH, "manual");
+    await env.advance(60_000);
+    assert.equal(olderReads(env), i + 1);
+  }
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 1);
+  m.dispose();
+});
+
+test("a commit staged in an older group that native will not merge is given up the second time, not for a passing reason", async () => {
+  const MLS = { type: "mls", code: "epoch" };
+  const mls = (code: string) => ({ type: "mls", code });
+  const BUSY = { type: "busy" };
+  const store = (code: string) => ({ type: "storage", code });
+  for (const [name, errors, gives] of [
+    ["twice", [MLS, MLS], [false, true]],
+    ["busy", [BUSY, BUSY, BUSY], [false, false, false]],
+    ["full disk", [store("DiskFull"), store("DiskFull")], [false, false]],
+    ["locked", [store("DatabaseLocked"), BUSY], [false, false]],
+    ["storage", [store("ConstraintViolation"), store("x")], [false, false]],
+    ["mls, any code", [mls("merge-pending"), mls("storage")], [false, true]],
+    ["unknown", [{ type: "new_error" }, { type: "new_error" }], [false, false]],
+    ["no answer", [new Error("ipc"), new Error("ipc")], [false, false]],
+    [
+      "corrupt",
+      [{ type: "store_corrupt" }, { type: "store_corrupt" }],
+      [false, true],
+    ],
+    [
+      "crypto",
+      [{ type: "crypto_failure" }, { type: "crypto_failure" }],
+      [false, true],
+    ],
+    ["busy between", [MLS, BUSY, MLS], [false, false, true]],
+  ] as [string, unknown[], boolean[]][]) {
+    const env = new Env();
+    stagedInOlder(env);
+    env.rows.push(ownRow(4, "STORED"));
+    env.handlers.e2ee_text_commit_won = () => {
+      throw errors[env.calls("e2ee_text_commit_won").length - 1];
+    };
+    const m = make(env);
+    for (const [i, given] of gives.entries()) {
+      await m.refresh(CH, "manual");
+      await env.advance(0);
+      // Not a second time in the same moment.
+      await m.refresh(CH, "manual");
+      await env.advance(0);
+      assert.equal(env.calls("e2ee_text_commit_won").length, i + 1, name);
+      assert.equal(
+        env.calls("e2ee_text_commit_lost").length,
+        given ? 1 : 0,
+        `${name} ${i}`,
+      );
+      await env.advance(60_000);
+    }
+    assert.equal(env.storeMap.has(stageKey()), !gives.at(-1), name);
+    m.dispose();
+  }
+  // A store that can't be opened now, and both shapes native errors have.
+  for (const type of ["protector", "protector_locked"]) {
+    assert.equal(wonErrorCounts({ type }), false);
+  }
+  const wrapped = (error: unknown) => ({ source: "native", error });
+  assert.equal(wonErrorCounts(wrapped(MLS)), true);
+  assert.equal(wonErrorCounts(wrapped(store("DatabaseCorrupt"))), false);
+  assert.equal(wonErrorCounts({ source: "server", type: "mls" }), false);
+
+  // Giving up can fail as well: tried again at the next refresh, and no
+  // count towards anything.
+  const lost = new Env();
+  stagedInOlder(lost);
+  const giveUp = lost.handlers.e2ee_text_commit_lost!;
+  lost.handlers.e2ee_text_commit_lost = () => {
+    throw MLS;
+  };
+  lost.handlers.e2ee_text_commit_won = () => {
+    throw MLS;
+  };
+  const l = make(lost);
+  for (let i = 1; i <= 3; i++) {
+    await l.refresh(CH, "manual");
+    await lost.advance(60_000);
+    assert.equal(lost.calls("e2ee_text_commit_lost").length, i);
+    assert.equal(lost.storeMap.has(stageKey()), true);
+  }
+  lost.rows.push(ownRow(4, "STORED"));
+  await l.refresh(CH, "manual");
+  await lost.advance(60_000);
+  assert.equal(lost.calls("e2ee_text_commit_won").length, 1);
+  assert.equal(lost.calls("e2ee_text_commit_lost").length, 3, "its first time");
+  await l.refresh(CH, "manual");
+  await lost.advance(60_000);
+  assert.equal(lost.calls("e2ee_text_commit_lost").length, 4);
+  assert.equal(lost.storeMap.has(stageKey()), true, "and that failed");
+  lost.handlers.e2ee_text_commit_lost = giveUp;
+  await l.refresh(CH, "manual");
+  await lost.advance(0);
+  assert.equal(lost.calls("e2ee_text_commit_lost").length, 5);
+  assert.equal(lost.storeMap.has(stageKey()), false);
+  l.dispose();
+
+  // What was noted goes with the stage: another commit staged there since
+  // starts at its first time.
+  const env = new Env();
+  stagedInOlder(env);
+  const gone = env.states.get(CH)!;
+  env.rows.push(ownRow(4, "STORED"), ownRow(5, "NEXT"));
+  env.handlers.e2ee_text_commit_won = () => {
+    throw MLS;
+  };
+  const m = make(env);
+  const pass = async () => {
+    await m.refresh(CH, "manual");
+    await env.advance(60_000);
+  };
+  await pass();
+  assert.equal(env.calls("e2ee_text_commit_won").length, 1);
+  env.states.set(CH, {
+    ...gone,
+    staged_groups: [{ group_id: G0, generation: 0, epoch: 5 }],
+  });
+  env.handlers.e2ee_text_pending_commit = ({ groupId }) =>
+    groupId === G0 ? { epoch: 5, commit_b64: "NEXT" } : null;
+  await pass();
+  assert.equal(env.calls("e2ee_text_commit_won").at(-1)?.wonEpoch, 5);
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 0);
+  // Gone from the list for one state read, and back with the same epoch.
+  const { staged_groups: _, ...none } = gone;
+  env.states.set(CH, none);
+  await pass();
+  env.states.set(CH, {
+    ...gone,
+    staged_groups: [{ group_id: G0, generation: 0, epoch: 5 }],
+  });
+  await pass();
+  assert.equal(env.calls("e2ee_text_commit_won").length, 3);
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 0);
+  await pass();
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 1);
+  m.dispose();
+});
+
+test("which group is the open one is the server's to say: a stage there is resumed under a newer create it never took, and one in the newest group held is ended where another is open", async () => {
+  // The server never took G1: G0 is open, and its commit is sent again.
+  const env = new Env();
+  stagedInOlder(env);
+  const own = [mem(SELF, DEV)];
+  const s = env.state();
+  s.epoch = 0;
+  s.members = own;
+  s.seat_list = {
+    ...s.seat_list!,
+    signer_user_id: SELF,
+    signer_device_id: DEV,
+  };
+  env.group = groupBody();
+  env.handlers.e2ee_text_group_create = () => {
+    throw BUSY_ERROR;
+  };
+  const m = make(env);
+  await m.refresh(CH, "open");
+  await env.advance(1_000);
+  const sent = env.api$("POST", /\/commits$/);
+  assert.deepEqual(
+    sent.map((c) => c.path),
+    [`/mls/groups/${G0}/commits`],
+  );
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 0);
+  assert.equal(env.calls("e2ee_text_commit_won").length, 1);
+  m.dispose();
+
+  // G0 is the newest group held; the server has gone on to G1.
+  const env2 = new Env();
+  env2.pending = { epoch: 4, commit_b64: "OLD" };
+  env2.state().staged_groups = [{ group_id: G0, generation: 0, epoch: 4 }];
+  env2.storeMap.set(
+    stageKey(),
+    JSON.stringify({ device_id: DEV, epoch: 4, commit: "OLD" }),
+  );
+  env2.group = groupBody({ group_id: G1, generation: 1, current_epoch: 1 });
+  env2.seats = seatsBody({ as_of_group_id: G1, as_of_epoch: 1 });
+  env2.handlers.e2ee_text_commit_lost = () => {
+    env2.pending = null;
+    delete env2.state().staged_groups;
+    return null;
+  };
+  const m2 = make(env2);
+  await m2.refresh(CH, "open");
+  await env2.advance(1_000);
+  assert.equal(env2.api$("POST", /\/commits$/).length, 0, "never sent");
+  assert.deepEqual(env2.calls("e2ee_text_commit_lost"), [{ groupId: G0 }]);
+  m2.dispose();
+
+  // G1's create was refused and the group left: G0 is still the open one.
+  const env4 = new Env();
+  stagedInOlder(env4);
+  env4.state().state = "left";
+  env4.state().verdict = "no_group";
+  env4.group = groupBody();
+  const m4 = make(env4);
+  await m4.refresh(CH, "open");
+  await env4.advance(1_000);
+  assert.deepEqual(
+    env4.api$("POST", /\/commits$/).map((c) => c.path),
+    [`/mls/groups/${G0}/commits`],
+  );
+  assert.equal(env4.calls("e2ee_text_commit_won").length, 1);
+  assert.equal(env4.calls("e2ee_text_commit_lost").length, 0);
+  m4.dispose();
+});
+
+test("a commit staged in an older group is not touched by a refresh that did not learn which group is open", async () => {
+  for (const [name, answer] of [
+    ["transport", "transport"],
+    ["500", ok({ type: "InternalError" }, 500)],
+    ["maintenance", ok({ type: "FeatureDisabled", feature: "e2ee" }, 400)],
+    ["no group, or no sight of it", ok({ type: "NotFound" }, 404)],
+    ["malformed", ok({ group_id: G1 })],
+    ["empty", ok(null)],
+  ] as [string, TextApiResponse | "transport"][]) {
+    // Never learned, or learned by an earlier refresh only.
+    for (const before of [false, true]) {
+      const env = new Env();
+      const staged = before ? env.state() : null;
+      if (staged === null) stagedInOlder(env);
+      const m = make(env);
+      if (before) {
+        env.group = groupBody({
+          group_id: G1,
+          generation: 1,
+          current_epoch: 1,
+        });
+        await m.refresh(CH, "open");
+        await env.advance(0);
+        stagedInOlder(env);
+      }
+      let down = true;
+      env.routes.push((method, path) =>
+        down && path.endsWith("/text_group") ? answer : undefined,
+      );
+      await m.refresh(CH, "manual");
+      await m.settleOlderStages(CH);
+      await env.advance(0);
+      assert.equal(olderReads(env), 0, `${name} ${before}`);
+      assert.equal(env.calls("e2ee_text_commit_lost").length, 0, name);
+      down = false;
+      await m.settleOlderStages(CH);
+      assert.equal(env.calls("e2ee_text_commit_lost").length, 1, name);
+      m.dispose();
+    }
+    // The newest group's own stage is not sent again either: it may be an
+    // older one by now.
+    const env = new Env();
+    env.pending = { epoch: 4, commit_b64: "OLD" };
+    env.state().staged_groups = [{ group_id: G0, generation: 0, epoch: 4 }];
+    env.state().update_due = true;
+    env.storeMap.set(
+      stageKey(),
+      JSON.stringify({ device_id: DEV, epoch: 4, commit: "OLD" }),
+    );
+    let down = true;
+    env.routes.push((method, path) =>
+      down && path.endsWith("/text_group") ? answer : undefined,
+    );
+    const m = make(env);
+    m.channelProtected(CH);
+    await env.advance(0);
+    await m.start();
+    await env.advance(1_000);
+    assert.equal(env.api$("GET", /\/commits\?/).length, 0, name);
+    assert.equal(env.api$("POST", /\/commits$/).length, 0, name);
+    assert.equal(env.calls("e2ee_text_update").length, 0, name);
+    down = false;
+    await m.refresh(CH, "interval");
+    await env.advance(1_000);
+    assert.equal(env.api$("POST", /\/commits$/).length, 1, name);
+    assert.equal(env.calls("e2ee_text_commit_won").length, 1, name);
+    m.dispose();
+    // Nor is another one made over it, with the group known from before.
+    const env2 = new Env();
+    const m2 = make(env2);
+    await m2.refresh(CH, "open");
+    await env2.advance(1_000);
+    env2.pending = { epoch: 4, commit_b64: "OLD" };
+    env2.state().staged_groups = [{ group_id: G0, generation: 0, epoch: 4 }];
+    env2.state().update_due = true;
+    env2.routes.push((method, path) =>
+      path.endsWith("/text_group") ? answer : undefined,
+    );
+    await m2.refresh(CH, "interval");
+    await env2.advance(1_000);
+    assert.equal(env2.calls("e2ee_text_update").length, 0, name);
+    m2.dispose();
+  }
+});
+
+test("a commit staged in an older group is left alone while its own submit loop runs", async () => {
+  const env = new Env();
+  let release: () => void = () => undefined;
+  const held = new Promise<void>((r) => {
+    release = r;
+  });
+  const api = env.api.bind(env);
+  env.api = async (method: string, path: string, body?: unknown) => {
+    const answer = await api(method, path, body);
+    if (method === "POST" && path.endsWith("/commits")) await held;
+    return answer;
+  };
+  env.handlers.e2ee_text_pending_commit = ({ groupId }) =>
+    groupId === G0 ? env.pending : null;
+  const m = make(env);
+  await m.refresh(CH, "open");
+  m.onJoinRequest(newDeviceRequest("S"), false);
+  for (let i = 0; i < 100; i++) {
+    if (env.api$("POST", /\/commits$/).length > 0) break;
+    await env.advance(100);
+  }
+  assert.equal(env.api$("POST", /\/commits$/).length, 1, "on its way");
+  // The newer group is joined meanwhile.
+  env.states.set(
+    CH,
+    st({
+      group_id: G1,
+      generation: 1,
+      epoch: 1,
+      staged_groups: [{ group_id: G0, generation: 0, epoch: 4 }],
+    }),
+  );
+  env.group = groupBody({ group_id: G1, generation: 1, current_epoch: 1 });
+  env.seats = seatsBody({ as_of_group_id: G1, as_of_epoch: 1 });
+  await m.refresh(CH, "interval");
+  await m.settleOlderStages(CH);
+  await env.advance(0);
+  assert.equal(env.api$("GET", new RegExp(`${G0}/commits`)).length, 0);
+  assert.equal(env.calls("e2ee_text_commit_won").length, 0);
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 0);
+  release();
+  await env.advance(1_000);
+  assert.equal(env.calls("e2ee_text_commit_won").length, 1, "by the loop");
+  m.dispose();
+});
+
+test("a commit left staged in a poisoned group is not looked at, and the newest group's own stage is resumed as before", async () => {
+  // Poisoned: native has the bytes and does not name the group.
+  for (const newest of [
+    st({ group_id: G1, generation: 1, epoch: 1 }),
+    st({ state: "poisoned", verdict: "poisoned" }),
+  ]) {
+    const env = new Env();
+    stagedInOlder(env);
+    env.states.set(CH, newest);
+    if (newest.group_id === G0) env.group = groupBody();
+    const m = make(env);
+    await m.refresh(CH, "open");
+    await m.settleOlderStages(CH);
+    await env.advance(0);
+    assert.equal(env.api$("GET", /\/commits\?/).length, 0);
+    assert.equal(env.calls("e2ee_text_commit_lost").length, 0);
+    assert.equal(env.calls("e2ee_text_commit_won").length, 0);
+    m.dispose();
+  }
+  // The newest is named like any other, and sent again by its resume.
+  const env = new Env();
+  env.pending = { epoch: 4, commit_b64: "PERSISTED" };
+  env.state().staged_groups = [{ group_id: G0, generation: 0, epoch: 4 }];
+  env.storeMap.set(
+    stageKey(),
+    JSON.stringify({ device_id: DEV, epoch: 4, commit: "PERSISTED" }),
+  );
+  const m = make(env);
+  await m.refresh(CH, "open");
+  await env.advance(1_000);
+  assert.equal(env.api$("POST", /\/commits$/).length, 1, "sent again");
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 0);
+  assert.equal(env.calls("e2ee_text_commit_won").length, 1);
+  m.dispose();
+});
+
+test("a commit staged in an older group: after a failed state read nothing is asked or ended by the epoch it left behind", async () => {
+  const env = new Env();
+  stagedInOlder(env);
+  let stage: PendingCommit | null = { epoch: 4, commit_b64: "OLD" };
+  let deaf = false;
+  const read = env.handlers.e2ee_text_state!;
+  env.handlers.e2ee_text_state = (a) => {
+    if (deaf) throw { type: "busy" };
+    return read(a);
+  };
+  env.handlers.e2ee_text_pending_commit = ({ groupId }) =>
+    groupId === G0 ? stage : null;
+  env.handlers.e2ee_text_commit_lost = () => {
+    stage = null;
+    env.state().staged_groups = undefined;
+    return null;
+  };
+  // The first time the server does not say.
+  let answer = ok({ type: "InternalError" }, 500);
+  env.routes.push((method, path) =>
+    method === "GET" && path.includes(`${G0}/commits`) ? answer : undefined,
+  );
+  const m = make(env);
+  await m.refresh(CH, "open");
+  await env.advance(60_000);
+  const asked = (epoch: number) =>
+    env.api$("GET", new RegExp(`${G0}/commits\\?from_epoch=${epoch}$`)).length;
+  assert.equal(asked(4), 1);
+  // Another commit is staged there by now, and the state can't be read.
+  stage = { epoch: 5, commit_b64: "NEXT" };
+  env.state().staged_groups = [{ group_id: G0, generation: 0, epoch: 5 }];
+  deaf = true;
+  answer = ok({ commits: [], current_epoch: 3 });
+  await m.refresh(CH, "interval");
+  await env.advance(0);
+  assert.equal(asked(4), 1, "not asked for with the old epoch");
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 0);
+  assert.equal(env.storeMap.has(stageKey()), true);
+  deaf = false;
+  await m.refresh(CH, "interval");
+  await env.advance(0);
+  assert.equal(asked(4), 1);
+  assert.equal(asked(5), 1);
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 1);
+  assert.equal(env.storeMap.has(stageKey()), false);
+  m.dispose();
+});
+
+test("a commit staged in an older group is given up at least five seconds after its end was first seen, however often it was seen since", async () => {
+  const refused = (env: Env) =>
+    void env.routes.push((method, path) =>
+      path.includes(`${G0}/commits`)
+        ? ok({ type: "NotFound" }, 404)
+        : undefined,
+    );
+  const unmergeable = (env: Env) => {
+    env.rows.push(ownRow(4, "STORED"));
+    env.handlers.e2ee_text_commit_won = () => {
+      throw { type: "mls", code: "epoch" };
+    };
+  };
+  for (const end of [refused, unmergeable]) {
+    const env = new Env();
+    stagedInOlder(env);
+    end(env);
+    const m = make(env);
+    let at = 0;
+    for (const [ms, given] of [
+      [0, 0],
+      [1_000, 0],
+      [3_000, 0],
+      [4_900, 0],
+      [7_000, 1],
+    ]) {
+      await env.advance(ms - at);
+      at = ms;
+      await m.refresh(CH, "manual");
+      await env.advance(0);
+      const n = env.calls("e2ee_text_commit_lost").length;
+      assert.equal(n, given, `${end.name} ${ms}`);
+    }
+    m.dispose();
+
+    // As a recovery asks for it: before its preview, then every two seconds
+    // of its wait. One click is enough.
+    const click = new Env();
+    stagedInOlder(click);
+    end(click);
+    const c = make(click);
+    await c.settleOlderStages(CH);
+    for (let ms = 0; ms < 10_000; ms += 2_000) {
+      await c.settleOlderStages(CH);
+      await click.advance(2_000);
+    }
+    assert.equal(click.calls("e2ee_text_commit_lost").length, 1, end.name);
+    c.dispose();
+  }
+});
+
+/** What can be staged by the time a lost commit is dropped: never that one. */
+const STAGED_SINCE: [string, PendingCommit | null][] = [
+  ["a newer commit", { epoch: 5, commit_b64: "UPD" }],
+  ["the same bytes at another epoch", { epoch: 5, commit_b64: "ADM" }],
+  ["other bytes at the same epoch", { epoch: 4, commit_b64: "OTHER" }],
+  ["nothing", null],
+];
+
+/** Another device's commit at epoch 4. */
+const theirRow = () => ({
+  ...ownRow(4, "THEIRS"),
+  committer: { user_id: OWNER, device_id: OWNER_DEV },
+});
+
+test("a lost commit is dropped by epoch and bytes: what was staged since stays, and the winner is still processed", async () => {
+  for (const [name, since] of STAGED_SINCE) {
+    const env = new Env();
+    env.rows.push(theirRow());
+    env.routes.push((method, path) => {
+      if (method !== "POST" || !path.endsWith("/commits")) return undefined;
+      // Its envelope was here first, and another flow has staged since.
+      env.state().epoch = 4;
+      env.pending = since;
+      return ok({ result: "Lost", winning: theirRow() }, 409);
+    });
+    const seen: unknown[] = [];
+    env.handlers.e2ee_text_process = (a) => {
+      seen.push({
+        epoch: a.envelope.epoch,
+        staged: env.pending,
+        dropped: env.calls("e2ee_text_commit_lost").length,
+      });
+      return outcome({ kind: "duplicate", epoch: 4 });
+    };
+    const m = make(env);
+    await m.refresh(CH, "open");
+    m.onJoinRequest(newDeviceRequest("S"), false);
+    await env.advance(10_000);
+    assert.equal(env.calls("e2ee_text_admit").length, 1, name);
+    assert.deepEqual(seen[0], { epoch: 4, staged: since, dropped: 0 }, name);
+    assert.ok(
+      env.logs.some(
+        (l) =>
+          l.msg === "[protected] lost commit not staged any more" &&
+          l.ids.epoch === 4 &&
+          l.ids.staged === (since?.epoch ?? null),
+      ),
+      name,
+    );
+    m.dispose();
+  }
+});
+
+test("a lost commit is kept while native does not say what is staged; the refresh after it drops it", async () => {
+  const env = new Env();
+  env.rows.push(theirRow());
+  let deaf = false;
+  env.routes.push((method, path) => {
+    if (method !== "POST" || !path.endsWith("/commits")) return undefined;
+    deaf = true;
+    return ok({ result: "Lost", winning: theirRow() }, 409);
+  });
+  env.handlers.e2ee_text_pending_commit = () => {
+    if (!deaf) return env.pending;
+    deaf = false;
+    throw { type: "storage", code: "x" };
+  };
+  const dropped: number[] = [];
+  env.handlers.e2ee_text_process = (a) => {
+    dropped.push(env.calls("e2ee_text_commit_lost").length);
+    env.state().epoch = a.envelope.epoch;
+    return outcome({ epoch: a.envelope.epoch });
+  };
+  const m = make(env);
+  await m.refresh(CH, "open");
+  m.onJoinRequest(newDeviceRequest("S"), false);
+  await env.advance(10_000);
+  assert.equal(dropped[0], 0, "the winner is processed over it");
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 1);
+  assert.equal(env.pending, null);
+  assert.equal(env.api$("POST", /\/commits$/).length, 1, "never sent again");
+  m.dispose();
+});
+
+test("a refused commit native would not say about is not staged over: the flow ends, and the refresh after it drops the stage", async () => {
+  const env = new Env();
+  let deaf = false;
+  env.routes.push((method, path) => {
+    if (method !== "POST" || !path.endsWith("/commits")) return undefined;
+    deaf = true;
+    return ok(
+      { type: "ProtectedChannelResecuring", reason: "stale_seat_list" },
+      409,
+    );
+  });
+  env.handlers.e2ee_text_pending_commit = () => {
+    if (!deaf) return env.pending;
+    deaf = false;
+    throw { type: "storage", code: "x" };
+  };
+  const m = make(env);
+  await m.refresh(CH, "open");
+  m.onJoinRequest(newDeviceRequest("S"), false);
+  await env.advance(10_000);
+  assert.equal(env.calls("e2ee_text_admit").length, 1, "not staged over");
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 1);
+  assert.equal(env.pending, null);
+  m.dispose();
+});
+
+test("a commit native will not drop is asked about once by each refresh, not without an end", async () => {
+  for (const [name, rows, sent] of [
+    ["another device's row", [theirRow()], false],
+    ["no row", [], false],
+    ["another device's row, sent here", [theirRow()], true],
+  ] as const) {
+    const env = new Env();
+    env.rows.push(...rows);
+    if (!sent) env.pending = { epoch: 4, commit_b64: "ADM" };
+    env.routes.push((method, path) =>
+      method === "POST" && path.endsWith("/commits")
+        ? ok({ result: "Lost", winning: theirRow() }, 409)
+        : undefined,
+    );
+    // The winner can't be processed here either.
+    env.handlers.e2ee_text_process = () => {
+      throw { type: "busy" };
+    };
+    const drop = env.handlers.e2ee_text_commit_lost!;
+    env.handlers.e2ee_text_commit_lost = (a) => {
+      if (env.calls("e2ee_text_commit_lost").length > 20) return drop(a);
+      throw { type: "mls", code: "clear-pending" };
+    };
+    const m = make(env);
+    if (sent) {
+      await m.refresh(CH, "open");
+      m.onJoinRequest(newDeviceRequest("S"), false);
+    } else {
+      m.channelProtected(CH);
+      await env.advance(0);
+      await m.start();
+    }
+    await env.advance(5_000);
+    // By the flow that sent it, and by the one refresh after it.
+    const first = env.calls("e2ee_text_commit_lost").length;
+    assert.ok(first >= 1 && first <= 2, `${name}: ${first}`);
+    await m.refresh(CH, "interval");
+    await env.advance(5_000);
+    const later = env.calls("e2ee_text_commit_lost").length;
+    assert.equal(later, first + 1, `${name}: tried again`);
+    m.dispose();
+  }
+});
+
+test("a resumed commit that can't be sent again is dropped by epoch and bytes: what was staged since stays", async () => {
+  for (const [name, since] of STAGED_SINCE) {
+    const env = new Env();
+    env.pending = { epoch: 4, commit_b64: "ADM" };
+    let asked = false;
+    env.routes.push((method, path) => {
+      if (method !== "GET" || !path.endsWith("from_epoch=4") || asked) {
+        return undefined;
+      }
+      asked = true;
+      env.pending = since;
+      if (since !== null) env.rows.push(ownRow(since.epoch, since.commit_b64));
+      return ok({ commits: [], current_epoch: 3 });
+    });
+    const m = make(env);
+    m.channelProtected(CH);
+    await env.advance(0);
+    await m.start();
+    await env.advance(10_000);
+    assert.equal(asked, true, name);
+    assert.equal(env.calls("e2ee_text_commit_lost").length, 0, name);
+    assert.deepEqual(
+      env
+        .calls("e2ee_text_commit_won")
+        .map((c) => ({ epoch: c.wonEpoch, commit_b64: c.storedCommitB64 })),
+      since === null ? [] : [since],
+      `${name}: it gets its own answer`,
+    );
+    m.dispose();
+  }
+});
+
+test("a commit staged in an older group is dropped by epoch and bytes: what is there instead stays, with its body", async () => {
+  for (const [name, since] of STAGED_SINCE) {
+    const env = new Env();
+    stagedInOlder(env);
+    let stage: PendingCommit | null = { epoch: 4, commit_b64: "ADM" };
+    env.handlers.e2ee_text_pending_commit = ({ groupId }) =>
+      groupId === G0 ? stage : null;
+    const body = JSON.stringify({
+      device_id: DEV,
+      epoch: since?.epoch,
+      commit: since?.commit_b64,
+    });
+    let asked = false;
+    env.routes.push((method, path) => {
+      if (method !== "GET" || !path.includes(`${G0}/commits`)) return undefined;
+      if (asked) return ok({ type: "InternalError" }, 500);
+      asked = true;
+      stage = since;
+      env.storeMap.set(stageKey(), body);
+      env.state().staged_groups = since
+        ? [{ group_id: G0, generation: 0, epoch: since.epoch }]
+        : undefined;
+      return ok({ commits: [], current_epoch: 3 });
+    });
+    const m = make(env);
+    await m.refresh(CH, "open");
+    await env.advance(0);
+    assert.equal(env.calls("e2ee_text_commit_lost").length, 0, name);
+    assert.equal(env.storeMap.get(stageKey()), since ? body : undefined, name);
+    m.dispose();
+  }
+
+  // Native does not say what is staged: nothing is dropped, and it is not
+  // counted; asked again at a later refresh.
+  const env = new Env();
+  stagedInOlder(env);
+  const read = env.handlers.e2ee_text_pending_commit!;
+  let reads = 0;
+  env.handlers.e2ee_text_pending_commit = (a) => {
+    if (a.groupId === G0 && ++reads === 2) throw { type: "mls", code: "x" };
+    return read(a);
+  };
+  const m = make(env);
+  await m.refresh(CH, "open");
+  await env.advance(0);
+  assert.equal(reads, 2);
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 0);
+  assert.equal(env.storeMap.has(stageKey()), true);
+  await env.advance(5_000);
+  await m.refresh(CH, "interval");
+  await env.advance(0);
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 1);
+  assert.equal(env.storeMap.has(stageKey()), false);
+  m.dispose();
 });
 
 test("W4d N4 (C-N4): while a resume holds the group, no routine commit or staging flow re-stages over the pending stage", async () => {
@@ -9146,6 +10193,2198 @@ test("FXP F-L7 m4-1: a Welcome parked behind a commit parked for another user's 
         l.msg ===
         "[protected] join ended: welcome parked behind an owner change",
     ),
+  );
+  m.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// Owner recovery
+// ---------------------------------------------------------------------------
+
+const GONE_DEV = "dev-gone";
+const PUT_SEATS = new RegExp(`^/channels/${CH}/seats$`);
+
+/** A version 2 list this device signed over the lost device's version 1. */
+const OWN_LIST = {
+  version: 2,
+  body: "own list 2",
+  signature: "OWN",
+  signer_user_id: SELF,
+  signer_device_id: DEV,
+};
+
+/**
+ * The owner on another device than the one that signed the stored list. The
+ * engine keeps its pending recovery until a verify of that list or an
+ * abandon, and answers every verify in between with `recovery_pending`.
+ */
+class OwnerEnv extends Env {
+  offers = true;
+  advert = true;
+  session: string | null = "S1";
+  record: typeof OWN_LIST | null = null;
+  recoverCalls: { cmd: string; args: unknown }[] = [];
+  cancels = 0;
+  published = 0;
+  publishFails = 0;
+  own: { listing: unknown[]; stale?: boolean } | Error = {
+    listing: [
+      { device_id: DEV, ed25519_key: "K1", session_name: "This PC" },
+    ],
+  };
+  listings = 0;
+  commitHangs = false;
+
+  constructor(
+    over: {
+      lost?: Record<string, unknown> | null;
+      signer?: string;
+      group?: Record<string, unknown> | null;
+    } = {},
+  ) {
+    super();
+    _resetOwnerFlowsForTest();
+    const signer = over.signer ?? GONE_DEV;
+    const lost =
+      over.lost === undefined
+        ? { user_id: SELF, device_id: GONE_DEV, cause: "device_revoked", at: "" }
+        : over.lost;
+    this.states.set(
+      CH,
+      st({
+        members: [mem(SELF, DEV), mem(SELF, GONE_DEV), mem(PEER, PEER_DEV)],
+        seat_list: {
+          version: 1,
+          signer_user_id: SELF,
+          signer_device_id: signer,
+          seats: [PEER, SELF],
+          device_cap: 5,
+          issued_at: 0,
+        },
+      }),
+    );
+    this.seats = seatsBody({
+      list: {
+        version: 1,
+        body: "list 1",
+        signature: "SIG",
+        signer_user_id: SELF,
+        signer_device_id: signer,
+        handovers: [],
+      },
+      seats: [PEER, SELF].map((user_id) => ({ user_id, seated_at: "" })),
+    });
+    this.group =
+      over.group === undefined
+        ? groupBody({
+            members: [
+              { user_id: SELF, device_id: DEV },
+              { user_id: SELF, device_id: GONE_DEV },
+              { user_id: PEER, device_id: PEER_DEV },
+            ],
+            ...(lost === null ? {} : { signer_lost: lost }),
+          })
+        : over.group;
+    const verify = this.handlers.e2ee_text_seat_list_verify!;
+    this.handlers.e2ee_text_seat_list_verify = (a) => {
+      if (this.record !== null) {
+        if (a.list.signature !== this.record.signature) {
+          throw { type: "recovery_pending", channel_id: CH };
+        }
+        this.keep(null);
+      }
+      return verify(a);
+    };
+    this.routes.push((method, path, body) => {
+      if (method === "PUT" && PUT_SEATS.test(path)) {
+        const b = body as { body: string; signature: string };
+        this.serve({ ...OWN_LIST, body: b.body, signature: b.signature });
+        return ok({});
+      }
+      if (method === "GET" && path === "/servers/SERVER/members") {
+        return ok({
+          members: [],
+          users: [
+            { _id: SELF, username: "self" },
+            { _id: PEER, username: "peer" },
+          ],
+        });
+      }
+      return undefined;
+    });
+  }
+
+  /** The engine's record, as `e2ee_text_state` reports it. */
+  keep(record: typeof OWN_LIST | null) {
+    this.record = record;
+    const s = this.state();
+    if (record === null) delete s.recovery_pending;
+    else s.recovery_pending = true;
+  }
+
+  serve(list: typeof OWN_LIST) {
+    this.seats = { ...this.seats, list: { ...list, handovers: [] } };
+  }
+
+  /** A recovery signed before this start, as the app stored it. */
+  storeRecovery(over: Record<string, unknown> = {}) {
+    this.keep(OWN_LIST);
+    this.storeMap.set(
+      publishStoreKey(SELF, CH),
+      JSON.stringify({
+        v: 1,
+        op: "seats",
+        signed: OWN_LIST,
+        recovery: true,
+        flow: "recover",
+        reason: "",
+        sessionId: "S1",
+        answer: "sent",
+        ...over,
+      }),
+    );
+  }
+
+  stored() {
+    return this.storeMap.has(publishStoreKey(SELF, CH));
+  }
+
+  override channelInfo(channelId: string) {
+    return { ...super.channelInfo(channelId), serverOwnerId: SELF };
+  }
+
+  override async ownDeviceListing() {
+    this.listings++;
+    if (this.own instanceof Error) throw this.own;
+    return { hash: this.listingHash, ...this.own };
+  }
+
+  recovery: ProtectedRecoveryPort = {
+    invoke: (async (cmd: string, args: Record<string, unknown>) => {
+      this.recoverCalls.push({ cmd, args });
+      this.trace.push(cmd);
+      switch (cmd) {
+        case "e2ee_text_seat_list_recover_preview":
+          return this.record !== null
+            ? { outcome: "pending", signed: this.record, reason: "" }
+            : {
+                outcome: "review",
+                token: "T",
+                row: 5,
+                signer_known: true,
+                signer_user_id: SELF,
+                signer_device_id: GONE_DEV,
+                base_version: 1,
+                version: 2,
+                seats: [PEER, SELF],
+                added: [],
+                this_device_id: DEV,
+                device_cap: 5,
+                served_device_cap: 5,
+                history_hidden: false,
+                format: 2,
+              };
+        case "e2ee_text_seat_list_recover_commit":
+          if (this.commitHangs) await new Promise(() => undefined);
+          this.keep(OWN_LIST);
+          return { signed: OWN_LIST, reason: "" };
+        default:
+          this.keep(null);
+          return { outcome: "abandoned", group: "kept" };
+      }
+    }) as ProtectedRecoveryPort["invoke"],
+    cancel: () => void this.cancels++,
+    offered: () => this.offers && this.advert && this.session !== null,
+    ask: async () => this.offers && this.advert && this.session !== null,
+    advertised: () => this.advert,
+    sessionId: () => this.session,
+    publishKeys: async () => {
+      this.trace.push("publishKeys");
+      if (this.publishFails-- > 0) throw new Error("offline");
+      this.published++;
+    },
+  };
+
+  abandons() {
+    return this.recoverCalls.filter((c) => /_abandon$/.test(c.cmd)).length;
+  }
+  puts() {
+    return this.api$("PUT", PUT_SEATS).length;
+  }
+  creates() {
+    return this.api$("POST", /^\/mls\/groups$/).length;
+  }
+}
+
+function makeOwner(env: OwnerEnv) {
+  return make(env, fakeDeps(env, { owner: { recovery: recoveryFlows } }));
+}
+
+const keepAll: RecoveryReviewer = async (r) => r.review.seats;
+
+const aRequest = () => ({
+  ...storedRequest("dev-new"),
+});
+
+test("control: while a recovery is not read back, no request lets anyone in and no KeyPackage is claimed", async () => {
+  const env = new OwnerEnv();
+  env.storeRecovery();
+  env.group = { ...env.group, join_requests: [aRequest()] };
+  const m = makeOwner(env);
+  await m.start();
+  silence(m.open(CH));
+  await env.advance(0);
+  // Live, and from the server's stored list, before and after an open.
+  m.onJoinRequest(joinRequest("LIVE"), false);
+  m.onJoinRequest({ ...joinRequest("LIVE2"), device_id: "dev-new2" }, false);
+  await env.advance(120_000);
+  assert.deepEqual(claimedDevices(env), []);
+  assert.equal(env.calls("e2ee_text_admit").length, 0);
+  assert.equal(env.calls("e2ee_text_remove").length, 0);
+  assert.equal(env.puts(), 0, "the manager never sends the list");
+  assert.equal(env.creates(), 0, "nor creates a group");
+  assert.equal(env.abandons(), 0, "nor gives up one that may have landed");
+  // It landed after all: read back, and those waiting are let in.
+  env.serve(OWN_LIST);
+  await env.advance(RECOVERY_WATCH_MAX_MS);
+  assert.equal(env.record, null);
+  assert.equal(env.stored(), false);
+  assert.ok(claimedDevices(env).includes("dev-new"));
+  m.dispose();
+});
+
+test("recovery at start: one that landed before a restart is read back, opened or not, and the waiting members are let in", async () => {
+  const env = new OwnerEnv({ lost: null });
+  env.storeRecovery();
+  env.serve(OWN_LIST);
+  env.group = { ...env.group, join_requests: [aRequest()] };
+  env.storeMap.set(`protected-send:${CH}`, "x");
+  const seats = env.seats;
+  env.seats = null;
+  let failing = true;
+  env.routes.unshift((method, path) =>
+    failing && method === "GET" && /\/seats$/.test(path)
+      ? ok(null, 503)
+      : undefined,
+  );
+  const m = makeOwner(env);
+  await m.start();
+  m.channelProtected(CH);
+  await env.advance(0);
+  assert.equal(env.stored(), true, "a failed read changes nothing");
+  assert.deepEqual(claimedDevices(env), []);
+  env.seats = seats;
+  failing = false;
+  await env.advance(RECOVERY_WATCH_START_MS * 4);
+  assert.equal(env.stored(), false);
+  assert.equal(env.record, null);
+  assert.deepEqual(claimedDevices(env), ["dev-new"]);
+  assert.equal(env.puts(), 0);
+  assert.equal(env.creates(), 0);
+  // Settled: its timer is over.
+  const reads = env.api$("GET", /\/seats$/).length;
+  await env.advance(RECOVERY_WATCH_MAX_MS * 2);
+  assert.equal(env.api$("GET", /\/seats$/).length, reads);
+  m.dispose();
+});
+
+test("recovery: whichever read settles it lets the waiting members in", async () => {
+  const env = new OwnerEnv({ lost: null });
+  env.storeRecovery();
+  env.group = { ...env.group, join_requests: [aRequest()] };
+  const m = makeOwner(env);
+  await m.start();
+  m.channelProtected(CH);
+  await env.advance(0);
+  assert.deepEqual(claimedDevices(env), []);
+  env.serve(OWN_LIST);
+  // This reason admits nobody by itself.
+  await m.refresh(CH, "commit");
+  await env.advance(0);
+  assert.equal(env.stored(), false);
+  assert.deepEqual(claimedDevices(env), ["dev-new"]);
+  m.dispose();
+});
+
+test("recovery at start: a record with nothing stored, or another session's publish that did not land, is given up after a read", async () => {
+  for (const [name, prepare] of [
+    ["no publish", (env: OwnerEnv) => env.keep(OWN_LIST)],
+    [
+      "another session",
+      (env: OwnerEnv) => env.storeRecovery({ sessionId: "S0" }),
+    ],
+  ] as [string, (env: OwnerEnv) => void][]) {
+    const env = new OwnerEnv();
+    prepare(env);
+    const m = makeOwner(env);
+    await m.start();
+    m.channelProtected(CH);
+    await env.advance(0);
+    if (name === "another session") {
+      assert.equal(env.abandons(), 0, "it may still be on its way in");
+      // The channel's own timer comes back to it.
+      await env.advance(20_000);
+      assert.equal(env.abandons(), 0);
+      await env.advance(60_000);
+    }
+    assert.equal(env.abandons(), 1, name);
+    assert.ok(
+      env.trace.indexOf(`GET /channels/${CH}/seats`) <
+        env.trace.indexOf("e2ee_text_seat_list_recover_abandon"),
+      name,
+    );
+    assert.equal(env.record, null, name);
+    assert.equal(env.stored(), false, name);
+    assert.equal(env.puts(), 0, name);
+    m.dispose();
+  }
+});
+
+test("recovery_pending: joins, removals and group creates are refused as something that passes; the shield waits, and no alarm is raised", async () => {
+  const env = new OwnerEnv({ lost: null });
+  const m = makeOwner(env);
+  silence(m.open(CH));
+  await env.advance(0);
+  const before = env.explain();
+  env.storeRecovery();
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.equal(env.views.get(CH)?.seatListError, null);
+  assert.equal(before?.state, "protected");
+  // Held back for the composer's sake: a message would be refused as well.
+  const waits = { state: "resecuring", notice: "recovering" };
+  assert.deepEqual(env.explain(), waits);
+  const pending = { source: "native", error: { type: "recovery_pending", channel_id: CH } };
+  await assert.rejects(m.ensureJoined(CH), pending);
+  await assert.rejects(m.recreateGroup(CH), pending);
+  assert.equal(env.creates(), 0);
+  // The routine Update waits as well.
+  env.state().update_due = true;
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.equal(env.calls("e2ee_text_update").length, 0);
+  assert.deepEqual(env.explain(), waits);
+  m.dispose();
+});
+
+const RECOVERY_PENDING = {
+  source: "native",
+  error: { type: "recovery_pending", channel_id: CH },
+};
+const ENCRYPT_ARGS = {
+  channelId: CH,
+  userId: SELF,
+  text: "x",
+  replies: [],
+  attachments: [],
+};
+
+test("sending during this device's own recovery: refused before anything is encrypted, and allowed again once it is read back", async () => {
+  const env = new OwnerEnv({ lost: null });
+  const m = makeOwner(env);
+  silence(m.open(CH));
+  await env.advance(0);
+  await m.send(CH, "before", [], false, "k0");
+  env.storeRecovery();
+  await assert.rejects(m.send(CH, "during", [], false, "k1"), RECOVERY_PENDING);
+  assert.throws(() => m.refuseWhileRecovering(CH), RECOVERY_PENDING);
+  m.refuseWhileRecovering("01UNKNOWN");
+  assert.deepEqual(env.sends, ["before"]);
+  env.serve(OWN_LIST);
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.equal(env.stored(), false);
+  assert.equal(env.explain()?.state, "protected");
+  m.refuseWhileRecovering(CH);
+  await m.send(CH, "during", [], false, "k1");
+  assert.deepEqual(env.sends, ["before", "during"]);
+  m.dispose();
+});
+
+test("a send that was on its way when the recovery began never reaches native's encrypt", async () => {
+  const env = new OwnerEnv({ lost: null });
+  let encrypts = 0;
+  env.handlers.e2ee_text_encrypt = (() => {
+    encrypts++;
+    return {};
+  }) as never;
+  const m = make(
+    env,
+    fakeDeps(env, {
+      owner: { recovery: recoveryFlows },
+      messages: {
+        encryptAndSend: async (_ops, port) => {
+          await port.invoke("e2ee_text_encrypt", ENCRYPT_ARGS);
+          env.storeRecovery();
+          await port.invoke("e2ee_text_encrypt", ENCRYPT_ARGS);
+          return assert.fail("encrypted");
+        },
+      },
+    }),
+  );
+  silence(m.open(CH));
+  await env.advance(0);
+  await assert.rejects(m.send(CH, "x", [], false, "k"), RECOVERY_PENDING);
+  assert.equal(encrypts, 1);
+  m.dispose();
+});
+
+test("a recovery that begins while an encrypt waits for the locked store: it is not issued any more", async () => {
+  const env = new OwnerEnv({ lost: null });
+  let encrypts = 0;
+  env.handlers.e2ee_text_encrypt = (() => {
+    encrypts++;
+    return {};
+  }) as never;
+  let locked = false;
+  const lock = protectorLock(env, () => locked);
+  const m = make(
+    env,
+    fakeDeps(env, {
+      owner: { recovery: recoveryFlows },
+      messages: {
+        encryptAndSend: async (_ops, port) =>
+          (await port.invoke("e2ee_text_encrypt", ENCRYPT_ARGS)) as never,
+      },
+    }),
+  );
+  silence(m.open(CH));
+  await env.advance(0);
+  locked = true;
+  const sent = assert.rejects(
+    m.send(CH, "x", [], false, "k"),
+    RECOVERY_PENDING,
+  );
+  await env.advance(0);
+  assert.equal(lock.byCmd.get("e2ee_text_encrypt"), 1, "it waits");
+  env.storeRecovery();
+  locked = false;
+  await env.advance(60_000);
+  await sent;
+  assert.equal(encrypts, 0);
+  // What the app itself refused says nothing about the store.
+  assert.equal(lock.byCmd.get("e2ee_text_encrypt"), 1);
+  m.dispose();
+});
+
+test("native knows of a recovery the app does not: the send is refused with its answer and the composer waits", async () => {
+  const env = new OwnerEnv({ lost: null });
+  env.handlers.e2ee_text_encrypt = (() => {
+    env.keep(OWN_LIST);
+    throw { type: "recovery_pending", channel_id: CH };
+  }) as never;
+  const m = make(
+    env,
+    fakeDeps(env, {
+      owner: { recovery: recoveryFlows },
+      messages: {
+        encryptAndSend: async (_ops, port) =>
+          (await port.invoke("e2ee_text_encrypt", ENCRYPT_ARGS)) as never,
+      },
+    }),
+  );
+  silence(m.open(CH));
+  await env.advance(0);
+  assert.equal(env.views.get(CH)?.recoveryOpen, undefined);
+  await assert.rejects(m.send(CH, "x", [], false, "k"), {
+    type: "recovery_pending",
+  });
+  await env.advance(0);
+  assert.equal(env.views.get(CH)?.recoveryOpen, true);
+  assert.equal(env.explain()?.notice, "recovering");
+  m.dispose();
+});
+
+test("a not_member answer that arrives during a recovery leaves nothing: the group held now may be the replacement", async () => {
+  const refusal = {
+    source: "server",
+    status: 409,
+    type: "ProtectedChannelResecuring",
+    body: { type: "ProtectedChannelResecuring", reason: "not_member" },
+  };
+  for (const how of ["plain", "possibly delivered"] as const) {
+    const env = new OwnerEnv({ lost: null });
+    const m = make(
+      env,
+      fakeDeps(env, {
+        owner: { recovery: recoveryFlows },
+        messages: {
+          encryptAndSend: async () => {
+            env.storeRecovery();
+            throw refusal;
+          },
+        },
+      }),
+    );
+    silence(m.open(CH));
+    await env.advance(0);
+    await assert.rejects(m.send(CH, "x", [], false, "k"));
+    if (how === "possibly delivered") m.sendNotMember(CH);
+    await env.advance(1_000);
+    assert.equal(env.calls("e2ee_text_mark_left").length, 0, how);
+    // Afterwards the same answer is about the group held now.
+    env.serve(OWN_LIST);
+    await m.refresh(CH, "manual");
+    await env.advance(0);
+    assert.equal(env.stored(), false);
+    m.sendNotMember(CH);
+    await env.advance(1_000);
+    assert.equal(env.calls("e2ee_text_mark_left").length, 1, how);
+    m.dispose();
+  }
+});
+
+test("while the recovery is being signed the composer already waits", async () => {
+  const env = new OwnerEnv();
+  env.commitHangs = true;
+  const m = makeOwner(env);
+  await m.start();
+  silence(m.open(CH));
+  await env.advance(0);
+  assert.equal(env.views.get(CH)?.recoveryOpen, undefined);
+  const invoke = env.recovery.invoke;
+  const atCommit: unknown[] = [];
+  env.recovery.invoke = ((cmd: never, args: never) => {
+    if (/_commit$/.test(cmd)) {
+      atCommit.push(env.views.get(CH)?.recoveryOpen);
+    }
+    return invoke(cmd, args);
+  }) as ProtectedRecoveryPort["invoke"];
+  silence(m.recoverChannel(CH, keepAll));
+  await env.advance(60_000);
+  assert.deepEqual(atCommit, [true], "said before native asks anything");
+  assert.equal(env.stored(), false, "nothing is signed yet");
+  assert.equal(env.views.get(CH)?.recoveryOpen, true);
+  await assert.rejects(m.send(CH, "x", [], false, "k"), RECOVERY_PENDING);
+  m.dispose();
+});
+
+/** Native ends its record over another list, as it does once. */
+function supersedes(env: OwnerEnv) {
+  const verify = env.handlers.e2ee_text_seat_list_verify!;
+  env.handlers.e2ee_text_seat_list_verify = (a) => {
+    if (env.record !== null && a.list.signature === OTHER_LIST.signature) {
+      env.keep(null);
+      throw { type: "recovery_superseded", channel_id: CH };
+    }
+    return verify(a);
+  };
+}
+
+test("a recovery that another list overtook is said to the owner once, and stays on the screens until the next run", async () => {
+  const says = (env: OwnerEnv) =>
+    env.notified.filter((k) => k === "recovery_superseded").length;
+  // Read back in the background, by the recovery's own read.
+  const env = new OwnerEnv();
+  supersedes(env);
+  env.storeRecovery();
+  env.serve(OTHER_LIST);
+  const m = makeOwner(env);
+  await m.start();
+  m.channelProtected(CH);
+  await env.advance(0);
+  const notice = () => env.views.get(CH)?.recovery?.notice ?? null;
+  assert.equal(env.stored(), false);
+  assert.deepEqual(notice(), { kind: "superseded" });
+  assert.equal(says(env), 1);
+  assert.equal(env.puts(), 0);
+  await m.refresh(CH, "manual");
+  await env.advance(120_000);
+  assert.deepEqual(notice(), { kind: "superseded" });
+  assert.equal(says(env), 1);
+  // A new run is a new answer.
+  const p = m.recoverChannel(CH, async () => null);
+  await env.advance(60_000);
+  assert.deepEqual(await p, { kind: "cancelled" });
+  await env.advance(0);
+  assert.equal(notice(), null);
+  m.dispose();
+
+  // Native found out during an ordinary read of the list.
+  const plain = new OwnerEnv({ lost: null });
+  // Said again for the same read: still one toast.
+  let answers = 2;
+  const verify = plain.handlers.e2ee_text_seat_list_verify!;
+  plain.handlers.e2ee_text_seat_list_verify = (a) => {
+    if (answers > 0) {
+      answers--;
+      throw { type: "recovery_superseded", channel_id: CH };
+    }
+    return verify(a);
+  };
+  const n = makeOwner(plain);
+  await n.start();
+  silence(n.open(CH));
+  await plain.advance(0);
+  await n.refresh(CH, "manual");
+  await plain.advance(0);
+  assert.equal(answers, 0);
+  assert.deepEqual(plain.views.get(CH)?.recovery?.notice, {
+    kind: "superseded",
+  });
+  assert.equal(plain.views.get(CH)?.seatListError, null);
+  assert.equal(says(plain), 1);
+  n.dispose();
+
+  // In the owner's own run the run says it, so there is no toast.
+  const run = new OwnerEnv();
+  supersedes(run);
+  const r = makeOwner(run);
+  await r.start();
+  silence(r.open(CH));
+  await run.advance(0);
+  run.routes.unshift((method, path) => {
+    if (method !== "PUT" || !PUT_SEATS.test(path)) return undefined;
+    run.serve(OTHER_LIST);
+    return ok({});
+  });
+  const q = r.recoverChannel(CH, keepAll);
+  await run.advance(120_000);
+  assert.deepEqual(await q, { kind: "superseded" });
+  assert.equal(says(run), 0);
+  assert.deepEqual(run.views.get(CH)?.recovery?.notice, {
+    kind: "superseded",
+  });
+  r.dispose();
+});
+
+test("that a recovery was overtaken: marked as over once the channel works again, gone once the owner has read it", async () => {
+  const env = new OwnerEnv();
+  supersedes(env);
+  env.storeRecovery();
+  env.serve(OTHER_LIST);
+  const m = makeOwner(env);
+  await m.start();
+  silence(m.open(CH));
+  await env.advance(0);
+  const notice = (e = env) => e.views.get(CH)?.recovery?.notice ?? null;
+  assert.deepEqual(notice(), { kind: "superseded" });
+  // The device that managed it is still reported lost: nothing is healthy.
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.deepEqual(notice(), { kind: "superseded" });
+  env.group = groupBody();
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.equal(env.explain()?.state, "protected");
+  // The toast named no channel: it stays until the owner has seen it here.
+  assert.deepEqual(notice(), { kind: "superseded", over: true });
+  // Wrong again: no longer over.
+  env.group = null;
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.deepEqual(notice(), { kind: "superseded" });
+  env.group = groupBody();
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.deepEqual(notice(), { kind: "superseded", over: true });
+  m.dismissRecoveryNotice(CH);
+  assert.equal(notice(), null);
+  m.dispose();
+
+  // Read, on a channel where it never went wrong.
+  const fine = new OwnerEnv({ lost: null });
+  supersedes(fine);
+  fine.storeRecovery();
+  fine.serve(OTHER_LIST);
+  const n = makeOwner(fine);
+  await n.start();
+  silence(n.open(CH));
+  await fine.advance(0);
+  await n.refresh(CH, "manual");
+  await fine.advance(0);
+  assert.deepEqual(notice(fine), { kind: "superseded" });
+  n.dismissRecoveryNotice("01UNKNOWN");
+  n.dismissRecoveryNotice(CH);
+  assert.equal(notice(fine), null);
+  await n.refresh(CH, "manual");
+  await fine.advance(0);
+  assert.equal(notice(fine), null);
+  n.dispose();
+});
+
+test("a list change on its way holds back every group this device makes by itself, and none the change makes", async () => {
+  const signer = {
+    ...st().seat_list!,
+    signer_user_id: SELF,
+    signer_device_id: DEV,
+  };
+  const cases: [string, (env: Env) => void][] = [
+    [
+      "a poisoned group",
+      (env) =>
+        env.states.set(
+          CH,
+          st({ state: "poisoned", verdict: "poisoned", seat_list: signer }),
+        ),
+    ],
+    [
+      "no group",
+      (env) => {
+        env.group = null;
+        env.states.set(
+          CH,
+          noGroup(CH, {
+            seat_list: signer,
+            self_seated: true,
+            verdict: "no_group",
+          }),
+        );
+      },
+    ],
+    [
+      "one the server never got",
+      (env) => {
+        env.group = null;
+        env.states.set(
+          CH,
+          st({
+            group_id: G0,
+            generation: 0,
+            epoch: 0,
+            members: [mem(SELF, DEV)],
+            seat_list: signer,
+          }),
+        );
+      },
+    ],
+  ];
+  for (const [name, set] of cases) {
+    const env = new Env();
+    let finish: () => void = () => undefined;
+    const done = new Promise<void>((resolve) => (finish = resolve));
+    const m = make(
+      env,
+      fakeDeps(env, { owner: { setSeats: async () => done } }),
+    );
+    const change = m.setSeats(CH, [SELF], 5);
+    await env.advance(0);
+    set(env);
+    const creates = () => env.calls("e2ee_text_group_create").length;
+    for (const reason of ["open", "manual", "event"] as const) {
+      await m.refresh(CH, reason);
+      await env.advance(0);
+    }
+    // An untouched group of its own counts as joined.
+    if (name !== "one the server never got") {
+      await assert.rejects(m.ensureJoined(CH), name);
+    }
+    await env.advance(1_000);
+    assert.equal(creates(), 0, name);
+    finish();
+    await change;
+    await env.advance(0);
+    assert.equal(creates(), 1, `${name}: made right after it`);
+    m.dispose();
+  }
+  // Also after a change that came to nothing, whichever it was.
+  const fail = async () => {
+    await Promise.resolve();
+    throw { source: "native", error: { type: "declined" } };
+  };
+  const failing: [string, (m: ProtectedTextManager) => Promise<void>][] = [
+    ["protect", (m) => m.protect(CH, [SELF], 5)],
+    ["setSeats", (m) => m.setSeats(CH, [SELF], 5)],
+    ["authoritySign", (m) => m.authoritySign(CH, [DEV])],
+    ["moveOwnerKey", (m) => m.moveOwnerKey(CH, PEER_DEV)],
+  ];
+  for (const [name, change] of failing) {
+    const env = new Env();
+    const m = make(
+      env,
+      fakeDeps(env, {
+        owner: {
+          protect: fail,
+          setSeats: fail,
+          signOwnerDevices: fail,
+          moveOwnerKey: fail,
+        },
+      }),
+    );
+    cases[0][1](env);
+    await assert.rejects(change(m), { source: "native" }, name);
+    await env.advance(0);
+    assert.equal(env.calls("e2ee_text_group_create").length, 1, name);
+    m.dispose();
+  }
+  // The change's own.
+  const env = new Env();
+  const m = make(
+    env,
+    fakeDeps(env, {
+      owner: {
+        setSeats: async (ops) => {
+          await ops.createGroup(CH, null);
+        },
+      },
+    }),
+  );
+  await m.setSeats(CH, [SELF], 5);
+  assert.equal(env.calls("e2ee_text_group_create").length, 1);
+  m.dispose();
+});
+
+/**
+ * This device manages the channel under a list with a salt and still holds
+ * the first group it made before that, which the server never got.
+ */
+function staleFirstEnv(state: "active" | "left") {
+  const env = new OwnerEnv({ lost: null, signer: DEV, group: null });
+  const salted = G1;
+  const list = env.seats!.list as Record<string, unknown>;
+  env.seats = {
+    ...env.seats,
+    list: { ...list, body: "sloga-seat-list-v2\nR" },
+    as_of_epoch: null,
+    as_of_group_id: null,
+  };
+  env.states.set(CH, {
+    ...env.states.get(CH)!,
+    group_id: G0,
+    generation: 0,
+    epoch: 0,
+    state,
+    members: state === "active" ? [mem(SELF, DEV)] : [],
+    verdict: state === "active" ? "ok" : "no_group",
+  });
+  const reasons: string[] = [];
+  env.handlers.e2ee_text_mark_left = (a) => {
+    reasons.push(a.reason);
+    if (a.reason !== "id_refused") {
+      Object.assign(env.state(), { state: "left", verdict: "no_group" });
+      return null;
+    }
+    Object.assign(env.state(), {
+      group_id: null,
+      generation: null,
+      epoch: null,
+      state: "none",
+      members: [],
+      verdict: "no_group",
+    });
+    return null;
+  };
+  env.handlers.e2ee_text_group_create = (() => {
+    if (env.state().group_id === G0) {
+      throw { type: "invalid_argument", field: "supersedes" };
+    }
+    Object.assign(env.state(), {
+      group_id: salted,
+      generation: 0,
+      epoch: 0,
+      state: "active",
+      members: [mem(SELF, DEV)],
+      verdict: "ok",
+    });
+    return {
+      group_id: salted,
+      generation: 0,
+      payload: {
+        group_id: salted,
+        channel_id: CH,
+        device_id: DEV,
+        supersedes: null,
+        kind: "Text",
+        generation: 0,
+      },
+    };
+  }) as never;
+  const answers = { stale: "refuse" as "refuse" | "transport" };
+  env.routes.unshift((method, path, body) => {
+    if (method !== "POST" || path !== "/mls/groups") return undefined;
+    const id = (body as { group_id: string }).group_id;
+    if (id !== salted) {
+      return answers.stale === "transport"
+        ? "transport"
+        : ok(
+            {
+              type: "FailedValidation",
+              error: "group id does not derive from the channel and generation",
+            },
+            400,
+          );
+    }
+    env.group = groupBody({
+      group_id: salted,
+      current_epoch: 0,
+      members: [{ user_id: SELF, device_id: DEV }],
+    });
+    return ok({ result: "Created" });
+  });
+  const posted = () =>
+    env
+      .api$("POST", /^\/mls\/groups$/)
+      .map((c) => (c.body as { group_id: string }).group_id);
+  return { env, reasons, posted, salted, answers };
+}
+
+test("a first group made before the list had a salt: removed after the server's refusal, and the first group is made again", async () => {
+  for (const state of ["active", "left"] as const) {
+    const { env, reasons, posted, salted } = staleFirstEnv(state);
+    const m = makeOwner(env);
+    await m.start();
+    silence(m.open(CH));
+    await env.advance(0);
+    // At once, not when something happens to read the channel again.
+    assert.equal(env.state().group_id, salted, state);
+    await env.advance(60_000);
+    assert.deepEqual(reasons, ["id_refused"], state);
+    assert.deepEqual([...new Set(posted())], [G0, salted], state);
+    assert.equal(posted().indexOf(G0), 0);
+    assert.equal(env.state().group_id, salted, state);
+    assert.equal(env.views.get(CH)?.recovery?.firstGroup, null);
+    m.dispose();
+  }
+});
+
+test("a first group made before the list had a salt: an unanswered question is asked a few times and then slowly, a kept group once", async () => {
+  const asks = staleFirstEnv("left");
+  asks.answers.stale = "transport";
+  const m = makeOwner(asks.env);
+  await m.start();
+  silence(m.open(CH));
+  await asks.env.advance(0);
+  for (let i = 0; i < 8; i++) {
+    await m.refresh(CH, "manual");
+    await asks.env.advance(0);
+  }
+  assert.equal(asks.posted().length, FREE_FIRST_GROUP_TRIES);
+  assert.deepEqual(asks.reasons, []);
+  const said = () => asks.env.views.get(CH)?.recovery?.firstGroup;
+  assert.equal(said(), "waiting", "nobody said that it can't");
+  // Nobody opens the channel any more: it goes on asking, at that pace.
+  m.close(CH);
+  const pace = FREE_FIRST_GROUP_SLOW_MS + firstGroupSpreadMs(CH);
+  await asks.env.advance(pace - 1);
+  assert.equal(asks.posted().length, FREE_FIRST_GROUP_TRIES);
+  await asks.env.advance(1);
+  assert.equal(asks.posted().length, FREE_FIRST_GROUP_TRIES + 1);
+  await asks.env.advance(pace * 3);
+  assert.equal(asks.posted().length, FREE_FIRST_GROUP_TRIES + 4);
+  assert.equal(said(), "waiting");
+  // The server is back: the group is made, without a restart.
+  asks.answers.stale = "refuse";
+  await asks.env.advance(pace);
+  assert.equal(asks.env.state().group_id, asks.salted);
+  assert.equal(said(), null);
+  const made = asks.posted().length;
+  await asks.env.advance(pace * 3);
+  assert.equal(asks.posted().length, made, "asked no more");
+  m.dispose();
+  // One question without an answer, and nothing that reads the channel again.
+  const once = staleFirstEnv("left");
+  once.answers.stale = "transport";
+  const o = makeOwner(once.env);
+  await o.start();
+  silence(o.open(CH));
+  await once.env.advance(0);
+  o.close(CH);
+  assert.equal(once.posted().length, 1);
+  once.answers.stale = "refuse";
+  await once.env.advance(pace);
+  assert.equal(once.env.state().group_id, once.salted);
+  o.dispose();
+  // A shell that keeps it.
+  const kept = staleFirstEnv("left");
+  kept.env.handlers.e2ee_text_mark_left = (a) => {
+    kept.reasons.push(a.reason);
+    return null;
+  };
+  const n = makeOwner(kept.env);
+  await n.start();
+  silence(n.open(CH));
+  for (let i = 0; i < 4; i++) {
+    await n.refresh(CH, "manual");
+    await kept.env.advance(0);
+  }
+  assert.deepEqual(kept.reasons, ["id_refused"]);
+  assert.equal(kept.env.views.get(CH)?.recovery?.firstGroup, "blocked");
+  await kept.env.advance(pace * 3);
+  assert.deepEqual(kept.reasons, ["id_refused"], "not asked again");
+  n.dispose();
+});
+
+test("a first group that is asked about slowly: spread over the channels, and ended with the channel, this device's part in it and the session", async () => {
+  const spread = new Set<number>();
+  for (let i = 0; i < 50; i++) {
+    const ms = firstGroupSpreadMs(CH.slice(0, -2) + String(i).padStart(2, "0"));
+    assert.ok(ms >= 0 && ms < FREE_FIRST_GROUP_SPREAD_MS);
+    spread.add(ms);
+  }
+  assert.ok(spread.size > 25);
+  const pace = FREE_FIRST_GROUP_SLOW_MS + firstGroupSpreadMs(CH);
+  const ends: [string, (env: OwnerEnv, m: ProtectedTextManager) => void][] = [
+    ["the channel is gone", (env) => (env.channelInfo = () => null as never)],
+    [
+      "another device signs",
+      (env) => {
+        const n = env.state();
+        n.seat_list = { ...n.seat_list!, signer_device_id: PEER_DEV };
+      },
+    ],
+    ["signed out", (_env, m) => m.dispose()],
+  ];
+  for (const [name, end] of ends) {
+    const { env, answers, posted } = staleFirstEnv("left");
+    answers.stale = "transport";
+    const m = makeOwner(env);
+    await m.start();
+    silence(m.open(CH));
+    await env.advance(0);
+    m.close(CH);
+    const reads = () => env.api$("GET", /\/text_group$/).length;
+    const before = reads();
+    await env.advance(pace);
+    assert.ok(reads() > before, "it runs");
+    const asked = posted().length;
+    end(env, m);
+    // The one that finds out.
+    await env.advance(pace);
+    const last = reads();
+    await env.advance(pace * 4);
+    assert.equal(reads(), last, name);
+    assert.equal(posted().length, asked, name);
+    m.dispose();
+  }
+});
+
+test("recoverChannel: signs, publishes, reads back, and only then lets members in", async () => {
+  const env = new OwnerEnv();
+  env.group = { ...env.group, join_requests: [aRequest()] };
+  const m = makeOwner(env);
+  await m.start();
+  m.channelProtected(CH);
+  await env.advance(0);
+  env.trace.length = 0;
+  env.apiCalls.length = 0;
+  const live: (() => void)[] = [];
+  const invoke = env.recovery.invoke;
+  env.recovery.invoke = (async (cmd: never, args: never) => {
+    const out = await invoke(cmd, args);
+    if (/_commit$/.test(cmd)) {
+      m.onJoinRequest({ ...joinRequest("X"), device_id: "dev-late" }, false);
+      live.push(() => undefined);
+    }
+    return out;
+  }) as ProtectedRecoveryPort["invoke"];
+  const p = m.recoverChannel(CH, keepAll);
+  await env.advance(60_000);
+  assert.deepEqual(await p, { kind: "done" });
+  await env.advance(60_000);
+  assert.equal(live.length, 1);
+  const at = (s: string) => env.trace.indexOf(s);
+  assert.ok(at("e2ee_text_seat_list_recover_commit") < at("POST /mls/groups"));
+  assert.ok(at("POST /mls/groups") < at(`PUT /channels/${CH}/seats`));
+  const claims = env.trace.indexOf("POST /mls/key_packages/claim");
+  assert.ok(
+    claims === -1 || claims > at(`PUT /channels/${CH}/seats`),
+    env.trace.join("\n"),
+  );
+  assert.deepEqual(env.calls("e2ee_text_group_create")[0], {
+    channelId: CH,
+    userId: SELF,
+    supersedes: G0,
+    recovery: true,
+    supersedesGeneration: 0,
+  });
+  assert.equal(env.stored(), false);
+  assert.equal(env.record, null);
+  assert.equal(env.puts(), 1);
+  m.dispose();
+});
+
+test("recoverChannel: an ended session drops the open pages; nothing signed is sent", async () => {
+  const env = new OwnerEnv();
+  env.commitHangs = true;
+  const m = makeOwner(env);
+  await m.start();
+  const p = m.recoverChannel(CH, keepAll);
+  silence(p);
+  await env.advance(5_000);
+  assert.ok(
+    env.recoverCalls.some((c) => /_commit$/.test(c.cmd)),
+    "the pages are open",
+  );
+  m.onJoinRequest({ ...joinRequest("X"), device_id: "dev-late" }, false);
+  await env.advance(1_000);
+  assert.deepEqual(claimedDevices(env), [], "nobody is let in meanwhile");
+  const cancels = env.cancels;
+  m.dispose();
+  assert.equal(env.cancels, cancels + 1);
+  await assert.rejects(p);
+  assert.equal(env.puts(), 0);
+  assert.equal(env.creates(), 0);
+  assert.equal(env.stored(), false);
+});
+
+test("recoverChannel: without the shell's flow it is refused and nothing else changes", async () => {
+  const env = new OwnerEnv();
+  (env as { recovery?: unknown }).recovery = undefined;
+  const m = makeOwner(env);
+  await m.start();
+  silence(m.open(CH));
+  await env.advance(0);
+  await assert.rejects(m.recoverChannel(CH, keepAll), {
+    reason: "recovery_unavailable",
+  });
+  assert.equal(env.views.get(CH)?.recovery, undefined);
+  assert.equal(env.views.get(CH)?.seatListError, null, "protected text works");
+  m.dispose();
+});
+
+test("recovery view: a channel whose first group this device can't make says so for as long as that is true", async () => {
+  const blockedEnv = (signer = DEV) => {
+    const env = new OwnerEnv({ lost: null, signer, group: null });
+    env.states.set(CH, {
+      ...env.states.get(CH)!,
+      state: "left",
+      members: [],
+      verdict: "no_group",
+    });
+    return env;
+  };
+  const openOn = async (env: OwnerEnv) => {
+    const m = makeOwner(env);
+    await m.start();
+    silence(m.open(CH));
+    await env.advance(0);
+    return m;
+  };
+  const says = (env: OwnerEnv) => env.views.get(CH)?.recovery?.firstGroup;
+  // No run on this screen: a list that landed by a read-back, or a restart.
+  const env = blockedEnv();
+  const m = await openOn(env);
+  assert.equal(says(env), "blocked");
+  // What is known stands through a read that fails.
+  let offline = true;
+  env.routes.push((method, path) =>
+    offline && method === "GET" && path.endsWith("/text_group")
+      ? "transport"
+      : undefined,
+  );
+  await m.refresh(CH, "manual");
+  assert.equal(says(env), "blocked");
+  // Another device recovered the channel: its group is open.
+  offline = false;
+  env.group = groupBody();
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.equal(says(env), null);
+  m.dispose();
+  // Anything that is not known, or is not so, says nothing.
+  const quiet: [string, (e: OwnerEnv) => unknown, string?][] = [
+    [
+      "no answer about the group",
+      (e) =>
+        e.routes.push((method, path) =>
+          method === "GET" && path.endsWith("/text_group")
+            ? "transport"
+            : undefined,
+        ),
+    ],
+    ["never held a group", (e) => (e.states.get(CH)!.state = "none")],
+    [
+      "a recovery is not settled",
+      (e) => (e.states.get(CH)!.recovery_pending = true),
+    ],
+    ["another device manages it", () => undefined, GONE_DEV],
+    [
+      "another device manages it, by the list held here",
+      (e) => (e.seats = null as never),
+      GONE_DEV,
+    ],
+    [
+      "another device's list is served",
+      (e) => {
+        (e.seats as { list: Record<string, unknown> }).list = {
+          ...(e.seats as { list: Record<string, unknown> }).list,
+          version: 2,
+          signer_device_id: GONE_DEV,
+        };
+      },
+    ],
+    ["the server has no recovery", (e) => (e.advert = false)],
+    [
+      "a 404 that is not the server's own answer",
+      (e) =>
+        e.routes.push((method, path) =>
+          method === "GET" && path.endsWith("/text_group")
+            ? ok("<html>not found</html>", 404)
+            : undefined,
+        ),
+    ],
+  ];
+  for (const [name, change, signer] of quiet) {
+    const e = blockedEnv(signer);
+    change(e);
+    const n = await openOn(e);
+    assert.equal(says(e), null, name);
+    n.dispose();
+  }
+});
+
+test("recovery view: only on the owner's own devices, and its device list only from a fresh listing", async () => {
+  const env = new OwnerEnv();
+  const m = makeOwner(env);
+  await m.start();
+  silence(m.open(CH));
+  await env.advance(0);
+  const view = () => env.views.get(CH)?.recovery;
+  assert.deepEqual(view(), {
+    available: true,
+    running: false,
+    busy: false,
+    stored: "none",
+    seatChange: false,
+    resume: false,
+    discardable: false,
+    noGroup: false,
+    firstGroup: null,
+    signerGone: false,
+    ownDevices: [{ deviceId: DEV, name: "This PC", key: "K1" }],
+    notice: null,
+  });
+  // A cached, failed or unreadable listing is no answer.
+  for (const own of [
+    { listing: [{ device_id: DEV }], stale: true },
+    new Error("offline"),
+    { listing: [{ device_id: DEV }, "?"] },
+  ]) {
+    env.own = own;
+    await m.refresh(CH, "manual");
+    await env.advance(0);
+    assert.equal(view()?.ownDevices, null);
+  }
+  // The advert off stops the offer and nothing else.
+  env.advert = false;
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.equal(view()?.available, false);
+  m.dispose();
+
+  const member = new Env();
+  const mm = make(
+    member,
+    fakeDeps(member, { owner: { recovery: recoveryFlows } }),
+  );
+  silence(mm.open(CH));
+  await member.advance(0);
+  assert.equal(member.views.get(CH)?.recovery, undefined);
+  mm.dispose();
+});
+
+test("recovery view: only a recovery is one that runs; every other owner change is busy", async () => {
+  const env = new OwnerEnv();
+  let go!: () => void;
+  const flow = async () => new Promise<void>((r) => (go = r));
+  let stored: PendingSeats | null = null;
+  const m = make(
+    env,
+    fakeDeps(env, {
+      owner: {
+        protect: flow,
+        setSeats: flow,
+        signOwnerDevices: flow,
+        moveOwnerKey: flow,
+        setHistory: flow,
+        wipeHistory: flow,
+        pendingSeats: () => stored,
+        recovery: recoveryFlows,
+      },
+    }),
+  );
+  (env as { historySetting?: () => boolean }).historySetting = () => true;
+  await m.start();
+  silence(m.open(CH));
+  await env.advance(0);
+  const now = () => {
+    const r = env.views.get(CH)?.recovery;
+    return [r?.running, r?.busy];
+  };
+  assert.deepEqual(now(), [false, false]);
+  for (const [name, change] of [
+    ["protect", () => m.protect(CH, [SELF], 5)],
+    ["setSeats", () => m.setSeats(CH, [SELF], 5)],
+    ["authoritySign", () => m.authoritySign(CH, [DEV])],
+    ["moveOwnerKey", () => m.moveOwnerKey(CH, PEER_DEV)],
+    ["setHistoryVisible", () => m.setHistoryVisible(CH, true)],
+    ["wipeHistory", () => m.wipeHistory(CH)],
+  ] as [string, () => Promise<void>][]) {
+    const p = change();
+    await env.advance(0);
+    assert.deepEqual(now(), [false, true], name);
+    // The page says which of the two kinds of change is being saved.
+    const history = () => env.views.get(CH)?.savingHistory;
+    assert.equal(
+      history(),
+      name === "setHistoryVisible" ? true : undefined,
+      name,
+    );
+    go();
+    await p;
+    await env.advance(0);
+    assert.deepEqual(now(), [false, false], name);
+    assert.equal(history(), undefined, name);
+  }
+  // From the click, before the run signs or asks anything.
+  const p = m.recoverChannel(CH, () => new Promise(() => undefined));
+  silence(p);
+  await env.advance(0);
+  assert.deepEqual(now(), [true, false]);
+  m.dispose();
+  await assert.rejects(p);
+
+  // What is stored: only a seat change has buttons of its own.
+  const after = new OwnerEnv();
+  after.storeMap.set(
+    publishStoreKey(SELF, CH),
+    JSON.stringify({ v: 1, op: "wipe", signed: OWN_LIST, sent: true }),
+  );
+  const n = make(
+    after,
+    fakeDeps(after, {
+      owner: { pendingSeats: () => stored, recovery: recoveryFlows },
+    }),
+  );
+  await n.start();
+  silence(n.open(CH));
+  await after.advance(0);
+  const kept = () => {
+    const r = after.views.get(CH)?.recovery;
+    return [r?.stored, r?.seatChange];
+  };
+  assert.deepEqual(kept(), ["other", false]);
+  stored = { kind: "seats", reasonRequired: false, discardable: true };
+  await n.refresh(CH, "manual");
+  assert.deepEqual(kept(), ["other", true]);
+  n.dispose();
+});
+
+test("an owner change started while another one or a recovery runs is refused, and that one stays in flight", async () => {
+  const env = new OwnerEnv();
+  let go: () => void = () => {};
+  let ran = 0;
+  const flow = () => {
+    ran++;
+    return new Promise<void>((done) => {
+      go = done;
+    });
+  };
+  const m = make(
+    env,
+    fakeDeps(env, {
+      owner: {
+        protect: flow,
+        setSeats: flow,
+        signOwnerDevices: flow,
+        moveOwnerKey: flow,
+        setHistory: flow,
+        wipeHistory: flow,
+        recovery: { ...recoveryFlows, settleOther: flow },
+      },
+    }),
+  );
+  (env as { historySetting?: () => boolean }).historySetting = () => true;
+  await m.start();
+  silence(m.open(CH));
+  await env.advance(0);
+  const changes = [
+    ["protect", () => m.protect(CH, [SELF], 5)],
+    ["setSeats", () => m.setSeats(CH, [SELF], 5)],
+    ["authoritySign", () => m.authoritySign(CH, [DEV])],
+    ["moveOwnerKey", () => m.moveOwnerKey(CH, PEER_DEV)],
+    ["setHistoryVisible", () => m.setHistoryVisible(CH, true)],
+    ["wipeHistory", () => m.wipeHistory(CH)],
+    ["settleStoredChange", () => m.settleStoredChange(CH)],
+  ] as [string, () => Promise<void>][];
+  const recover = () =>
+    m.recoverChannel(CH, () => new Promise(() => undefined));
+  const refused = async (running: boolean, during: string) => {
+    for (const [name, change] of [
+      ...changes,
+      ["recoverChannel", recover] as const,
+    ]) {
+      let answer: unknown = "started";
+      change().catch((error) => {
+        answer = error;
+      });
+      await env.advance(0);
+      assert.deepEqual(
+        answer,
+        { source: "client", reason: "publish_in_flight" },
+        `${name} during ${during}`,
+      );
+      const r = env.views.get(CH)?.recovery;
+      assert.deepEqual(
+        [r?.running, r?.busy, m.stateOf(CH)?.publishInFlight],
+        [running, !running, true],
+        `${name} during ${during}`,
+      );
+    }
+  };
+  for (const [name, change] of changes) {
+    ran = 0;
+    const p = change();
+    await env.advance(0);
+    await refused(false, name);
+    assert.equal(ran, 1, name);
+    go();
+    await p;
+    await env.advance(0);
+    assert.equal(env.views.get(CH)?.recovery?.busy, false, name);
+  }
+  ran = 0;
+  const p = recover();
+  silence(p);
+  await env.advance(0);
+  await refused(true, "a recovery");
+  assert.equal(ran, 0);
+  m.dispose();
+  await assert.rejects(p);
+});
+
+test("recovery view: checking a stored wipe settles it and the recovery is offered", async () => {
+  const env = new OwnerEnv();
+  env.storeMap.set(
+    publishStoreKey(SELF, CH),
+    JSON.stringify({ v: 1, op: "wipe", signed: OWN_LIST, sent: true }),
+  );
+  const m = makeOwner(env);
+  await m.start();
+  silence(m.open(CH));
+  await env.advance(0);
+  const recovery = () => env.views.get(CH)?.recovery;
+  assert.deepEqual([recovery()?.stored, recovery()?.busy], ["other", false]);
+  await m.settleStoredChange(CH);
+  await env.advance(0);
+  assert.deepEqual([recovery()?.stored, recovery()?.busy], ["none", false]);
+  assert.equal(env.storeMap.has(publishStoreKey(SELF, CH)), false);
+  assert.equal(env.recoverCalls.length, 0, "nothing is signed");
+  m.dispose();
+  // A shell without the flow says so.
+  const old = new OwnerEnv();
+  const n = make(old, fakeDeps(old, {}));
+  await assert.rejects(n.settleStoredChange(CH), {
+    source: "client",
+    reason: "recovery_unavailable",
+  });
+  n.dispose();
+});
+
+test("recovery view: a run that ends leaves nothing running", async () => {
+  const env = new OwnerEnv();
+  const m = makeOwner(env);
+  await m.start();
+  silence(m.open(CH));
+  await env.advance(0);
+  assert.deepEqual(await m.recoverChannel(CH, async () => null), {
+    kind: "cancelled",
+  });
+  await env.advance(0);
+  assert.equal(env.views.get(CH)?.recovery?.running, false);
+  assert.equal(env.views.get(CH)?.recovery?.busy, false);
+  m.dispose();
+});
+
+test("recovery view: a stored recovery of this session can go on whatever the lost mark or the advert say", async () => {
+  const env = new OwnerEnv({ lost: null });
+  env.storeRecovery();
+  env.offers = false;
+  env.advert = false;
+  const m = makeOwner(env);
+  await m.start();
+  m.channelProtected(CH);
+  await env.advance(0);
+  const r = env.views.get(CH)?.recovery;
+  assert.equal(r?.stored, "recovery");
+  assert.equal(r?.resume, true);
+  assert.equal(r?.available, false);
+  m.dispose();
+});
+
+test("recovery view: an unknown signer is gone only on the owner's account, after a fresh listing lacks it", async () => {
+  const env = new OwnerEnv();
+  env.handlers.e2ee_text_seat_list_verify = () => {
+    throw { type: "identity_pin_required", user_id: SELF, device_id: GONE_DEV };
+  };
+  env.own = new Error("offline");
+  const m = makeOwner(env);
+  await m.start();
+  silence(m.open(CH));
+  await env.advance(0);
+  assert.equal(env.views.get(CH)?.seatListError, "identity_pin_required");
+  assert.equal(env.views.get(CH)?.recovery?.signerGone, false);
+  assert.equal(env.explain()?.notice, "unverified");
+  env.own = { listing: [{ device_id: DEV, ed25519_key: "K1" }] };
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.equal(env.views.get(CH)?.recovery?.signerGone, true);
+  assert.deepEqual(env.explain(), { state: "unverified", notice: "signer_gone" });
+  env.own = {
+    listing: [
+      { device_id: DEV, ed25519_key: "K1" },
+      { device_id: GONE_DEV, ed25519_key: "K2" },
+    ],
+  };
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.equal(env.views.get(CH)?.recovery?.signerGone, false);
+  m.dispose();
+});
+
+const OTHER_LIST = {
+  ...OWN_LIST,
+  body: "list 2 of another device",
+  signature: "OTHER",
+  signer_device_id: "cc".repeat(16),
+};
+
+/**
+ * This device made group G1 for its recovery and the server never got it;
+ * the other device's G1, the same id, is open at epoch 1.
+ */
+const sameIdEnv = (stored: boolean) => {
+  const env = new OwnerEnv({
+    lost: null,
+    group: groupBody({
+      group_id: G1,
+      generation: 1,
+      current_epoch: 1,
+      members: [
+        { user_id: SELF, device_id: OTHER_LIST.signer_device_id },
+        { user_id: PEER, device_id: PEER_DEV },
+      ],
+    }),
+  });
+  env.states.set(
+    CH,
+    st({
+      ...env.state(),
+      group_id: G1,
+      generation: 1,
+      epoch: 0,
+      members: [mem(SELF, DEV)],
+    }),
+  );
+  if (stored) env.storeRecovery({ answer: "unsent" });
+  env.serve(OTHER_LIST);
+  env.seats = {
+    ...env.seats,
+    as_of_group_id: G1,
+    as_of_epoch: 1,
+    as_of_generation: 1,
+  };
+  env.rows = [
+    {
+      group_id: G1,
+      epoch: 1,
+      committer: { user_id: SELF, device_id: OTHER_LIST.signer_device_id },
+      commit: "THEIRS",
+      added: [{ user_id: PEER, device_id: PEER_DEV }],
+      removed: [],
+    },
+  ];
+  // Fed to this device's group, it breaks it: the record then keeps it.
+  env.handlers.e2ee_text_process = () => {
+    throw { type: "mls_poisoned_epoch", group_id: G1, epoch: 1 };
+  };
+  return env;
+};
+
+test("control: a recovery that lost to another device's group of the same id ends at start; no commit of that group is processed", async () => {
+  const env = sameIdEnv(true);
+  const plain = env.handlers.e2ee_text_seat_list_verify!;
+  env.handlers.e2ee_text_seat_list_verify = (a) => {
+    if (env.record === null) return plain(a);
+    throw {
+      type: "owner_changed",
+      channel_id: CH,
+      same_user: true,
+      signer_user_id: SELF,
+      signer_device_id: OTHER_LIST.signer_device_id,
+      verified: true,
+    };
+  };
+  const m = makeOwner(env);
+  await m.start();
+  m.channelProtected(CH);
+  await env.advance(0);
+  assert.equal(env.stored(), false);
+  assert.equal(env.record, null);
+  assert.equal(env.abandons(), 1);
+  assert.equal(env.calls("e2ee_text_process").length, 0);
+  assert.equal(env.puts() + env.creates(), 0);
+  m.dispose();
+});
+
+test("control: a held group the server never got is left, not fed the commits of the other device's group of that id", async () => {
+  const env = sameIdEnv(false);
+  env.handlers.e2ee_text_mark_left = () => {
+    const s = env.state();
+    env.states.set(CH, { ...s, state: "left", epoch: null, members: [] });
+    return null;
+  };
+  const m = makeOwner(env);
+  await m.start();
+  silence(m.open(CH));
+  await env.advance(1_000);
+  assert.equal(env.calls("e2ee_text_process").length, 0);
+  assert.deepEqual(env.calls("e2ee_text_mark_left"), [
+    { groupId: G1, reason: "catch_up_failed" },
+  ]);
+  m.dispose();
+});
+
+test("recovery read-back: a definite refusal ends the timer and is not asked again over the same answer; the owner's click can go on", async () => {
+  const env = new OwnerEnv({ lost: null });
+  env.storeRecovery({ sessionId: "S0" });
+  env.serve(OWN_LIST);
+  const plain = env.handlers.e2ee_text_seat_list_verify!;
+  let refuse = true;
+  env.handlers.e2ee_text_seat_list_verify = (a) => {
+    if (refuse) throw { type: "seat_list_invalid", channel_id: CH };
+    return plain(a);
+  };
+  const asked = () => env.calls("e2ee_text_seat_list_verify").length;
+  const m = makeOwner(env);
+  await m.start();
+  m.channelProtected(CH);
+  await env.advance(0);
+  const n = asked();
+  assert.ok(n >= 1);
+  await env.advance(4 * RECOVERY_WATCH_MAX_MS);
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.equal(asked(), n, "asked once over one answer");
+  const r = env.views.get(CH)?.recovery;
+  assert.equal(r?.stored, "recovery");
+  assert.equal(r?.resume, true, "another session's too");
+  assert.notEqual(env.record, null, "still guarded");
+  await assert.rejects(m.recoverChannel(CH, keepAll), { source: "native" });
+  await env.advance(0);
+  assert.equal(env.views.get(CH)?.recovery?.resume, true);
+  // The server says something else: asked again by itself.
+  refuse = false;
+  env.seats = { ...env.seats, as_of_generation: 7 };
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.equal(env.record, null);
+  assert.equal(env.stored(), false);
+  m.dispose();
+});
+
+test("recovery read-back: a refusal about the group held is asked about every 15 minutes, and no sooner", async () => {
+  for (const type of ["channel_mismatch", "seat_list_behind"]) {
+    const env = new OwnerEnv({ lost: null });
+    env.storeRecovery();
+    env.serve(OWN_LIST);
+    const plain = env.handlers.e2ee_text_seat_list_verify!;
+    let refuse = true;
+    env.handlers.e2ee_text_seat_list_verify = (a) => {
+      if (refuse) throw { type };
+      return plain(a);
+    };
+    const asked = () => env.calls("e2ee_text_seat_list_verify").length;
+    const m = makeOwner(env);
+    await m.start();
+    m.channelProtected(CH);
+    await env.advance(0);
+    assert.equal(asked(), 1, type);
+    await env.advance(RECOVERY_WATCH_MAX_MS / 2);
+    await m.refresh(CH, "manual");
+    await env.advance(0);
+    assert.equal(asked(), 1, `${type}: nor for another refresh`);
+    for (let n = 2; n < 5; n++) {
+      await env.advance(RECOVERY_WATCH_MAX_MS);
+      assert.equal(asked(), n, type);
+    }
+    refuse = false;
+    await env.advance(RECOVERY_WATCH_MAX_MS);
+    assert.equal(env.record, null, type);
+    assert.equal(env.stored(), false, type);
+    m.dispose();
+  }
+});
+
+test("a mark on this device: a publication that keeps failing is tried a limited number of times", async () => {
+  const env = markedEnv();
+  env.group = {
+    ...env.group,
+    group_id: G0,
+    members: [{ user_id: SELF, device_id: DEV }],
+  };
+  env.publishFails = Infinity;
+  const m = makeOwner(env);
+  await m.start();
+  silence(m.open(CH));
+  for (let i = 0; i < 8; i++) {
+    await env.advance(1_000);
+    await m.refresh(CH, "manual");
+  }
+  await env.advance(0);
+  assert.equal(env.published, 0);
+  assert.equal(
+    env.trace.filter((t) => t === "publishKeys").length,
+    REPLACED_GROUPS_MAX,
+  );
+  m.dispose();
+});
+
+test("a mark on this device, which still has its place: its keys are published once for that group, and no group is made", async () => {
+  const env = markedEnv();
+  env.group = {
+    ...env.group,
+    group_id: G0,
+    members: [{ user_id: SELF, device_id: DEV }],
+  };
+  env.publishFails = 1;
+  const m = makeOwner(env);
+  await m.start();
+  silence(m.open(CH));
+  await env.advance(0);
+  assert.equal(env.published, 0, "the first publication failed");
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.equal(env.published, 1);
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.equal(env.published, 1, "once");
+  m.dispose();
+  // Remembered across a restart; a later group is another matter.
+  const again = makeOwner(env);
+  await again.start();
+  silence(again.open(CH));
+  await env.advance(0);
+  assert.equal(env.published, 1);
+  env.group = {
+    ...env.group,
+    group_id: G1,
+    generation: 1,
+    members: [{ user_id: SELF, device_id: GONE_DEV }],
+  };
+  await again.refresh(CH, "manual");
+  await env.advance(0);
+  assert.equal(env.creates(), 1, "without a place there it makes its own");
+  assert.equal(env.published, 2);
+  again.dispose();
+});
+
+test("a server that names another open group after every answer gets a limited number of them", async () => {
+  for (const placed of [false, true]) {
+    const env = markedEnv();
+    let n = 0;
+    const next = () => {
+      n++;
+      env.group = {
+        ...env.group,
+        group_id: `g-${n}`,
+        generation: n,
+        members: [{ user_id: SELF, device_id: placed ? DEV : GONE_DEV }],
+      };
+    };
+    env.routes.unshift((method, path) => {
+      if (method !== "POST" || path !== "/mls/groups") return undefined;
+      next();
+      return ok({ result: "Created" });
+    });
+    const publish = env.recovery.publishKeys;
+    env.recovery.publishKeys = async () => {
+      await publish();
+      next();
+    };
+    next();
+    const m = makeOwner(env);
+    await m.start();
+    silence(m.open(CH));
+    for (let i = 0; i < 12; i++) {
+      await env.advance(1_000);
+      await m.refresh(CH, "manual");
+    }
+    assert.equal(env.creates(), placed ? 0 : REPLACED_GROUPS_MAX);
+    assert.equal(env.published, placed ? REPLACED_GROUPS_MAX : 0);
+    m.dispose();
+  }
+});
+
+/** The mark names THIS device, which has no place in the open group. */
+const markedEnv = (over: Record<string, unknown> = {}) => {
+  const env = new OwnerEnv({
+    signer: DEV,
+    group: groupBody({
+      group_id: G1,
+      generation: 0,
+      members: [{ user_id: SELF, device_id: GONE_DEV }],
+      signer_lost: {
+        user_id: SELF,
+        device_id: DEV,
+        cause: "device_revoked",
+        at: "",
+        ...over,
+      },
+    }),
+  });
+  env.routes.unshift((method, path, body) => {
+    if (method !== "POST" || path !== "/mls/groups") return undefined;
+    const b = body as { group_id: string; generation: number };
+    env.group = groupBody({
+      group_id: b.group_id,
+      generation: b.generation,
+      current_epoch: 0,
+      members: [{ user_id: SELF, device_id: DEV }],
+      signer_lost: {
+        user_id: SELF,
+        device_id: DEV,
+        cause: "device_revoked",
+        at: "",
+      },
+    });
+    return ok({ result: "Created" });
+  });
+  return env;
+};
+
+test("a replaced group under a mark that names this device: one replacement per group, then the keys", async () => {
+  const env = markedEnv();
+  env.publishFails = 1;
+  const m = makeOwner(env);
+  await m.start();
+  silence(m.open(CH));
+  await env.advance(0);
+  assert.equal(env.creates(), 1);
+  assert.ok(env.trace.indexOf("POST /mls/groups") < env.trace.indexOf("publishKeys"));
+  assert.equal(env.published, 0, "the first publication failed");
+  assert.equal(env.puts(), 0, "no list is signed or sent for it");
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.equal(env.published, 1, "still owed, so it was tried again");
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.equal(env.creates(), 1);
+  assert.equal(env.published, 1, "once");
+  m.dispose();
+});
+
+test("a replaced group: keys owed by a run that stopped are published after a restart, without a second group", async () => {
+  const env = markedEnv();
+  env.publishFails = 1;
+  const first = makeOwner(env);
+  await first.start();
+  silence(first.open(CH));
+  await env.advance(0);
+  assert.equal(env.published, 0);
+  first.dispose();
+  const m = makeOwner(env);
+  await m.start();
+  silence(m.open(CH));
+  await env.advance(0);
+  assert.equal(env.creates(), 1);
+  assert.equal(env.published, 1);
+  m.dispose();
+});
+
+test("a replaced group is answered once, also when the server still names it afterwards", async () => {
+  for (const reply of [
+    ok({ result: "Created" }),
+    ok({ type: "NotOwner" }, 403),
+  ]) {
+    const env = markedEnv();
+    // The group before it is known, so a lost create could be repeated.
+    env.routes.unshift((method, path) =>
+      method === "POST" && path === "/mls/groups" ? reply : undefined,
+    );
+    env.handlers.e2ee_text_group_create = (a) => ({
+      group_id: "g-next",
+      generation: 1,
+      payload: {
+        group_id: "g-next",
+        channel_id: a.channelId,
+        device_id: DEV,
+        supersedes: a.supersedes,
+        kind: "Text",
+        generation: 1,
+      },
+    });
+    const m = makeOwner(env);
+    await m.start();
+    silence(m.open(CH));
+    await env.advance(0);
+    for (let i = 0; i < 3; i++) {
+      await m.refresh(CH, "manual");
+      await env.advance(0);
+    }
+    assert.equal(env.creates(), 1, String(reply.status));
+    assert.equal(env.published, 0, "it has no place there yet");
+    m.dispose();
+  }
+});
+
+test("a mark left by a seat release or on another device starts nothing, nor does one without the server's advert", async () => {
+  const quiet = markedEnv();
+  quiet.advert = false;
+  for (const [name, env] of [
+    ["seat release", markedEnv({ cause: "account_unavailable" })],
+    ["another device", markedEnv({ device_id: GONE_DEV })],
+    ["no advert", quiet],
+  ] as const) {
+    const m = makeOwner(env);
+    await m.start();
+    silence(m.open(CH));
+    await env.advance(0);
+    assert.equal(env.creates(), 0, name);
+    assert.equal(env.published, 0, name);
+    m.dispose();
+  }
+});
+
+test("a replaced group at the daily limit: said, and not tried again before it ends", async () => {
+  const env = markedEnv();
+  let refused = 0;
+  env.routes.unshift((method, path) => {
+    if (method !== "POST" || path !== "/mls/groups" || refused > 0) {
+      return undefined;
+    }
+    refused++;
+    return ok({ type: "InSlowmode", retry_after: 3600 }, 429);
+  });
+  const m = makeOwner(env);
+  await m.start();
+  silence(m.open(CH));
+  await env.advance(0);
+  assert.equal(env.creates(), 1);
+  assert.deepEqual(env.views.get(CH)?.recovery?.notice, {
+    kind: "wait_until_tomorrow",
+    retryAtMs: env.clock + 3_600_000,
+  });
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.equal(env.creates(), 1);
+  await env.advance(3_600_000);
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  assert.equal(env.creates(), 2);
+  assert.equal(env.published, 1);
+  m.dispose();
+});
+
+test("a replaced group refused for today: keys stay owed when a later join has it created", async () => {
+  const env = markedEnv();
+  env.group = { ...env.group, group_id: G0 };
+  env.states.set(CH, { ...env.state(), group_id: "held before" });
+  let refused = 0;
+  env.routes.unshift((method, path) =>
+    method === "POST" && path === "/mls/groups" && refused++ === 0
+      ? ok({ type: "InSlowmode", retry_after: 3600 }, 429)
+      : undefined,
+  );
+  env.handlers.e2ee_text_group_create = (a) => {
+    env.states.set(
+      CH,
+      st({
+        ...env.state(),
+        group_id: G1,
+        generation: 1,
+        epoch: 0,
+        members: [mem(SELF, DEV)],
+      }),
+    );
+    return {
+      group_id: G1,
+      generation: 1,
+      payload: {
+        group_id: G1,
+        channel_id: a.channelId,
+        device_id: DEV,
+        supersedes: a.supersedes,
+        kind: "Text",
+        generation: 1,
+      },
+    };
+  };
+  const m = makeOwner(env);
+  await m.start();
+  silence(m.open(CH));
+  await env.advance(0);
+  assert.equal(env.creates(), 1);
+  assert.equal(env.published, 0);
+  const p = m.ensureJoined(CH);
+  await env.advance(1_000);
+  await p;
+  await env.advance(0);
+  assert.equal(env.creates(), 2);
+  assert.equal(env.published, 1);
+  m.dispose();
+});
+
+test("cancelPendingSeats ends a stored recovery through the engine, and only one that cannot have landed", async () => {
+  const env = new OwnerEnv();
+  env.storeRecovery();
+  const m = makeOwner(env);
+  await m.start();
+  m.channelProtected(CH);
+  await env.advance(0);
+  assert.deepEqual(await m.cancelPendingSeats(CH), {
+    discarded: false,
+    why: "maybe_accepted",
+  });
+  assert.equal(env.abandons(), 0);
+  env.storeRecovery({ answer: "refused" });
+  assert.deepEqual(await m.cancelPendingSeats(CH), { discarded: true });
+  assert.equal(env.abandons(), 1);
+  assert.equal(env.stored(), false);
+  m.dispose();
+});
+
+test("readGroupOnly: the group alone, at the first-sight pace, once while queued, never for an open channel", async () => {
+  const env = new OwnerEnv();
+  const m = makeOwner(env);
+  await m.start();
+  await env.advance(0);
+  const groups = () => env.api$("GET", /\/text_group$/).length;
+  const seats = () => env.api$("GET", /\/seats$/).length;
+  const s0 = seats();
+  m.readGroupOnly(CH);
+  m.readGroupOnly(CH);
+  await env.advance(0);
+  assert.equal(groups(), 1);
+  assert.equal(seats(), s0, "no seat list is read for it");
+  assert.equal(
+    env.views.get(CH)?.serverGroup?.signer_lost?.device_id,
+    GONE_DEV,
+  );
+  // Not a refresh: nothing is maintained, joined or created from it.
+  assert.equal(env.calls("e2ee_text_update").length, 0);
+  assert.equal(env.creates(), 0);
+  for (let i = 0; i < FIRST_SIGHT_PER_MINUTE + 5; i++) {
+    m.readGroupOnly(`01J9Z3K4M5N6P7Q8R9S0T2${String(i).padStart(4, "0")}`);
+  }
+  await env.advance(1_000);
+  assert.ok(groups() <= FIRST_SIGHT_PER_MINUTE, "paced");
+  await env.advance(120_000);
+  assert.equal(groups(), FIRST_SIGHT_PER_MINUTE + 6);
+  m.dispose();
+});
+
+test("readGroupOnly: a rate limit, a server error or no network is asked again, at the queue's pace and not for ever", async () => {
+  const lost = () => env.views.get(CH)?.serverGroup?.signer_lost?.device_id;
+  const groups = () => env.api$("GET", /\/text_group$/).length;
+  let env = new OwnerEnv();
+  let m = makeOwner(env);
+  let answers: (TextApiResponse | "transport")[] = [];
+  const begin = async (over: typeof answers) => {
+    env = new OwnerEnv();
+    answers = [...over];
+    env.routes.unshift((method, path) =>
+      method === "GET" && /\/text_group$/.test(path)
+        ? answers.shift()
+        : undefined,
+    );
+    m = makeOwner(env);
+    await m.start();
+    await env.advance(0);
+    m.readGroupOnly(CH);
+    await env.advance(0);
+    assert.equal(groups(), 1);
+  };
+  await begin([ok({}, 429), "transport", ok({}, 503)]);
+  // Not at once, and once each however often the page asks.
+  m.readGroupOnly(CH);
+  await env.advance(GROUP_READ_RETRY_MS - 1);
+  assert.equal(groups(), 1);
+  await env.advance(1);
+  assert.equal(groups(), 2);
+  await env.advance(GROUP_READ_RETRY_MS * 8);
+  assert.equal(groups(), 4);
+  assert.equal(lost(), GONE_DEV);
+  await env.advance(3_600_000);
+  assert.equal(groups(), 4, "answered: not read again");
+  m.dispose();
+
+  await begin(Array.from({ length: 50 }, () => "transport" as const));
+  await env.advance(3_600_000);
+  assert.equal(groups(), GROUP_READ_TRIES);
+  // Given up, not blocked: the page may ask again.
+  m.readGroupOnly(CH);
+  await env.advance(3_600_000);
+  assert.equal(groups(), 2 * GROUP_READ_TRIES);
+  m.dispose();
+
+  // A 404 that something on the way gave says nothing about the group.
+  await begin([ok({}, 404)]);
+  await env.advance(GROUP_READ_RETRY_MS);
+  assert.equal(groups(), 2);
+  assert.equal(lost(), GONE_DEV);
+  m.dispose();
+
+  // An answer that would not change is not asked for twice.
+  // A 404 is one only in the server's own words.
+  for (const status of [403, 404]) {
+    const type = status === 404 ? "NotFound" : "MissingPermission";
+    await begin([ok({ type }, status)]);
+    await env.advance(3_600_000);
+    assert.equal(groups(), 1, String(status));
+    m.dispose();
+  }
+});
+
+test("readGroupOnly: an answer that a refresh overtook is dropped", async () => {
+  const env = new OwnerEnv();
+  const reads: ((r: TextApiResponse) => void)[] = [];
+  let hold = false;
+  env.routes.unshift(((method: string, path: string) => {
+    if (!hold || method !== "GET" || !/\/text_group$/.test(path)) {
+      return undefined;
+    }
+    hold = false;
+    return new Promise<TextApiResponse>((r) => reads.push(r));
+  }) as unknown as (typeof env.routes)[number]);
+  const m = makeOwner(env);
+  await m.start();
+  await env.advance(0);
+  const older = env.group;
+  const lost = () => env.views.get(CH)?.serverGroup?.signer_lost;
+  for (const newer of [groupBody({ group_id: G1, generation: 1 }), null]) {
+    hold = true;
+    m.readGroupOnly(CH);
+    await env.advance(0);
+    const answer = reads.pop();
+    assert.ok(answer !== undefined, "the read is out");
+    env.group = newer;
+    await m.refresh(CH, "manual");
+    await env.advance(0);
+    answer(ok(older));
+    await env.advance(0);
+    assert.equal(lost() ?? null, null, "the older answer won");
+    assert.equal(
+      env.views.get(CH)?.serverGroup?.group_id ?? null,
+      newer === null ? null : G1,
+    );
+  }
+  m.dispose();
+});
+
+test("readGroupOnly: a refresh that overtook the read and got no group itself does not end the asking", async () => {
+  const env = new OwnerEnv();
+  const reads: ((r: TextApiResponse) => void)[] = [];
+  let n = 0;
+  env.routes.unshift(((method: string, path: string) => {
+    if (method !== "GET" || !/\/text_group$/.test(path)) return undefined;
+    n += 1;
+    if (n === 1) return new Promise<TextApiResponse>((r) => reads.push(r));
+    return n === 2 ? ok({}, 429) : undefined;
+  }) as unknown as (typeof env.routes)[number]);
+  const m = makeOwner(env);
+  await m.start();
+  await env.advance(0);
+  m.readGroupOnly(CH);
+  await env.advance(0);
+  await m.refresh(CH, "manual");
+  reads[0](ok(env.group));
+  await env.advance(0);
+  assert.equal(env.views.get(CH)?.serverGroup, null);
+  await env.advance(GROUP_READ_RETRY_MS);
+  assert.equal(
+    env.views.get(CH)?.serverGroup?.signer_lost?.device_id,
+    GONE_DEV,
   );
   m.dispose();
 });

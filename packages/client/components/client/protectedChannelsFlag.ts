@@ -5,7 +5,8 @@
  *
  *   { features: { protected_channels: {
  *       enabled: bool, default_device_cap: u32, formats_v2: bool,
- *       history_setting: bool, ios: bool, attachments: bool,
+ *       history_setting: bool, owner_recovery: bool, ios: bool,
+ *       attachments: bool,
  *       attachment_max_size?: u64, attachments_per_message?: usize } } }
  *
  * (backend `crates/delta/src/routes/root.rs` `ProtectedChannelsFeature`;
@@ -13,7 +14,9 @@
  * well; `default_device_cap` 0 means unlimited; `formats_v2` (S2) is the
  * configured value, advertised even with growth off, and absent on an S1
  * server; `history_setting` (S4) is the configured value too, not tied to
- * `enabled` or `formats_v2` by the server, and absent before S4; `ios` is
+ * `enabled` or `formats_v2` by the server, and absent before S4;
+ * `owner_recovery` says the server accepts the owner recovery flow, and is
+ * absent on a server that does not have it; `ios` is
  * not read here; `attachments` (S3) is effective too, i.e. false unless E2EE
  * is on, and its two limits are sent only while it is true.)
  *
@@ -28,7 +31,8 @@
  *
  * Parsing fails closed: an absent or malformed advert, or no answer ever, is
  * `{ enabled: false, defaultDeviceCap: null, formatsV2: false,
- * historySetting: false, attachments: false }` with the default limits.
+ * historySetting: false, ownerRecovery: false, attachments: false }` with the
+ * default limits.
  * Unknown extra keys are tolerated (additive server changes). The flag gates
  * growth UI (protect, adding seats), KeyPackage pre-publish (D12), through
  * `historySetting` the S4 history writes and controls (R-W4-9) and, through
@@ -182,6 +186,7 @@ function flagOff(): ProtectedChannelsAdvert {
     defaultDeviceCap: null,
     formatsV2: false,
     historySetting: false,
+    ownerRecovery: false,
     ...protectedAttachmentsFlagOf(null),
   };
 }
@@ -213,6 +218,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * growth off nothing is offered. The server advertises the three keys
  * independently, so `history_setting` without `formats_v2` can really
  * arrive; that case is logged once.
+ *
+ * `owner_recovery` is strict too and is not combined with `enabled`: an
+ * owner recovers a channel that exists, and that stays possible with growth
+ * off. Absent or malformed is off; a malformed advert is off whatever it
+ * says.
  *
  * `attachments` (S3) is strict too and is NOT combined with `enabled`: a
  * channel that is already protected keeps its files with growth off (design
@@ -257,6 +267,7 @@ export function parseProtectedChannelsFeature(
     defaultDeviceCap: cap,
     formatsV2,
     historySetting,
+    ownerRecovery: raw.owner_recovery === true,
     attachments: raw.attachments === true,
     attachmentMaxSize: attachmentMaxSize(raw.attachment_max_size),
     attachmentsPerMessage: attachmentsPerMessage(raw.attachments_per_message),

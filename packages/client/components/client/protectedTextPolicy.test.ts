@@ -1793,6 +1793,17 @@ const EXPECTED: Record<
   mls_epoch_gap: [false, "catch_up", false],
   mls_poisoned_epoch: [true, "await_successor", true],
   declined: [false, "hold", false],
+  // Exactly the `bad_sig` row.
+  signer_gone: [true, "await_successor", true],
+  // It passes by itself and says nothing about the group.
+  recovery_pending: [false, "hold", false],
+  recovery_not_needed: [false, "hold", true],
+  recovery_blocked_by_device: [false, "hold", true],
+  recovery_refused_rollback: [false, "hold", true],
+  recovery_refused_changed: [false, "hold", true],
+  recovery_list_invalid: [false, "hold", true],
+  recovery_superseded: [false, "hold", true],
+  recovery_refused_bounds: [false, "hold", true],
 };
 
 test("envelope classifier: every text tag, as pinned", () => {
@@ -3743,4 +3754,16 @@ test("S4 classifySubmit: a winner or a stored row never carries an unusable crea
     winner: row(OTHER),
     then: "process_winner",
   });
+});
+
+test("signer_gone is treated exactly as bad_sig on every envelope", () => {
+  const { groupError: a, ...bad } = classifyTextEnvelopeError({
+    type: "bad_sig",
+  });
+  const { groupError: b, ...gone } = classifyTextEnvelopeError({
+    type: "signer_gone",
+  });
+  assert.deepEqual(gone, bad);
+  assert.equal(a, "bad_sig");
+  assert.equal(b, "signer_gone");
 });

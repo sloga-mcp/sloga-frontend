@@ -19,6 +19,7 @@ import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 
 import { ulidTimeMs } from "./protectedRowPolicy.ts";
+import { ProtectedSendError } from "./protectedSendError.ts";
 import {
   type HistoryOps,
   type RowOps,
@@ -242,6 +243,12 @@ function harness(o: {
     },
     async refresh(ch, reason) {
       h.events.push(`refresh ${reason}`);
+    },
+    async landHiddenHistory() {
+      throw new Error("unused");
+    },
+    async settleOlderStages() {
+      throw new Error("unused");
     },
     stateOf: () => null,
   };
@@ -2110,6 +2117,11 @@ test("control: no retry without the release; a cid bound to a message is deliver
   }
 });
 
+const RECOVERING = {
+  source: "native",
+  error: { type: "recovery_pending", channel_id: CH },
+};
+
 test("S3: a refused upload of the retry is the send's refusal; anything else says the files couldn't be sent", async () => {
   const full = {
     source: "server",
@@ -2123,6 +2135,9 @@ test("S3: a refused upload of the retry is the send's refusal; anything else say
     [Object.assign(new Error("x"), network), FILES_REFUSED],
     [{ source: "client", reason: "files_not_uploaded" }, FILES_REFUSED],
     [new Error("x"), FILES_REFUSED],
+    // The bridge's own answer to the send stays what it is: this one waits.
+    [new ProtectedSendError(RECOVERING), RECOVERING],
+    [new ProtectedSendError(null), FILES_REFUSED],
   ];
   for (const [error, expected] of cases) {
     _resetMessageFlowsForTest();
@@ -3019,4 +3034,19 @@ test("S3 states: an ok view remembers when its decrypt was asked; withFiles swap
   assert.deepEqual(withFiles(v, []), { ...OK_VIEW, filesUnsupported: 0 });
   const plain = { status: "plain" } as const;
   assert.equal(withFiles(plain, [meta(0, "ready")]), plain);
+});
+
+test("an unchecked date is a caption on the plain row, asked again when it changes, and turns no row red", async () => {
+  const unchecked = nativeState({ boundary_unchecked: true });
+  const v = await plainView({ state: unchecked });
+  assert.deepEqual(v, { status: "plain", dateUnchecked: true });
+  assert.deepEqual(await plainView({ state: unchecked }, ABOVE), RED);
+  const h = harness({});
+  const on = plainRowInput(s4(h, { state: unchecked }).ops, CH, BELOW);
+  const off = plainRowInput(s4(h).ops, CH, BELOW);
+  const plain = { status: "plain" } as const;
+  assert.equal(redecide(v, on), false);
+  assert.equal(redecide(v, off), true, "the date was checked since");
+  assert.equal(redecide(plain, on), true);
+  assert.equal(redecide(plain, off), false);
 });

@@ -93,6 +93,7 @@ import { ProtServerGoalsModal } from "./modals/ProtServerGoals";
 import { ProtStoreUnderReviewModal } from "./modals/ProtStoreUnderReview";
 import { ProtectedDeviceCapModal } from "./modals/ProtectedDeviceCap";
 import { ProtectedOwnerReviewModal } from "./modals/ProtectedOwnerReview";
+import { ProtectedRecoveryReviewModal } from "./modals/ProtectedRecoveryReview";
 import { ProtectedSeatPickerModal } from "./modals/ProtectedSeatPicker";
 import { ProtectedTankModal } from "./modals/ProtectedTank";
 import { RemoveMemberModal } from "./modals/RemoveMember";
@@ -292,6 +293,8 @@ export function RenderModal(props: ActiveModal & { onClose: () => void }) {
       return <ProtectedDeviceCapModal {...modalProps} />;
     case "protected_owner_review":
       return <ProtectedOwnerReviewModal {...modalProps} />;
+    case "protected_recovery_review":
+      return <ProtectedRecoveryReviewModal {...modalProps} />;
     case "image_editor":
       return <ImageEditorModal {...modalProps} />;
     case "image_viewer":

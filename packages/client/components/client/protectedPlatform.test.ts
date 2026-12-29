@@ -24,6 +24,7 @@ import {
   type StructuralInput,
   PROTECTED_PLATFORM_MARKER,
   TEXT_PROTOCOL,
+  mapRecoveryInvokeError,
   mapTextInvokeError,
   protectedPlatformTag,
   reduceFlag,
@@ -684,4 +685,66 @@ test("the module is pure: no imports", () => {
     .filter((line) => /^\s*(import|export\s.*\sfrom\s)/.test(line));
   assert.deepEqual(imports, []);
   assert.ok(!/\brequire\(|\bimport\(/.test(src));
+});
+
+// ---------------------------------------------------------------------------
+// mapRecoveryInvokeError
+// ---------------------------------------------------------------------------
+
+test("mapRecoveryInvokeError: every way a shell says off is one answer about the device", () => {
+  const off = { source: "client", reason: "recovery_unavailable" };
+  const on = { missing: false, offered: true };
+  const not = { missing: false, offered: false };
+  for (const cmd of [
+    "e2ee_text_seat_list_recover_preview",
+    "e2ee_text_seat_list_recover_commit",
+    "e2ee_text_seat_list_recover_abandon",
+  ]) {
+    const field = { type: "invalid_argument", field: "command" };
+    assert.deepEqual(mapRecoveryInvokeError(cmd, field, not), off, cmd);
+    assert.deepEqual(
+      mapRecoveryInvokeError(cmd, { type: "unavailable" }, not),
+      off,
+      cmd,
+    );
+    assert.deepEqual(
+      mapRecoveryInvokeError(cmd, new TypeError("x"), {
+        missing: true,
+        offered: false,
+      }),
+      off,
+      cmd,
+    );
+    // Every other refusal is passed on as it is.
+    for (const err of [
+      { type: "invalid_argument", field: "token" },
+      { type: "invalid_argument", field: "commands" },
+      { type: "busy" },
+      { type: "declined" },
+      { type: "recovery_refused_changed", channel_id: "C" },
+      { source: "client", reason: "not_capable" },
+      new Error("unavailable"),
+      "unavailable",
+      null,
+    ]) {
+      assert.equal(mapRecoveryInvokeError(cmd, err, on), err, cmd);
+    }
+  }
+  // Only the commit shows a page, so only it can fail to show one.
+  assert.deepEqual(
+    mapRecoveryInvokeError(
+      "e2ee_text_seat_list_recover_commit",
+      { type: "unavailable" },
+      on,
+    ),
+    { type: "busy" },
+  );
+  assert.deepEqual(
+    mapRecoveryInvokeError(
+      "e2ee_text_seat_list_recover_preview",
+      { type: "unavailable" },
+      on,
+    ),
+    off,
+  );
 });

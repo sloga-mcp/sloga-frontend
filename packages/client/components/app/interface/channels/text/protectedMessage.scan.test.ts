@@ -834,7 +834,33 @@ test("FXUb: the row body is decided in one memo, not once per reader", () => {
   assert.match(SRC, /import \{[^}]*\bcreateMemo,[^}]*\} from "solid-js";/);
   // Its readers go through the memo, never around it.
   const readers = code(MESSAGE_FN).match(/protectedBody\(\)/g) ?? [];
-  assert.equal(readers.length, 3, "guardedRow, protectedMarker, protectedOk");
+  assert.equal(
+    readers.length,
+    4,
+    "guardedRow, protectedMarker, protectedOk, dateUnchecked",
+  );
+});
+
+test("a plain row whose date this device couldn't check says so under the message", () => {
+  assert.match(
+    code(MESSAGE_FN),
+    /const dateUnchecked = \(\) => \{\s*const body = protectedBody\(\);\s*return body\?\.kind === "ordinary" && body\.dateUnchecked === true;\s*\};/,
+  );
+  // One caption, on that alone, outside the switch that picks the row's body
+  // (the message itself renders exactly as it does without it).
+  const src = code(SRC);
+  assert.equal(src.split("dateUncheckedCopy()").length - 1, 1);
+  assert.match(
+    src,
+    /<Show when=\{dateUnchecked\(\)\}>\s*<RowNoteLine role="note" data-protected-note="date_unchecked">[\s\S]{0,160}<span>\{dateUncheckedCopy\(\)\}<\/span>\s*<\/RowNoteLine>\s*<\/Show>/,
+  );
+  const caption = src.indexOf("<Show when={dateUnchecked()}>");
+  const before = src.slice(0, caption);
+  assert.equal(
+    before.split(/<Switch\b/).length,
+    before.split("</Switch>").length,
+    "the caption sits outside every Switch",
+  );
 });
 
 test("FXUc: the legacy reply fetch is caught, and a Protected row previews only its own channel", () => {

@@ -641,7 +641,12 @@ describe("protected channel settings (C11)", () => {
     );
     assert.match(
       PAGE_BODY,
-      /<Show when=\{busy\(\)\}>[\s\S]*?\{settingsCopy\.publishInFlight\(\)\}/,
+      /<Show when=\{busy\(\)\}>[\s\S]*?\{savingHistory\(\)\s*\? settingsCopy\.savingHistory\(\)\s*: settingsCopy\.publishInFlight\(\)\}/,
+    );
+    // Also in a page opened while it is still being saved.
+    assert.match(
+      PAGE_BODY,
+      /const savingHistory = \(\) =>\s*view\(\)\?\.savingHistory === true \|\| pending\(\) === "history";/,
     );
     assert.match(
       PAGE_BODY,
@@ -1426,6 +1431,25 @@ describe("protected channel settings (C11)", () => {
       arrowIn(PAGE_BODY, "revoked"),
       /return isProtected\(\) && Array\.isArray\(r\) && r\.length > 0;/,
     );
+    // Kept back only by the shared rule (this device is offered the recovery
+    // flow), never by the mere fact that a recovery is offered somewhere.
+    assert.match(
+      arrowIn(PAGE_BODY, "revoked"),
+      /^[^;]*=> \{\s*if \(covered\(\)\.ownerDevices\) return false;\s*const r = snapshot\(\)\?\.revoked_owner_devices;/,
+    );
+    assert.match(
+      PAGE_BODY,
+      /const recovery = createMemo\(\(\) => readRecoveryOffer\(ui\(\), props\.channel\.id\)\);/,
+    );
+    assert.match(
+      PAGE_BODY,
+      /const covered = \(\) => recoveryCovers\(recovery\(\)\);/,
+    );
+    assert.equal((PAGE_BODY.match(/recoveryCovers\(/g) ?? []).length, 1);
+    assert.match(
+      PAGE_BODY,
+      /<Show when=\{canAct\(\)\}>\s*<ProtectedRecoveryCard\s+channel=\{props\.channel\}\s+disabled=\{busy\(\)\}\s*\/>\s*<\/Show>/,
+    );
     assert.match(
       PAGE_BODY,
       /<Show when=\{revoked\(\)\}>\s*<Alert role="alert" data-revoked-owner-devices>\s*<span>\{noticeCopy\("revoked_owner_devices"\)\}<\/span>\s*<Show when=\{proposedDevices\(\) !== null && canAct\(\)\}>/,
@@ -1513,11 +1537,12 @@ describe("protected channel settings (C11)", () => {
       PAGE_BODY,
       /return readUi\(\(api\) => api\.pendingSeats\(id\), null\);/,
     );
-    // The stored-change callout: not while a send runs, the button
-    // disabled unless discardable, and it says why.
+    // The stored-change callout: not while a send runs, not for a recovery
+    // that is signed or runs (its card continues or discards that one), the
+    // button disabled unless discardable, and it says why.
     assert.match(
       PAGE_BODY,
-      /<Show when=\{canAct\(\) && !busy\(\) && stored\(\)\}>\s*\{\(s\) => \(\s*<Callout role="status" data-stored-change>\s*<span>\{storedLine\(\)\}<\/span>/,
+      /<Show\s*when=\{\s*canAct\(\) &&\s*!busy\(\) &&\s*!covered\(\)\.storedChange &&\s*stored\(\)\s*\}\s*>\s*\{\(s\) => \(\s*<Callout role="status" data-stored-change>\s*<span>\{storedLine\(\)\}<\/span>/,
     );
     assert.match(
       PAGE_BODY,
@@ -1869,8 +1894,15 @@ describe("protected channel settings (C11)", () => {
     assert.equal((PAGE_BODY.match(/protectedHistory\b/g) ?? []).length, 1);
     assert.match(
       PAGE_BODY,
-      /const n = nativeHistoryInput\(v\.native, \{ seatListError: v\.seatListError \}\);\s*if \(n === null\) return null;\s*return \{\s*verified: n\.verified,\s*historySetting: v\.native\?\.history_setting,\s*boundary: n\.boundary,\s*preHistory: n\.preHistory,\s*\};/,
+      /const n = nativeHistoryInput\(v\.native, \{\s*seatListError: signerOnly \? null : v\.seatListError,\s*\}\);\s*if \(n === null\) return null;\s*return \{\s*verified: n\.verified,\s*historySetting: v\.native\?\.history_setting,\s*boundary: n\.boundary,\s*preHistory: n\.preHistory,\s*\};/,
     );
+    // The controls stay for a stored change that only the next owner change
+    // settles, and only past the one error recovery is about.
+    assert.match(
+      PAGE_BODY,
+      /const signerOnly =\s*recovery\(\)\.kind === "change_unsettled" &&\s*v\.seatListError === "signer_gone";/,
+    );
+    assert.equal((PAGE_BODY.match(/\bsignerOnly\b/g) ?? []).length, 2);
     assert.equal((PAGE_BODY.match(/history_setting\b/g) ?? []).length, 1);
     // Every history control sits inside the model's owner arm.
     const section = PAGE_BODY.indexOf("<Show when={historyOwner()}>");

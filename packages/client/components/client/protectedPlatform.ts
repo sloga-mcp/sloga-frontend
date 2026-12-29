@@ -269,6 +269,35 @@ export function mapTextInvokeError(command: string, err: unknown): unknown {
   return err;
 }
 
+/**
+ * The error of an owner recovery command, as its flow reads it. "Off" reads
+ * the same on every shell: Tauri refuses with `invalid_argument` naming the
+ * command, Electron with `unavailable`, an older shell has no such command.
+ * It is this device's answer about the feature, never a fault of a channel.
+ * The commit also answers `unavailable` when its page could not be shown:
+ * while the shell still says it is on, that is `busy`, to be tried again.
+ * @param command The recovery command that failed
+ * @param err What native rejected with
+ * @param shell `missing`: the shell does not have the command; `offered`:
+ * the shell's capability answer, asked again after the failure
+ * @returns The error the flow gets
+ */
+export function mapRecoveryInvokeError(
+  command: string,
+  err: unknown,
+  shell: { missing: boolean; offered: boolean },
+): unknown {
+  const off = { source: "client", reason: "recovery_unavailable" };
+  if (shell.missing) return off;
+  if (typeof err !== "object" || err === null) return err;
+  const e = err as { type?: unknown; field?: unknown };
+  if (e.type === "invalid_argument" && e.field === "command") return off;
+  if (e.type !== "unavailable") return err;
+  return command === "e2ee_text_seat_list_recover_commit" && shell.offered
+    ? { type: "busy" }
+    : off;
+}
+
 /** The probe as a token for the tag. */
 function probeToken(probe: AndroidProbe | null): string {
   if (probe === null || typeof probe !== "object") return "none";

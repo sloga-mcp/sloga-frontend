@@ -157,6 +157,7 @@
     "declined"
   ],
   "text_left_reason": ["not_member", "not_found", "catch_up_failed"],
+  "text_left_reason_appended": ["id_refused"],
   "seat_list_rejection": [
     "malformed",
     "wrong_channel",
@@ -189,6 +190,17 @@
     "attachment_scope_mismatch",
     "attachment_busy",
     "attachment_refetch_limit"
+  ],
+  "recovery_appended": [
+    "signer_gone",
+    "recovery_pending",
+    "recovery_not_needed",
+    "recovery_blocked_by_device",
+    "recovery_refused_rollback",
+    "recovery_refused_changed",
+    "recovery_list_invalid",
+    "recovery_superseded",
+    "recovery_refused_bounds"
   ],
   "transfer": {
     "_about": "Phase 4 chunked transfers: the three Error variants that close the enum at source_commit, and the TransferPause / TransferFail enums, snake_case, in enum order. Read with git show in source_repo; protectedTextTypes.test.ts fails (never skips) when it cannot read them.",

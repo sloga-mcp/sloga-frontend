@@ -88,6 +88,7 @@ export const SIGNER_LEAF_MISSING_UNVERIFIED_RETRIES = 3;
 /** Step 3: a `seatListError` in this set is `unverified`. */
 export const SHIELD_LOUD_SEAT_LIST_ERRORS = [
   "bad_sig",
+  "signer_gone",
   "owner_changed",
   "seat_list_rollback",
   "seat_list_equivocation",
@@ -106,6 +107,7 @@ export const SHIELD_LOUD_GROUP_ERRORS = [
   "seat_list_equivocation",
   "wrong_group_kind",
   "bad_sig",
+  "signer_gone",
   "seat_list_invalid",
   "text_group_full",
   "not_owner",
@@ -190,6 +192,17 @@ function tankStopsText(stage: unknown): boolean {
 
 /** The design 9.1 inputs plus `capable` per plan D3. */
 export interface ShieldInputs {
+  /**
+   * `ProtectedRecoveryView.signerGone` (the owner's own devices only).
+   * Changes the words of an `unverified` state, never the state.
+   */
+  signerGone?: boolean;
+  /**
+   * `ProtectedChannelView.recoveryOpen`: this device's own recovery is not
+   * finished. Holds what would be green at `resecuring` (step 8) and gives
+   * step 7 its words. Never changes any other state.
+   */
+  recoveryOpen?: boolean;
   serverProtected: boolean;
   /** The SDK's one-way local pin (`client.protectedPins`). */
   locallyPinned: boolean;
@@ -344,7 +357,17 @@ function loudNotice(i: ShieldInputs): ProtectedNoticeKind {
   const s = i.seatListError;
   const g = i.groupError;
   if (ownerChanged(i)) return ownerChangeNotice(i);
-  if (has(SHIELD_LOUD_SEAT_LIST_ERRORS, s)) return "seat_list_failed";
+  // The signer's device was removed. Its own words only while nothing else
+  // is wrong: any other loud error is shown instead.
+  if (
+    (s === "signer_gone" || !has(SHIELD_LOUD_SEAT_LIST_ERRORS, s)) &&
+    (g === "signer_gone" || !has(SHIELD_LOUD_GROUP_ERRORS, g))
+  ) {
+    return "signer_gone";
+  }
+  if (has(SHIELD_LOUD_SEAT_LIST_ERRORS, s) && s !== "signer_gone") {
+    return "seat_list_failed";
+  }
   switch (g) {
     case "bad_sig":
     case "seat_list_invalid":
@@ -401,7 +424,17 @@ export function explainShield(i: ShieldInputs): ShieldExplanation | null {
       !has(SHIELD_BENIGN_SEAT_LIST_ERRORS, i.seatListError)) ||
     (i.groupError !== null && !has(SHIELD_BENIGN_GROUP_ERRORS, i.groupError))
   ) {
-    return { state: "unverified", step: "3b", notice: "unverified" };
+    // The owner's own device, with no key for a signer that is no longer in
+    // their device list: the state is the same, the words say what to do.
+    const gone =
+      i.signerGone === true &&
+      i.seatListError === "identity_pin_required" &&
+      (i.groupError === null || has(SHIELD_BENIGN_GROUP_ERRORS, i.groupError));
+    return {
+      state: "unverified",
+      step: "3b",
+      notice: gone ? "signer_gone" : "unverified",
+    };
   }
   // 3c. S2 OR-4: the server refused this client's text protocol; nothing
   // here can join until Sloga is updated. After 3 / 3b on purpose: it
@@ -480,11 +513,19 @@ export function explainShield(i: ShieldInputs): ShieldExplanation | null {
     i.groupError === "seat_list_behind" ||
     serverSaysResecuring(n, i.serverGroup)
   ) {
-    return { state: "resecuring", step: "7", notice: "resecuring" };
+    return {
+      state: "resecuring",
+      step: "7",
+      notice: i.recoveryOpen === true ? "recovering" : "resecuring",
+    };
   }
   // 8. The ONLY source of green, and of `grace` (S5b D14: Grace keeps
   // sending, encrypted as ever; only new members wait).
   if (nativeConsistentlyOk(n)) {
+    // Native encrypts nothing for a group that is being replaced.
+    if (i.recoveryOpen === true) {
+      return { state: "resecuring", step: "8", notice: "recovering" };
+    }
     return i.tankStage === "Grace"
       ? { state: "grace", step: "8", notice: "tank_grace" }
       : { state: "protected", step: "8", notice: null };
@@ -534,6 +575,8 @@ export function shieldInputsFromView(
     clientOutdated: view?.clientOutdated ?? null,
     ownerChangePending: view?.ownerChangePending ?? false,
     ownerChangeUnlisted: view?.ownerChangeUnlisted === true,
+    ...(view?.recovery?.signerGone === true ? { signerGone: true } : {}),
+    ...(view?.recoveryOpen === true ? { recoveryOpen: true } : {}),
     tankStage: flags.tankStage ?? null,
   };
 }
@@ -679,6 +722,8 @@ export const PROTECTED_NOTICE_KINDS = [
   "owner_device_dropped",
   "owner_changed_unlisted",
   "revoked_owner_devices",
+  // The device that signed the newest list was removed from its account.
+  "signer_gone",
   // specific `unverified` causes
   "flag_stripped",
   "seat_list_failed",
@@ -714,7 +759,13 @@ export const PROTECTED_NOTICE_KINDS = [
   "handover_target_not_joined",
   // S2 client failure reasons (`PROTECTED_CLIENT_REASONS`, audit LOW-3)
   "recovery_unavailable",
+  // The served list can't be recovered from on this device.
+  "recovery_refused",
+  // This device's own recovery is open: sending waits for it.
+  "recovering",
   "publish_in_flight",
+  // History can't be shown again before the hiding of it is through.
+  "history_hide_pending",
   "invalid_reason",
   "create_predecessor_unknown",
   // S3 channel files (design 7.7.14)
@@ -909,6 +960,7 @@ function onMessage(
     }
     case "unknown_sender":
     case "bad_sig":
+    case "signer_gone":
       return marker("unverified_sender", tag);
     case "removed_sender":
       return marker("removed_sender", tag);
@@ -997,6 +1049,25 @@ const NATIVE_RULES: Record<TextNativeErrorTag, Rule> = {
   mls_epoch_gap: resecuring,
   mls_poisoned_epoch: resecuring,
   declined: () => none(""),
+  signer_gone: () => notice("signer_gone", ""),
+  // It passes by itself. An owner's own action waits for it, as for any
+  // other change that is still being published; a message or a file waits
+  // and is sent afterwards.
+  recovery_pending: (_f, c) =>
+    c.op === "owner"
+      ? notice("publish_in_flight", "")
+      : c.op === "send" || c.op === "upload"
+        ? notice("recovering", "")
+        : none(""),
+  recovery_not_needed: () => none(""),
+  // The recovery flow names the device itself; this is the answer without it.
+  recovery_blocked_by_device: () => notice("recovery_refused", ""),
+  recovery_refused_rollback: () => notice("recovery_refused", ""),
+  recovery_refused_changed: () => notice("recovery_refused", ""),
+  recovery_list_invalid: () => notice("recovery_refused", ""),
+  recovery_refused_bounds: () => notice("recovery_refused", ""),
+  // Another list won: it is read next.
+  recovery_superseded: () => notice("seat_list_behind", ""),
 };
 
 /** Design 7.6 server types plus the D17 extras (PascalCase on the wire). */
@@ -1406,6 +1477,7 @@ export const PROTECTED_CLIENT_REASONS = [
   "maybe_unsent",
   "recovery_unavailable",
   "publish_in_flight",
+  "history_hide_pending",
   "client_outdated",
   "invalid_reason",
   "create_predecessor_unknown",

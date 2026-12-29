@@ -36,6 +36,11 @@ export interface RowPolicyInput {
     preHistory: "kept" | "wiped" | null;
     /** `history_time_limit`, ms */
     timeLimit: number | null;
+    /**
+     * `boundary_unchecked`: this device could not check `boundary`. Present
+     * only when it holds. It moves no row to another arm.
+     */
+    boundaryUnchecked?: true;
   } | null;
 }
 
@@ -48,8 +53,12 @@ export type RowPolicyResult =
   | { kind: "decrypt"; belowBoundary: boolean }
   /** Arm 2: a placeholder until the native state is loaded and verified. */
   | { kind: "checking" }
-  /** Arm 3: an ordinary unencrypted message above the divider. */
-  | { kind: "plain" }
+  /**
+   * Arm 3: an ordinary unencrypted message above the divider.
+   * `dateUnchecked` adds the caption that this device could not check the
+   * date it was shared from.
+   */
+  | { kind: "plain"; dateUnchecked?: true }
   /** Arm 4: the red "unencrypted message in a protected channel" marker. */
   | { kind: "red" };
 
@@ -133,7 +142,9 @@ export function rowPolicy(i: RowPolicyInput): RowPolicyResult {
     isTimeLimit(native.timeLimit) &&
     time <= native.timeLimit
   ) {
-    return { kind: "plain" };
+    return native.boundaryUnchecked === true
+      ? { kind: "plain", dateUnchecked: true }
+      : { kind: "plain" };
   }
 
   // Arm 4.
@@ -185,6 +196,9 @@ export function nativeHistoryInput(
         : null,
     timeLimit:
       typeof n.history_time_limit === "number" ? n.history_time_limit : null,
+    ...(n.boundary_unchecked === true
+      ? { boundaryUnchecked: true as const }
+      : {}),
   };
 }
 

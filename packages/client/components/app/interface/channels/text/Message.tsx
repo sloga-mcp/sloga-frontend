@@ -27,7 +27,11 @@ import {
   type MessageStatusState,
   statusOf,
 } from "@revolt/client/messageStatus";
-import { rowNoteCopy, rowStateCopy } from "@revolt/client/protectedCopy";
+import {
+  dateUncheckedCopy,
+  rowNoteCopy,
+  rowStateCopy,
+} from "@revolt/client/protectedCopy";
 import {
   type RowNote,
   protectedActionsBlocked,
@@ -396,6 +400,12 @@ export function Message(props: Props) {
   const protectedOk = () => {
     const body = protectedBody();
     return body?.kind === "ok" ? body.view : undefined;
+  };
+
+  /** An earlier, unprotected row under a date this device can't check. */
+  const dateUnchecked = () => {
+    const body = protectedBody();
+    return body?.kind === "ordinary" && body.dateUnchecked === true;
   };
 
   /** Reply previews come from the decrypted view, never server `replies`. */
@@ -953,6 +963,13 @@ export function Message(props: Props) {
           <Show when={props.message.components?.length}>
             <MessageComponents message={props.message} />
           </Show>
+        </Show>
+        {/* Muted, never red: the row itself is an ordinary one */}
+        <Show when={dateUnchecked()}>
+          <RowNoteLine role="note" data-protected-note="date_unchecked">
+            <Symbol size={14}>info</Symbol>
+            <span>{dateUncheckedCopy()}</span>
+          </RowNoteLine>
         </Show>
         {/* Timed rows only (encrypted, or a plain direct message the
             server times): when the row disappears. Under the files as

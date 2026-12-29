@@ -32,6 +32,7 @@ import {
   reasonRefusal,
   validReason,
 } from "@revolt/client/protectedRemovalReasonPolicy";
+import { recoveryCovers } from "@revolt/client/protectedResecurePolicy";
 import { nativeHistoryInput } from "@revolt/client/protectedRowPolicy";
 import {
   type SeatDiscardOutcome,
@@ -72,6 +73,10 @@ import { useModals } from "@revolt/modal";
 import { Button } from "@revolt/ui/components/design/Button";
 import { Checkbox } from "@revolt/ui/components/design/Checkbox";
 import { CircularProgress } from "@revolt/ui/components/design/LoadingProgress";
+import {
+  ProtectedRecoveryCard,
+  readRecoveryOffer,
+} from "@revolt/ui/components/features/protected/ProtectedRecoveryCard";
 import { ProtectedStorageMeter } from "@revolt/ui/components/features/protected/ProtectedStorageMeter";
 
 import { ProtectedStorageMembers } from "./ProtectedStorageMembers";
@@ -414,6 +419,10 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
 
   /** D7: an unresolved publish refuses signing; so does our own call. */
   const busy = () => view()?.publishInFlight === true || pending() !== null;
+
+  /** What is being saved is the history setting, from here or before. */
+  const savingHistory = () =>
+    view()?.savingHistory === true || pending() === "history";
 
   /** Plan D17 answer for a rejected owner flow. */
   function errorUiOf(err: unknown): ProtectedErrorUi {
@@ -790,8 +799,17 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
   );
   const poisoned = () => view()?.native?.state === "poisoned";
 
-  /** S2 (R27): the server reported revoked owner devices (owner reads). */
+  /** What recovery offers for this channel; the pill's reading. */
+  const recovery = createMemo(() => readRecoveryOffer(ui(), props.channel.id));
+  /** What that leaves out of this page. */
+  const covered = () => recoveryCovers(recovery());
+  /**
+   * S2 (R27): the server reported revoked owner devices (owner reads). Left
+   * out only while this device is offered the recovery flow or runs it: that
+   * writes a new list of those devices itself.
+   */
   const revoked = () => {
+    if (covered().ownerDevices) return false;
     const r = snapshot()?.revoked_owner_devices;
     return isProtected() && Array.isArray(r) && r.length > 0;
   };
@@ -909,11 +927,21 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
 
   // ---- S4 history setting and wipe (design 9.5) ---------------------------
 
-  /** Native's history values from the bridge's view; null while loading. */
+  /**
+   * Native's history values from the bridge's view; null while loading. A
+   * stored protect or history wipe is settled by the next owner change, so
+   * while one is in the way of recovery the history controls stay: that the
+   * signing device is gone changes nothing about the list held here.
+   */
   const historyNative = () => {
     const v = view();
     if (v === null) return null;
-    const n = nativeHistoryInput(v.native, { seatListError: v.seatListError });
+    const signerOnly =
+      recovery().kind === "change_unsettled" &&
+      v.seatListError === "signer_gone";
+    const n = nativeHistoryInput(v.native, {
+      seatListError: signerOnly ? null : v.seatListError,
+    });
     if (n === null) return null;
     return {
       verified: n.verified,
@@ -1194,7 +1222,7 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
               <Switch>
                 <Match when={pending() === "protect"}>
                   <Progress aria-live="polite">
-                    <CircularProgress size={20} />
+                    <CircularProgress size={40} />
                     <span>{settingsCopy.protecting()}</span>
                   </Progress>
                 </Match>
@@ -1300,9 +1328,20 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
 
               <Show when={busy()}>
                 <Progress aria-live="polite">
-                  <CircularProgress size={20} />
-                  <span>{settingsCopy.publishInFlight()}</span>
+                  <CircularProgress size={40} />
+                  <span>
+                    {savingHistory()
+                      ? settingsCopy.savingHistory()
+                      : settingsCopy.publishInFlight()}
+                  </span>
                 </Progress>
+              </Show>
+
+              <Show when={canAct()}>
+                <ProtectedRecoveryCard
+                  channel={props.channel}
+                  disabled={busy()}
+                />
               </Show>
 
               {/* S2 R27: the server reports revoked owner devices. */}
@@ -1344,8 +1383,13 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
 
               {/* F3 / D40: a stored change wins over any new one (4.9). Not
                   while a send runs: that send's own change is stored
-                  meanwhile. */}
-              <Show when={canAct() && !busy() && stored()}>
+                  meanwhile, and not for a recovery that is signed or runs:
+                  its own card continues or discards it. */}
+              <Show
+                when={
+                  canAct() && !busy() && !covered().storedChange && stored()
+                }
+              >
                 {(s) => (
                   <Callout role="status" data-stored-change>
                     <span>{storedLine()}</span>
@@ -1893,6 +1937,9 @@ const Progress = styled("div", {
     gap: "var(--gap-md)",
     fontSize: "0.85rem",
     color: "var(--md-sys-color-on-surface)",
+    // The spinner asks for the whole row; the words need it. It keeps 40px
+    // free whatever its size, and a smaller one there is hardly seen.
+    "& > :first-child": { width: "auto", flexShrink: 0 },
   },
 });
 

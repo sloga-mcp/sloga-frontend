@@ -11,11 +11,13 @@ import { refusedReasonOf } from "@revolt/client/e2eeEphemeral";
 import { refusalErrorOf } from "@revolt/client/encryptedOnlyChat";
 import {
   noticeCopy,
+  recoveryCopy,
   uploadFailCopy,
   uploadPauseCopy,
   uploadPausedCopy,
   uploadResumableCopy,
 } from "@revolt/client/protectedCopy";
+import { useProtectedShield } from "@revolt/client/useProtectedChannel";
 import { LEGACY_ONE_SHOT } from "@revolt/common/lib/e2eeSizes";
 import { useError } from "@revolt/i18n";
 import { Markdown } from "@revolt/markdown";
@@ -46,8 +48,12 @@ import {
   typography,
 } from "@revolt/ui";
 import { DisplayName } from "@revolt/ui/components/features/DisplayName";
+import { useRecoveryStands } from "@revolt/ui/components/features/protected/ProtectedRecoveryCard";
 
-import { DraftMessageContextMenu } from "../../../menus/DraftMessageContextMenu";
+import {
+  DraftMessageContextMenu,
+  useDraftRetry,
+} from "../../../menus/DraftMessageContextMenu";
 
 import {
   type LargeItemProgress,
@@ -60,6 +66,27 @@ interface Props {
   draft: UnsentMessage;
   channel: Channel;
   tail?: boolean;
+}
+
+/**
+ * Sends a waiting message again, as Retry in its menu does
+ */
+function RetryButton(
+  props: Pick<Props, "draft" | "channel"> & { busy: boolean },
+) {
+  const retrySend = useDraftRetry(props);
+  const busy = () => props.busy;
+
+  return (
+    <button
+      type="button"
+      class={uploadButton}
+      disabled={busy()}
+      onClick={() => retrySend()}
+    >
+      <Trans>Retry sending</Trans>
+    </button>
+  );
 }
 
 /**
@@ -141,6 +168,49 @@ export function DraftMessage(props: Props) {
 
   /** That upload stopped; it can be resumed or discarded */
   const paused = () => props.draft.status === "paused";
+
+  /**
+   * A protected message that nothing went wrong with: it can be sent again
+   * once this device's own recovery of the channel is done
+   */
+  const waiting = () =>
+    props.draft.status === "unsent" &&
+    props.draft.protectedNotice === "recovering";
+  const waitingShield = useProtectedShield(() =>
+    waiting() ? props.channel.id : undefined,
+  );
+
+  /** The recovery stands still until the owner continues or discards it */
+  const recoveryStands = useRecoveryStands(() =>
+    waiting() ? props.channel.id : undefined,
+  );
+
+  /** The channel takes messages again, so a waiting one can go now */
+  const sendable = () => {
+    const state = waitingShield()?.state;
+    return !recoveryStands() && (state === "protected" || state === "grace");
+  };
+
+  /** What a waiting message waits for */
+  function waitingText() {
+    if (recoveryStands()) return recoveryCopy.unfinished();
+    if (sendable()) {
+      return t`This message is still waiting. You can send it again now.`;
+    }
+    return waitingShield()?.notice === "recovering"
+      ? noticeCopy("recovering")
+      : t`This message is waiting until you can send in this channel again.`;
+  }
+
+  /** Where the recovery is continued or discarded */
+  function openRecovery() {
+    openModal({
+      type: "settings",
+      config: "channel",
+      context: props.channel,
+      page: "protected",
+    });
+  }
 
   /** A Cancel or Discard is running; the row's buttons wait for it */
   const [busy, setBusy] = createSignal(false);
@@ -262,7 +332,7 @@ export function DraftMessage(props: Props) {
         )
       }
       sendStatus={
-        props.draft.status === "sending" || uploading() || paused()
+        props.draft.status === "sending" || uploading() || paused() || waiting()
           ? "sending"
           : "failed"
       }
@@ -414,6 +484,42 @@ export function DraftMessage(props: Props) {
             encrypted and files waiting for text get a marker instead, which
             is swapped for translated copy here. */}
         {(error) => <SendError>{sendErrorText(error())}</SendError>}
+      </Show>
+      <Show when={waiting()}>
+        <Text class="label">{waitingText()}</Text>
+        <Show when={recoveryStands()}>
+          <div class={uploadRow}>
+            <button
+              type="button"
+              class={uploadButton}
+              disabled={busy()}
+              onClick={openRecovery}
+            >
+              {recoveryCopy.openSettings()}
+            </button>
+          </div>
+        </Show>
+        <Show when={sendable()}>
+          <div class={uploadRow}>
+            <RetryButton
+              draft={props.draft}
+              channel={props.channel}
+              busy={busy()}
+            />
+          </div>
+        </Show>
+      </Show>
+      {/* An earlier try may have sent it, whatever the last one ended with */}
+      <Show
+        when={
+          props.draft.maybeSent &&
+          props.draft.status !== "sending" &&
+          props.draft.protectedNotice !== "maybe_unsent"
+        }
+      >
+        <SendError>
+          {t`This message may already have been sent. Check the channel before you write it again.`}
+        </SendError>
       </Show>
       {/* A protected send stores a notice kind, never error text. Where the
           files are gone for good, "Try again" would be wrong; one that may

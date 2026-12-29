@@ -10,35 +10,57 @@
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 
+import { TEXT_PROTOCOL } from "./protectedPlatform.ts";
 import { reasonRefusal } from "./protectedRemovalReasonPolicy.ts";
 import { protectedNoticeForError } from "./protectedShield.ts";
+import { textGroupId } from "./protectedTextIds.ts";
 import {
   _resetOwnerFlowsForTest,
   cancelPendingSeats,
+  discardRecovery,
+  freeFirstGroup,
   moveOwnerKey,
+  OWN_COMMIT_SETTLE_MS,
+  OWN_COMMIT_WAIT_MAX_MS,
+  OWN_COMMIT_WAIT_MS,
   ownerKeyMoveTargets,
   pendingSeats,
   proposedOwnerDevices,
   protect,
   publishStoreKey,
+  recoverChannel,
   recoverOwnership,
+  RECOVERY_END_DELAY_MS,
+  RECOVERY_NAME_PACE_MS,
+  RECOVERY_PASSING_TAGS,
+  recoveryRunning,
   setHistory,
   setSeats,
+  settleRecovery,
+  settleStoredChange,
   signOwnerDevices,
+  storedRecovery,
+  unknownLeftReason,
   wipeHistory,
+  WRONG_GROUP_ID_REFUSAL,
 } from "./protectedTextOwner.ts";
 import type {
   GroupOps,
   ManagerState,
   OwnerFlows,
+  ProtectedRecoveryPort,
   ProtectedSeatsResponse,
   ProtectedTextPort,
   RecoveryPlan,
+  RecoveryResult,
+  RecoveryReviewRequest,
   SignedAuthority,
   SignedSeatList,
   TextApiResponse,
   TextChannelState,
+  TextGroupState,
 } from "./protectedTextTypes.ts";
+import { NATIVE_ERROR_TAGS } from "./protectedTextTypes.ts";
 
 // Compile-time: the exports are exactly what B5 wires as `deps.owner`.
 const _ownerFlows: OwnerFlows = {
@@ -54,7 +76,7 @@ const _ownerFlows: OwnerFlows = {
 };
 void _ownerFlows;
 
-const CH = "01CHANNEL0000000000000000A";
+const CH = "01CHANNE10000000000000000A";
 const ME = "01USERME000000000000000000";
 const MY_DEV = "aa".repeat(16);
 const BOB = "01USERBOB00000000000000000";
@@ -274,6 +296,14 @@ function harness(opts: {
     },
     async refresh(ch, reason) {
       h.opsLog.push(["refresh", ch, reason]);
+    },
+    async landHiddenHistory(ch, openGroupId) {
+      h.opsLog.push(["landHiddenHistory", ch, openGroupId]);
+      h.trace.push("landHiddenHistory");
+    },
+    async settleOlderStages(ch) {
+      h.opsLog.push(["settleOlderStages", ch]);
+      h.trace.push("settleOlderStages");
     },
     stateOf: () =>
       opts.state === null || opts.state === undefined
@@ -577,18 +607,18 @@ test("protect: a stored genesis that has not landed is re-sent with the SAME byt
   assert.equal(h.opsLog.filter((o) => o[0] === "createGroup").length, 1);
 });
 
-test("protect: an aborted loop keeps the D7c entry (also in memory when storage fails)", async () => {
+test("protect: an aborted loop keeps the D7c entry (also in memory when storage loses it)", async () => {
   const g = genesis();
   const h = harness({
     routes: protectRoutes(g, ["transport"]),
     invoke: { e2ee_text_seat_list_sign: () => g },
-    storeSetFails: true,
     sleepRejectsAfter: 2,
   });
   await assert.rejects(protect(h.ops, h.port, CH, [], 0), {
     reason: "aborted",
   });
-  // Next flow: the in-memory entry still blocks a fresh sign and is resumed.
+  // Next flow, over an empty store: the in-memory entry still blocks a fresh
+  // sign and is resumed.
   const h2 = harness({
     routes: protectRoutes(g, [res(200)]),
     invoke: { e2ee_text_seat_list_verify: () => verdict([ME]) },
@@ -2900,6 +2930,8 @@ function historyServer(
     protectPuts?: Landing[];
     seatPuts?: Landing[];
     wipePosts?: Landing[];
+    /** The channel's open group, at epoch 3. */
+    group?: string;
   } = {},
 ) {
   const s = { list: o.list ?? null };
@@ -2926,7 +2958,14 @@ function historyServer(
     },
     [CHANNEL_GET]: () => res(200, { _id: CH, protected: s.list !== null }),
     [SEATS_GET]: () =>
-      res(200, seatsBody(s.list === null ? null : listOf(s.list))),
+      res(
+        200,
+        seatsBody(
+          s.list === null ? null : listOf(s.list),
+          o.group === undefined ? null : 3,
+          o.group ?? null,
+        ),
+      ),
     [PROTECT_PUT]: (c) =>
       answer(take(protectPuts), () =>
         hold((c.body as { seat_list: unknown }).seat_list, 1),
@@ -4136,6 +4175,456 @@ test("S4 setHistory: both directions sign the next list with the history line ch
   }
 });
 
+/** The channel's open group in the tests of `landHiddenHistory`. */
+const G_OPEN = "cd".repeat(32);
+
+/** A `landHiddenHistory` of its own in place of the harness's. */
+const landing = (
+  h: Harness,
+  land: GroupOps["landHiddenHistory"],
+): GroupOps => ({
+  ...h.ops,
+  landHiddenHistory: async (ch, id) => {
+    h.trace.push("landHiddenHistory");
+    await land(ch, id);
+  },
+});
+
+test("setHistory: history is shown again only over an epoch that began hidden; what can't be landed signs nothing", async () => {
+  const pending = { source: "client", reason: "history_hide_pending" };
+  const hidden = () =>
+    historyServer({ list: heldHistory({ history: "hidden" }), group: G_OPEN });
+  const stuck = historyHarness(hidden());
+  const ops = landing(stuck, async () => {
+    throw pending;
+  });
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(setHistory(ops, stuck.port, CH, true), pending);
+  }
+  assert.equal(count(stuck, SIGN), 0);
+  assert.equal(count(stuck, SEATS_PUT), 0);
+  assert.equal(stuck.storeWrites, 0);
+  // Hiding asks for nothing of the kind.
+  await setHistory(ops, stuck.port, CH, false);
+  assert.equal(count(stuck, "landHiddenHistory"), 2);
+
+  // Landed: the list is read again, and signed over.
+  _resetOwnerFlowsForTest();
+  const done = historyHarness(hidden());
+  await setHistory(done.ops, done.port, CH, true);
+  const at = done.trace.indexOf("landHiddenHistory");
+  assert.ok(done.trace.indexOf(VERIFY) < at, "over a list just read");
+  assert.ok(done.trace.indexOf(SEATS_GET, at) < done.trace.indexOf(SIGN));
+  assert.ok(done.trace.indexOf(SEATS_GET, at) > at);
+  assert.equal(count(done, "landHiddenHistory"), 1);
+
+  // Another device changed the list meanwhile: the new one is looked at too.
+  _resetOwnerFlowsForTest();
+  const server = hidden();
+  const h = historyHarness(server);
+  let moves = 1;
+  const asked: string[] = [];
+  const moving = landing(h, async (_ch, id) => {
+    asked.push(id);
+    if (moves-- <= 0) return;
+    server.state.list = genesis({
+      version: 3,
+      body: v2Body({
+        version: 3,
+        seats: [ME, BOB],
+        boundary: MSG1,
+        history: "hidden",
+      }),
+      signature: "HELD3",
+    });
+  });
+  await setHistory(moving, h.port, CH, true);
+  assert.equal(count(h, "landHiddenHistory"), 2);
+  assert.deepEqual(asked, [G_OPEN, G_OPEN]);
+  assert.equal(
+    (signArgs(h)[0].serverList as { version: number }).version,
+    3,
+  );
+  assert.equal(count(h, SIGN), 1);
+
+  // One that never stands still is given up.
+  _resetOwnerFlowsForTest();
+  const restless = hidden();
+  const r = historyHarness(restless);
+  let version = 2;
+  const running = landing(r, async () => {
+    version += 1;
+    restless.state.list = genesis({
+      version,
+      body: v2Body({
+        version,
+        seats: [ME, BOB],
+        boundary: MSG1,
+        history: "hidden",
+      }),
+      signature: `HELD${version}`,
+    });
+  });
+  await assert.rejects(setHistory(running, r.port, CH, true), pending);
+  assert.equal(count(r, SIGN), 0);
+});
+
+test("setHistory: nothing is landed where nothing can be in the open: no open group, a list without the setting, history already shown", async () => {
+  const quiet: [string, SignedSeatList, string | undefined][] = [
+    ["no open group", heldHistory({ history: "hidden" }), undefined],
+    ["already shown", heldHistory({ history: "visible" }), G_OPEN],
+    [
+      "a list from before the setting",
+      genesis({
+        version: 2,
+        body: "sloga-seat-list-v1\nversion:2",
+        signature: "OLD",
+      }),
+      G_OPEN,
+    ],
+  ];
+  for (const [name, list, group] of quiet) {
+    _resetOwnerFlowsForTest();
+    const h = historyHarness(historyServer({ list, group }));
+    await setHistory(h.ops, h.port, CH, true).catch(() => undefined);
+    assert.equal(count(h, "landHiddenHistory"), 0, name);
+    assert.equal(count(h, SIGN), 1, name);
+  }
+});
+
+/** A list over hidden history that shows it, stored by an earlier session. */
+function storedShowing(answer: "sent" | "unsent" | undefined = "sent") {
+  _resetOwnerFlowsForTest();
+  const server = historyServer({
+    list: heldHistory({ history: "hidden" }),
+    group: G_OPEN,
+  });
+  const h = historyHarness(server);
+  const signed = signedFor({
+    serverList: { version: 2, body: server.state.list!.body },
+    seats: [ME, BOB],
+    history: "visible",
+  });
+  h.store.set(
+    publishStoreKey(ME, CH),
+    JSON.stringify({ v: 1, op: "seats", signed, history: "visible", answer }),
+  );
+  const stuck = landing(h, async () => {
+    throw { source: "client", reason: "history_hide_pending" };
+  });
+  const told: string[] = [];
+  h.port.notify = (kind) => void told.push(kind);
+  return { server, h, signed, stuck, told };
+}
+
+test("a stored list that shows history again: the hiding is landed before it goes out, whichever change resumes it", async () => {
+  const { server, h, signed, told } = storedShowing();
+  await setSeats(h.ops, h.port, CH, [ME], 5);
+  assert.deepEqual(told, [], "it went out, so nothing was dropped");
+  const at = h.trace.indexOf("landHiddenHistory");
+  assert.ok(at >= 0 && at < h.trace.indexOf(SEATS_PUT));
+  assert.deepEqual(puts(h)[0].body, wireOf(signed), "the SAME bytes");
+  assert.equal(count(h, SIGN), 1, "the removal's own");
+  assert.equal(server.state.list!.version, 4);
+  assert.equal(h.store.size, 0);
+  // One that has landed already needs nothing.
+  const there = storedShowing();
+  there.server.state.list = there.signed;
+  await setHistory(there.h.ops, there.h.port, CH, true);
+  assert.equal(count(there.h, "landHiddenHistory"), 0);
+  assert.equal(count(there.h, SIGN), 0);
+});
+
+test("a stored list that shows history again, where the hiding can't be landed: a removal goes through without it and history stays hidden", async () => {
+  for (const answer of ["sent", undefined, "unsent"] as const) {
+    const { server, h, stuck, told } = storedShowing(answer);
+    await setSeats(stuck, h.port, CH, [ME], 5);
+    assert.deepEqual(told, ["history_still_hidden"], "said once");
+    // Only bytes that may be on their way are waited for.
+    const waits = answer === "unsent" ? [] : [RECOVERY_END_DELAY_MS];
+    assert.deepEqual(h.sleeps, waits, answer);
+    assert.equal(puts(h).length, 1, answer);
+    const list = server.state.list!;
+    assert.equal(list.version, 3);
+    assert.equal(lineOf(list.body, "history"), "hidden");
+    assert.equal(lineOf(list.body, "seats"), ME);
+    assert.equal(h.store.size, 0);
+  }
+});
+
+test("a stored list that shows history again: a declined dialog keeps it, and the wait is not shortened by the clock", async () => {
+  const { h, stuck, signed, told } = storedShowing();
+  // The clock moves on by an hour with every reading, and is set back once.
+  let at = h.port.now();
+  let reads = 0;
+  h.port.now = () => (at += ++reads === 3 ? -86_400_000 : 3_600_000);
+  const invoke = h.port.invoke;
+  let decline = true;
+  h.port.invoke = (async (command: string, args: never) => {
+    if (decline && command === SIGN) throw { type: "declined" };
+    return invoke(command as never, args);
+  }) as typeof invoke;
+  for (let i = 1; i <= 2; i++) {
+    await assert.rejects(setSeats(stuck, h.port, CH, [ME], 5), {
+      error: { type: "declined" },
+    });
+    assert.deepEqual(h.sleeps, Array(i).fill(RECOVERY_END_DELAY_MS));
+    assert.deepEqual(storedNow(h).signed, signed, "still to be sent");
+    assert.deepEqual(told, []);
+  }
+  decline = false;
+  await setSeats(stuck, h.port, CH, [ME], 5);
+  assert.deepEqual(told, ["history_still_hidden"]);
+  assert.equal(h.store.size, 0);
+  // The next change has nothing to say of it.
+  await setSeats(h.ops, h.port, CH, [ME, BOB], 5);
+  assert.equal(told.length, 1);
+
+  // An owner who hides the history is not told that it is hidden.
+  const hides = storedShowing();
+  await setHistory(hides.stuck, hides.h.port, CH, false);
+  assert.equal(count(hides.h, SIGN), 1);
+  assert.deepEqual(hides.told, []);
+  assert.equal(hides.h.store.size, 0);
+});
+
+test("a stored list that shows history again is never replaced by another one of its version while the server may have it", async () => {
+  // It lands during the wait.
+  const late = storedShowing();
+  late.h.port.sleep = async (ms) => {
+    late.h.sleeps.push(ms);
+    late.server.state.list = late.signed;
+  };
+  await setSeats(late.stuck, late.h.port, CH, [ME], 5);
+  assert.deepEqual(late.h.sleeps, [RECOVERY_END_DELAY_MS]);
+  assert.equal(late.server.state.list!.version, 4);
+  const [args] = signArgs(late.h);
+  assert.equal((args.serverList as { version: number }).version, 3);
+  // Another list won meanwhile: the change is told so.
+  const other = storedShowing();
+  other.h.port.sleep = async () => {
+    other.server.state.list = genesis({
+      ...other.signed,
+      signature: "ANOTHER",
+    });
+  };
+  await assert.rejects(setSeats(other.stuck, other.h.port, CH, [ME], 5), {
+    reason: "publish_refused",
+  });
+  assert.equal(count(other.h, SIGN), 0);
+  assert.equal(other.h.store.size, 0);
+  // Stopped during the wait: the bytes stay, and the next call begins again.
+  const cut = storedShowing();
+  cut.h.port.sleep = async () => {
+    throw new Error("stopped");
+  };
+  await assert.rejects(setSeats(cut.stuck, cut.h.port, CH, [ME], 5), {
+    reason: "aborted",
+  });
+  assert.deepEqual(storedNow(cut.h).signed, cut.signed);
+  assert.equal(count(cut.h, SIGN), 0);
+});
+
+test("a stored list that shows history again stays for the owner who asks for just that, and for any other reason it can't be landed", async () => {
+  const pending = { source: "client", reason: "history_hide_pending" };
+  const { h, stuck, signed } = storedShowing();
+  await assert.rejects(setHistory(stuck, h.port, CH, true), pending);
+  assert.deepEqual(storedNow(h).signed, signed);
+  assert.equal(count(h, "landHiddenHistory"), 1);
+  const held = storedShowing();
+  const busy = { source: "native", error: { type: "recovery_pending" } };
+  const recovering = landing(held.h, async () => {
+    throw busy;
+  });
+  await assert.rejects(setSeats(recovering, held.h.port, CH, [ME], 5), busy);
+  assert.deepEqual(storedNow(held.h).signed, held.signed);
+  for (const at of [h, held.h]) {
+    assert.deepEqual(at.sleeps, []);
+    assert.equal(count(at, SIGN), 0);
+    assert.equal(count(at, SEATS_PUT), 0);
+  }
+});
+
+/** Nothing can be written from here on; answers how to let it work again. */
+function breakStore(h: Harness): () => void {
+  const { set } = h.port.store;
+  h.port.store.set = () => false;
+  return () => void (h.port.store.set = set);
+}
+const NOT_STORED = { source: "client", reason: "publish_not_persisted" };
+const sentAny = (h: Harness) => puts(h).length + posts(h).length;
+
+test("a stored list that shows history again: while its replacement can't be stored nothing is sent and nothing is said, and later only the replacement goes out", async () => {
+  type Change = (ops: GroupOps, h: Harness) => Promise<unknown>;
+  const changes: [string, Change, string[]][] = [
+    [
+      "a removal",
+      (ops, h) => setSeats(ops, h.port, CH, [ME], 5),
+      ["history_still_hidden"],
+    ],
+    [
+      "a wipe",
+      (ops, h) => wipeHistory(ops, h.port, CH),
+      ["history_still_hidden"],
+    ],
+    ["hiding it", (ops, h) => setHistory(ops, h.port, CH, false), []],
+    [
+      "a recovery",
+      (ops, h) =>
+        recoverOwnership(
+          ops,
+          h.port,
+          CH,
+          recoveryPlan(h, {
+            answer: () =>
+              signedFor({
+                serverList: { version: 2, body: heldHistory().body },
+                seats: [ME, BOB],
+                history: null,
+              }),
+          }).plan,
+        ),
+      ["history_still_hidden"],
+    ],
+  ];
+  for (const [name, change, says] of changes) {
+    for (const answer of ["sent", "unsent"] as const) {
+      const { h, signed, stuck, told } = storedShowing(answer);
+      const mend = breakStore(h);
+      for (let i = 0; i < 2; i++) {
+        await assert.rejects(change(stuck, h), NOT_STORED, name);
+        assert.equal(sentAny(h), 0, name);
+        assert.deepEqual(storedNow(h).signed, signed, name);
+        assert.deepEqual(told, [], name);
+        assert.equal(h.trace.includes("ensureLeaf"), false, name);
+      }
+      mend();
+      await change(stuck, h);
+      assert.equal(sentAny(h), 1, name);
+      const [out] = [...puts(h), ...posts(h)];
+      assert.notEqual((out.body as { body: string }).body, signed.body, name);
+      assert.deepEqual(told, says, name);
+      assert.equal(h.store.size, 0, name);
+    }
+  }
+});
+
+test("a store that takes the replacement only at the second try: a recovery still says that the old change is gone", async () => {
+  const { h, stuck, told } = storedShowing("unsent");
+  const { set } = h.port.store;
+  let writes = 0;
+  h.port.store.set = (k, v) => ++writes > 1 && set(k, v);
+  const { plan } = recoveryPlan(h, {
+    answer: () =>
+      signedFor({
+        serverList: { version: 2, body: heldHistory().body },
+        seats: [ME, BOB],
+        history: null,
+      }),
+  });
+  await recoverOwnership(stuck, h.port, CH, plan);
+  assert.deepEqual(told, ["history_still_hidden"]);
+});
+
+test("every signed list is stored before it goes out: with a store that takes nothing, or keeps something else, none does, and the next call signs again", async () => {
+  type Flow = (h: Harness) => Promise<unknown>;
+  const flows: [string, SignedSeatList | null, Flow][] = [
+    ["protect", null, (h) => protect(h.ops, h.port, CH, [BOB], 5)],
+    [
+      "protect over messages",
+      null,
+      (h) => protect(h.ops, h.port, CH, [], 5, KEPT),
+    ],
+    ["setSeats", heldHistory(), (h) => setSeats(h.ops, h.port, CH, [ME], 5)],
+    ["wipe", heldHistory(), (h) => wipeHistory(h.ops, h.port, CH)],
+  ];
+  for (const [name, list, flow] of flows) {
+    for (const how of ["fails", "keeps something else"] as const) {
+      _resetOwnerFlowsForTest();
+      const server = historyServer({ list });
+      const h = historyHarness(server);
+      const mend = breakStore(h);
+      if (how !== "fails") {
+        h.port.store.set = (k, v) => {
+          h.store.set(k, v.slice(1));
+          return true;
+        };
+      }
+      await assert.rejects(flow(h), NOT_STORED, name);
+      assert.equal(sentAny(h), 0, name);
+      assert.equal(count(h, SIGN), 1, name);
+      mend();
+      await flow(h);
+      assert.equal(count(h, SIGN), 2, `${name}: signed again`);
+      assert.equal(sentAny(h), 1, name);
+      assert.equal(h.store.size, 0, name);
+    }
+  }
+});
+
+test("a list that may have been sent stays in memory when the store loses it and takes nothing: not sent again, and nothing else is signed", async () => {
+  const flows: [
+    string,
+    Parameters<typeof historyServer>[0],
+    (h: Harness) => Promise<unknown>,
+  ][] = [
+    [
+      "setSeats",
+      { list: heldHistory(), seatPuts: [res(503), LAND] },
+      (h) => setSeats(h.ops, h.port, CH, [ME], 5),
+    ],
+    [
+      "protect",
+      { protectPuts: [res(503), LAND] },
+      (h) => protect(h.ops, h.port, CH, [], 5),
+    ],
+    [
+      "protect over messages",
+      { protectPuts: [res(503), LAND] },
+      (h) => protect(h.ops, h.port, CH, [], 5, KEPT),
+    ],
+  ];
+  for (const [name, server, flow] of flows) {
+    _resetOwnerFlowsForTest();
+    const h = historyHarness(historyServer(server), { sleepRejectsAfter: 0 });
+    await assert.rejects(flow(h), { reason: "aborted" }, name);
+    assert.equal(sentAny(h), 1, name);
+    h.store.clear();
+    const mend = breakStore(h);
+    await assert.rejects(flow(h), NOT_STORED, name);
+    assert.equal(sentAny(h), 1, name);
+    assert.equal(count(h, SIGN), 1, name);
+    mend();
+    await flow(h);
+    // Resumed; only a seat change then goes on to the one asked for now.
+    assert.equal(count(h, SIGN), name === "setSeats" ? 2 : 1, name);
+    assert.deepEqual(puts(h)[1].body, puts(h)[0].body, `${name}: SAME bytes`);
+  }
+});
+
+test("protect over messages: a new genesis that can't be stored is not sent, and an earlier one that landed counts", async () => {
+  for (const landed of [false, true]) {
+    _resetOwnerFlowsForTest();
+    const moved = res(409, { type: "ProtectHistoryMoved" });
+    const server = historyServer({
+      newest: [MSG1, MSG2],
+      protectPuts: [landed ? { land: moved } : moved, LAND],
+    });
+    const h = historyHarness(server, {
+      sign: (_a, n) => {
+        if (n === 1) breakStore(h);
+        return undefined;
+      },
+    });
+    const run = protect(h.ops, h.port, CH, [], 5, KEPT);
+    if (landed) await run;
+    else await assert.rejects(run, NOT_STORED);
+    assert.equal(count(h, SIGN), 2);
+    assert.equal(puts(h).length, 1, "only the first went out");
+    assert.equal(h.store.size, 0);
+  }
+});
+
 test("S4 setHistory: a declined dialog changes nothing; an answer without the asked history line is never published; a retry resumes the stored bytes", async () => {
   const declined = historyHarness(historyServer({ list: heldHistory() }), {
     sign: () => {
@@ -4689,4 +5178,2544 @@ test("S4 flag: with history_setting off, absent, or without formats_v2, protect 
     assert.equal(h.storeWrites, 0);
     assert.ok(h.logs.some(([level]) => level === "error"));
   }
+});
+
+// ---------------------------------------------------------------------------
+// Owner recovery
+// ---------------------------------------------------------------------------
+
+const GONE_DEV = "bb".repeat(16);
+/** The lost device's group (generation 2) and the one that replaces it. */
+const G_LOST = await textGroupId(CH, 2);
+const G_NEXT = await textGroupId(CH, 3);
+/** The id of the channel's first group under a list without a salt. */
+const G_FIRST = await textGroupId(CH, 0);
+/** The two answers of shells that do not know `id_refused`. */
+const UNKNOWN_REASON = {
+  tauri:
+    "invalid args `reason` for command `e2ee_text_mark_left`: unknown variant `id_refused`, expected one of `not_member`, `not_found`, `catch_up_failed`",
+  electron: { type: "invalid_argument", field: "args" },
+} as const;
+
+const marks = (w: { h: Harness }) =>
+  cmds(w.h, "e2ee_text_mark_left").map((c) => c.args);
+const posts2 = (w: { h: Harness }) =>
+  w.h.calls.filter((c) => c.method === "POST").length;
+const wrongIdReply = () =>
+  res(400, {
+    type: "FailedValidation",
+    error: "group id does not derive from the channel and generation",
+  });
+const SEATS_URL = `/channels/${CH}/seats`;
+const GROUP_URL = `/mls/channels/${CH}/text_group`;
+
+const RECOVER = {
+  preview: "e2ee_text_seat_list_recover_preview",
+  commit: "e2ee_text_seat_list_recover_commit",
+  abandon: "e2ee_text_seat_list_recover_abandon",
+} as const;
+
+/** The list the lost device left, at version 4. */
+const lostList = (over: Partial<SignedSeatList> = {}): SignedSeatList =>
+  genesis({
+    version: 4,
+    body: "sloga-seat-list-v2\nversion:4",
+    signature: "LOST",
+    signer_device_id: GONE_DEV,
+    ...over,
+  });
+
+/**
+ * A server and an engine that answer as the real ones do for one channel:
+ * the engine keeps a record from the commit until a verify or an abandon.
+ */
+interface World {
+  h: Harness;
+  /**
+   * The group this device holds. `landed`: the server took its create; the
+   * id is the same either way, whichever device's create arrived.
+   */
+  leaf: {
+    group_id: string;
+    generation: number;
+    epoch: number;
+    landed: boolean;
+  } | null;
+  /** Commits of the server's group that were fed to another one. */
+  broken: number;
+  clock: number;
+  /** What the server serves. */
+  list: SignedSeatList;
+  handovers: unknown[];
+  group: Record<string, unknown> | null;
+  /** The engine's pending recovery. */
+  record: SignedSeatList | null;
+  /** The engine's own list. */
+  held: SignedSeatList | null;
+  sessionId: string | null;
+  offered: boolean;
+  /** Fails the next verifies with these, before they do anything. */
+  verifyFails: unknown[];
+  /** Overrides, by command or `METHOD path`. */
+  over: Record<string, ((n: number) => unknown) | undefined>;
+  /** Refuses (or drops) the PUT; `landed` keeps the list first. */
+  put: { landed: boolean; reply: Reply }[];
+  members: unknown[];
+  users: Record<string, Reply>;
+  listing: { listing: unknown[]; stale?: boolean } | Error;
+  seats: string[];
+  /** The people native says the server's list no longer has. */
+  missing: string[] | null;
+  /** What native says of the list it holds, over the default. */
+  review: Record<string, unknown>;
+  /** The names the app still knows of people it asked nobody about. */
+  cached: Record<string, string>;
+  created: [string, number][];
+  createFails: unknown[];
+  reviews: RecoveryReviewRequest[];
+  keep: ((r: RecoveryReviewRequest) => readonly string[] | null) | null;
+  signing: boolean[];
+  noted: [number, readonly string[]][];
+  released: string[];
+  cancels: number;
+  signs: number;
+  abort: AbortController;
+  /** Store state seen at each verify: whether the entry was still there. */
+  entryAtVerify: boolean[];
+  run(): Promise<RecoveryResult>;
+  settle(body?: unknown): ReturnType<typeof settleRecovery>;
+  entry(): Record<string, unknown> | null;
+}
+
+const PENDING_COMMIT = "e2ee_text_pending_commit";
+
+const deviceRow = (id: string, name: string | null = null) => ({
+  device_id: id,
+  ed25519_key: `K-${id.slice(0, 2)}`,
+  ...(name === null ? {} : { session_name: name }),
+});
+
+function world(over: Partial<World> = {}): World {
+  const held = (): TextChannelState =>
+    nativeState(
+      w.leaf === null ? [] : [{ user_id: ME, device_id: MY_DEV }],
+      w.leaf === null
+        ? { group_id: null, generation: null, epoch: null, state: "none" }
+        : {
+            group_id: w.leaf.group_id,
+            generation: w.leaf.generation,
+            epoch: w.leaf.epoch,
+          },
+    );
+  const counts = new Map<string, number>();
+  const nth = (k: string) => {
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+    return counts.get(k)!;
+  };
+  const same = (a: SignedSeatList | null, b: { body: unknown } | null) =>
+    a !== null && b !== null && a.body === b.body;
+  const w: World = {
+    leaf:
+      over.group === null
+        ? null
+        : { group_id: G_LOST, generation: 2, epoch: 1, landed: true },
+    broken: 0,
+    clock: 1_700_000_000_000,
+    h: null as unknown as Harness,
+    list: lostList(),
+    handovers: [],
+    group: {
+      group_id: G_LOST,
+      generation: 2,
+      current_epoch: 1,
+      signer_lost: { user_id: ME, device_id: GONE_DEV, cause: "device_revoked" },
+    },
+    record: null,
+    held: null,
+    sessionId: "S1",
+    offered: true,
+    verifyFails: [],
+    over: {},
+    put: [],
+    members: [
+      { _id: ME, username: "me", discriminator: "0001", display_name: "Me" },
+      { _id: BOB, username: "bob", discriminator: "0002" },
+    ],
+    users: {},
+    listing: { listing: [deviceRow(MY_DEV, "This PC")] },
+    seats: [ME, BOB],
+    missing: null,
+    review: {},
+    cached: {},
+    created: [],
+    createFails: [],
+    reviews: [],
+    keep: null,
+    signing: [],
+    noted: [],
+    released: [],
+    cancels: 0,
+    signs: 0,
+    abort: new AbortController(),
+    entryAtVerify: [],
+    run: async () =>
+      recoverChannel(w.h.ops, port, CH, {
+        signal: w.abort.signal,
+        retryBudget: 2,
+        review: async (r) => {
+          w.reviews.push(r);
+          w.h.trace.push("review");
+          return w.keep === null ? r.review.seats : w.keep(r);
+        },
+        released: () => w.released,
+        noteReleased: (v, users) => void w.noted.push([v, users]),
+        createGroup: async (supersedes, generation) => {
+          w.h.trace.push("createGroup");
+          w.created.push([supersedes, generation]);
+          // Native makes it first, so a create that fails leaves it behind.
+          const fail = w.createFails.shift();
+          const made = { group_id: G_NEXT, generation: generation + 1 };
+          w.leaf = { ...made, epoch: 0, landed: fail === undefined };
+          if (fail !== undefined) throw fail;
+          w.group = { ...made, current_epoch: 0 };
+        },
+        signing: (on) => void w.signing.push(on),
+      }),
+    settle: (body) => settleRecovery(w.h.ops, port, CH, body),
+    entry: () => {
+      const s = w.h.store.get(publishStoreKey(ME, CH));
+      return s === undefined ? null : (JSON.parse(s) as Record<string, unknown>);
+    },
+    ...over,
+  };
+  const answer = (key: string, real: () => unknown): unknown => {
+    const f = w.over[key];
+    const o = f?.(nth(key));
+    return o === undefined ? real() : o;
+  };
+  const verify = (args: Record<string, unknown>): unknown => {
+    const l = args.list as SignedSeatList;
+    w.entryAtVerify.push(w.entry() !== null);
+    if (w.verifyFails.length > 0) throw w.verifyFails.shift();
+    answer("verify", () => null);
+    // Another list at or past the record's, before any group is looked at.
+    if (
+      w.record !== null &&
+      !same(w.record, l) &&
+      w.list.version >= w.record.version
+    ) {
+      w.record = null;
+      rollBack();
+      throw { type: "recovery_superseded", channel_id: CH };
+    }
+    if (w.leaf !== null) {
+      if (args.asOfGroupId === null) {
+        throw { type: "malformed_text_payload", reason: "structure" };
+      }
+      if (args.asOfGroupId !== w.leaf.group_id) {
+        throw (args.asOfGeneration as number) > w.leaf.generation
+          ? { type: "mls_group_not_found", group_id: args.asOfGroupId }
+          : { type: "seat_list_behind", channel_id: CH, have: 0, need: 0 };
+      }
+      if (w.leaf.epoch < (args.asOfEpoch as number)) {
+        throw {
+          type: "mls_epoch_gap",
+          group_id: w.leaf.group_id,
+          expected: w.leaf.epoch + 1,
+          got: args.asOfEpoch,
+        };
+      }
+    }
+    if (same(w.record, l)) {
+      w.held = w.record;
+      w.record = null;
+    }
+    return verdict(w.seats, w.list.version);
+  };
+  const rollBack = () => {
+    if (w.leaf !== null && !w.leaf.landed && w.leaf.epoch === 0) w.leaf = null;
+  };
+  w.h = harness({
+    routes: {
+      [`GET ${SEATS_URL}`]: () =>
+        answer("GET seats", () =>
+          res(200, {
+            ...seatsBody(
+              listOf(w.list, w.handovers),
+              (w.group?.current_epoch as number | undefined) ?? null,
+              (w.group?.group_id as string | undefined) ?? null,
+            ),
+            as_of_generation: w.group?.generation ?? null,
+          }),
+        ) as Reply,
+      [`GET ${GROUP_URL}`]: () =>
+        answer("GET group", () =>
+          w.group === null
+            ? res(404, { type: "NotFound" })
+            : res(200, w.group),
+        ) as Reply,
+      "GET /servers/01SERVER/members": () =>
+        answer("GET members", () =>
+          res(200, { members: [], users: w.members }),
+        ) as Reply,
+      ...Object.fromEntries(
+        [ME, BOB, "01USERCAT00000000000000000", "01USERDAN00000000000000000"].map(
+          (id) => [`GET /users/${id}`, () => w.users[id] ?? res(404)],
+        ),
+      ),
+      [`PUT ${SEATS_URL}`]: (c) => {
+        const step = w.put.shift() ?? { landed: true, reply: res(200) };
+        const sent = c.body as Record<string, string>;
+        if (step.landed) {
+          w.list = {
+            version: w.list.version + 1,
+            body: sent.body,
+            signature: sent.signature,
+            signer_user_id: ME,
+            signer_device_id: sent.signer_device_id,
+          };
+          if (w.group !== null) delete w.group.signer_lost;
+        }
+        return step.reply;
+      },
+      "POST /mls/groups": (c) =>
+        answer("POST group", () => {
+          const b = c.body as { group_id: string; generation: number };
+          w.group = {
+            group_id: b.group_id,
+            generation: b.generation,
+            current_epoch: 0,
+          };
+          if (w.leaf !== null) w.leaf.landed = true;
+          return res(200, { result: "Created" });
+        }) as Reply,
+    },
+    invoke: {
+      e2ee_text_state: () =>
+        answer("state", () => ({
+          ...held(),
+          ...(w.record === null ? {} : { recovery_pending: true }),
+        })),
+      e2ee_text_seat_list_verify: verify,
+      [PENDING_COMMIT]: () => answer(PENDING_COMMIT, () => null),
+      e2ee_text_mark_left: () =>
+        answer("mark_left", () => {
+          w.leaf = null;
+          return null;
+        }),
+    },
+    state: {},
+  });
+  const recovery: ProtectedRecoveryPort = {
+    invoke: (async (cmd: string, args: Record<string, unknown>) => {
+      w.h.invokes.push({ cmd, args });
+      w.h.trace.push(cmd);
+      return answer(cmd, () => {
+        if (cmd === RECOVER.preview) {
+          if (w.record !== null) {
+            return { outcome: "pending", signed: w.record, reason: "R" };
+          }
+          return {
+            outcome: "review",
+            token: `T${nth("token")}`,
+            row: 5,
+            signer_known: true,
+            signer_user_id: ME,
+            signer_device_id: GONE_DEV,
+            base_version: w.list.version,
+            version: w.list.version + 1,
+            seats: w.seats,
+            added: [],
+            ...(w.missing === null
+              ? {}
+              : {
+                  row: 8,
+                  held_version: 1,
+                  held_device_cap: 5,
+                  missing: w.missing,
+                }),
+            this_device_id: MY_DEV,
+            device_cap: 5,
+            served_device_cap: 5,
+            history_hidden: false,
+            format: 2,
+            ...w.review,
+          };
+        }
+        if (cmd === RECOVER.commit) {
+          w.signs++;
+          w.record = genesis({
+            version: w.list.version + 1,
+            body: `sloga-seat-list-v2\nversion:${w.list.version + 1}\nn:${w.signs}`,
+            signature: `OWN${w.signs}`,
+          });
+          return { signed: w.record, reason: "Removed while recovering" };
+        }
+        const l = (args.input as { list: SignedSeatList }).list;
+        if (w.record === null) return { outcome: "none" };
+        if (same(w.record, l)) {
+          w.held = w.record;
+          w.record = null;
+          return { outcome: "adopted", verdict: verdict(w.seats) };
+        }
+        w.record = null;
+        rollBack();
+        return { outcome: "abandoned", group: "kept" };
+      });
+    }) as ProtectedRecoveryPort["invoke"],
+    cancel: () => void w.cancels++,
+    offered: () => w.offered && w.sessionId !== null,
+    ask: async () => w.offered && w.sessionId !== null,
+    advertised: () => w.offered,
+    sessionId: () => w.sessionId,
+    publishKeys: async () => undefined,
+  };
+  const port: ProtectedTextPort = Object.assign(w.h.port, {
+    recovery,
+    ownDeviceListing: async () => {
+      if (w.listing instanceof Error) throw w.listing;
+      return { hash: "h", ...w.listing };
+    },
+    displayNames: (ids: string[]) =>
+      ids.flatMap((user_id) =>
+        user_id in w.cached ? [{ user_id, name: w.cached[user_id] }] : [],
+      ),
+    now: () => w.clock,
+    sleep: async (ms: number) => {
+      w.h.sleeps.push(ms);
+      w.clock += ms;
+    },
+  });
+  w.h.ops.stateOf = () => ({
+    channelId: CH,
+    native: held(),
+    seats: null,
+    serverGroup: null,
+    publishInFlight: false,
+    ownerChangePending: false,
+  });
+  w.h.ops.catchUp = async (ch, toEpoch, groupId) => {
+    w.h.opsLog.push(["catchUp", ch, toEpoch, groupId]);
+    if (w.leaf?.landed !== true || w.leaf.group_id !== groupId) {
+      w.broken++;
+      throw { source: "client", reason: "catch_up_incomplete" };
+    }
+    w.leaf.epoch = toEpoch;
+  };
+  return w;
+}
+
+/** Another session's first read of a sent list, and the wait after it. */
+async function firstRead(w: World): Promise<void> {
+  assert.deepEqual(await w.settle(), { kind: "waiting" });
+  w.clock += RECOVERY_END_DELAY_MS;
+}
+
+test("recovery: a list that can't be stored makes no group and is not sent; it goes out once it can be", async () => {
+  for (const group of [undefined, null]) {
+    const w = world(group === null ? { group } : {});
+    const mend = breakStore(w.h);
+    await assert.rejects(w.run(), NOT_STORED);
+    assert.deepEqual(w.created, []);
+    assert.equal(puts(w.h).length, 0);
+    mend();
+    assert.deepEqual(await w.run(), { kind: "done" });
+    assert.equal(w.signs, 1, "the same list");
+    assert.equal(puts(w.h).length, 1);
+  }
+});
+
+/** This device made its replacement group and the server never got it. */
+async function groupNotSent(): Promise<World> {
+  const w = world({ createFails: [{ source: "transport" }] });
+  assert.deepEqual(await w.run(), { kind: "pending", why: "network" });
+  assert.equal(w.leaf?.landed, false);
+  assert.equal(w.leaf?.group_id, G_NEXT);
+  return w;
+}
+
+test("recovery: another device recovered in a group with the id of the one this device never sent: ended, and no commit of it is fetched", async () => {
+  for (const [name, fails] of [
+    ["superseded", []],
+    [
+      "owner_changed",
+      [{ type: "owner_changed", same_user: true, signer_device_id: "cc" }],
+    ],
+  ] as [string, unknown[]][]) {
+    for (const how of ["settle", "resume", "discard"] as const) {
+      const w = await groupNotSent();
+      // The same channel, generation and salt: the same id, now at epoch 1.
+      w.group = { group_id: G_NEXT, generation: 3, current_epoch: 1 };
+      w.list = lostList({
+        version: 5,
+        body: "other",
+        signature: "OTHER",
+        signer_device_id: "cc".repeat(16),
+      });
+      w.verifyFails = [...fails];
+      if (how === "settle") {
+        assert.notEqual((await w.settle()).kind, "retry", name);
+      } else if (how === "resume") {
+        assert.deepEqual(await w.run(), { kind: "superseded" });
+        assert.equal(w.signs, 1, "nothing is signed over the other list");
+      } else {
+        assert.deepEqual(await discardRecovery(w.h.ops, w.h.port, CH), {
+          discarded: true,
+        });
+      }
+      assert.equal(w.broken, 0, `${name} ${how}`);
+      assert.equal(w.record, null, `${name} ${how}`);
+      assert.equal(w.entry(), null, `${name} ${how}`);
+      assert.equal(w.leaf, null, "native took its own group back");
+      _resetOwnerFlowsForTest();
+    }
+  }
+});
+
+test("recovery read-back: this device's own list in its own group that moved on is caught up once native asks", async () => {
+  const w = await sentUnanswered(true);
+  w.group = { ...w.group, current_epoch: 3 };
+  assert.deepEqual(await w.settle(), { kind: "landed" });
+  assert.deepEqual(
+    w.h.trace.filter((t) => t === "e2ee_text_seat_list_verify").length,
+    2,
+  );
+  assert.deepEqual(
+    w.h.opsLog.filter(([name]) => name !== "settleOlderStages"),
+    [["catchUp", CH, 3, G_NEXT]],
+  );
+  assert.equal(w.broken, 0);
+});
+
+test("recovery read-back: every native answer is either passing or definite, and only the listed ones pass", async () => {
+  assert.deepEqual(
+    [...RECOVERY_PASSING_TAGS].sort(),
+    [
+      "busy",
+      "mls_epoch_gap",
+      "not_enabled",
+      "protector",
+      "protector_locked",
+      "storage",
+    ],
+  );
+  for (const type of [...NATIVE_ERROR_TAGS, "not_known_here"]) {
+    const over = {
+      verify: () => {
+        throw { type };
+      },
+    };
+    const passes = (RECOVERY_PASSING_TAGS as string[]).includes(type);
+    const w = await sentUnanswered(true);
+    w.over = over;
+    const s = await w.settle();
+    const want =
+      type === "seat_list_equivocation"
+        ? { kind: "retry", why: "handovers_changed" }
+        : passes
+          ? { kind: "retry", why: "unanswered" }
+          : { kind: "refused", error: { source: "native", error: { type } } };
+    assert.deepEqual(s, want, type);
+    assert.notEqual(w.record, null, type);
+    assert.notEqual(w.entry(), null, "a list on the server is never dropped");
+    // The owner's click says it too, instead of "still checking".
+    if (s.kind === "refused") {
+      await assert.rejects(w.run(), { source: "native" }, type);
+    }
+    // The same through the call that gives a record up.
+    const b = await sentUnanswered(false);
+    b.sessionId = "S2";
+    await firstRead(b);
+    b.over = {
+      [RECOVER.abandon]: () => {
+        throw { type };
+      },
+    };
+    assert.equal((await b.settle()).kind, passes ? "retry" : "refused", type);
+    _resetOwnerFlowsForTest();
+  }
+  // A shell without the command has none tomorrow either.
+  const off = await sentUnanswered(false);
+  off.sessionId = "S2";
+  await firstRead(off);
+  off.over = {
+    [RECOVER.abandon]: () => {
+      throw { source: "client", reason: "recovery_unavailable" };
+    },
+  };
+  assert.equal((await off.settle()).kind, "refused");
+});
+
+test("recovery: no open group while this device holds the first one it made: the owner's run sends it, a read-back never does", async () => {
+  const w = await heldFirst();
+  assert.equal((await w.settle()).kind, "refused");
+  const posts = () => w.h.calls.filter((c) => c.method === "POST");
+  assert.equal(posts().length, 0);
+  assert.deepEqual(await w.run(), { kind: "done" });
+  assert.deepEqual(posts().map((c) => c.body), [
+    {
+      group_id: G_FIRST,
+      channel_id: CH,
+      device_id: MY_DEV,
+      supersedes: null,
+      kind: "Text",
+      generation: 0,
+      protocol: TEXT_PROTOCOL,
+    },
+  ]);
+  assert.equal(w.record, null);
+  assert.equal(w.entry(), null);
+  assert.equal(cmds(w.h, "e2ee_text_mark_left").length, 0);
+  _resetOwnerFlowsForTest();
+  // Refused by the server: said, nothing changed.
+  const no = await heldFirst();
+  for (const [status, type, error] of [
+    [403, "FeatureDisabled", undefined],
+    [401, "InvalidSession", undefined],
+    [429, "InSlowmode", undefined],
+    [400, "InvalidOperation", undefined],
+    [400, "FailedValidation", "device_id must be 128 bits of lowercase hex"],
+    [500, "InternalError", undefined],
+  ] as const) {
+    no.over["POST group"] = () => res(status, { type, error });
+    await assert.rejects(no.run(), { source: "server", type }, type);
+    assert.notEqual(no.record, null, type);
+    assert.equal(no.leaf?.group_id, G_FIRST, type);
+  }
+  assert.equal(cmds(no.h, "e2ee_text_mark_left").length, 0);
+  _resetOwnerFlowsForTest();
+  // No group of that id can be made there. Native follows the list first,
+  // measured from the held group's own beginning, and then removes the group.
+  const now = await wrongId();
+  assert.deepEqual(await now.run(), { kind: "done" });
+  assert.deepEqual(marks(now), [{ groupId: G_FIRST, reason: "id_refused" }]);
+  assert.equal(now.left(), false);
+  assert.equal(now.record, null);
+  assert.equal(now.entry(), null);
+  const verified = cmds(now.h, "e2ee_text_seat_list_verify").at(-1)!.args;
+  assert.deepEqual(
+    [verified.asOfEpoch, verified.asOfGroupId, verified.asOfGeneration],
+    [0, G_FIRST, 0],
+  );
+  assert.equal(
+    now.h.trace.lastIndexOf("e2ee_text_seat_list_verify") <
+      now.h.trace.indexOf("e2ee_text_mark_left"),
+    true,
+    "never while the recovery is pending",
+  );
+  // A shell that does not know the reason: the older one, and only then.
+  // Native makes no first group after that, so the run does not say done.
+  for (const shell of ["tauri", "electron"] as const) {
+    const old = await wrongId(shell);
+    assert.deepEqual(await old.run(), { kind: "no_group" }, shell);
+    assert.deepEqual(
+      marks(old),
+      [
+        { groupId: G_FIRST, reason: "id_refused" },
+        { groupId: G_FIRST, reason: "not_found" },
+      ],
+      shell,
+    );
+    assert.equal(old.record, null);
+    assert.equal(old.entry(), null);
+  }
+  // Any other answer: nothing else is tried, and the group stays as it is.
+  for (const answer of [
+    { type: "storage", code: "x" },
+    { type: "busy" },
+    { type: "invalid_argument", field: "group_id" },
+    { type: "mls_group_not_found", group_id: G_FIRST },
+    "database is locked",
+  ]) {
+    const kept = await wrongId(answer);
+    assert.deepEqual(await kept.run(), { kind: "done" });
+    assert.deepEqual(marks(kept), [
+      { groupId: G_FIRST, reason: "id_refused" },
+    ]);
+    assert.equal(kept.leaf?.group_id, G_FIRST);
+  }
+  // The read after it was lost: nothing was told, the next run does it all.
+  const cut = await wrongId();
+  cut.over["GET seats"] = () =>
+    posts2(cut) > 0 ? "transport" : undefined;
+  assert.deepEqual(await cut.run(), { kind: "pending", why: "network" });
+  assert.deepEqual(marks(cut), []);
+  assert.equal(cut.leaf?.group_id, G_FIRST);
+  assert.notEqual(cut.record, null);
+  delete cut.over["GET seats"];
+  assert.deepEqual(await cut.run(), { kind: "done" });
+  assert.deepEqual(marks(cut), [{ groupId: G_FIRST, reason: "id_refused" }]);
+  // A group was opened meanwhile: the server's own position counts, never
+  // the held group's.
+  const met = await wrongId();
+  const other = await textGroupId(CH, 5);
+  met.over["GET seats"] = () =>
+    posts2(met) > 0
+      ? res(200, {
+          ...seatsBody(listOf(met.list), 2, other),
+          as_of_generation: 5,
+        })
+      : undefined;
+  await assert.rejects(met.run(), { source: "native" });
+  assert.equal(
+    cmds(met.h, "e2ee_text_seat_list_verify").at(-1)!.args.asOfGroupId,
+    other,
+  );
+  assert.deepEqual(marks(met), []);
+  // Another list won in between: said, and the group is still named.
+  const lost = await wrongId();
+  lost.over["GET seats"] = () => {
+    if (posts2(lost) > 0 && lost.list.signature !== "OTHER") {
+      lost.list = lostList({
+        version: 6,
+        body: "other",
+        signature: "OTHER",
+        signer_device_id: "cc".repeat(16),
+      });
+    }
+    return undefined;
+  };
+  assert.deepEqual(await lost.run(), { kind: "superseded" });
+  assert.deepEqual(marks(lost).at(-1), {
+    groupId: G_FIRST,
+    reason: "id_refused",
+  });
+  // An open group is there to join, or was not read: no such claim, and a
+  // read that failed is no failure of a recovery that landed.
+  const open = await wrongId("tauri");
+  open.over["GET group"] = () =>
+    open.leaf === null
+      ? res(200, { group_id: G_NEXT, generation: 1, current_epoch: 0 })
+      : undefined;
+  assert.deepEqual(await open.run(), { kind: "done" });
+  for (const reply of [res(503), res(403), "transport"] as Reply[]) {
+    const unread = await wrongId("tauri");
+    unread.over["GET group"] = () => (unread.leaf === null ? reply : undefined);
+    assert.deepEqual(await unread.run(), { kind: "done" });
+    assert.equal(unread.record, null);
+    assert.equal(unread.entry(), null);
+  }
+  const noState = await wrongId("tauri");
+  const state = noState.over.state!;
+  noState.over.state = (n) => {
+    if (noState.leaf === null && noState.record === null) {
+      throw { type: "storage", code: "x" };
+    }
+    return state(n);
+  };
+  assert.deepEqual(await noState.run(), { kind: "done" });
+});
+
+/**
+ * This device's recovery, with no open group and the first group it made
+ * still held (`at`).
+ */
+async function heldFirst(): Promise<World> {
+  const w = world({
+    group: null,
+    put: [true, false, false].map((landed) => ({
+      landed,
+      reply: "transport",
+    })),
+  });
+  assert.deepEqual(await w.run(), { kind: "pending", why: "network" });
+  w.leaf = { group_id: G_FIRST, generation: 0, epoch: 0, landed: false };
+  w.over = {
+    state: () => ({
+      ...nativeState([{ user_id: ME, device_id: MY_DEV }]),
+      group_id: w.leaf!.group_id,
+      generation: 0,
+      epoch: 0,
+      ...(w.record === null ? {} : { recovery_pending: true }),
+    }),
+  };
+  w.h.calls.length = 0;
+  return w;
+}
+
+/**
+ * The same on a server that makes no group of that id. Native removes the
+ * group for `id_refused` only while no recovery is pending; it moves it to
+ * `left` otherwise, and keeps such a one for good. `shell`: what a shell
+ * that can't do it answers.
+ */
+async function wrongId(
+  shell: keyof typeof UNKNOWN_REASON | "new" | object | (string & {}) = "new",
+): Promise<World & { left(): boolean }> {
+  _resetOwnerFlowsForTest();
+  const w = await heldFirst();
+  let left = false;
+  w.over["POST group"] = wrongIdReply;
+  const active = w.over.state!;
+  w.over.state = (n) =>
+    w.leaf !== null
+      ? active(n)
+      : {
+          ...nativeState(
+            [],
+            left
+              ? { group_id: G_FIRST, epoch: 0, state: "left" }
+              : { group_id: null, generation: null, epoch: null, state: "none" },
+          ),
+          ...(w.record === null ? {} : { recovery_pending: true }),
+        };
+  w.over.mark_left = () => {
+    const { reason } = cmds(w.h, "e2ee_text_mark_left").at(-1)!.args;
+    if (reason === "id_refused" && shell !== "new") {
+      throw UNKNOWN_REASON[shell as "tauri"] ?? shell;
+    }
+    left ||= reason !== "id_refused" || w.record !== null;
+    w.leaf = null;
+    return null;
+  };
+  return Object.assign(w, { left: () => left });
+}
+
+test("unknownLeftReason: the two answers of an older shell, and nothing near them", () => {
+  assert.equal(unknownLeftReason(UNKNOWN_REASON.tauri), true);
+  assert.equal(unknownLeftReason(UNKNOWN_REASON.electron), true);
+  assert.equal(
+    unknownLeftReason({ source: "native", error: UNKNOWN_REASON.electron }),
+    true,
+  );
+  for (const e of [
+    "invalid args `groupId` for command `e2ee_text_mark_left`: missing",
+    "Command e2ee_text_mark_left not found",
+    "unknown variant `id_refused`",
+    "",
+    null,
+    undefined,
+    new Error("invalid args `reason`: unknown variant"),
+    { type: "invalid_argument", field: "group_id" },
+    { type: "invalid_argument", field: "name" },
+    { type: "invalid_argument" },
+    { type: "busy" },
+    { source: "transport" },
+    { source: "client", reason: "not_allowed" },
+  ]) {
+    assert.equal(unknownLeftReason(e), false, JSON.stringify(e));
+  }
+});
+
+/** This device's own list with a salt, held and served, and no open group. */
+async function staleFirst(
+  state: "active" | "left" = "active",
+): Promise<World & { row: "active" | "left" | null; pending: boolean }> {
+  _resetOwnerFlowsForTest();
+  const w = Object.assign(world({ group: null }), {
+    row: state as "active" | "left" | null,
+    pending: false,
+  });
+  w.list = genesis({
+    version: 5,
+    body: "sloga-seat-list-v2\nversion:5",
+    signature: "OWN",
+  });
+  w.over = {
+    "POST group": wrongIdReply,
+    state: () => ({
+      ...nativeState(
+        w.row === "active" ? [{ user_id: ME, device_id: MY_DEV }] : [],
+        w.row === null
+          ? { group_id: null, generation: null, epoch: null, state: "none" }
+          : { group_id: G_FIRST, generation: 0, epoch: 0, state: w.row },
+      ),
+      seat_list: {
+        version: 5,
+        signer_user_id: ME,
+        signer_device_id: MY_DEV,
+        seats: [ME, BOB],
+        device_cap: 5,
+        issued_at: 0,
+      },
+      ...(w.pending ? { recovery_pending: true } : {}),
+    }),
+    mark_left: () => {
+      const { reason } = cmds(w.h, "e2ee_text_mark_left").at(-1)!.args;
+      w.row = reason === "id_refused" ? null : "left";
+      return null;
+    },
+  };
+  return w;
+}
+
+test("freeFirstGroup: a first group the server makes under no circumstances is removed, active or left before", async () => {
+  for (const state of ["active", "left"] as const) {
+    const w = await staleFirst(state);
+    assert.equal(await freeFirstGroup(w.h.ops, w.h.port, CH), "freed");
+    assert.deepEqual(marks(w), [{ groupId: G_FIRST, reason: "id_refused" }]);
+    assert.deepEqual(
+      w.h.calls.map((c) => c.method),
+      ["GET", "GET", "POST"],
+      "the server was asked first",
+    );
+    assert.equal(
+      (w.h.calls.at(-1)!.body as { group_id: string }).group_id,
+      G_FIRST,
+    );
+  }
+  // An older shell: the group is left, and the answer says so.
+  const old = await staleFirst();
+  const mark = old.over.mark_left!;
+  old.over.mark_left = (n) => {
+    const { reason } = cmds(old.h, "e2ee_text_mark_left").at(-1)!.args;
+    if (reason === "id_refused") throw UNKNOWN_REASON.electron;
+    return mark(n);
+  };
+  assert.equal(await freeFirstGroup(old.h.ops, old.h.port, CH), "kept");
+  assert.equal(old.row, "left");
+});
+
+test("the server's refusal of a group id: the bytes the backend's groups_create.rs sends", () => {
+  assert.equal(
+    WRONG_GROUP_ID_REFUSAL,
+    "group id does not derive from the channel and generation",
+  );
+});
+
+test("freeFirstGroup: nothing is asked or told for any other group, list or answer", async () => {
+  const stateWith = (over: Record<string, unknown>) => (w: World) => {
+    const real = w.over.state!;
+    w.over.state = (n) => ({ ...(real(n) as object), ...over });
+  };
+  // `kept` only where nothing that is still on its way can change it.
+  const cases: [string, "kept" | "retry", boolean, (w: World) => void][] = [
+    ["a recovery is pending", "retry", false, stateWith({ recovery_pending: true })],
+    ["no group", "retry", false, stateWith({ group_id: null })],
+    ["a later generation", "kept", false, stateWith({ generation: 1 })],
+    ["it moved on", "kept", false, stateWith({ epoch: 1 })],
+    ["poisoned", "kept", false, stateWith({ state: "poisoned" })],
+    ["somebody else is in it", "kept", false, stateWith({
+      members: nativeState([
+        { user_id: ME, device_id: MY_DEV },
+        { user_id: BOB, device_id: "b" },
+      ]).members,
+    })],
+    ["an id with a salt", "kept", false, stateWith({ group_id: G_NEXT })],
+    ["no list held", "retry", false, stateWith({ seat_list: null })],
+    ["another version is held", "retry", false, stateWith({
+      seat_list: { version: 4, signer_user_id: ME, signer_device_id: MY_DEV },
+    })],
+    ["a list of another device is held", "retry", false, stateWith({
+      seat_list: { version: 5, signer_user_id: ME, signer_device_id: GONE_DEV },
+    })],
+    ["a list without a salt is served", "kept", false, (w) => {
+      w.list = { ...w.list, body: "sloga-seat-list-v1\nversion:5" };
+    }],
+    ["another device's list is served", "retry", false, (w) => {
+      w.list = { ...w.list, signer_device_id: GONE_DEV };
+    }],
+    ["there is an open group", "retry", false, (w) => {
+      w.group = { group_id: G_NEXT, generation: 3, current_epoch: 0 };
+    }],
+    ["the group read is newer than the list read", "retry", false, (w) => {
+      w.over["GET group"] = () =>
+        res(200, { group_id: G_NEXT, generation: 3, current_epoch: 0 });
+    }],
+    ["the state can't be read", "retry", false, (w) => {
+      w.over.state = () => {
+        throw { type: "storage", code: "x" };
+      };
+    }],
+    ["the seats can't be read", "retry", false, (w) => {
+      w.over["GET seats"] = () => "transport";
+    }],
+    ["the group can't be read", "retry", false, (w) => {
+      w.over["GET group"] = () => res(503);
+    }],
+    ["a 404 that is not the server's own answer", "retry", false, (w) => {
+      w.over["GET group"] = () => res(404);
+    }],
+    ["the server took it after all", "retry", true, (w) => {
+      w.over["POST group"] = undefined;
+    }],
+    ["another refusal", "retry", true, (w) => {
+      w.over["POST group"] = () =>
+        res(400, { type: "FailedValidation", error: "device_id" });
+    }],
+    ["no answer", "retry", true, (w) => {
+      w.over["POST group"] = () => "transport";
+    }],
+  ];
+  for (const [name, want, asked, change] of cases) {
+    const w = await staleFirst();
+    change(w);
+    assert.equal(await freeFirstGroup(w.h.ops, w.h.port, CH), want, name);
+    assert.equal(posts2(w) > 0, asked, name);
+    assert.deepEqual(marks(w), [], name);
+  }
+  // Native could not do it: asked again another time, also about a group
+  // that had been left before.
+  for (const state of ["active", "left"] as const) {
+    for (const error of [{ type: "busy" }, { type: "storage", code: "x" }]) {
+      const busy = await staleFirst(state);
+      busy.over.mark_left = () => {
+        throw error;
+      };
+      assert.equal(
+        await freeFirstGroup(busy.h.ops, busy.h.port, CH),
+        "retry",
+        `${state}, ${error.type}`,
+      );
+      assert.equal(marks(busy).length, 1);
+    }
+  }
+});
+
+test("recovery read-back: a newer group in place of the one held is left for, once", async () => {
+  const w = await sentUnanswered(true);
+  w.group = {
+    group_id: await textGroupId(CH, 4),
+    generation: 4,
+    current_epoch: 2,
+  };
+  assert.deepEqual(await w.settle(), { kind: "landed" });
+  assert.deepEqual(
+    cmds(w.h, "e2ee_text_mark_left").map((c) => c.args),
+    [{ groupId: G_NEXT, reason: "not_found" }],
+  );
+  assert.equal(w.broken, 0);
+});
+
+test("recovery resume: a list sent without an answer is given up only on a second read, long after the first", async () => {
+  const notHeld = {
+    [RECOVER.preview]: () => ({
+      outcome: "pending",
+      signed: genesis({ version: 5, signature: "NOT IT" }),
+      reason: "",
+    }),
+  };
+  const w = await sentUnanswered(false);
+  w.over = notHeld;
+  const t0 = w.clock;
+  let abandonedAt = 0;
+  w.over[RECOVER.abandon] = () => {
+    abandonedAt = w.clock;
+    return undefined;
+  };
+  assert.deepEqual(await w.run(), { kind: "changed" });
+  assert.ok(abandonedAt - t0 >= RECOVERY_END_DELAY_MS);
+  assert.equal(RECOVERY_END_DELAY_MS, 30_000);
+  _resetOwnerFlowsForTest();
+  // The write was still on its way in: it lands during the wait.
+  const late = await sentUnanswered(false);
+  late.over = {
+    ...notHeld,
+    "GET seats": () => {
+      if (late.clock > t0 + 1_000 && late.record !== null) {
+        if (late.entry()?.ended === true && late.h.sleeps.at(-1) === 30_000) {
+          late.list = late.record;
+        }
+      }
+      return undefined;
+    },
+  };
+  assert.deepEqual(await late.run(), { kind: "done" });
+  assert.equal(cmds(late.h, RECOVER.abandon).length, 0);
+  _resetOwnerFlowsForTest();
+  // Stopped during the wait: a read-back in the meantime gives nothing up.
+  const cut = await sentUnanswered(false);
+  cut.over = { ...notHeld };
+  const sleep = cut.h.port.sleep;
+  cut.h.port.sleep = async (ms, s) => {
+    if (ms === RECOVERY_END_DELAY_MS) throw new Error("stopped");
+    return sleep(ms, s);
+  };
+  await assert.rejects(cut.run(), { reason: "aborted" });
+  assert.equal(cut.entry()?.ended, true);
+  assert.deepEqual(await cut.settle(), { kind: "waiting" });
+  assert.equal(cmds(cut.h, RECOVER.abandon).length, 0);
+  cut.clock += RECOVERY_END_DELAY_MS;
+  assert.deepEqual(await cut.settle(), { kind: "abandoned" });
+});
+
+/** A recovery that was signed and stored, and whose PUT got no answer. */
+async function sentUnanswered(landed: boolean): Promise<World> {
+  const w = world();
+  w.put = [
+    { landed, reply: "transport" },
+    { landed: false, reply: "transport" },
+    { landed: false, reply: "transport" },
+  ];
+  assert.deepEqual(await w.run(), { kind: "pending", why: "network" });
+  assert.equal(w.entry()?.answer, "sent");
+  assert.notEqual(w.record, null);
+  w.h.calls.length = 0;
+  w.h.invokes.length = 0;
+  w.h.trace.length = 0;
+  w.reviews.length = 0;
+  return w;
+}
+
+test("recovery: preview, names, review, the pages, the group, then the list, the read-back and only then the entry goes", async () => {
+  const w = world();
+  assert.deepEqual(await w.run(), { kind: "done" });
+  const order = [
+    RECOVER.preview,
+    "GET /servers/01SERVER/members",
+    "review",
+    RECOVER.commit,
+    "createGroup",
+    `PUT ${SEATS_URL}`,
+    "e2ee_text_seat_list_verify",
+  ].map((s) => w.h.trace.indexOf(s));
+  assert.ok(
+    order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])),
+    w.h.trace.join("\n"),
+  );
+  assert.deepEqual(w.created, [[G_LOST, 2]]);
+  assert.deepEqual(w.signing, [true, false]);
+  assert.deepEqual(w.entryAtVerify, [true], "the entry outlives the verify");
+  assert.equal(w.entry(), null);
+  assert.equal(w.record, null);
+  const [preview] = cmds(w.h, RECOVER.preview);
+  assert.deepEqual(preview.args, {
+    channelId: CH,
+    userId: ME,
+    input: {
+      list: {
+        body: lostList().body,
+        signature: "LOST",
+        signer_user_id: ME,
+        signer_device_id: GONE_DEV,
+      },
+      handovers: [],
+      lost: { lost_device_id: GONE_DEV },
+      devices: [{ device_id: MY_DEV, identity_key: "K-aa" }],
+      device_ceiling: 5,
+    },
+  });
+  const [commit] = cmds(w.h, RECOVER.commit);
+  assert.deepEqual(commit.args, {
+    userId: ME,
+    input: {
+      token: "T1",
+      seats: [ME, BOB],
+      display_names: [
+        { user_id: ME, name: "Me", username: "me#0001" },
+        { user_id: BOB, name: "bob", username: "bob#0002" },
+      ],
+      device_names: [{ device_id: MY_DEV, name: "This PC" }],
+      channel_name: "secret",
+    },
+  });
+  const [p] = puts(w.h);
+  assert.deepEqual(p.headers, {
+    "X-Audit-Log-Reason": "Removed while recovering",
+  });
+  const stored = JSON.parse(w.h.storeAtPut.at(-1)!) as Record<string, unknown>;
+  assert.equal(stored.flow, "recover");
+  assert.equal(stored.sessionId, "S1");
+  assert.equal(stored.answer, "sent", "written before the request");
+});
+
+test("recovery: with no open group no group is created", async () => {
+  const w = world({ group: null });
+  assert.deepEqual(await w.run(), { kind: "done" });
+  assert.deepEqual(w.created, []);
+  assert.deepEqual(
+    (cmds(w.h, RECOVER.preview)[0].args.input as { lost: unknown }).lost,
+    {},
+  );
+});
+
+test("control: the stored entry is cleared only after a verify that answered", async () => {
+  const w = await sentUnanswered(true);
+  w.verifyFails = [{ type: "storage", code: "x" }];
+  assert.deepEqual(await w.settle(), { kind: "retry", why: "unanswered" });
+  assert.notEqual(w.entry(), null, "a failed verify clears nothing");
+  assert.notEqual(w.record, null);
+  assert.deepEqual(await w.settle(), { kind: "landed" });
+  assert.deepEqual(w.entryAtVerify, [true, true]);
+  assert.equal(w.entry(), null);
+  assert.equal(puts(w.h).length, 0, "a read-back sends nothing");
+});
+
+test("recovery read-back: a failed read or an unread state changes nothing; it never sends, creates or abandons", async () => {
+  for (const [name, over] of [
+    ["seats 503", { "GET seats": () => res(503) }],
+    ["seats lost", { "GET seats": () => "transport" }],
+    ["no list", { "GET seats": () => res(200, seatsBody(null)) }],
+    [
+      "state unread",
+      {
+        state: () => {
+          throw { type: "busy" };
+        },
+      },
+    ],
+  ] as [string, World["over"]][]) {
+    const w = await sentUnanswered(false);
+    w.sessionId = "S2";
+    w.over = over;
+    assert.deepEqual(
+      await w.settle(),
+      { kind: "retry", why: "unanswered" },
+      name,
+    );
+    assert.notEqual(w.entry(), null, name);
+    assert.notEqual(w.record, null, name);
+    assert.equal(cmds(w.h, RECOVER.abandon).length, 0, name);
+    _resetOwnerFlowsForTest();
+  }
+});
+
+test("control: a publish that may have landed is not abandoned while its own session lives; another session's is, after a fresh read", async () => {
+  const w = await sentUnanswered(false);
+  assert.deepEqual(await w.settle(), { kind: "waiting" });
+  assert.notEqual(w.record, null);
+  assert.equal(cmds(w.h, RECOVER.abandon).length, 0);
+  // Restarted into another sign-in: the first read gives nothing up, for the
+  // write may still be on its way in; the second one, later, does.
+  w.sessionId = "S2";
+  assert.deepEqual(await w.settle(), { kind: "waiting" });
+  assert.equal(w.entry()?.endedAt, w.clock);
+  assert.equal(w.entry()?.ended, true, "nobody sends it from here");
+  w.clock += RECOVERY_END_DELAY_MS - 1;
+  assert.deepEqual(await w.settle(), { kind: "waiting" });
+  assert.equal(cmds(w.h, RECOVER.abandon).length, 0);
+  w.clock += 1;
+  w.h.trace.length = 0;
+  assert.deepEqual(await w.settle(), { kind: "abandoned" });
+  assert.ok(
+    w.h.trace.indexOf(`GET ${SEATS_URL}`) >= 0 &&
+      w.h.trace.indexOf(`GET ${SEATS_URL}`) <
+        w.h.trace.indexOf(RECOVER.abandon),
+  );
+  assert.equal(w.entry(), null);
+  assert.equal(puts(w.h).length, 0);
+  _resetOwnerFlowsForTest();
+  // The clock was moved back, by a little and by years: the wait starts over
+  // from there, once, and ends after its usual length.
+  for (const back of [1, RECOVERY_END_DELAY_MS, 5 * 365 * 86_400_000]) {
+    const moved = await sentUnanswered(false);
+    moved.sessionId = "S2";
+    await firstRead(moved);
+    moved.clock -= RECOVERY_END_DELAY_MS + back;
+    assert.deepEqual(await moved.settle(), { kind: "waiting" }, `${back}`);
+    assert.equal(moved.entry()?.endedAt, moved.clock);
+    moved.clock += RECOVERY_END_DELAY_MS - 1;
+    assert.deepEqual(await moved.settle(), { kind: "waiting" }, `${back}`);
+    assert.equal(cmds(moved.h, RECOVER.abandon).length, 0, `${back}`);
+    moved.clock += 1;
+    assert.deepEqual(await moved.settle(), { kind: "abandoned" }, `${back}`);
+    assert.equal(moved.entry(), null);
+    _resetOwnerFlowsForTest();
+  }
+  // It lands between the two reads: followed, not given up.
+  const late = await sentUnanswered(false);
+  late.sessionId = "S2";
+  await firstRead(late);
+  late.list = late.record!;
+  assert.deepEqual(await late.settle(), { kind: "landed" });
+  assert.equal(cmds(late.h, RECOVER.abandon).length, 0);
+});
+
+test("control: another or an unknown session never sends the stored list", async () => {
+  for (const id of ["S2", null, ""]) {
+    const w = await sentUnanswered(false);
+    w.sessionId = id;
+    w.offered = false;
+    await w.run().catch(() => undefined);
+    assert.equal(puts(w.h).length, 0, String(id));
+    assert.equal(w.created.length, 1, "nor creates a group");
+    _resetOwnerFlowsForTest();
+  }
+});
+
+test("recovery: a record with nothing stored was never sent and is dropped after a fresh read", async () => {
+  const w = world({ record: genesis({ version: 5, signature: "OWN" }) });
+  assert.deepEqual(await w.settle(), { kind: "abandoned" });
+  assert.deepEqual(w.h.trace, [
+    "e2ee_text_state",
+    `GET ${SEATS_URL}`,
+    RECOVER.abandon,
+  ]);
+  assert.equal(w.record, null);
+  // Neither a record nor an entry: nothing is asked of the server.
+  w.h.trace.length = 0;
+  assert.deepEqual(await w.settle(), { kind: "none" });
+  assert.deepEqual(w.h.trace, ["e2ee_text_state"]);
+});
+
+test("recovery: an entry whose record is gone is dropped once a read shows it did not land", async () => {
+  const w = await sentUnanswered(false);
+  w.record = null;
+  assert.deepEqual(await w.settle(), { kind: "abandoned" });
+  assert.equal(w.entry(), null);
+  assert.equal(cmds(w.h, RECOVER.abandon).length, 0, "nothing to abandon");
+});
+
+test("recovery: handovers_changed keeps the record and the entry for a later read", async () => {
+  const w = await sentUnanswered(true);
+  w.verifyFails = [{ type: "seat_list_equivocation" }];
+  assert.deepEqual(await w.settle(), {
+    kind: "retry",
+    why: "handovers_changed",
+  });
+  assert.notEqual(w.record, null);
+  assert.notEqual(w.entry(), null);
+  const b = await sentUnanswered(false);
+  b.sessionId = "S2";
+  await firstRead(b);
+  b.over = { [RECOVER.abandon]: () => ({ outcome: "handovers_changed" }) };
+  assert.deepEqual(await b.settle(), {
+    kind: "retry",
+    why: "handovers_changed",
+  });
+  assert.notEqual(b.record, null);
+  assert.notEqual(b.entry(), null);
+});
+
+test("recovery: another device's list at that version ends it, and the change is then an ordinary one", async () => {
+  for (const [name, fails] of [
+    ["superseded", []],
+    // Native waits to be told: abandoned, then confirmed as any owner change.
+    [
+      "owner_changed",
+      [{ type: "owner_changed", same_user: true, signer_device_id: "cc" }],
+    ],
+  ] as [string, unknown[]][]) {
+    const w = await sentUnanswered(false);
+    w.list = lostList({ version: 5, body: "other", signature: "OTHER" });
+    w.verifyFails = [...fails];
+    const s = await w.settle();
+    assert.notEqual(s.kind, "retry", name);
+    assert.equal(w.record, null, name);
+    assert.equal(w.entry(), null, name);
+    assert.equal(cmds(w.h, RECOVER.abandon).length, fails.length, name);
+    assert.equal(puts(w.h).length, 0);
+    _resetOwnerFlowsForTest();
+  }
+});
+
+test("recovery resume: the same bytes and reason go out again, in this session, with the mark gone too", async () => {
+  const w = await sentUnanswered(false);
+  const bytes = w.entry()!.signed;
+  delete w.group!.signer_lost;
+  assert.deepEqual(await w.run(), { kind: "done" });
+  assert.equal(w.reviews.length, 0, "nothing is signed again");
+  assert.equal(w.signs, 1);
+  const [p] = puts(w.h);
+  assert.equal(
+    (p.body as { signature: string }).signature,
+    (bytes as SignedSeatList).signature,
+  );
+  assert.deepEqual(p.headers, {
+    "X-Audit-Log-Reason": "Removed while recovering",
+  });
+  assert.equal(w.created.length, 1, "this device's group is not made twice");
+});
+
+test("recovery resume: a publish that landed meanwhile is read back, not sent", async () => {
+  const w = await sentUnanswered(true);
+  assert.deepEqual(await w.run(), { kind: "done" });
+  assert.equal(puts(w.h).length, 0);
+  assert.deepEqual(w.entryAtVerify, [true]);
+});
+
+test("recovery resume: a record that is not the stored list, or a shell switched off, ends in a read-back", async () => {
+  const other = await sentUnanswered(false);
+  other.over = {
+    [RECOVER.preview]: () => ({
+      outcome: "pending",
+      signed: genesis({ version: 5, signature: "NOT IT" }),
+      reason: "",
+    }),
+  };
+  assert.deepEqual(await other.run(), { kind: "changed" });
+  assert.equal(puts(other.h).length, 0);
+  assert.equal(other.entry(), null);
+  assert.equal(other.record, null);
+  const off = await sentUnanswered(false);
+  off.over = {
+    [RECOVER.preview]: () => {
+      throw { source: "client", reason: "recovery_unavailable" };
+    },
+  };
+  assert.deepEqual(await off.run(), { kind: "changed" });
+  assert.equal(cmds(off.h, RECOVER.abandon).length, 1, "it can still end");
+  assert.equal(puts(off.h).length, 0);
+});
+
+test("recovery: a list an earlier version of the app stored is read back and never sent", async () => {
+  const old = genesis({ version: 5, signature: "OLDBUILD", body: "old" });
+  const entry = JSON.stringify({
+    v: 1,
+    op: "seats",
+    signed: old,
+    recovery: true,
+    answer: "sent",
+  });
+  const w = world();
+  w.h.store.set(publishStoreKey(ME, CH), entry);
+  assert.equal(storedRecovery(w.h.port, CH).kind, "none");
+  assert.deepEqual(await w.run(), { kind: "done" });
+  assert.equal(
+    puts(w.h).some(
+      (p) =>
+        (p.body as { signature: string }).signature ===
+        "OLDBUILD",
+    ),
+    false,
+  );
+  // It had landed: nothing is left to recover here.
+  const l = world({ list: old });
+  l.h.store.set(publishStoreKey(ME, CH), entry);
+  assert.deepEqual(await l.run(), { kind: "not_needed" });
+  assert.equal(l.signs, 0);
+  assert.equal(l.entry(), null);
+});
+
+test("control: no recovery is started while an ordinary publish of the channel is stored", async () => {
+  const w = world();
+  w.h.store.set(
+    publishStoreKey(ME, CH),
+    JSON.stringify({ v: 1, op: "seats", signed: genesis({ version: 5 }) }),
+  );
+  assert.equal(storedRecovery(w.h.port, CH).kind, "other");
+  await assert.rejects(w.run(), {
+    source: "client",
+    reason: "publish_in_flight",
+  });
+  assert.equal(w.h.invokes.length, 0);
+  assert.notEqual(w.entry(), null);
+});
+
+test("recovery: every other owner flow leaves a stored recovery alone", async () => {
+  const w = await sentUnanswered(false);
+  const before = w.h.store.get(publishStoreKey(ME, CH));
+  await assert.rejects(setSeats(w.h.ops, w.h.port, CH, [ME, BOB], 5));
+  await assert.rejects(
+    recoverOwnership(w.h.ops, w.h.port, CH, {
+      retryBudget: 1,
+      sign: async () => assert.fail("never signs"),
+      ensureLeaf: async () => undefined,
+    } as unknown as RecoveryPlan),
+  );
+  assert.equal(w.h.store.get(publishStoreKey(ME, CH)), before);
+  assert.equal(puts(w.h).length, 0);
+  assert.deepEqual(cancelPendingSeats(w.h.port, CH), {
+    discarded: false,
+    why: "none",
+  });
+  assert.equal(pendingSeats(w.h.port, CH), null, "not discardable: no offer");
+});
+
+test("recovery: nothing starts without the shell's yes and a known session", async () => {
+  for (const over of [{ offered: false }, { sessionId: null }, { sessionId: "" }]) {
+    const w = world(over);
+    await assert.rejects(
+      w.run(),
+      { source: "client", reason: "recovery_unavailable" },
+      JSON.stringify(over),
+    );
+    assert.equal(cmds(w.h, RECOVER.preview).length, 0);
+    assert.equal(w.signs, 0);
+  }
+});
+
+test("recovery: a stale or failed device listing stops the flow; it never makes a device look gone", async () => {
+  for (const listing of [
+    { listing: [deviceRow(MY_DEV)], stale: true },
+    new Error("offline"),
+  ]) {
+    const w = world({ listing });
+    await assert.rejects(w.run(), { source: "transport" });
+    assert.equal(cmds(w.h, RECOVER.preview).length, 0);
+  }
+  const w = world({ listing: { listing: [{ device_id: MY_DEV }] } });
+  await assert.rejects(w.run(), { reason: "device_listing_unreadable" });
+});
+
+test("recovery names: a short member read unticks nobody, an unknown person has no name, reads are paced", async () => {
+  const CAT = "01USERCAT00000000000000000";
+  const DAN = "01USERDAN00000000000000000";
+  const w = world({
+    seats: [ME, BOB, CAT, DAN],
+    members: [{ _id: ME, username: "me", discriminator: "" }],
+    users: {
+      [BOB]: res(200, {
+        _id: BOB,
+        username: "bob",
+        discriminator: "4321",
+        display_name: "Bob",
+      }),
+      [DAN]: res(403),
+    },
+  });
+  assert.deepEqual(await w.run(), { kind: "done" });
+  const [r] = w.reviews;
+  assert.deepEqual(
+    r.people.map((p) => [p.userId, p.name, p.username, p.released]),
+    [
+      // Without its discriminator a username is not unique: no username.
+      [ME, "me", null, false],
+      [BOB, "Bob", "bob#4321", false],
+      [CAT, null, null, false],
+      [DAN, null, null, false],
+    ],
+  );
+  assert.deepEqual(w.h.sleeps, [RECOVERY_NAME_PACE_MS, RECOVERY_NAME_PACE_MS]);
+  assert.deepEqual(
+    (cmds(w.h, RECOVER.commit)[0].args.input as { display_names: unknown })
+      .display_names,
+    [
+      { user_id: ME, name: "me" },
+      { user_id: BOB, name: "Bob", username: "bob#4321" },
+    ],
+  );
+});
+
+test("recovery: people only the device's own list has are named and shown, and can't be kept", async () => {
+  const CAT = "01USERCAT00000000000000000";
+  const DAN = "01USERDAN00000000000000000";
+  const over = {
+    seats: [ME],
+    missing: [BOB, CAT, DAN],
+    users: {
+      [CAT]: res(200, { _id: CAT, username: "cat", discriminator: "0003" }),
+    },
+  };
+  const w = world(over);
+  assert.deepEqual(await w.run(), { kind: "done" });
+  const [r] = w.reviews;
+  assert.deepEqual(
+    r.people.map((p) => p.userId),
+    [ME],
+  );
+  assert.deepEqual(r.missing, [
+    { userId: BOB, name: "bob", username: "bob#0002" },
+    { userId: CAT, name: "cat", username: "cat#0003" },
+    { userId: DAN, name: null, username: null },
+  ]);
+  const input = cmds(w.h, RECOVER.commit)[0].args.input as {
+    seats: string[];
+    display_names: unknown;
+  };
+  assert.deepEqual(input.seats, [ME], "none of them is signed for");
+  assert.deepEqual(input.display_names, [
+    { user_id: ME, name: "Me", username: "me#0001" },
+    { user_id: BOB, name: "bob", username: "bob#0002" },
+    { user_id: CAT, name: "cat", username: "cat#0003" },
+  ]);
+  // A screen that hands one of them back is refused before native is asked.
+  const back = world({ ...over, keep: () => [ME, BOB] });
+  await assert.rejects(back.run(), { reason: "invalid_argument" });
+  assert.equal(back.signs, 0);
+  assert.equal(back.cancels, 1);
+  // A shell that does not say: nobody, not an error.
+  const old = world();
+  await old.run();
+  assert.deepEqual(old.reviews[0].missing, []);
+});
+
+test("recovery: a missing person the server says nothing about has the name the app still knows, and no username", async () => {
+  const CAT = "01USERCAT00000000000000000";
+  const DAN = "01USERDAN00000000000000000";
+  const labels = (w: World) =>
+    (cmds(w.h, RECOVER.commit)[0].args.input as { display_names: unknown })
+      .display_names;
+  const me = { user_id: ME, name: "Me", username: "me#0001" };
+  const w = world({
+    seats: [ME],
+    missing: [BOB, CAT, DAN],
+    users: { [CAT]: res(403), [DAN]: res(404) },
+    // The server's own answer wins over what the app remembers of Bob.
+    cached: { [BOB]: "Bob before", [CAT]: "Cat before", [DAN]: "" },
+  });
+  assert.deepEqual(await w.run(), { kind: "done" });
+  assert.deepEqual(w.reviews[0].missing, [
+    { userId: BOB, name: "bob", username: "bob#0002" },
+    { userId: CAT, name: "Cat before", username: null },
+    { userId: DAN, name: null, username: null },
+  ]);
+  assert.deepEqual(labels(w), [
+    me,
+    { user_id: BOB, name: "bob", username: "bob#0002" },
+    { user_id: CAT, name: "Cat before" },
+  ]);
+  // A person on the server's list is named by the server or not at all.
+  const seat = world({ seats: [ME, CAT], cached: { [CAT]: "Cat before" } });
+  await seat.run();
+  assert.equal(seat.reviews[0].people[1].name, null);
+  assert.deepEqual(labels(seat), [me]);
+});
+
+test("recovery: a shell that does not name the device limits is too old, whether this device holds a list or not", async () => {
+  for (const review of [
+    { row: 7, served_device_cap: undefined },
+    { row: 9, served_device_cap: undefined, signer_known: false },
+    {
+      row: 5,
+      served_device_cap: undefined,
+      held_version: 1,
+      held_device_cap: 5,
+    },
+    { row: 5, held_version: 1 },
+    { row: 8, held_version: 1, missing: [BOB] },
+  ]) {
+    const w = world({ review });
+    await assert.rejects(w.run(), {
+      source: "client",
+      reason: "client_outdated",
+    });
+    assert.equal(w.reviews.length, 0, "no screen");
+    assert.equal(cmds(w.h, RECOVER.commit).length, 0, "nothing signed");
+    assert.equal(w.cancels, 1);
+    assert.equal(w.entry(), null);
+    assert.ok(
+      !w.h.calls.some((c) => /\/members$|\/users\//.test(c.path)),
+      "and nobody looked up",
+    );
+  }
+  // No limit is a limit it names, and a device without a list has none.
+  for (const review of [
+    { row: 5, held_version: 1, held_device_cap: 0, served_device_cap: 0 },
+    { row: 7 },
+  ]) {
+    const w = world({ review });
+    assert.deepEqual(await w.run(), { kind: "done" });
+    assert.equal(w.reviews.length, 1);
+  }
+});
+
+test("recovery: a read of a missing person that says nothing stops the run like a seat's", async () => {
+  const CAT = "01USERCAT00000000000000000";
+  const w = world({ missing: [CAT], users: { [CAT]: res(503) } });
+  await assert.rejects(w.run());
+  assert.equal(w.reviews.length, 0);
+  assert.equal(w.signs, 0);
+});
+
+test("recovery: after a decline, and in the pause another channel's decline began, the run ends and asks no more", async () => {
+  const asks = async (error: object) => {
+    const w = world({
+      over: {
+        [RECOVER.commit]: () => {
+          throw error;
+        },
+      },
+    });
+    const result = await w.run();
+    assert.deepEqual(w.h.sleeps, [], "it does not wait to ask again");
+    assert.equal(w.entry(), null);
+    return {
+      result,
+      reviews: w.reviews.length,
+      asked: cmds(w.h, RECOVER.commit).length,
+    };
+  };
+  assert.deepEqual(await asks({ type: "declined" }), {
+    result: { kind: "cancelled" },
+    reviews: 1,
+    asked: 1,
+  });
+  // The second time at once, for a commit of this device that has just ended.
+  assert.deepEqual(await asks({ type: "busy" }), {
+    result: { kind: "busy" },
+    reviews: 1,
+    asked: 2,
+  });
+});
+
+test("recovery names: no answer, a server error or a rate limit that outlasts its retries stop the flow", async () => {
+  for (const reply of ["transport", res(503), res(429, null, 50)] as Reply[]) {
+    const w = world({ over: { "GET members": () => reply } });
+    await assert.rejects(w.run());
+    assert.equal(w.reviews.length, 0);
+    assert.equal(w.signs, 0);
+    const u = world({ members: [], users: { [ME]: reply } });
+    await assert.rejects(u.run());
+    assert.equal(u.reviews.length, 0);
+  }
+  // One that passes does not.
+  const w = world({
+    over: { "GET members": (n) => (n === 1 ? res(503) : undefined) },
+  });
+  assert.deepEqual(await w.run(), { kind: "done" });
+});
+
+test("recovery review: a closed screen signs nothing; a made-up seat or a missing self is refused", async () => {
+  const w = world({ keep: () => null });
+  assert.deepEqual(await w.run(), { kind: "cancelled" });
+  assert.equal(w.cancels, 1);
+  assert.equal(w.signs, 0);
+  assert.equal(w.entry(), null);
+  for (const keep of [() => [BOB], () => [ME, "01STRANGER"]]) {
+    const b = world({ keep });
+    await assert.rejects(b.run(), { reason: "invalid_argument" });
+    assert.equal(b.cancels, 1);
+    assert.equal(b.signs, 0);
+  }
+  // Someone unticked is left out of what is signed.
+  const k = world({ keep: () => [ME] });
+  assert.deepEqual(await k.run(), { kind: "done" });
+  assert.deepEqual(
+    (cmds(k.h, RECOVER.commit)[0].args.input as { seats: unknown }).seats,
+    [ME],
+  );
+});
+
+test("recovery: people the server says it removed start released; the reviewer is told the signer's devices", async () => {
+  const w = world({
+    released: [BOB, ME],
+    listing: { listing: [deviceRow(MY_DEV, "This PC"), deviceRow(GONE_DEV, "Phone")] },
+  });
+  await w.run();
+  assert.deepEqual(
+    w.reviews[0].people.map((p) => [p.self, p.released]),
+    [
+      [true, false],
+      [false, true],
+    ],
+    "never this user",
+  );
+  assert.deepEqual(w.reviews[0].devices, [
+    { deviceId: MY_DEV, name: "This PC" },
+    { deviceId: GONE_DEV, name: "Phone" },
+  ]);
+  assert.equal(w.reviews[0].restarted, false);
+});
+
+test("recovery: declined, busy and a dropped token leave nothing behind", async () => {
+  for (const [error, want] of [
+    [{ type: "declined" }, { kind: "cancelled" }],
+    [{ type: "busy" }, { kind: "busy" }],
+  ] as const) {
+    const w = world({
+      over: {
+        [RECOVER.commit]: () => {
+          throw error;
+        },
+      },
+    });
+    assert.deepEqual(await w.run(), want);
+    assert.equal(w.entry(), null);
+    assert.deepEqual(w.signing, [true, false]);
+    assert.equal(w.created.length, 0);
+  }
+  const w = world({
+    over: {
+      [RECOVER.commit]: (n) => {
+        if (n === 1) throw { type: "invalid_argument", field: "token" };
+        return undefined;
+      },
+    },
+  });
+  assert.deepEqual(await w.run(), { kind: "done" });
+  assert.equal(w.reviews.length, 2);
+  assert.equal(w.reviews[1].restarted, false, "the list is the same one");
+});
+
+test("recovery: a review shown again says that the list changed where it did, and only there", async () => {
+  for (const [error, moved, said] of [
+    [{ type: "seat_list_behind", channel_id: CH, have: 4, need: 3 }, 1, true],
+    [{ type: "recovery_refused_rollback" }, 1, true],
+    [{ type: "recovery_refused_changed" }, 1, true],
+    [{ type: "invalid_argument", field: "token" }, 1, true],
+    // The store moved otherwise, or the token was dropped.
+    [{ type: "seat_list_behind", channel_id: CH, have: 3, need: 3 }, 0, false],
+    [{ type: "invalid_argument", field: "token" }, 0, false],
+  ] as const) {
+    const name = `${JSON.stringify(error)} ${moved}`;
+    const w: World = world({
+      over: {
+        [RECOVER.commit]: (n) => {
+          if (n > 1) return undefined;
+          w.list = {
+            ...w.list,
+            version: w.list.version + moved,
+            body: moved === 0 ? w.list.body : `${w.list.body}\nmoved`,
+          };
+          throw error;
+        },
+      },
+    });
+    assert.deepEqual(await w.run(), { kind: "done" }, name);
+    assert.deepEqual(
+      w.reviews.map((r) => r.restarted),
+      [false, said],
+      name,
+    );
+  }
+  // Said once: the review after that one is over the same list.
+  const w: World = world({
+    over: {
+      [RECOVER.commit]: (n) => {
+        if (n > 2) return undefined;
+        if (n === 1) {
+          w.list = {
+            ...w.list,
+            version: w.list.version + 1,
+            body: `${w.list.body}\nmoved`,
+          };
+        }
+        throw { type: "invalid_argument", field: "token" };
+      },
+    },
+  });
+  assert.deepEqual(await w.run(), { kind: "done" });
+  assert.deepEqual(
+    w.reviews.map((r) => r.restarted),
+    [false, true, false],
+  );
+});
+
+test("recovery: a commit of this device that is still on its way is waited for, then the pages are asked for again", async () => {
+  // Named by the engine, in any group; or by a shell that names none, read
+  // from the newest one.
+  for (const named of [true, false]) {
+    let looks = 0;
+    const w: World = world({
+      over: {
+        [RECOVER.commit]: () => {
+          if (looks < 4) throw { type: "busy" };
+          return undefined;
+        },
+        state: () => {
+          if (!named || cmds(w.h, RECOVER.commit).length === 0) {
+            return undefined;
+          }
+          return ++looks < 4 ? stagedState(G_FIRST) : undefined;
+        },
+        [PENDING_COMMIT]: () => {
+          if (named) return null;
+          assert.deepEqual(w.h.invokes.at(-1)!.args, { groupId: G_LOST });
+          return ++looks < 4 ? { epoch: 2, commit_b64: "C" } : null;
+        },
+      },
+    });
+    assert.deepEqual(await w.run(), { kind: "done" });
+    assert.equal(cmds(w.h, RECOVER.commit).length, 2);
+    assert.equal(
+      w.h.sleeps.filter((ms) => ms === OWN_COMMIT_WAIT_MS).length,
+      3,
+    );
+    assert.equal(w.reviews.length, 1, "the owner reviews once");
+    assert.equal(w.signs, 1);
+    // Nobody is let in while it waits.
+    assert.deepEqual(w.signing, [true, false]);
+  }
+});
+
+/** The engine's state naming `groupId` as holding a staged commit. */
+const stagedState = (groupId: string, state: TextGroupState = "active") => ({
+  ...nativeState([{ user_id: ME, device_id: MY_DEV }]),
+  group_id: G_LOST,
+  generation: 2,
+  state,
+  staged_groups: [{ group_id: groupId, generation: 0, epoch: 5 }],
+});
+
+test("recovery: a commit staged in an older group is settled before the engine is asked, and while the run waits for it", async () => {
+  // Before the preview: it is settled there and the pages come once.
+  const w: World = world({
+    over: {
+      state: () => (open ? stagedState(G_FIRST) : undefined),
+      [RECOVER.commit]: () => {
+        if (open) throw { type: "busy" };
+        return undefined;
+      },
+    },
+  });
+  let open = true;
+  w.h.ops.settleOlderStages = async (ch) => {
+    assert.equal(ch, CH);
+    w.h.trace.push("settleOlderStages");
+    open = false;
+  };
+  assert.deepEqual(await w.run(), { kind: "done" });
+  assert.equal(cmds(w.h, RECOVER.commit).length, 1);
+  assert.equal(count(w.h, "settleOlderStages"), 1);
+  assert.ok(
+    w.h.trace.indexOf("settleOlderStages") < w.h.trace.indexOf(RECOVER.preview),
+  );
+  assert.equal(w.h.sleeps.includes(OWN_COMMIT_WAIT_MS), false);
+
+  // The server did not answer at first: asked again while it waits.
+  let tries = 0;
+  const late: World = world({
+    over: {
+      state: () => (tries < 3 ? stagedState(G_FIRST) : undefined),
+      [RECOVER.commit]: () => {
+        if (tries < 3) throw { type: "busy" };
+        return undefined;
+      },
+    },
+  });
+  late.h.ops.settleOlderStages = async () => {
+    tries += 1;
+  };
+  assert.deepEqual(await late.run(), { kind: "done" });
+  assert.equal(tries, 3);
+  assert.equal(cmds(late.h, RECOVER.commit).length, 2);
+  assert.equal(late.reviews.length, 1);
+
+  // Never settled: the wait ends as for any commit on its way.
+  const never = world({
+    over: {
+      state: () => stagedState(G_FIRST),
+      [RECOVER.commit]: () => {
+        throw { type: "busy" };
+      },
+    },
+  });
+  assert.deepEqual(await never.run(), { kind: "busy", settling: true });
+  // Before the preview, at the start of the wait, then not in every look.
+  assert.equal(
+    count(never.h, "settleOlderStages"),
+    2 + OWN_COMMIT_WAIT_MAX_MS / OWN_COMMIT_SETTLE_MS - 1,
+  );
+});
+
+test("recovery: the wait for a commit of this device is ten seconds of the clock, however long each look takes", async () => {
+  // How long a read of the engine's state takes, and a round of settling.
+  for (const [read, settle] of [
+    [0, 0],
+    [900, 0],
+    [0, 3_000],
+    [700, 1_500],
+  ]) {
+    let first: number | null = null;
+    const settled: number[] = [];
+    const w: World = world({
+      over: {
+        state: () => {
+          if (first !== null) w.clock += read;
+          return stagedState(G_FIRST);
+        },
+        [RECOVER.commit]: () => {
+          first ??= w.clock;
+          throw { type: "busy" };
+        },
+      },
+    });
+    w.h.ops.settleOlderStages = async () => {
+      if (first === null) return;
+      settled.push(w.clock);
+      w.clock += settle;
+    };
+    assert.deepEqual(await w.run(), { kind: "busy", settling: true });
+    const took = w.clock - first!;
+    const look = read + settle + OWN_COMMIT_WAIT_MS;
+    const name = `${read} ${settle}: ${took}`;
+    assert.ok(took >= OWN_COMMIT_WAIT_MAX_MS, name);
+    assert.ok(took <= OWN_COMMIT_WAIT_MAX_MS + look + read, name);
+    assert.ok(settled.length >= 2, name);
+    for (let i = 1; i < settled.length; i++) {
+      assert.ok(
+        settled[i] - settled[i - 1] >= settle + OWN_COMMIT_SETTLE_MS,
+        name,
+      );
+    }
+  }
+  // The owner's time over the pages is none of it.
+  let open = false;
+  const slow: World = world({
+    over: {
+      state: () => (open ? stagedState(G_FIRST) : undefined),
+      [RECOVER.commit]: (n) => {
+        if (n > 3) return undefined;
+        w0();
+        open = true;
+        throw { type: "busy" };
+      },
+    },
+  });
+  const w0 = () => void (slow.clock += 60_000);
+  const { sleep } = slow.h.port;
+  slow.h.port.sleep = async (ms, signal) => {
+    open = false;
+    await sleep(ms, signal);
+  };
+  assert.deepEqual(await slow.run(), { kind: "done" });
+  assert.equal(cmds(slow.h, RECOVER.commit).length, 4);
+  // One commit after another: the ten seconds are for all of them.
+  let from: number | null = null;
+  let seen = 0;
+  const many: World = world({
+    over: {
+      state: () => {
+        if (from === null) return undefined;
+        many.clock += 500;
+        return ++seen % 3 === 0 ? undefined : stagedState(G_FIRST);
+      },
+      [RECOVER.commit]: () => {
+        from ??= many.clock;
+        throw { type: "busy" };
+      },
+    },
+  });
+  assert.deepEqual(await many.run(), { kind: "busy", settling: true });
+  assert.ok(many.clock - from! <= OWN_COMMIT_WAIT_MAX_MS + 2_000);
+  // A clock that is set back does not make it endless.
+  let looks = 0;
+  const back: World = world({
+    over: {
+      state: () => {
+        back.clock -= 1_000;
+        if (++looks > 100) back.abort.abort();
+        return stagedState(G_FIRST);
+      },
+      [RECOVER.commit]: () => {
+        throw { type: "busy" };
+      },
+    },
+  });
+  assert.deepEqual(await back.run(), { kind: "busy", settling: true });
+});
+
+test("recovery: a commit left staged in a poisoned group is not waited for", async () => {
+  const w = world({
+    over: {
+      state: () => {
+        const { staged_groups: _, ...poisoned } = stagedState(
+          G_LOST,
+          "poisoned",
+        );
+        return poisoned;
+      },
+      [PENDING_COMMIT]: () => ({ epoch: 2, commit_b64: "C" }),
+      [RECOVER.commit]: () => {
+        throw { type: "busy" };
+      },
+    },
+  });
+  assert.deepEqual(await w.run(), { kind: "busy" }, "a dialog, not a commit");
+  assert.equal(w.h.sleeps.includes(OWN_COMMIT_WAIT_MS), false);
+});
+
+test("recovery: a commit that stays on its way ends the wait, and the owner is told that, not of a dialog", async () => {
+  const w = world({
+    over: {
+      [RECOVER.commit]: () => {
+        throw { type: "busy" };
+      },
+      [PENDING_COMMIT]: () => ({ epoch: 2, commit_b64: "C" }),
+    },
+  });
+  assert.deepEqual(await w.run(), { kind: "busy", settling: true });
+  assert.equal(
+    w.h.sleeps.filter((ms) => ms === OWN_COMMIT_WAIT_MS).length,
+    OWN_COMMIT_WAIT_MAX_MS / OWN_COMMIT_WAIT_MS,
+  );
+  assert.equal(cmds(w.h, RECOVER.commit).length, 1);
+  assert.equal(w.entry(), null);
+  assert.deepEqual(w.signing, [true, false]);
+  // Stopped while it waits: nothing is asked for any more.
+  const s = world({ over: w.over });
+  const look = s.over[PENDING_COMMIT]!;
+  s.over[PENDING_COMMIT] = (n) => {
+    if (n === 2) s.abort.abort();
+    return look(n);
+  };
+  await assert.rejects(s.run(), { source: "client", reason: "aborted" });
+  assert.equal(cmds(s.h, RECOVER.commit).length, 1);
+});
+
+test("recovery: busy with no commit on its way is an open or declined dialog: asked once more, without a wait", async () => {
+  for (const over of [
+    {},
+    // What can't be read is no commit on its way.
+    {
+      [PENDING_COMMIT]: () => {
+        throw { type: "storage", code: "x" };
+      },
+    },
+  ]) {
+    const w = world({
+      over: {
+        ...over,
+        [RECOVER.commit]: () => {
+          throw { type: "busy" };
+        },
+      },
+    });
+    assert.deepEqual(await w.run(), { kind: "busy" });
+    assert.equal(cmds(w.h, RECOVER.commit).length, 2);
+    assert.equal(w.h.sleeps.includes(OWN_COMMIT_WAIT_MS), false);
+  }
+  // The commit ended just before it was looked for.
+  const ended = world({
+    over: {
+      [RECOVER.commit]: (n) => {
+        if (n === 1) throw { type: "busy" };
+        return undefined;
+      },
+    },
+  });
+  assert.deepEqual(await ended.run(), { kind: "done" });
+  assert.equal(ended.reviews.length, 1);
+});
+
+test("recovery: overtaken after the review, the owner is told that another device manages the channel; a list of this device is still nothing to recover", async () => {
+  const notNeeded = (n: number) => {
+    if (n > 1) throw { type: "recovery_not_needed" };
+    return undefined;
+  };
+  // The other device has not let this one into its group yet.
+  const noPlace = (n: number) => (n > 1 ? { outcome: "ask_admit" } : undefined);
+  for (const own of [false, true]) {
+    const other = lostList({
+      version: 5,
+      body: "other",
+      signature: "OTHER",
+      signer_device_id: own ? MY_DEV : "cc".repeat(16),
+    });
+    const want = own
+      ? { kind: "not_needed" }
+      : { kind: "other_device", deviceIds: [] };
+    // Refused by the server because the other list was there first.
+    const refused = world({
+      put: [{ landed: false, reply: res(409, { type: "Conflict" }) }],
+      over: { [RECOVER.preview]: notNeeded },
+    });
+    refused.over["GET seats"] = () => {
+      if (puts(refused.h).length > 0) refused.list = other;
+      return undefined;
+    };
+    assert.deepEqual(await refused.run(), want);
+    assert.equal(refused.signs, 1);
+    assert.equal(refused.entry(), null);
+    // Followed here while the review or the native pages were open, or the
+    // token is gone.
+    for (const error of [
+      { type: "recovery_refused_rollback", channel_id: CH },
+      { type: "recovery_refused_changed", channel_id: CH },
+      { type: "seat_list_behind", channel_id: CH, have: 4, need: 5 },
+      { type: "invalid_argument", field: "token" },
+    ]) {
+      const during = world({
+        over: {
+          [RECOVER.preview]: notNeeded,
+          [RECOVER.commit]: () => {
+            during.list = other;
+            throw error;
+          },
+        },
+      });
+      assert.deepEqual(await during.run(), want, error.type);
+      assert.equal(during.reviews.length, 1);
+      assert.equal(during.entry(), null);
+      assert.equal(puts(during.h).length, 0);
+    }
+    const outside = world({
+      over: {
+        [RECOVER.preview]: noPlace,
+        [RECOVER.commit]: () => {
+          outside.list = other;
+          throw { type: "recovery_refused_rollback", channel_id: CH };
+        },
+      },
+    });
+    assert.deepEqual(
+      await outside.run(),
+      own ? { kind: "asked_to_join" } : want,
+    );
+    // Signed in an earlier run, and refused when this one sent it again.
+    const resumed = world({
+      createFails: [{ source: "transport" }],
+      put: [{ landed: false, reply: res(409, { type: "Conflict" }) }],
+    });
+    assert.deepEqual(await resumed.run(), { kind: "pending", why: "network" });
+    resumed.over["GET seats"] = () => {
+      if (puts(resumed.h).length > 0) resumed.list = other;
+      return undefined;
+    };
+    resumed.over[RECOVER.preview] = () => {
+      if (resumed.record === null) throw { type: "recovery_not_needed" };
+      return undefined;
+    };
+    assert.deepEqual(await resumed.run(), want);
+    assert.equal(resumed.signs, 1);
+  }
+  // Nobody was asked anything: there was nothing to recover.
+  const first = world({
+    list: lostList({ signer_device_id: "cc".repeat(16) }),
+    over: {
+      [RECOVER.preview]: () => {
+        throw { type: "recovery_not_needed" };
+      },
+    },
+  });
+  assert.deepEqual(await first.run(), { kind: "not_needed" });
+});
+
+test("recovery: a refusal of the reviewed list starts over once; an old list that is really served is refused with its own reason", async () => {
+  for (const type of [
+    "recovery_refused_rollback",
+    "recovery_refused_changed",
+  ]) {
+    const refused = { type, channel_id: CH };
+    const said = { source: "native", error: refused };
+    // The fresh preview refuses what the server serves: no second review.
+    const served = world({
+      over: {
+        [RECOVER.preview]: (n) => {
+          if (n > 1) throw refused;
+          return undefined;
+        },
+        [RECOVER.commit]: () => {
+          throw refused;
+        },
+      },
+    });
+    await assert.rejects(served.run(), said);
+    assert.equal(served.reviews.length, 1);
+    // Refused after a second review too: said, not asked without end.
+    const again = world({
+      over: {
+        [RECOVER.commit]: () => {
+          throw refused;
+        },
+      },
+    });
+    await assert.rejects(again.run(), said);
+    assert.equal(again.reviews.length, 2);
+    // The list changed and can still be recovered here.
+    const once = world({
+      over: {
+        [RECOVER.commit]: (n) => {
+          if (n === 1) throw refused;
+          return undefined;
+        },
+      },
+    });
+    assert.deepEqual(await once.run(), { kind: "done" });
+    assert.equal(once.reviews.length, 2);
+    for (const w of [served, again]) {
+      assert.equal(puts(w.h).length, 0);
+      assert.equal(w.entry(), null);
+    }
+  }
+});
+
+test("recovery: what the engine answers instead of a review", async () => {
+  const at = (r: unknown, thrown = false) =>
+    world({
+      over: {
+        [RECOVER.preview]: (n) => {
+          if (n > 1) return undefined;
+          if (thrown) throw r;
+          return r;
+        },
+      },
+    });
+  assert.deepEqual(await at({ outcome: "ask_admit" }).run(), {
+    kind: "asked_to_join",
+  });
+  assert.deepEqual(await at({ type: "recovery_not_needed" }, true).run(), {
+    kind: "not_needed",
+  });
+  assert.deepEqual(
+    await at(
+      { type: "recovery_blocked_by_device", device_ids: ["cc", 7] },
+      true,
+    ).run(),
+    { kind: "other_device", deviceIds: ["cc"] },
+  );
+  assert.deepEqual(await at({ type: "busy" }, true).run(), { kind: "busy" });
+  await assert.rejects(at({ type: "recovery_refused_rollback" }, true).run());
+  const adopt = at({ outcome: "adopt_first" });
+  assert.deepEqual(await adopt.run(), { kind: "done" });
+  assert.equal(cmds(adopt.h, "e2ee_text_seat_list_verify").length, 2);
+});
+
+/** A refusal of the list itself, then of what it needs. */
+const refusal = (type: string, extra: Record<string, unknown> = {}) =>
+  res(400, { type, ...extra });
+
+test("recovery refused: NotOwner or no place at the write means another device manages it; the record is ended", async () => {
+  for (const reply of [
+    refusal("NotOwner"),
+    refusal("FailedValidation", {
+      error: "seat list signer device holds no leaf",
+    }),
+  ]) {
+    const w = world({ put: [{ landed: false, reply }] });
+    assert.deepEqual(await w.run(), { kind: "other_device", deviceIds: [] });
+    assert.equal(cmds(w.h, RECOVER.abandon).length, 1);
+    assert.equal(w.record, null);
+    assert.equal(w.entry(), null);
+    assert.equal(w.signs, 1, "never signed again");
+  }
+});
+
+test("recovery refused: NotOwner at the group is the same, and the list is never sent", async () => {
+  const w = world({
+    createFails: [
+      { source: "server", status: 403, type: "NotOwner", body: {} },
+    ],
+  });
+  assert.deepEqual(await w.run(), { kind: "other_device", deviceIds: [] });
+  assert.equal(puts(w.h).length, 0);
+  assert.equal(w.record, null);
+});
+
+test("recovery refused: a list that needs other bytes is ended, then reviewed again with who was removed", async () => {
+  const w = world({
+    put: [
+      {
+        landed: false,
+        reply: refusal("SeatListNamesRemovedUsers", { users: [BOB, 3] }),
+      },
+    ],
+  });
+  assert.deepEqual(await w.run(), { kind: "done" });
+  assert.deepEqual(w.noted, [[4, [BOB]]]);
+  assert.equal(cmds(w.h, RECOVER.abandon).length, 1);
+  assert.equal(w.signs, 2);
+  assert.deepEqual(
+    w.reviews.map((r) => r.restarted),
+    [false, true],
+  );
+  assert.equal(w.created.length, 2, "a second group for the second list");
+  const sent = puts(w.h).map(
+    (p) => (p.body as { signature: string }).signature,
+  );
+  assert.deepEqual(sent, ["OWN1", "OWN2"]);
+});
+
+test("control: a refusal after an unanswered send is read back before anything is dropped", async () => {
+  // The first PUT landed without an answer; its repeat is refused.
+  const w = world({
+    put: [
+      { landed: true, reply: "transport" },
+      { landed: false, reply: refusal("NotOwner") },
+    ],
+  });
+  assert.deepEqual(await w.run(), { kind: "done" });
+  assert.equal(cmds(w.h, RECOVER.abandon).length, 0);
+  // The read-back fails: nothing is dropped, the app keeps checking.
+  const b = world({
+    put: [
+      { landed: true, reply: "transport" },
+      { landed: false, reply: refusal("NotOwner") },
+    ],
+    over: { "GET seats": (n) => (n > 1 ? res(503) : undefined) },
+  });
+  assert.deepEqual(await b.run(), { kind: "pending", why: "read_back" });
+  assert.notEqual(b.record, null);
+  assert.equal(b.entry()?.ended, true, "it is never sent again");
+  b.over = {};
+  assert.deepEqual(await b.settle(), { kind: "landed" });
+});
+
+test("recovery: the daily limit of groups says when; the signed list stays for the resume", async () => {
+  const w = world({
+    createFails: [
+      {
+        source: "server",
+        status: 429,
+        type: "InSlowmode",
+        body: { retry_after: 7200 },
+      },
+    ],
+  });
+  assert.deepEqual(await w.run(), {
+    kind: "wait_until_tomorrow",
+    retryAfterMs: 7_200_000,
+  });
+  assert.equal(puts(w.h).length, 0);
+  assert.deepEqual(storedRecovery(w.h.port, CH), {
+    kind: "recovery",
+    sameSession: true,
+    discardable: true,
+  });
+  assert.deepEqual(await w.run(), { kind: "done" });
+  assert.equal(w.signs, 1);
+});
+
+test("recovery discard: ended first, then read, then abandoned; one that may have landed is kept", async () => {
+  const w = world({ createFails: [{ source: "transport" }] });
+  assert.deepEqual(await w.run(), { kind: "pending", why: "network" });
+  assert.deepEqual(pendingSeats(w.h.port, CH), {
+    kind: "seats",
+    reasonRequired: false,
+    discardable: true,
+  });
+  assert.deepEqual(await discardRecovery(w.h.ops, w.h.port, CH), {
+    discarded: true,
+  });
+  assert.equal(w.record, null);
+  assert.equal(w.entry(), null);
+  const s = await sentUnanswered(false);
+  assert.equal(storedRecovery(s.h.port, CH).discardable, false);
+  assert.deepEqual(await discardRecovery(s.h.ops, s.h.port, CH), {
+    discarded: false,
+    why: "maybe_accepted",
+  });
+  assert.notEqual(s.record, null);
+});
+
+test("recovery: rate limits alone never make the publish maybe-accepted", async () => {
+  const w = world({
+    put: [1, 2, 3].map(() => ({ landed: false, reply: res(429, null, 10) })),
+  });
+  assert.deepEqual(await w.run(), { kind: "pending", why: "network" });
+  assert.equal(w.entry()?.answer, "refused");
+  assert.equal(storedRecovery(w.h.port, CH).discardable, true);
+});
+
+test("recovery: a read-back and a discard stand back from any owner change, not only from a recovery", async () => {
+  const seen: unknown[] = [];
+  const h = harness({
+    routes: seatsRoutes([res(200)]),
+    invoke: {
+      e2ee_text_seat_list_verify: () => verdict([ME, BOB]),
+      e2ee_text_seat_list_sign: async () => {
+        seen.push(
+          recoveryRunning(h.port, CH),
+          await settleRecovery(h.ops, h.port, CH),
+          await discardRecovery(h.ops, h.port, CH),
+        );
+        return v3;
+      },
+      e2ee_text_state: () => nativeState([{ user_id: ME, device_id: MY_DEV }]),
+    },
+  });
+  await setSeats(h.ops, h.port, CH, [ME, BOB], 5);
+  assert.deepEqual(seen, [
+    true,
+    { kind: "running" },
+    { discarded: false, why: "busy" },
+  ]);
+  assert.equal(recoveryRunning(h.port, CH), false);
+});
+
+test("recovery: a run ends with its manager: no page is answered for nobody and the channel is free again", async () => {
+  const w = world();
+  let ask!: () => void;
+  const asked = new Promise<void>((r) => (ask = r));
+  const p = recoverChannel(w.h.ops, w.h.port, CH, {
+    signal: w.abort.signal,
+    retryBudget: 1,
+    review: () => {
+      ask();
+      return new Promise(() => undefined);
+    },
+    released: () => [],
+    noteReleased: () => undefined,
+    createGroup: async () => undefined,
+    signing: () => undefined,
+  });
+  await asked;
+  assert.equal(recoveryRunning(w.h.port, CH), true);
+  assert.deepEqual(await w.settle(), { kind: "running" });
+  w.abort.abort();
+  await assert.rejects(p, { reason: "aborted" });
+  assert.equal(w.cancels, 1);
+  assert.equal(w.signs, 0);
+  assert.equal(recoveryRunning(w.h.port, CH), false);
+});
+
+test("a stored protect or wipe is settled from the owner's click: nothing is signed, no wipe goes out", async () => {
+  const held = heldHistory();
+  const wipeList = wipeListOver(held);
+  const wipe = JSON.stringify({
+    v: 1,
+    op: "wipe",
+    signed: wipeList,
+    sent: true,
+  });
+  const settle = (h: Harness) => settleStoredChange(h.ops, h.port, CH, 2);
+  const at = (server: ReturnType<typeof historyServer>, entry: string) => {
+    _resetOwnerFlowsForTest();
+    const h = historyHarness(server);
+    h.store.set(publishStoreKey(ME, CH), entry);
+    return h;
+  };
+  const quiet = (h: Harness, name: string) => {
+    assert.equal(count(h, SIGN), 0, name);
+    assert.equal(posts(h).length, 0, name);
+    assert.equal(h.store.size, 0, name);
+  };
+  // A wipe that landed is followed, one that did not is dropped.
+  const landed = at(historyServer({ list: wipeList }), wipe);
+  await settle(landed);
+  assert.equal(verifiedBody(landed), wipeList.body);
+  quiet(landed, "landed");
+  const dropped = at(historyServer({ list: held }), wipe);
+  await settle(dropped);
+  assert.equal(count(dropped, VERIFY), 0);
+  quiet(dropped, "dropped");
+  // A protect: followed where it landed, else sent again as it was signed.
+  const g1 = boundaryGenesis(MSG1);
+  const protectEntry = (wiped: boolean) =>
+    JSON.stringify({ v: 2, op: "protect", geneses: [g1], wipe: wiped });
+  const done = at(historyServer({ list: g1 }), protectEntry(false));
+  await settle(done);
+  assert.equal(count(done, VERIFY), 1);
+  assert.equal(puts(done).length, 0);
+  quiet(done, "protect landed");
+  const again = at(historyServer(), protectEntry(false));
+  await settle(again);
+  assert.deepEqual(
+    puts(again).map((p) => p.body),
+    [{ seat_list: wireOf(g1) }],
+  );
+  quiet(again, "protect sent again");
+  const never = at(historyServer(), protectEntry(true));
+  await settle(never);
+  assert.equal(puts(never).length, 0, "a wipe is not sent again");
+  quiet(never, "protect with a wipe");
+  // Another device's list is there: the stored one is out of the way, which
+  // is all that was asked for.
+  const foreign = at(historyServer({ list: held }), protectEntry(false));
+  await settle(foreign);
+  quiet(foreign, "protect overtaken");
+  // Nothing stored: nothing to do.
+  _resetOwnerFlowsForTest();
+  const none = historyHarness(historyServer({ list: held }));
+  await settle(none);
+  assert.deepEqual(none.trace, []);
+});
+
+test("a stored change that can't be checked now stays stored, and the click ends", async () => {
+  const g1 = boundaryGenesis(MSG1);
+  const wipe = { v: 1, op: "wipe", signed: wipeListOver(heldHistory()) };
+  const plain = { v: 1, op: "protect", signed: genesis() };
+  const journal = { v: 2, op: "protect", geneses: [g1], wipe: false };
+  const lost = {
+    [`GET /channels/${CH}/seats`]: () => "transport" as const,
+    [`GET /channels/${CH}`]: () => "transport" as const,
+  };
+  const unsent = {
+    [`GET /channels/${CH}/seats`]: () => res(200, seatsBody(null)),
+    [`GET /channels/${CH}`]: () => res(200, { _id: CH, protected: false }),
+    [`PUT /channels/${CH}/protect`]: () => "transport" as const,
+  };
+  for (const [name, entry, routes] of [
+    ["wipe", { ...wipe, sent: true }, lost],
+    ["protect", plain, lost],
+    ["protect with history", journal, lost],
+    ["protect, not sent", plain, unsent],
+    ["protect with history, not sent", journal, unsent],
+  ] as [string, object, Parameters<typeof harness>[0]["routes"]][]) {
+    _resetOwnerFlowsForTest();
+    const h = harness({ routes });
+    const raw = JSON.stringify(entry);
+    h.store.set(publishStoreKey(ME, CH), raw);
+    await assert.rejects(
+      settleStoredChange(h.ops, h.port, CH, 2),
+      { source: "transport" },
+      name,
+    );
+    assert.equal(h.store.get(publishStoreKey(ME, CH)), raw, name);
+    assert.ok(h.sleeps.length >= 2, name);
+  }
+  // A change of the seats may need a reason: its own screen finishes it.
+  _resetOwnerFlowsForTest();
+  const seats = harness({ routes: lost });
+  seats.store.set(
+    publishStoreKey(ME, CH),
+    JSON.stringify({ v: 1, op: "seats", signed: genesis({ version: 2 }) }),
+  );
+  await assert.rejects(settleStoredChange(seats.ops, seats.port, CH, 2), {
+    source: "client",
+    reason: "publish_in_flight",
+  });
+  assert.equal(seats.calls.length, 0);
+  assert.equal(seats.store.size, 1);
 });

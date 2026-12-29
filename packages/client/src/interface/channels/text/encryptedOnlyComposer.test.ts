@@ -679,7 +679,9 @@ test("Composition: the block disables the editor and names the reason", () => {
   assert.ok(input.includes("latchVersion();"));
   assert.ok(input.includes("buildPlainWriteInput(client(), props.channel)"));
   assert.ok(
-    code(COMPOSITION).includes("blockedAction={encryptedOnlyBlockedAction()}"),
+    code(COMPOSITION).includes(
+      "blockedAction={protectedBlockedAction() ?? encryptedOnlyBlockedAction()}",
+    ),
   );
   // The guard writes signals: never from the composer's computations
   assert.ok(!COMPOSITION.includes("checkPlainWrite"));
@@ -786,9 +788,15 @@ test("MessageBox: the blocked notice has an action slot, a native button", () =>
   );
   assert.ok(
     blocked.includes(
-      '<Show when={props.blockedAction}> {(action) => ( <BlockedAction type="button" onClick={() => action().onClick()}>',
+      '</BlockedText> <Show when={props.blockedAction}> {(action) => ( <BlockedAction type="button" onClick={() => action().onClick()}>',
     ),
     blocked,
+  );
+  // Below the text where the two don't fit side by side.
+  assert.match(MESSAGE_BOX, /noPad: \{ true: \{[^}]*flexWrap: "wrap"/);
+  assert.match(
+    MESSAGE_BOX,
+    /const BlockedText = styled\("span", \{\s*base: \{\s*flex: "1 1 14rem",/,
   );
 });
 

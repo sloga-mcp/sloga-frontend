@@ -341,7 +341,7 @@ test("P2 refusals go through protectedNoticeForError, never .message", () => {
   const send = code(SEND_PROTECTED);
   assert.match(
     send,
-    /catch \(error\) \{ storageCalledFull\(channel\.id, error\); openModal\(\{ type: "error2", error: new Error\( protectedSendErrorText\(error, notice, files\.length > 0\), \), \}\); \}/,
+    /catch \(error\) \{ storageCalledFull\(channel\.id, error\); if \(waitsForRecovery\(error\)\) return; openModal\(\{ type: "error2", error: new Error\( protectedSendErrorText\(error, notice, files\.length > 0\), \), \}\); \}/,
   );
   assert.equal(
     (send.match(/protectedNotice\(\)/g) ?? []).length,
@@ -1861,6 +1861,7 @@ test("F4 the D10 maybe-unsent notice renders, dismissible per channel", () => {
 type ComposerLine =
   | { kind: "input" }
   | { kind: "notice"; notice: ProtectedNoticeKind; draftKept: boolean }
+  | { kind: "recovery"; draftKept: boolean }
   | { kind: "sending_blocked" };
 interface ComposerRules {
   protectedComposerLine(i: {
@@ -1868,6 +1869,7 @@ interface ComposerRules {
     state: ProtectedShieldState | null;
     notice: ProtectedNoticeKind;
     hasDraft: boolean;
+    recoveryStands?: boolean;
   }): ComposerLine;
   composerReviewOffered(
     view: ProtectedChannelView | null | undefined,
@@ -2042,6 +2044,65 @@ test("U4 the input exists only in the protected or grace state; loading fails cl
   );
 });
 
+test("a recovery that stands still is what the composer says, whatever else the shield does", async () => {
+  const { protectedComposerLine } = await loadRules();
+  for (const state of PROTECTED_SHIELD_STATES) {
+    const { composer: mode, notice } = shieldPresentation(state);
+    for (const hasDraft of [false, true]) {
+      const line = protectedComposerLine({
+        mode,
+        state,
+        notice: notice ?? "recovering",
+        hasDraft,
+        recoveryStands: true,
+      });
+      assert.deepEqual(
+        line,
+        mode === "enabled"
+          ? { kind: "input" }
+          : { kind: "recovery", draftKept: hasDraft },
+        state,
+      );
+    }
+  }
+  // The device that managed the channel is gone: a red state, and still this.
+  const gone = explainShield(
+    inputs({ seatListError: "signer_gone", recoveryOpen: true }),
+  );
+  assert.equal(gone?.state, "unverified");
+  const all = code(COMPOSITION);
+  assert.ok(
+    all.includes(
+      "const recoveryStands = useRecoveryStands(() => " +
+        "protectedChannel() ? props.channel.id : undefined, );",
+    ),
+  );
+  assert.ok(
+    all.includes(
+      "const protectedBlockedAction = () => recoveryStands() && protectedBlockedText() " +
+        "? { label: recoveryCopy.openSettings(), onClick: () => openModal({ " +
+        'type: "settings", config: "channel", context: props.channel, page: "protected", }), } ' +
+        ": undefined;",
+    ),
+  );
+  assert.ok(
+    all.includes(
+      'case "recovery": return line.draftKept ' +
+        "? `${recoveryCopy.unfinished()} ${composerCopy.draftKept()}` " +
+        ": recoveryCopy.unfinished();",
+    ),
+  );
+});
+
+test("a send that met the start of a recovery opens no error dialog", () => {
+  assert.ok(
+    code(COMPOSITION).includes(
+      "catch (error) { storageCalledFull(channel.id, error); " +
+        "if (waitsForRecovery(error)) return; openModal({",
+    ),
+  );
+});
+
 test("U4 the composer reads the line, with the channel's name for the notice", () => {
   const blocked = code(
     COMPOSITION.slice(
@@ -2056,7 +2117,8 @@ test("U4 the composer reads the line, with the channel's name for the notice", (
       "const line = protectedComposerLine({ mode, " +
         "state: protectedShield()?.state ?? null, " +
         "notice: protectedNotice(), " +
-        'hasDraft: mode === "disabled" && !!draft().content?.trim(), });',
+        'hasDraft: mode === "disabled" && !!draft().content?.trim(), ' +
+        "recoveryStands: recoveryStands(), });",
     ),
     `protectedBlockedText does not read the line: ${blocked}`,
   );

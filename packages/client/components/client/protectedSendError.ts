@@ -30,6 +30,20 @@ export function toProtectedSendError(error: unknown): ProtectedSendError {
     : new ProtectedSendError(error);
 }
 
+/**
+ * True while this device's own recovery of the channel is not finished: the
+ * app or native refused before anything was encrypted. The message is
+ * neither failed nor lost, it waits.
+ */
+export function waitsForRecovery(error: unknown): boolean {
+  if (!isProtectedSendError(error)) return false;
+  const { source, error: native } = (error.failure ?? {}) as {
+    source?: unknown;
+    error?: { type?: unknown } | null;
+  };
+  return source === "native" && native?.type === "recovery_pending";
+}
+
 /** True for a protected send rejection (also across realms, by name). */
 export function isProtectedSendError(
   error: unknown,

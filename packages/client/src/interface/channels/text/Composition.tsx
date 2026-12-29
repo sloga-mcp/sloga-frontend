@@ -71,9 +71,13 @@ import {
   messageCopy,
   noticeCopy,
   panelCopy,
+  recoveryCopy,
   rowStateCopy,
 } from "@revolt/client/protectedCopy";
-import { isProtectedSendError } from "@revolt/client/protectedSendError";
+import {
+  isProtectedSendError,
+  waitsForRecovery,
+} from "@revolt/client/protectedSendError";
 import {
   type ProtectedAction,
   type ProtectedComposerMode,
@@ -147,6 +151,7 @@ import {
   zipJobs,
 } from "@revolt/ui";
 import { SnackbarContext } from "@revolt/ui/components/design/Snackbar";
+import { useRecoveryStands } from "@revolt/ui/components/features/protected/ProtectedRecoveryCard";
 import { ProtectedShieldIcon } from "@revolt/ui/components/features/protected/ProtectedShieldIcon";
 import { expandTrailingEmoticon } from "@revolt/ui/components/features/texteditor/emoticonExpansion";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
@@ -1053,6 +1058,30 @@ export function MessageComposition(props: Props) {
   };
 
   /**
+   * The owner's own recovery of this channel is signed and not sent: nothing
+   * goes on before the owner continues or discards it. Whatever else the
+   * shield has to say, that is what to do here.
+   */
+  const recoveryStands = useRecoveryStands(() =>
+    protectedChannel() ? props.channel.id : undefined,
+  );
+
+  /** The way to the two buttons for it, shown beside the text */
+  const protectedBlockedAction = () =>
+    recoveryStands() && protectedBlockedText()
+      ? {
+          label: recoveryCopy.openSettings(),
+          onClick: () =>
+            openModal({
+              type: "settings",
+              config: "channel",
+              context: props.channel,
+              page: "protected",
+            }),
+        }
+      : undefined;
+
+  /**
    * Composer notice on a protected channel whose shield is not `protected`
    * (design 9.1): re-securing (the draft is kept), no seat, not available
    * on this device (or E2EE off on this desktop, product choice 6; or
@@ -1069,12 +1098,17 @@ export function MessageComposition(props: Props) {
       state: protectedShield()?.state ?? null,
       notice: protectedNotice(),
       hasDraft: mode === "disabled" && !!draft().content?.trim(),
+      recoveryStands: recoveryStands(),
     });
     switch (line.kind) {
       case "input":
         return undefined;
       case "sending_blocked":
         return composerCopy.sendingBlocked();
+      case "recovery":
+        return line.draftKept
+          ? `${recoveryCopy.unfinished()} ${composerCopy.draftKept()}`
+          : recoveryCopy.unfinished();
       case "notice": {
         const notice = noticeCopy(
           line.notice,
@@ -2388,6 +2422,9 @@ export function MessageComposition(props: Props) {
       await state.draft.sendDraft(client(), channel);
     } catch (error) {
       storageCalledFull(channel.id, error);
+      // The channel's recovery began as this was sent. Nothing went wrong:
+      // the message is back in the composer or in a row that says it waits
+      if (waitsForRecovery(error)) return;
       openModal({
         type: "error2",
         error: new Error(
@@ -4032,7 +4069,7 @@ export function MessageComposition(props: Props) {
         }
         sendingAllowed={sendingAllowed()}
         blockedText={blockedText()}
-        blockedAction={encryptedOnlyBlockedAction()}
+        blockedAction={protectedBlockedAction() ?? encryptedOnlyBlockedAction()}
         autoCompleteSearchSpace={searchSpace}
         updateDraftSelection={(start, end) =>
           state.draft.setSelection(props.channel.id, start, end)
@@ -4215,6 +4252,7 @@ function protectedSendErrorUi(
 type ProtectedComposerLine =
   | { kind: "input" }
   | { kind: "notice"; notice: ProtectedNoticeKind; draftKept: boolean }
+  | { kind: "recovery"; draftKept: boolean }
   | { kind: "sending_blocked" };
 
 /**
@@ -4223,14 +4261,20 @@ type ProtectedComposerLine =
  * exists only when it is `enabled` (the `protected` state). A loading
  * shield arrives as `disabled` with state null.
  * @param i The composer mode, the shield state (null while loading), the
- *   shield's notice and whether the draft holds text
+ *   shield's notice, whether the draft holds text and whether a recovery
+ *   stands still until the owner continues or discards it
  */
 function protectedComposerLine(i: {
   mode: ProtectedComposerMode;
   state: ProtectedShieldState | null;
   notice: ProtectedNoticeKind;
   hasDraft: boolean;
+  recoveryStands: boolean;
 }): ProtectedComposerLine {
+  // Outranks every reason there is no input, and never opens one
+  if (i.recoveryStands === true && i.mode !== "enabled") {
+    return { kind: "recovery", draftKept: i.hasDraft };
+  }
   switch (i.mode) {
     case "enabled":
       return { kind: "input" };

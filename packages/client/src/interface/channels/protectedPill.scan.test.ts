@@ -47,6 +47,11 @@ import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import {
+  type RecoveryOfferInputs,
+  recoveryOffer,
+} from "../../../components/client/protectedResecurePolicy.ts";
+
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const CLIENT_ROOT = resolve(HERE, "../../..");
 const SHIELD_PATH = resolve(
@@ -431,7 +436,7 @@ describe("P4 error path", () => {
       /protectedNoticeForError\(error, \{ op: "owner" \}\)/,
       "object ctx, op owner",
     );
-    assert.match(body, /errorUiCopy\(answer\)/);
+    assert.match(body, /errorUiCopy\(answer, \{ failure: error \}\)/);
     assert.doesNotMatch(PILL_CODE, /\.message\b/);
     assert.doesNotMatch(PILL_CODE, /String\(error\)/);
   });
@@ -544,7 +549,6 @@ const noticeDisplay = fn<(n: unknown, ctx: Record<string, unknown>) => unknown>(
   "pillOwnerNoticeDisplay",
 );
 const signerLost = fn<(v: AnyView) => string | null>("pillSignerLost");
-const recover = fn<(v: AnyView, self: Self) => boolean>("pillRecoverOffered");
 const escalation =
   fn<(s: string | null, r: unknown) => { note: unknown; action: unknown }>(
     "pillEscalation",
@@ -762,7 +766,15 @@ describe("P7 S2 pure decisions (U2)", () => {
     assert.equal(signerLost(null), null);
   });
 
+  // The rule is the shared `recoveryOffer`; here on an app or a server
+  // without the recovery flow, where `old` is the button the pill draws.
   it("recover: only the owner user, only on ANOTHER device", () => {
+    const recover = (view: AnyView, s: Self) =>
+      recoveryOffer({
+        serverGroup: view?.serverGroup ?? null,
+        selfUserId: s.userId,
+        selfDeviceId: s.deviceId,
+      } as unknown as RecoveryOfferInputs).kind === "old";
     const self = { userId: "U1", deviceId: "D-OTHER" };
     assert.equal(recover(lostView(lost()), self), true);
     // another user (not the owner): never
@@ -937,7 +949,22 @@ describe("P8 S2 wiring (U2)", () => {
     );
     assert.match(
       PILL_CODE,
-      /const recoverOffered = \(\) =>\s*full\(\) && pillRecoverOffered\(view\(\), selfIds\(\)\);/,
+      /const recovery = createMemo\(\(\) => readRecoveryOffer\(ui\(\), props\.channel\.id\)\);/,
+    );
+    assert.match(
+      PILL_CODE,
+      /const recoverOffered = \(\) => full\(\) && recovery\(\)\.kind === "old";/,
+    );
+    // everything else recovery offers is the shared card's, once, and the
+    // signer-lost line steps aside for it
+    assert.equal(count(PILL_CODE, /<ProtectedRecoveryCard\b/g), 1);
+    assert.match(
+      PILL_CODE,
+      /<ProtectedRecoveryCard\s+channel=\{props\.channel\}\s+reasonShown=\{notice\(\) === "signer_gone"\}\s+disabled=\{busyOp\(\) !== null\}\s*\/>/,
+    );
+    assert.match(
+      PILL_CODE,
+      /const signerLost = \(\) =>\s*recoveryCovers\(recovery\(\)\)\.signerLine \? null : pillSignerLost\(view\(\)\);/,
     );
     assert.match(
       PILL_CODE,
@@ -1047,7 +1074,13 @@ describe("FXU poisoned notice ctx", () => {
     assert.equal(enclosingShow(PILL_CODE, at), "<Show when={notice()}>");
     assert.match(
       PILL_CODE.slice(at),
-      /^noticeCopy\(kind\(\), null, null, channelName\(\), \{\s*signingDevice: signingDevice\(\),\s*\}\)\}/,
+      /^noticeCopy\(kind\(\), null, null, channelName\(\), \{\s*signingDevice: signingDevice\(\),\s*ownerUser: ownerUser\(\),\s*signerUnlisted: readSignerUnlisted\(\s*ui\(\),\s*props\.channel\.id,?\s*\),\s*\}\)\}/,
+    );
+    // who reads "the device that managed this channel": the server's owner,
+    // from the server object, never a guess from a seat list
+    assert.match(
+      PILL_CODE,
+      /const ownerUser = \(\) => \{\s*const self = client\(\)\?\.user\?\.id;\s*return self !== undefined && props\.channel\.server\?\.ownerId === self;\s*\};/,
     );
     // one rule read, one ctx; the lost-signer line takes no shield notice
     assert.equal(count(PILL_CODE, /\bsigningDeviceOf\(/g), 1);

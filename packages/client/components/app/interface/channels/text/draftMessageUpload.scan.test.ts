@@ -215,7 +215,9 @@ test("paused: label, reason, resumable, then Resume and Discard", () => {
 
 test("native buttons with class names, never a styled component", () => {
   const buttons = ROW.match(/<button\b[^>]*>/g) ?? [];
-  assert.equal(buttons.length, 3);
+  // Cancel, Resume, Discard, the way to a channel's recovery, and Retry on a
+  // message that waited for one.
+  assert.equal(buttons.length, 5);
   for (const button of buttons) {
     assert.ok(button.includes('type="button"'), button);
     assert.ok(button.includes("class={uploadButton}"), button);
@@ -257,7 +259,7 @@ test("failed rows say what they said before", () => {
   );
   assert.ok(
     code.includes(
-      'sendStatus={ props.draft.status === "sending" || uploading() || paused() ? "sending" : "failed" }',
+      'sendStatus={ props.draft.status === "sending" || uploading() || paused() || waiting() ? "sending" : "failed" }',
     ),
   );
   // Its stored errors: the base mapping with one line added, a large file

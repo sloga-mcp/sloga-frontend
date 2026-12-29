@@ -8091,6 +8091,7 @@ msgid "The server may already have this change, so it can't be discarded."
 msgstr "The server may already have this change, so it can't be discarded."
 
 #: components/app/interface/settings/channel/protected/ProtectedChannelSettings.tsx
+#: components/client/protectedCopy.ts
 #: components/modal/modals/ProtectedSeatPicker.tsx
 msgid "This change couldn't be stored on this device, so it wasn't sent. Try again."
 msgstr "This change couldn't be stored on this device, so it wasn't sent. Try again."
@@ -8658,6 +8659,14 @@ msgstr "Owner"
 #: components/client/protectedCopy.ts
 msgid "Saving the member list. You can make more changes when this finishes."
 msgstr "Saving the member list. You can make more changes when this finishes."
+
+#: components/client/protectedCopy.ts
+msgid "Saving who can see older messages. This can take up to a minute."
+msgstr "Saving who can see older messages. This can take up to a minute."
+
+#: components/client/protectedCopy.ts
+msgid "Sloga is still finishing hiding older messages. Try again in a moment."
+msgstr "Sloga is still finishing hiding older messages. Try again in a moment."
 
 #: components/client/protectedCopy.ts
 msgid "Seats updated."
@@ -10195,6 +10204,7 @@ msgstr "Messages here can be translated on this device after you download a lang
 msgid "Language packs (beta)"
 msgstr "Language packs (beta)"
 
+#: components/app/interface/channels/text/DraftMessage.tsx
 #: components/app/menus/DraftMessageContextMenu.tsx
 msgid "Retry sending"
 msgstr "Retry sending"
@@ -12453,6 +12463,18 @@ msgid "The owner's account is unavailable. Messages are paused."
 msgstr "The owner's account is unavailable. Messages are paused."
 
 #: components/client/protectedCopy.ts
+msgid "The device that managed this channel is no longer in your device list. Messages are paused."
+msgstr "The device that managed this channel is no longer in your device list. Messages are paused."
+
+#: components/client/protectedCopy.ts
+msgid "Sloga can't confirm the device that managed this channel. Messages are paused."
+msgstr "Sloga can't confirm the device that managed this channel. Messages are paused."
+
+#: components/client/protectedCopy.ts
+msgid "Messages are paused until the owner restores this channel."
+msgstr "Messages are paused until the owner restores this channel."
+
+#: components/client/protectedCopy.ts
 msgid "Your other device isn't on this channel's list of signing devices, so it can't take over. Sign from a listed device to add it."
 msgstr "Your other device isn't on this channel's list of signing devices, so it can't take over. Sign from a listed device to add it."
 
@@ -12623,6 +12645,10 @@ msgid "Ownership can't be recovered on this device right now."
 msgstr "Ownership can't be recovered on this device right now."
 
 #: components/client/protectedCopy.ts
+msgid "This channel can't be recovered on this device. Its member list didn't pass a security check."
+msgstr "This channel can't be recovered on this device. Its member list didn't pass a security check."
+
+#: components/client/protectedCopy.ts
 msgid "This reason can't be used. Check it and try again."
 msgstr "This reason can't be used. Check it and try again."
 
@@ -12769,6 +12795,10 @@ msgid "Listed among the earlier, unprotected messages."
 msgstr "Listed among the earlier, unprotected messages."
 
 #: components/client/protectedCopy.ts
+msgid "Sent before this channel was protected. This device couldn't check when that was."
+msgstr "Sent before this channel was protected. This device couldn't check when that was."
+
+#: components/client/protectedCopy.ts
 msgid "This channel's member list uses an older format, so its signing devices can't be changed yet. Try again later."
 msgstr "This channel's member list uses an older format, so its signing devices can't be changed yet. Try again later."
 
@@ -12791,6 +12821,222 @@ msgstr "This channel names its owner devices. Update that list to move ownership
 #: components/client/protectedCopy.ts
 msgid "This change was refused because it isn't valid for this channel."
 msgstr "This change was refused because it isn't valid for this channel."
+
+#: components/client/protectedCopy.ts
+msgid "Another of your devices manages this channel. Use it, or remove it from your account if you no longer have it."
+msgstr "Another of your devices manages this channel. Use it, or remove it from your account if you no longer have it."
+
+#: components/client/protectedCopy.ts
+msgid "{device} manages this channel. Use it, or remove it from your account if you no longer have it."
+msgstr "{device} manages this channel. Use it, or remove it from your account if you no longer have it."
+
+#: components/client/protectedCopy.ts
+msgid "These devices manage this channel: {list}. Use one of them, or remove them from your account if you no longer have them."
+msgstr "These devices manage this channel: {list}. Use one of them, or remove them from your account if you no longer have them."
+
+#: components/client/protectedCopy.ts
+msgid "This channel was re-secured too many times today. Try again tomorrow."
+msgstr "This channel was re-secured too many times today. Try again tomorrow."
+
+#: components/client/protectedCopy.ts
+msgid "The server's record of this channel doesn't match this device yet. Sloga will check again."
+msgstr "The server's record of this channel doesn't match this device yet. Sloga will check again."
+
+#: components/client/protectedCopy.ts
+msgid "Continue recovery"
+msgstr "Continue recovery"
+
+#: components/client/protectedCopy.ts
+msgid "Recovery of this channel isn't finished. Continue to send it again."
+msgstr "Recovery of this channel isn't finished. Continue to send it again."
+
+#: components/client/protectedCopy.ts
+msgid "Recovery of this channel isn't finished. Open channel settings to continue or discard it."
+msgstr "Recovery of this channel isn't finished. Open channel settings to continue or discard it."
+
+#: components/client/protectedCopy.ts
+msgid "Discard this recovery"
+msgstr "Discard this recovery"
+
+#: components/client/protectedCopy.ts
+msgid "Recovering this channel…"
+msgstr "Recovering this channel…"
+
+#: components/client/protectedCopy.ts
+msgid "An earlier change to this channel hasn't finished saving. Finish or discard it in this channel's settings first."
+msgstr "An earlier change to this channel hasn't finished saving. Finish or discard it in this channel's settings first."
+
+#: components/client/protectedCopy.ts
+msgid "An earlier change to this channel hasn't finished saving, so the channel can't be recovered yet."
+msgstr "An earlier change to this channel hasn't finished saving, so the channel can't be recovered yet."
+
+#: components/client/protectedCopy.ts
+msgid "#{name}: {text}"
+msgstr "#{name}: {text}"
+
+#: components/client/protectedCopy.ts
+msgid "This device now manages this channel."
+msgstr "This device now manages this channel."
+
+#: components/client/protectedCopy.ts
+msgid "Nobody can send messages here yet. This channel's settings say what to do."
+msgstr "Nobody can send messages here yet. This channel's settings say what to do."
+
+#: components/client/protectedCopy.ts
+msgid "Nobody can send messages here yet. Sloga is still checking whether this device can finish setting up the channel."
+msgstr "Nobody can send messages here yet. Sloga is still checking whether this device can finish setting up the channel."
+
+#: components/client/protectedCopy.ts
+msgid "Nobody can send messages here yet because this device can't finish setting up the channel. You need the Sloga app on another computer. A phone or a browser won't work."
+msgstr "Nobody can send messages here yet because this device can't finish setting up the channel. You need the Sloga app on another computer. A phone or a browser won't work."
+
+#: components/client/protectedCopy.ts
+msgid "Open the Sloga app on the other computer. If you have to set it up first, choose Start fresh, not a recovery code."
+msgstr "Open the Sloga app on the other computer. If you have to set it up first, choose Start fresh, not a recovery code."
+
+#: components/client/protectedCopy.ts
+msgid "On that computer, remove this device in Settings > Encryption."
+msgstr "On that computer, remove this device in Settings > Encryption."
+
+#: components/client/protectedCopy.ts
+msgid "Recover this channel on that computer."
+msgstr "Recover this channel on that computer."
+
+#: components/client/protectedCopy.ts
+msgid "Any other channels this device manages will pause until you recover them there too."
+msgstr "Any other channels this device manages will pause until you recover them there too."
+
+#: components/client/protectedCopy.ts
+msgid "Another confirmation is open, or you just declined one. Wait 30 seconds, then try again."
+msgstr "Another confirmation is open, or you just declined one. Wait 30 seconds, then try again."
+
+#: components/client/protectedCopy.ts
+msgid "This device is still finishing another change. Try again in a moment."
+msgstr "This device is still finishing another change. Try again in a moment."
+
+#: components/client/protectedCopy.ts
+msgid "This channel doesn't need to be recovered."
+msgstr "This channel doesn't need to be recovered."
+
+#: components/client/protectedCopy.ts
+msgid "Open this channel on another of your devices to let this one in."
+msgstr "Open this channel on another of your devices to let this one in."
+
+#: components/client/protectedCopy.ts
+msgid "The channel changed before the recovery finished. Start again."
+msgstr "The channel changed before the recovery finished. Start again."
+
+#: components/client/protectedCopy.ts
+msgid "A protected channel changed before its recovery was finished, so the recovery was canceled. To see which one, open the server's settings and choose Protected channels."
+msgstr "A protected channel changed before its recovery was finished, so the recovery was canceled. To see which one, open the server's settings and choose Protected channels."
+
+#: components/client/protectedCopy.ts
+msgid "This channel changed before the recovery was finished, so the recovery was canceled. If messages are still paused, recover the channel again."
+msgstr "This channel changed before the recovery was finished, so the recovery was canceled. If messages are still paused, recover the channel again."
+
+#: components/client/protectedCopy.ts
+msgid "This channel changed before the recovery was finished, so the recovery was canceled. The channel is working again."
+msgstr "This channel changed before the recovery was finished, so the recovery was canceled. The channel is working again."
+
+#: components/client/protectedCopy.ts
+msgid "New members of a protected channel still can't read earlier messages. If you want them to, turn that on again in the channel's settings."
+msgstr "New members of a protected channel still can't read earlier messages. If you want them to, turn that on again in the channel's settings."
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "This message is still waiting. You can send it again now."
+msgstr "This message is still waiting. You can send it again now."
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "This message may already have been sent. Check the channel before you write it again."
+msgstr "This message may already have been sent. Check the channel before you write it again."
+
+#: components/app/interface/channels/text/DraftMessage.tsx
+msgid "This message is waiting until you can send in this channel again."
+msgstr "This message is waiting until you can send in this channel again."
+
+#: components/client/protectedCopy.ts
+msgid "Couldn't reach the server, so the recovery isn't finished. Continue it when you're back online."
+msgstr "Couldn't reach the server, so the recovery isn't finished. Continue it when you're back online."
+
+#: components/client/protectedCopy.ts
+msgid "The recovery was sent. Sloga is checking that the server has it."
+msgstr "The recovery was sent. Sloga is checking that the server has it."
+
+#: components/client/protectedCopy.ts
+msgid "The recovery was stopped. Try again."
+msgstr "The recovery was stopped. Try again."
+
+#: components/client/protectedCopy.ts
+msgid "Couldn't read your device list. Check your connection and try again."
+msgstr "Couldn't read your device list. Check your connection and try again."
+
+#: components/client/protectedCopy.ts
+msgid "The server didn't accept the recovery. Try again later."
+msgstr "The server didn't accept the recovery. Try again later."
+
+#: components/client/protectedCopy.ts
+msgid "The server has no member list for this channel, so there is nothing to recover."
+msgstr "The server has no member list for this channel, so there is nothing to recover."
+
+#: components/client/protectedCopy.ts
+msgid "The recovery didn't finish. Try again."
+msgstr "The recovery didn't finish. Try again."
+
+#: components/client/protectedCopy.ts
+msgid "Check who stays in this channel"
+msgstr "Check who stays in this channel"
+
+#: components/client/protectedCopy.ts
+msgid "These people are on this channel's member list. Uncheck anyone you don't know. You'll confirm the full list in the next step."
+msgstr "These people are on this channel's member list. Uncheck anyone you don't know. You'll confirm the full list in the next step."
+
+#: components/client/protectedCopy.ts
+msgid "The member list changed, so it has to be checked again."
+msgstr "The member list changed, so it has to be checked again."
+
+#: components/client/protectedCopy.ts
+msgid "This device doesn't know the device that last signed this list, so it can't check who signed it. Look at every person carefully."
+msgstr "This device doesn't know the device that last signed this list, so it can't check who signed it. Look at every person carefully."
+
+#: components/client/protectedCopy.ts
+msgid "This device doesn't know {name}, the device that last signed this list, so it can't check who signed it. Look at every person carefully."
+msgstr "This device doesn't know {name}, the device that last signed this list, so it can't check who signed it. Look at every person carefully."
+
+#: components/client/protectedCopy.ts
+msgid "Afterward, only this device can manage this channel."
+msgstr "Afterward, only this device can manage this channel."
+
+#: components/client/protectedCopy.ts
+msgid "Added since this device last checked"
+msgstr "Added since this device last checked"
+
+#: components/client/protectedCopy.ts
+msgid "Already on this device's list"
+msgstr "Already on this device's list"
+
+#: components/client/protectedCopy.ts
+msgid "Not on the server's list now"
+msgstr "Not on the server's list now"
+
+#: components/client/protectedCopy.ts
+msgid "These people were on the list this device last checked. The server's list doesn't have them now, so they won't have access after the recovery. To give someone access again, add them to the channel afterward. They may have to join the server again first. If you didn't expect this, cancel and check."
+msgstr "These people were on the list this device last checked. The server's list doesn't have them now, so they won't have access after the recovery. To give someone access again, add them to the channel afterward. They may have to join the server again first. If you didn't expect this, cancel and check."
+
+#: components/client/protectedCopy.ts
+msgid "Names and usernames come from the app and the Sloga server and can be copied or look alike. Check the id."
+msgstr "Names and usernames come from the app and the Sloga server and can be copied or look alike. Check the id."
+
+#: components/client/protectedCopy.ts
+msgid "Same or nearly the same name as another person in this list"
+msgstr "Same or nearly the same name as another person in this list"
+
+#: components/client/protectedCopy.ts
+msgid "Same or nearly the same username as another person in this list"
+msgstr "Same or nearly the same username as another person in this list"
+
+#: components/client/protectedCopy.ts
+msgid "Same or nearly the same name and username as another person in this list"
+msgstr "Same or nearly the same name and username as another person in this list"
 
 #. Protected channel state
 #: components/client/protectedCopy.ts
@@ -14926,6 +15172,42 @@ msgstr "Unknown Server"
 #: components/ui/components/features/profiles/ProfileRespect.tsx
 msgid "Unknown user"
 msgstr "Unknown user"
+
+#: components/client/protectedCopy.ts
+msgid "Starts unchecked because the server says this person no longer has a seat."
+msgstr "Starts unchecked because the server says this person no longer has a seat."
+
+#: components/client/protectedCopy.ts
+msgid "People who will lose access: {count}"
+msgstr "People who will lose access: {count}"
+
+#: components/client/protectedCopy.ts
+msgid "People who won't have access afterward: {total} ({unchecked} unchecked, {missing} not on the server's list)"
+msgstr "People who won't have access afterward: {total} ({unchecked} unchecked, {missing} not on the server's list)"
+
+#: components/client/protectedCopy.ts
+msgid "Everyone on the list keeps access."
+msgstr "Everyone on the list keeps access."
+
+#: components/client/protectedCopy.ts
+msgid "Nobody is removed from the member list."
+msgstr "Nobody is removed from the member list."
+
+#: components/client/protectedCopy.ts
+msgid "any number"
+msgstr "any number"
+
+#: components/client/protectedCopy.ts
+msgid "Devices each person can read the channel on: {devices} ({before} before). Anyone who uses more devices will lose access on some of them."
+msgstr "Devices each person can read the channel on: {devices} ({before} before). Anyone who uses more devices will lose access on some of them."
+
+#: components/client/protectedCopy.ts
+msgid "Devices each person can read the channel on: {devices} (the server's list says {listed}). Anyone who uses more devices will lose access on some of them."
+msgstr "Devices each person can read the channel on: {devices} (the server's list says {listed}). Anyone who uses more devices will lose access on some of them."
+
+#: components/client/protectedCopy.ts
+msgid "Devices each person can read the channel on: {devices} ({before} before, the server's list says {listed}). Anyone who uses more devices will lose access on some of them."
+msgstr "Devices each person can read the channel on: {devices} ({before} before, the server's list says {listed}). Anyone who uses more devices will lose access on some of them."
 
 #: components/app/interface/channels/text/SoftResMessage.tsx
 msgid "Unlock"

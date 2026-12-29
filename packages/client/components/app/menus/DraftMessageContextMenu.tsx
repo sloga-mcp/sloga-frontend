@@ -49,42 +49,17 @@ interface Props {
 }
 
 /**
- * Context menu for draft messages
+ * Retry of a message the outbox still holds, for its menu and its row
+ * @param props The message and its channel
+ * @returns Function that sends it again
  */
-export function DraftMessageContextMenu(props: Props) {
+export function useDraftRetry(props: Props): () => void {
   const { t } = useLingui();
   const state = useState();
   const client = useClient();
   const e2ee = useE2EE();
   const { openModal } = useModals();
   const protectedShield = useProtectedShield(() => props.channel.id);
-
-  // A send refused before it went out (not encrypted, or files waiting for
-  // a text message) is cancelled rather than deleted: nobody received it.
-  // Files waiting for text are refused again as they are, so they offer no
-  // retry.
-  const actions = () => draftRowActions(props.draft.error);
-
-  // Refused for a peer who may have left Encrypted-only: "Send anyway"
-  // confirms the peer and sends it again, in place of a retry that would
-  // be refused the same way
-  const resend = () => {
-    latchVersion();
-    return failedRowSend(
-      props.draft.error,
-      latchedForClient(client().user?.id),
-    );
-  };
-
-  /**
-   * Confirm the peer, then send the message again
-   */
-  function sendAnyway() {
-    const peerId = dmPeerId(client(), props.channel);
-    if (!peerId) return;
-    confirmPeerChanged(peerId, client().user?.id);
-    retrySend();
-  }
 
   /**
    * Why the files a retry would upload are refused on a protected channel, in
@@ -217,6 +192,46 @@ export function DraftMessageContextMenu(props: Props) {
         }
       },
     );
+  }
+
+  return retrySend;
+}
+
+/**
+ * Context menu for draft messages
+ */
+export function DraftMessageContextMenu(props: Props) {
+  const { t } = useLingui();
+  const state = useState();
+  const client = useClient();
+  const { openModal } = useModals();
+  const retrySend = useDraftRetry(props);
+
+  // A send refused before it went out (not encrypted, or files waiting for
+  // a text message) is cancelled rather than deleted: nobody received it.
+  // Files waiting for text are refused again as they are, so they offer no
+  // retry.
+  const actions = () => draftRowActions(props.draft.error);
+
+  // Refused for a peer who may have left Encrypted-only: "Send anyway"
+  // confirms the peer and sends it again, in place of a retry that would
+  // be refused the same way
+  const resend = () => {
+    latchVersion();
+    return failedRowSend(
+      props.draft.error,
+      latchedForClient(client().user?.id),
+    );
+  };
+
+  /**
+   * Confirm the peer, then send the message again
+   */
+  function sendAnyway() {
+    const peerId = dmPeerId(client(), props.channel);
+    if (!peerId) return;
+    confirmPeerChanged(peerId, client().user?.id);
+    retrySend();
   }
 
   /**

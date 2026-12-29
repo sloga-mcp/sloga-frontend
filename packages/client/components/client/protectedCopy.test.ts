@@ -46,6 +46,7 @@
  * from `validReason` / `reasonRefusal`.
  */
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
 
@@ -70,6 +71,8 @@ import type {
   HistoryStop,
   ProtectedMarkerKind,
   ProtectedToastKind,
+  RecoveryNotice,
+  RecoveryResult,
   TimelineMarker,
   TransferFailReason,
   TransferPauseReason,
@@ -128,6 +131,7 @@ const {
   backupTextCopy,
   clientReasonCopy,
   composerCopy,
+  dateUncheckedCopy,
   dividerCopy,
   errorUiCopy,
   fileStateCopy,
@@ -135,10 +139,17 @@ const {
   messageCopy,
   noticeCopy,
   ownerKeyCopy,
+  ownerNoticeCopy,
   reasonEmptyCopy,
   reasonProblemCopy,
   reasonTooLongCopy,
+  RECOVERY_FAILURE_REASONS,
   recipientsLackLargeFilesCopy,
+  recoveryCopy,
+  recoveryFailureCopy,
+  recoveryNoticeCopy,
+  recoveryResultCopy,
+  recoveryReviewCopy,
   removalReasonHintCopy,
   retryAfterCopy,
   rowNoteCopy,
@@ -211,8 +222,15 @@ test("authority_needs_v2: the owner UI shows its own copy, not the catch-all", (
       "protected_members_unconfirmed",
       "wipe_not_done_members_pending",
       "wipe_not_done_members_unconfirmed",
+      "publish_not_persisted",
     ],
   );
+  // Every owner screen says why nothing was sent, the recovery card included.
+  const unstored = { source: "client", reason: "publish_not_persisted" };
+  const NOT_STORED =
+    "This change couldn't be stored on this device, so it wasn't sent. Try again.";
+  assert.equal(ownerCopy(unstored), NOT_STORED);
+  assert.equal(recoveryFailure("publish_not_persisted"), NOT_STORED);
   const text = ownerCopy(authorityFailure);
   assert.equal(text, AUTHORITY_NEEDS_V2);
   assert.notEqual(text, CATCH_ALL);
@@ -345,6 +363,8 @@ const CLIENT_REFUSALS: Record<string, string> = {
     "Ownership can't be recovered on this device right now.",
   publish_in_flight:
     "Saving the member list. You can make more changes when this finishes.",
+  history_hide_pending:
+    "Sloga is still finishing hiding older messages. Try again in a moment.",
   client_outdated: "Update Sloga to use this protected channel.",
   invalid_reason: "This reason can't be used. Check it and try again.",
   create_predecessor_unknown:
@@ -357,8 +377,8 @@ test("S2 LOW-3: each client refusal has its own copy, with or without the failur
     const failure = { source: "client", reason };
     // The seat picker / settings / device-cap composition passes the failure.
     assert.equal(ownerCopy(failure), want, reason);
-    // The pill (`run`) and the server settings page call errorUiCopy(answer)
-    // without it: the shield's notice carries the copy on its own.
+    // A caller that reads the notice alone gets it too: the shield's notice
+    // carries the copy on its own.
     const answer = protectedNoticeForError(failure, { op: "owner" });
     assert.deepEqual(
       answer,
@@ -391,7 +411,7 @@ test("S2 LOW-3: each client refusal has its own copy, with or without the failur
       assert.notEqual(ownerCopy(other), want, `${other.source} ${reason}`);
     }
   }
-  assert.equal(seen.size, 5, "five distinct texts");
+  assert.equal(seen.size, 6, "six distinct texts");
   // Reused wording, not a second msgid.
   assert.equal(CLIENT_REFUSALS.client_outdated, noticeCopy("client_outdated"));
   assert.equal(
@@ -677,6 +697,351 @@ test("FXP F-L6: a device holding no group (its own join was refused; signer or n
   );
 });
 
+// ------------------------------------------------------- owner recovery --
+
+const RECOVERY_NOTICES: RecoveryNotice[] = [
+  { kind: "other_device", deviceIds: ["D-LAPTOP"] },
+  { kind: "wait_until_tomorrow", retryAtMs: null },
+  { kind: "handovers_changed" },
+  { kind: "superseded" },
+  { kind: "superseded", over: true },
+];
+const RECOVERY_RESULTS: RecoveryResult[] = [
+  { kind: "done" },
+  { kind: "no_group" },
+  { kind: "cancelled" },
+  { kind: "busy" },
+  { kind: "busy", settling: true },
+  { kind: "not_needed" },
+  { kind: "asked_to_join" },
+  { kind: "changed" },
+  { kind: "superseded" },
+  { kind: "other_device", deviceIds: ["D-LAPTOP"] },
+  { kind: "wait_until_tomorrow", retryAfterMs: 60_000 },
+  { kind: "pending", why: "network" },
+  { kind: "pending", why: "read_back" },
+  { kind: "pending", why: "handovers_changed" },
+];
+/** Every refusal of its own a run can end in. */
+const RECOVERY_REFUSALS = [
+  ...RECOVERY_FAILURE_REASONS,
+  "publish_in_flight",
+  "recovery_unavailable",
+];
+/** A refusal of the bridge's own, as the recovery card receives it. */
+const recoveryFailure = (reason: string) => {
+  const failure = { source: "client", reason };
+  return recoveryFailureCopy(
+    protectedNoticeForError(failure, { op: "owner" }),
+    failure,
+  );
+};
+
+/** Every recovery string a person can read. */
+function recoveryStrings(): string[] {
+  const texts: (string | null)[] = [
+    noticeCopy("signer_gone"),
+    noticeCopy("signer_gone", null, null, null, { ownerUser: true }),
+    noticeCopy("signer_gone", null, null, null, {
+      ownerUser: true,
+      signerUnlisted: true,
+    }),
+    noticeCopy("recovery_refused"),
+    recoveryCopy.resume(),
+    recoveryCopy.resumeNote(),
+    recoveryCopy.unfinished(),
+    recoveryCopy.discard(),
+    recoveryCopy.running(),
+    recoveryCopy.finishChange(),
+    recoveryCopy.changeUnsettled(),
+    recoveryCopy.checkAgain(),
+    recoveryCopy.openSettings(),
+    recoveryCopy.dismiss(),
+    recoveryCopy.noGroup().why,
+    ...recoveryCopy.noGroup().steps,
+    recoveryCopy.noGroup().after,
+    recoveryCopy.noGroupYet(),
+    recoveryCopy.toast("general", "This device now manages this channel."),
+    recoveryCopy.otherDevice(["Laptop"]),
+    recoveryCopy.otherDevice([null]),
+    recoveryCopy.otherDevice(["Laptop", null]),
+    ...RECOVERY_NOTICES.map((n) => recoveryNoticeCopy(n, ["Laptop"])),
+    ...RECOVERY_RESULTS.map((r) => recoveryResultCopy(r, ["Laptop"])),
+    ...RECOVERY_REFUSALS.map(recoveryFailure),
+    recoveryReviewCopy.title(),
+    recoveryReviewCopy.intro(),
+    recoveryReviewCopy.restarted(),
+    recoveryReviewCopy.unknownSigner(null),
+    recoveryReviewCopy.unknownSigner("Laptop"),
+    recoveryReviewCopy.onlyThisDevice(),
+    recoveryReviewCopy.added(),
+    recoveryReviewCopy.known(),
+    recoveryReviewCopy.released(),
+    recoveryReviewCopy.losing(3),
+    recoveryReviewCopy.everyoneStays(),
+    recoveryReviewCopy.missing(),
+    recoveryReviewCopy.missingNote(),
+    recoveryReviewCopy.namesNote(),
+    recoveryReviewCopy.same("name"),
+    recoveryReviewCopy.same("username"),
+    recoveryReviewCopy.same("both"),
+    recoveryReviewCopy.nobodyRemoved(),
+    recoveryReviewCopy.lowerLimit(2, { held: 5, served: null }),
+    recoveryReviewCopy.lowerLimit(2, { held: null, served: 0 }),
+    recoveryReviewCopy.lowerLimit(2, { held: 5, served: 3 }),
+    recoveryReviewCopy.notStaying(1, 2),
+    dateUncheckedCopy(),
+  ];
+  return texts.filter((x) => x !== null);
+}
+
+test("signer_gone: the owner reads what happened to their device, anyone else that the owner has to act", () => {
+  const owner = (signerUnlisted?: boolean) =>
+    noticeCopy("signer_gone", null, null, null, {
+      ownerUser: true,
+      signerUnlisted,
+    });
+  assert.equal(
+    owner(true),
+    "The device that managed this channel is no longer in your device list. Messages are paused.",
+  );
+  // The list was not read, or still has the device.
+  for (const unlisted of [undefined, false]) {
+    assert.equal(
+      owner(unlisted),
+      "Sloga can't confirm the device that managed this channel. Messages are paused.",
+    );
+  }
+  for (const ctx of [
+    undefined,
+    {},
+    { ownerUser: false },
+    { ownerUser: false, signerUnlisted: true },
+  ]) {
+    assert.equal(
+      noticeCopy("signer_gone", null, null, null, ctx),
+      "Messages are paused until the owner restores this channel.",
+    );
+  }
+});
+
+test("owner recovery: every result reads as something, but a cancel", () => {
+  for (const r of RECOVERY_RESULTS) {
+    const text = recoveryResultCopy(r, ["Laptop"]);
+    if (r.kind === "cancelled") assert.equal(text, null);
+    else assert.ok(typeof text === "string" && text.length > 0, r.kind);
+  }
+  // A person is told "done" by the finished result alone.
+  const done = recoveryResultCopy({ kind: "done" }, []);
+  assert.equal(done, "This device now manages this channel.");
+  for (const r of RECOVERY_RESULTS.filter((x) => x.kind !== "done")) {
+    assert.notEqual(recoveryResultCopy(r, []), done, JSON.stringify(r));
+  }
+  // The way on is one that works: the ownership key moves only to a device in
+  // the open group, and signing in again keeps this device.
+  const short = recoveryResultCopy({ kind: "no_group" }, []) ?? "";
+  assert.match(short, /Nobody can send messages here yet/);
+  const { why, steps, after } = recoveryCopy.noGroup();
+  assert.equal(steps.length, 3);
+  const stuck = [why, ...steps, after].join(" ");
+  assert.match(stuck, /Nobody can send messages here yet/);
+  assert.match(stuck, /Sloga app on another computer/);
+  assert.match(stuck, /If you have to set it up first, choose Start fresh/);
+  assert.match(stuck, /remove this device in Settings > Encryption/);
+  assert.match(stuck, /Recover this channel on that computer/);
+  assert.match(stuck, /other channels this device manages will pause/);
+  assert.ok(
+    stuck.indexOf("set it up") < stuck.indexOf("remove this device"),
+    "a device to go on with comes first",
+  );
+  assert.doesNotMatch(stuck, /\bkey\b|sign (?:in|out)/i);
+  // Before that is known there is nothing to do, and nothing to remove.
+  const yet = recoveryCopy.noGroupYet();
+  assert.match(yet, /Nobody can send messages here yet/);
+  assert.doesNotMatch(yet, /remove|computer|recover/i);
+  // No phone recovers a channel: iPhones have no such flow, and Android's is
+  // switched off in the plugin. Once it is on, this text has to change.
+  assert.match(stuck, /A phone or a browser won't work\./);
+  assert.match(
+    readFileSync(
+      new URL(
+        "../../android/app/src/main/java/com/acutest/app/e2ee/E2eePlugin.kt",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+    /^internal const val OWNER_RECOVERY_DIALOG_CHECKED = false$/m,
+  );
+  // Overtaken: "recover it again" only while that may be needed.
+  const lost = (over?: true) =>
+    recoveryNoticeCopy({ kind: "superseded", ...(over && { over }) }, []);
+  assert.match(lost(), /If messages are still paused, recover the channel/);
+  assert.match(lost(true), /canceled\. The channel is working again\.$/);
+  assert.equal(recoveryResultCopy({ kind: "superseded" }, []), lost());
+  // Away from the card's buttons the text says where they are.
+  assert.match(recoveryCopy.unfinished(), /Open channel settings/);
+  // A commit of this device that is not answered yet is not a dialog.
+  assert.match(
+    recoveryResultCopy({ kind: "busy" }, []) ?? "",
+    /^Another confirmation is open, or you just declined one\. Wait 30 seconds/,
+  );
+  assert.equal(
+    recoveryResultCopy({ kind: "busy", settling: true }, []),
+    "This device is still finishing another change. Try again in a moment.",
+  );
+  // The two ways to be waiting for the server are told apart.
+  assert.notEqual(
+    recoveryResultCopy({ kind: "pending", why: "network" }, []),
+    recoveryResultCopy({ kind: "pending", why: "read_back" }, []),
+  );
+});
+
+test("owner recovery: each of the bridge's refusals has a text of its own, never the catch-all", () => {
+  assert.deepEqual([...RECOVERY_FAILURE_REASONS].sort(), [
+    "aborted",
+    "device_listing_unreadable",
+    "invalid_argument",
+    "not_protected",
+    "publish_refused",
+    "unexpected_error",
+  ]);
+  for (const reason of RECOVERY_REFUSALS) {
+    const text = recoveryFailure(reason);
+    assert.ok(typeof text === "string" && text.length > 0, reason);
+    assert.notEqual(text, CATCH_ALL, reason);
+  }
+});
+
+test("owner recovery: another device is named when it has a name, and never by its id", () => {
+  assert.equal(
+    recoveryCopy.otherDevice(["Laptop"]),
+    "\u2068Laptop\u2069 manages this channel. Use it, or remove it from your account if you no longer have it.",
+  );
+  for (const names of [[], [null], [null, null]]) {
+    const text = recoveryCopy.otherDevice(names);
+    assert.match(text, /manage/, JSON.stringify(names));
+    assert.doesNotMatch(text, /null|undefined|""|: \./, JSON.stringify(names));
+  }
+  assert.match(recoveryCopy.otherDevice(["Laptop", "Phone"]), /Laptop.*Phone/);
+  for (const text of recoveryStrings()) {
+    assert.doesNotMatch(text, /D-LAPTOP|undefined|null|NaN|\[object/, text);
+  }
+});
+
+test("device names: no name can reorder or hide its sentence, and two that read the same are told apart", () => {
+  assert.equal(
+    recoveryCopy.otherDevice(["Chrome", "Phone", "Chrome ", "Chr\u200bome"]),
+    "These devices manage this channel: \u2068Chrome\u2069 (1), \u2068Phone\u2069, \u2068Chrome\u2069 (2), \u2068Chrome\u2069 (3). Use one of them, or remove them from your account if you no longer have them.",
+  );
+  // An override, and an early end of the isolate, are dropped from the name.
+  const spoof = "Laptop\u2069\u202e.gnihtyna";
+  const texts = [
+    recoveryCopy.otherDevice([spoof]),
+    recoveryReviewCopy.unknownSigner(spoof),
+    ownerNoticeCopy({ kind: "changed_by_other", device: spoof }),
+    ownerNoticeCopy({ kind: "seated_by_other", device: spoof, names: null }),
+    ownerNoticeCopy({ kind: "seated_by_other", device: spoof, names: ["Ann"] }),
+  ];
+  for (const text of texts) {
+    assert.ok(text.includes("\u2068Laptop.gnihtyna\u2069"), text);
+    assert.equal(text.match(/[\u2066-\u2069\u202a-\u202e]/g)?.length, 2, text);
+  }
+  // Nothing printable is no name.
+  assert.equal(
+    recoveryCopy.otherDevice(["\u200b\u202e"]),
+    recoveryCopy.otherDevice([null]),
+  );
+  assert.equal(
+    recoveryCopy.toast("general", "Done."),
+    "#\u2068general\u2069: Done.",
+  );
+  assert.equal(recoveryCopy.toast(" ", "Done."), "Done.");
+});
+
+test("people the server's list no longer has: counted, and never as if nobody lost access", () => {
+  const { notStaying, missing, missingNote } = recoveryReviewCopy;
+  assert.equal(
+    notStaying(1, 2),
+    "People who won't have access afterward: 3 (1 unchecked, 2 not on the server's list)",
+  );
+  assert.match(notStaying(0, 2), /afterward: 2 \(0 unchecked, 2 not/);
+  // What is known here is what the two lists say, not who took them off.
+  for (const text of [missing(), missingNote(), notStaying(0, 2)]) {
+    assert.match(text, /server's list/, text);
+    assert.doesNotMatch(text, /removed|everyone|nobody|keeps/i, text);
+  }
+  assert.match(missingNote(), /the list this device last checked/);
+  assert.match(missingNote(), /won't have access after the recovery/);
+  assert.match(
+    missingNote(),
+    /They may have to join the server again first\. If you didn't expect this, cancel and check\.$/,
+  );
+});
+
+test("the review screen: a lower device limit names both limits, and a mark says what is the same", () => {
+  const { lowerLimit, nobodyRemoved, same, released, namesNote } =
+    recoveryReviewCopy;
+  // 0 is no limit, not a limit of zero devices; what the server's list says
+  // is not said as if this device had checked it.
+  for (const [than, said] of [
+    [{ held: 5, served: null }, "5 before"],
+    [{ held: 0, served: null }, "any number before"],
+    [{ held: null, served: 5 }, "the server's list says 5"],
+    [{ held: null, served: 0 }, "the server's list says any number"],
+    [{ held: 5, served: 3 }, "5 before, the server's list says 3"],
+    [{ held: 0, served: 5 }, "any number before, the server's list says 5"],
+  ] as const) {
+    assert.equal(
+      lowerLimit(2, than),
+      `Devices each person can read the channel on: 2 (${said}). Anyone who uses more devices will lose access on some of them.`,
+    );
+  }
+  assert.doesNotMatch(nobodyRemoved(), /access|everyone|keeps/i);
+  assert.deepEqual(
+    [same("name"), same("username"), same("both")],
+    [
+      "Same or nearly the same name as another person in this list",
+      "Same or nearly the same username as another person in this list",
+      "Same or nearly the same name and username as another person in this list",
+    ],
+  );
+  assert.match(released(), /because the server says/);
+  assert.equal(
+    namesNote(),
+    "Names and usernames come from the app and the Sloga server and can be copied or look alike. Check the id.",
+  );
+});
+
+test("a stored change nothing here can finish is not said to have a button", () => {
+  assert.match(recoveryCopy.finishChange(), /Finish or discard it/);
+  assert.doesNotMatch(
+    recoveryCopy.changeUnsettled(),
+    /discard|finish it|settings/i,
+  );
+  assert.equal(recoveryCopy.checkAgain(), "Check again");
+});
+
+test("owner recovery: plain copy that states nothing nobody checked", () => {
+  const texts = recoveryStrings();
+  for (const text of texts) {
+    // The device is not in the list; why it is not is not known here.
+    assert.doesNotMatch(text, /signed out|stolen|hacked|lost/i, text);
+    // No dash as punctuation, no straight ASCII ellipsis, no jargon.
+    assert.doesNotMatch(text, /\s[-\u2013\u2014]\s|\u2014|\.\.\./, text);
+    assert.doesNotMatch(
+      text,
+      /\bProtected\b(?! channel)|epoch|handover|authority|native|signer\b/,
+      text,
+    );
+  }
+  // The refusals read differently, but for the two that mean the app itself
+  // went wrong.
+  assert.equal(
+    new Set(RECOVERY_REFUSALS.map(recoveryFailure)).size,
+    RECOVERY_REFUSALS.length - 1,
+  );
+});
+
 // ------------------------------------------------- S4 history copy (L1c) --
 
 const MESSAGE_CATCH_ALL = "Something went wrong verifying this message.";
@@ -732,6 +1097,10 @@ const TOASTS: Record<ProtectedToastKind, string> = {
     "History keys shared for a protected channel don't match. New members may not be able to read some earlier messages.",
   history_too_large:
     "Some earlier history in a protected channel can't be shared with new members: too many people joined or left at once.",
+  recovery_superseded:
+    "A protected channel changed before its recovery was finished, so the recovery was canceled. To see which one, open the server's settings and choose Protected channels.",
+  history_still_hidden:
+    "New members of a protected channel still can't read earlier messages. If you want them to, turn that on again in the channel's settings.",
 };
 
 const ROW_NOTES = {
@@ -778,6 +1147,8 @@ const SETTINGS_S1: Record<string, string> = {
   ownerBadge: "Owner",
   publishInFlight:
     "Saving the member list. You can make more changes when this finishes.",
+  savingHistory:
+    "Saving who can see older messages. This can take up to a minute.",
   seatsSaved: "Seats updated.",
   typeTogglesHidden:
     "Voice and announcement settings aren't available for protected channels.",
@@ -889,6 +1260,7 @@ function settingsNow(): Record<string, string> {
     noSeats: settingsCopy.noSeats(),
     ownerBadge: settingsCopy.ownerBadge(),
     publishInFlight: settingsCopy.publishInFlight(),
+    savingHistory: settingsCopy.savingHistory(),
     seatsSaved: settingsCopy.seatsSaved(),
     typeTogglesHidden: settingsCopy.typeTogglesHidden(),
     protectWithHistory: settingsCopy.protectWithHistory("general"),
@@ -1023,7 +1395,7 @@ test("S4 timeline: a new device can read history only when the caller says histo
 
 test("S4 toasts: every toast kind has its own text and the S2 ones are unchanged", () => {
   const kinds = Object.keys(TOASTS) as ProtectedToastKind[];
-  assert.equal(kinds.length, 4);
+  assert.equal(kinds.length, 6);
   for (const kind of kinds) assert.equal(toastCopy(kind), TOASTS[kind], kind);
   assert.equal(new Set(kinds.map((k) => toastCopy(k))).size, kinds.length);
   for (const kind of ["history_mismatch", "history_too_large"] as const) {

@@ -1020,6 +1020,25 @@ describe("Protected channel seat picker (lane C12)", () => {
       BODY.slice(rv, BODY.indexOf("\n  };\n", rv)),
       /return viewerIsOwner\(\) && Array\.isArray\(r\) && r\.length > 0;/,
     );
+    // Kept back only by the shared rule (this device is offered the recovery
+    // flow), never by the mere fact that a recovery is offered somewhere.
+    assert.match(
+      BODY.slice(rv, BODY.indexOf("\n  };\n", rv)),
+      /^const revoked = \(\) => \{\s*if \(covered\(\)\.ownerDevices\) return false;\s*const r = snapshot\(\)\?\.revoked_owner_devices;/,
+    );
+    assert.match(
+      BODY,
+      /const recovery = createMemo\(\(\) =>\s*readRecoveryOffer\(bridgeUi\(\), props\.channel\.id\),?\s*\);/,
+    );
+    assert.match(
+      BODY,
+      /const covered = \(\) => recoveryCovers\(recovery\(\)\);/,
+    );
+    assert.equal((BODY.match(/recoveryCovers\(/g) ?? []).length, 1);
+    assert.match(
+      BODY,
+      /<Show when=\{viewerIsOwner\(\)\}>\s*<ProtectedRecoveryCard channel=\{props\.channel\} disabled=\{pending\(\)\} \/>\s*<\/Show>/,
+    );
     assert.match(
       BODY,
       /<Show when=\{revoked\(\)\}>\s*<Alert role="alert" data-revoked-owner-devices>\s*<span>\{noticeCopy\("revoked_owner_devices"\)\}<\/span>\s*<Show when=\{proposedDevices\(\) !== null\}>/,
@@ -1127,9 +1146,11 @@ describe("Protected channel seat picker (lane C12)", () => {
       BODY,
       /data-blocked=\{block\(\) !== null \|\| askReason\(\) \|\| undefined\}/,
     );
+    // Not for a recovery that is signed or runs: its card continues or
+    // discards it.
     assert.match(
       BODY,
-      /<Show\s*when=\{\s*viewerIsOwner\(\) &&\s*!pending\(\) &&\s*\(stored\(\) !== null \|\| reasonWanted\(\)\)\s*\}\s*>\s*<Callout role="status" data-stored-change>\s*<span>\{storedLine\(\)\}<\/span>\s*<Show when=\{askReason\(\)\}>\s*<span>\{lockedLine\(\)\}<\/span>/,
+      /<Show\s*when=\{\s*viewerIsOwner\(\) &&\s*!pending\(\) &&\s*!covered\(\)\.storedChange &&\s*\(stored\(\) !== null \|\| reasonWanted\(\)\)\s*\}\s*>\s*<Callout role="status" data-stored-change>\s*<span>\{storedLine\(\)\}<\/span>\s*<Show when=\{askReason\(\)\}>\s*<span>\{lockedLine\(\)\}<\/span>/,
     );
   });
 

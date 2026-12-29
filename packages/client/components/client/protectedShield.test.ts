@@ -1558,11 +1558,16 @@ test("step 3 and 6e tag lists match the pinned design rows (9.1)", () => {
   const sortedCopy = (xs: readonly string[]) => [...xs].sort();
   assert.deepEqual(
     sortedCopy(SHIELD_LOUD_SEAT_LIST_ERRORS),
-    sortedCopy(SHIELD_LISTS.step3_seat_list_errors),
+    // `signer_gone` is a bad signature by a removed device: as loud.
+    sortedCopy([...SHIELD_LISTS.step3_seat_list_errors, "signer_gone"]),
   );
   assert.deepEqual(
     sortedCopy(SHIELD_LOUD_GROUP_ERRORS),
-    sortedCopy([...SHIELD_LISTS.step3_group_errors, ...S2_STEP3_GROUP_ADDS]),
+    sortedCopy([
+      ...SHIELD_LISTS.step3_group_errors,
+      ...S2_STEP3_GROUP_ADDS,
+      "signer_gone",
+    ]),
   );
   // the S2 additions are new, not already in the 9.1 rows
   for (const tag of S2_STEP3_GROUP_ADDS) {
@@ -2206,6 +2211,16 @@ test("D17 channel-level table (9.2)", () => {
     mls_epoch_gap: "resecuring",
     mls_poisoned_epoch: "resecuring",
     declined: "none",
+    signer_gone: "signer_gone",
+    // Owner recovery: a pending one passes by itself and says nothing here.
+    recovery_pending: "none",
+    recovery_not_needed: "none",
+    recovery_blocked_by_device: "recovery_refused",
+    recovery_refused_rollback: "recovery_refused",
+    recovery_refused_changed: "recovery_refused",
+    recovery_list_invalid: "recovery_refused",
+    recovery_superseded: "seat_list_behind",
+    recovery_refused_bounds: "recovery_refused",
   };
   for (const tag of TEXT_NATIVE_ERROR_TAGS) {
     if (tag === "owner_changed") continue;
@@ -2221,6 +2236,105 @@ test("D17 channel-level table (9.2)", () => {
     "owner_changed_locked",
   );
   assert.equal(brief(ui(native("owner_changed"), "channel")), "unverified");
+});
+
+test("signer_gone is as loud as bad_sig; its own words only while nothing else is wrong", () => {
+  for (const place of ["seatListError", "groupError"] as const) {
+    const at = (tag: string) =>
+      explainShield(green({ [place]: tag } as Partial<ShieldInputs>));
+    assert.equal(at("bad_sig")?.state, "unverified", place);
+    assert.equal(at("signer_gone")?.state, "unverified", place);
+    assert.equal(at("signer_gone")?.step, at("bad_sig")?.step, place);
+    assert.equal(at("signer_gone")?.notice, "signer_gone", place);
+  }
+  // Beside another loud error that one is shown, in either place.
+  for (const other of ["seat_list_rollback", "owner_changed"] as const) {
+    const e = explainShield(
+      green({
+        seatListError: other as ShieldInputs["seatListError"],
+        groupError: "signer_gone" as ShieldInputs["groupError"],
+      }),
+    );
+    assert.equal(e?.state, "unverified");
+    assert.notEqual(e?.notice, "signer_gone", other);
+  }
+  const g = explainShield(
+    green({
+      seatListError: "signer_gone" as ShieldInputs["seatListError"],
+      groupError: "roster_mismatch" as ShieldInputs["groupError"],
+    }),
+  );
+  assert.equal(g?.state, "unverified");
+  assert.notEqual(g?.notice, "signer_gone");
+  // An unreadable signer names the lost device only where the owner's own
+  // view says so, and it never turns the state.
+  const pin = (over: Partial<ShieldInputs>) =>
+    explainShield(
+      green({
+        seatListError:
+          "identity_pin_required" as ShieldInputs["seatListError"],
+        ...over,
+      }),
+    );
+  assert.equal(pin({})?.notice, "unverified");
+  assert.equal(pin({ signerGone: true })?.notice, "signer_gone");
+  assert.equal(pin({ signerGone: true })?.state, "unverified");
+  // Alone the flag changes nothing: a green channel stays green.
+  assert.deepEqual(explainShield(green({ signerGone: true })), explainShield(green()));
+});
+
+test("recovery_pending: its words depend on the action, and a message or a file is only told to wait", () => {
+  assert.equal(brief(ui(native("recovery_pending"), "owner")), "publish_in_flight");
+  assert.equal(brief(ui(native("recovery_pending"), "send")), "recovering");
+  assert.equal(brief(ui(native("recovery_pending"), "upload")), "recovering");
+  assert.equal(brief(ui(native("recovery_pending"), "channel")), "none");
+});
+
+test("an open recovery of this device holds green and grace back, words step 7, and changes nothing else", () => {
+  const open = { recoveryOpen: true };
+  const held = { state: "resecuring", step: "8", notice: "recovering" };
+  assert.deepEqual(explainShield(green(open)), held);
+  assert.deepEqual(explainShield(green({ ...open, tankStage: "Grace" })), held);
+  assert.equal(shieldPresentation("resecuring").composer, "disabled");
+  // A value that is not true is no recovery.
+  assert.deepEqual(
+    explainShield(green({ recoveryOpen: "yes" as never })),
+    explainShield(green()),
+  );
+  const at = green().native!;
+  const cases: Partial<ShieldInputs>[] = [
+    { serverProtected: false },
+    { capable: false },
+    { seatListError: "bad_sig" },
+    { groupError: "unknown" },
+    { clientOutdated: 3 },
+    { tankStage: "Frozen" },
+    { native: null },
+    { native: { ...at, verdict: "not_seated" } },
+    { native: { ...at, verdict: "roster_mismatch" } },
+    { native: { ...at, self_seated: false } },
+    { signerLeafMissingRetries: 3 },
+    { welcomeRetriesExhausted: true },
+  ];
+  for (const over of cases) {
+    assert.deepEqual(
+      explainShield(green({ ...over, ...open })),
+      explainShield(green(over)),
+      JSON.stringify(over),
+    );
+  }
+  assert.deepEqual(
+    explainShield(green({ native: { ...at, verdict: "no_group" }, ...open })),
+    { state: "resecuring", step: "7", notice: "recovering" },
+  );
+  // From the manager's view, and only from true.
+  const flags = { serverProtected: true, locallyPinned: true, capable: true };
+  const view = { recoveryOpen: true } as unknown as ProtectedChannelView;
+  assert.equal(shieldInputsFromView(view, flags, 0).recoveryOpen, true);
+  assert.equal(
+    "recoveryOpen" in shieldInputsFromView({} as ProtectedChannelView, flags, 0),
+    false,
+  );
 });
 
 test("D17 op-dependent rows", () => {
@@ -2769,6 +2883,7 @@ test("D17 transport and client failures", () => {
       "maybe_unsent",
       "recovery_unavailable",
       "publish_in_flight",
+      "history_hide_pending",
       "client_outdated",
       "invalid_reason",
       "create_predecessor_unknown",

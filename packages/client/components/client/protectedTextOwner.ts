@@ -73,11 +73,28 @@
  * - All three are refused while `history_setting` is off. Without `opts`,
  *   `protect` is the S2 flow, request for request.
  *
+ * Owner recovery (`recoverChannel`, `settleRecovery`, `discardRecovery`):
+ * - Its stored entry carries `flow: "recover"`, the reason text and the id
+ *   of the session that signed it. No other flow here sends, resolves or
+ *   clears such an entry; they refuse until it is settled.
+ * - The served list is verified BEFORE the entry is cleared, so a stop in
+ *   between is read back again at the next start.
+ * - Only `recoverChannel` (the owner's click) sends the list or creates the
+ *   replacement group. `settleRecovery` only reads back.
+ * - Native is asked to drop its record (`_abandon`) only over a list read
+ *   for that call, and only for a list that was never sent, was refused,
+ *   belongs to another session, or lost to a later one. One that went out
+ *   without an answer is given up only after a second, later read.
+ * - No commit is fetched for a group before native was asked about the
+ *   served list: the group held may never have reached the server.
+ *
  * Pure of Solid / livekit / lingui; driven through `GroupOps` and the port,
  * so `node --test --conditions=browser` loads it over fakes.
  */
 import type { MlsMemberDevice } from "./e2ee";
+import { TEXT_PROTOCOL } from "./protectedPlatform.ts";
 import { reasonRefusal } from "./protectedRemovalReasonPolicy.ts";
+import { textGroupId } from "./protectedTextIds.ts";
 import {
   type HistorySignOp,
   type ProtectJournalV2,
@@ -92,6 +109,7 @@ import {
   publishStep,
   readProtectJournal,
   resolveProtectReadBack,
+  retryAfterMs,
   signAllowed,
 } from "./protectedTextPolicy.ts";
 import type {
@@ -99,10 +117,23 @@ import type {
   GroupOps,
   HistorySetting,
   NativeError,
+  NativeErrorTag,
   PendingSeats,
+  ProtectedRecoveryPort,
   ProtectedSeatsResponse,
   ProtectedTextPort,
+  RecoverAbandonInput,
+  RecoverChannelPlan,
+  RecoverDevice,
+  RecoveryFlows,
+  RecoveryNamed,
+  RecoveryOwnDevice,
   RecoveryPlan,
+  RecoveryResult,
+  RecoverySettled,
+  RecoverPreview,
+  RecoverReview,
+  RecoverSigned,
   SeatListInput,
   SeatListVerdict,
   ServerSeatList,
@@ -112,7 +143,10 @@ import type {
   TextApiHeaders,
   TextApiMethod,
   TextApiResponse,
+  TextChannelState,
+  TextCreateGroupBody,
   TextFlowFailure,
+  TextLeftReason,
 } from "./protectedTextTypes";
 
 // ---------------------------------------------------------------------------
@@ -177,6 +211,35 @@ export interface StoredPublish {
    * retry of the same change resumes these bytes and shows no dialog again.
    */
   history?: HistorySetting;
+  /**
+   * Signed by the recovery commit. Only the recovery functions below touch
+   * the entry. `recovery` is set beside it, so an older version of the app
+   * never publishes it as an ordinary change.
+   */
+  flow?: "recover";
+  /** With `flow`: the reason text every PUT carries; empty for none. */
+  reason?: string;
+  /**
+   * With `flow`: the session that signed it. Another session, or one whose
+   * id is unknown, never sends it.
+   */
+  sessionId?: string;
+  /**
+   * With `flow`: the server refused it for good, or the owner discarded it.
+   * It is never sent again; it is read back once more and then abandoned.
+   */
+  ended?: true;
+  /**
+   * With `ended`, when it had gone out without an answer: the time it was
+   * given up, or first read by another session. It is abandoned only
+   * `RECOVERY_END_DELAY_MS` later.
+   */
+  endedAt?: number;
+  /**
+   * With `flow`: the open group its replacement group supersedes, written
+   * before the group is created, so a repeated create names the same one.
+   */
+  group?: { supersedes: string; generation: number };
 }
 
 /**
@@ -310,21 +373,38 @@ interface Ctx {
    * successor step before a PUT and the re-send budget of one call.
    */
   recovery?: RecoveryPlan;
+  /** Most transient answers of one recovery run (`overBudget`). */
+  retryBudget?: number;
+  /** A recovery run the owner started, which may do more than read back. */
+  byOwner?: true;
   /**
    * R-W4-42: the boundary genesis a read-back found on the server while
    * its finish (verify, group create) has not gone through. Written by
    * `finishLanded` only, read by `protect` only.
    */
   landedUnfinished?: ServerList;
+  /**
+   * A stored change that shows history again was passed over
+   * (`giveUpShowing`): the next list this flow stores takes its place, and
+   * `persist` then says so.
+   */
+  passedOver?: true;
 }
 
 /**
- * FX-R: a recovery call past its budget of transient answers. Unbounded
- * (as before) for every other flow.
+ * FX-R: a recovery call, or a stored change settled for one, past its budget
+ * of transient answers. Unbounded (as before) for every other flow.
  */
 function overBudget(ctx: Ctx, failures: number): boolean {
-  const budget = ctx.recovery?.retryBudget;
+  const budget = ctx.recovery?.retryBudget ?? ctx.retryBudget;
   return budget !== undefined && failures >= budget;
+}
+
+/** The two reads of a protect's read-back, once the budget is spent. */
+function readBackFailure(ch: PublishAnswer, seats: PublishAnswer) {
+  return transientFailure(
+    ch.kind === "response" && is2xx(ch.response.status) ? seats : ch,
+  );
 }
 
 /** The rejection for a transient answer once the budget is spent. */
@@ -403,10 +483,37 @@ function readStored(ctx: StoreAt): StoredPublish | "corrupt" | null {
       ...(v.history === "visible" || v.history === "hidden"
         ? { history: v.history }
         : {}),
+      ...(v.flow === "recover" ? recoveryFields(v) : {}),
     };
   } catch {
     return "corrupt";
   }
+}
+
+/** The fields only a recovery entry carries, from the stored object. */
+function recoveryFields(v: Record<string, unknown>): Partial<StoredPublish> {
+  const g = v.group;
+  return {
+    flow: "recover",
+    reason: typeof v.reason === "string" ? v.reason : "",
+    ...(typeof v.sessionId === "string" && v.sessionId !== ""
+      ? { sessionId: v.sessionId }
+      : {}),
+    ...(v.ended === true ? { ended: true as const } : {}),
+    ...(nonNegativeInt(v.endedAt) !== null
+      ? { endedAt: v.endedAt as number }
+      : {}),
+    ...(isRecord(g) &&
+    typeof g.supersedes === "string" &&
+    nonNegativeInt(g.generation) !== null
+      ? {
+          group: {
+            supersedes: g.supersedes,
+            generation: g.generation as number,
+          },
+        }
+      : {}),
+  };
 }
 
 function persist(
@@ -421,6 +528,37 @@ function persist(
       op: entry.op,
     });
   }
+  // The change passed over is gone once this one is in its place, not before:
+  // a declined dialog keeps it, and so does a write that failed.
+  if (!ctx.passedOver || ctx.port.store.get(ctx.key) !== raw) return;
+  ctx.passedOver = undefined;
+  ctx.port.log("warn", "[protected] stored history change dropped", {
+    channelId: ctx.channelId,
+  });
+  // An owner who sets the history again has just seen how it stands.
+  if (entry.op !== "seats" || entry.history === undefined) {
+    ctx.port.notify("history_still_hidden");
+  }
+}
+
+/**
+ * Stores what is about to be sent, and refuses unless the store, read back,
+ * holds exactly that. A write can fail (storage full), and whatever the store
+ * holds instead is what a later call would send: a second list of the same
+ * version. Every request with a signed list comes after this. Refused, nothing
+ * has left, and memory goes back to `before`: what an earlier request may have
+ * carried, or null, and then only the store counts.
+ */
+function storeBeforeSending(
+  ctx: Ctx,
+  entry: StoredPublish | ProtectJournalV2 | StoredWipe,
+  before: StoredPublish | ProtectJournalV2 | null,
+): void {
+  persist(ctx, entry);
+  if (ctx.port.store.get(ctx.key) === JSON.stringify(entry)) return;
+  if (before === null) memo.delete(ctx.key);
+  else memo.set(ctx.key, JSON.stringify(before));
+  throw clientFailure("publish_not_persisted");
 }
 
 function clearStored(ctx: StoreAt): void {
@@ -504,6 +642,8 @@ interface SeatsSnapshot {
   asOfGroupId: string | null;
   /** S2-D33: the open group's generation; null when absent. */
   asOfGeneration: number | null;
+  /** The answer itself (who the server released, the device limit). */
+  body: Record<string, unknown>;
 }
 
 function nonNegativeInt(v: unknown): number | null {
@@ -546,6 +686,7 @@ function parseSeats(body: unknown): SeatsSnapshot | null {
     asOfGroupId:
       typeof body.as_of_group_id === "string" ? body.as_of_group_id : null,
     asOfGeneration: nonNegativeInt(body.as_of_generation),
+    body,
   };
 }
 
@@ -592,6 +733,10 @@ async function pinIdentity(ctx: Ctx, userId: string, deviceId: string) {
  * up first when the held group is behind the snapshot (design 4.4 step 0);
  * `mls_epoch_gap` catches up and re-verifies ONCE; `identity_pin_required`
  * pins and retries ONCE.
+ *
+ * `catchUp` for a list read under a pending recovery, where the group held
+ * may be one this device made and the server never took: `asked` only once
+ * native answers with a gap, `never` not even then.
  */
 async function verifyList(
   ctx: Ctx,
@@ -599,6 +744,7 @@ async function verifyList(
   asOfEpoch: number | null,
   asOfGroupId: string | null,
   asOfGeneration: number | null,
+  catchUp: "first" | "asked" | "never" = "first",
 ): Promise<SeatListVerdict> {
   const args = {
     channelId: ctx.channelId,
@@ -615,10 +761,11 @@ async function verifyList(
     asOfGroupId,
     asOfGeneration,
   };
-  let caughtUp = false;
+  let caughtUp = catchUp === "never";
   let pinned = false;
   const held = ctx.ops.stateOf(ctx.channelId)?.native ?? null;
   if (
+    catchUp === "first" &&
     asOfEpoch !== null &&
     asOfGroupId !== null &&
     held !== null &&
@@ -677,6 +824,7 @@ async function protectReadBack(
       genesis,
     });
     if (rb.kind !== "retry") return rb;
+    if (overBudget(ctx, failures)) throw readBackFailure(ch, seats);
     await pause(ctx, publishBackoffMs(failures));
   }
 }
@@ -697,8 +845,15 @@ async function finishGenesis(
 /**
  * PUT the SAME genesis bytes until the answer is not a resend, then resolve
  * by read-back (2xx included: the self-pin needs the read-back verify).
+ * `resuming` as in `resolveProtect`.
  */
-async function publishProtect(ctx: Ctx, genesis: SignedSeatList) {
+async function publishProtect(
+  ctx: Ctx,
+  genesis: SignedSeatList,
+  resuming: boolean,
+) {
+  const entry: StoredPublish = { v: 1, op: "protect", signed: genesis };
+  storeBeforeSending(ctx, entry, resuming ? entry : null);
   for (let failures = 0; ; failures++) {
     const answer = await request(
       ctx,
@@ -708,6 +863,7 @@ async function publishProtect(ctx: Ctx, genesis: SignedSeatList) {
     );
     const step = publishStep(answer, { op: "protect", failures });
     if (step.kind === "resend") {
+      if (overBudget(ctx, failures)) throw transientFailure(answer);
       await pause(ctx, step.delayMs);
       continue;
     }
@@ -732,7 +888,7 @@ async function resolveProtect(
     resuming &&
     (rb.reason === "not_protected" || rb.reason === "no_list")
   ) {
-    await publishProtect(ctx, genesis);
+    await publishProtect(ctx, genesis, true);
     return;
   }
   clearStored(ctx);
@@ -809,23 +965,24 @@ function refusedForReason(step: PublishStep, answer: PublishAnswer): boolean {
 
 /**
  * F3 write-ahead: record `"sent"` BEFORE a PUT goes out, so a crash or an
- * abort mid-PUT leaves the entry "maybe accepted". If the store write
- * failed and the store still says `"unsent"` / `"refused"` (what a later
- * session would read), nothing is sent: that stale record would let
- * `cancelPendingSeats` drop bytes the server may hold.
+ * abort mid-PUT leaves the entry "maybe accepted". If the store does not hold
+ * that (`storeBeforeSending`), nothing is sent: an entry that still says
+ * `"unsent"` / `"refused"` would let `cancelPendingSeats` drop bytes the
+ * server may hold, and another list would go out beside this one.
  */
 function writeAhead(ctx: Ctx, entry: StoredPublish): StoredPublish {
   const sent: StoredPublish = { ...entry, answer: "sent" };
-  persist(ctx, sent);
-  const now = readStored(ctx);
-  if (
-    now !== null &&
-    now !== "corrupt" &&
-    (now.answer === "unsent" || now.answer === "refused")
-  ) {
-    throw clientFailure("publish_not_persisted");
-  }
+  storeBeforeSending(ctx, sent, mayHaveLeft(entry));
   return sent;
+}
+
+/**
+ * The entry where memory has to keep it although it could not be stored: one
+ * that may have been sent, or a recovery native has a record of. Null for a
+ * list that never left: the next call signs a new one.
+ */
+function mayHaveLeft(entry: StoredPublish): StoredPublish | null {
+  return entry.answer === "unsent" && entry.flow === undefined ? null : entry;
 }
 
 /**
@@ -846,6 +1003,8 @@ async function publishSeats(
   const { signed } = entry;
   if (entry.recovery === true) {
     if (ctx.recovery === undefined) throw clientFailure("publish_in_flight");
+    // Before the successor is created for a list that then can't be sent
+    storeBeforeSending(ctx, entry, mayHaveLeft(entry));
     await ctx.recovery.ensureLeaf();
   }
   let current = entry;
@@ -914,32 +1073,95 @@ async function publishSeats(
   await finishSeats(ctx);
 }
 
-/** D7c crash rule for a stored seat publish: GET first. */
+/**
+ * D7c crash rule for a stored seat publish: GET first. False: it was passed
+ * over (`giveUpShowing`), and the caller's own change may go on. `showing`:
+ * the caller asks for the very change it holds.
+ */
 async function resolveStoredSeats(
   ctx: Ctx,
   entry: StoredPublish,
   reason: string | null,
-) {
+  showing = false,
+): Promise<boolean> {
   const { signed } = entry;
   const snap = await readSeats(ctx);
   const l = snap.list;
-  if (
-    l !== null &&
-    l.version === signed.version &&
-    l.body === signed.body &&
-    l.signature === signed.signature
-  ) {
+  if (holdsSigned(l, signed)) {
     clearStored(ctx);
     await finishSeats(ctx);
-    return;
+    return true;
   }
   if (l !== null && l.version === signed.version - 1) {
+    // Shown again only over an epoch that began hidden, as in `setHistory`:
+    // the bytes may be older than that rule, and native tells.
+    if (entry.history === "visible" && snap.asOfGroupId !== null) {
+      try {
+        await ctx.ops.landHiddenHistory(ctx.channelId, snap.asOfGroupId);
+      } catch (e) {
+        if (showing || !hidePending(e)) throw e;
+        return giveUpShowing(ctx, entry);
+      }
+    }
     // not landed: re-send the SAME bytes (with the reason, if given now)
     await publishSeats(ctx, entry, reason);
-    return;
+    return true;
   }
   clearStored(ctx);
   throw clientFailure("publish_refused");
+}
+
+/** The server's list is the signed one, byte for byte. */
+function holdsSigned(
+  list: ProtectedSeatsResponse["list"],
+  signed: SignedSeatList,
+): boolean {
+  return (
+    list !== null &&
+    list.version === signed.version &&
+    list.body === signed.body &&
+    list.signature === signed.signature
+  );
+}
+
+/** `landHiddenHistory` gave up. */
+function hidePending(e: unknown): boolean {
+  return (
+    isRecord(e) && e.source === "client" && e.reason === "history_hide_pending"
+  );
+}
+
+/**
+ * A stored list that shows history again, which can't be sent yet and stands
+ * in the way of another change: a removal must not wait for it. Bytes that
+ * went out are passed over as a recovery's are: only once a second read, a
+ * full `RECOVERY_END_DELAY_MS` after the first, says that the server does not
+ * have them. The wait is a timer of its own, never a difference of clock
+ * readings: a clock can be set. History stays hidden, and the list stays
+ * stored until the caller's own takes its place (`persist`), so a dialog the
+ * owner declines loses nothing. True: it had landed after all.
+ *
+ * What the wait can't rule out: a request that is held up on its way for even
+ * longer may still land, since the app can't take back one that has left. Then
+ * the server keeps whichever of the two lists of this version came first and
+ * refuses the other, and history is shown only if the owner's earlier list won.
+ */
+async function giveUpShowing(ctx: Ctx, entry: StoredPublish): Promise<boolean> {
+  if (maybeSent(entry)) {
+    await pause(ctx, RECOVERY_END_DELAY_MS);
+    const { list } = await readSeats(ctx);
+    if (holdsSigned(list, entry.signed)) {
+      clearStored(ctx);
+      await finishSeats(ctx);
+      return true;
+    }
+    if (list === null || list.version !== entry.signed.version - 1) {
+      clearStored(ctx);
+      throw clientFailure("publish_refused");
+    }
+  }
+  ctx.passedOver = true;
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -966,11 +1188,13 @@ function carriesReason(e: StoredPublish): boolean {
  * resolved, or null. `reason` rides on a stored plain seat publish's
  * re-PUT only (`carriesReason`). S4: a stored boundary protect that landed
  * answers as a protect entry; a stored wipe list is finished or dropped
- * (`settleStoredWipe`), never sent, and never answers as an entry.
+ * (`settleStoredWipe`), never sent, and never answers as an entry. Nor does
+ * a history list that was passed over (`resolveStoredSeats`, also `showing`).
  */
 async function resumeStored(
   ctx: Ctx,
   reason: string | null,
+  showing = false,
 ): Promise<StoredPublish | null> {
   // S4: the two history shapes first (`readStored` calls both corrupt).
   const history = readHistoryEntry(ctx);
@@ -984,6 +1208,10 @@ async function resumeStored(
   }
   const stored = readStored(ctx);
   if (stored === null) return null;
+  // A recovery is settled by its own functions only.
+  if (stored !== "corrupt" && stored.flow !== undefined) {
+    throw clientFailure("publish_in_flight");
+  }
   if (stored === "corrupt") {
     // The bytes are lost: the caller's GET-first path applies (D7c).
     clearStored(ctx);
@@ -994,7 +1222,9 @@ async function resumeStored(
   }
   const resentReason = carriesReason(stored) ? reason : null;
   if (stored.op === "protect") await resolveProtect(ctx, stored.signed, true);
-  else await resolveStoredSeats(ctx, stored, resentReason);
+  else if (!(await resolveStoredSeats(ctx, stored, resentReason, showing))) {
+    return null;
+  }
   return stored;
 }
 
@@ -1041,9 +1271,12 @@ function nextFormat(
  * persisted in this session and not yet resolved, and the store holds one
  * from an earlier session. `ManagerState.publishInFlight` is NOT read: the
  * manager raises it around its own call into these flows, so reading it
- * here would refuse every sign. Concurrent flows are refused by `run`.
+ * here would refuse every sign. Concurrent flows are refused by `run`. A
+ * change this flow has just passed over is in no one's way: it is resolved,
+ * and only stays stored until the list signed now replaces it.
  */
 function assertSignAllowed(ctx: Ctx): void {
+  if (ctx.passedOver) return;
   const ok = signAllowed({
     publishInFlight: memo.has(ctx.key),
     storedPublish: ctx.port.store.get(ctx.key),
@@ -1080,12 +1313,12 @@ function validDeviceIds(ids: unknown): ids is string[] {
   );
 }
 
-async function run(
+async function run<T = void>(
   ops: GroupOps,
   port: ProtectedTextPort,
   channelId: string,
-  fn: (ctx: Ctx) => Promise<void>,
-): Promise<void> {
+  fn: (ctx: Ctx) => Promise<T>,
+): Promise<T> {
   const key = publishStoreKey(port.selfUserId, channelId);
   if (running.has(key)) throw clientFailure("publish_in_flight");
   const info = port.channelInfo(channelId);
@@ -1094,7 +1327,7 @@ async function run(
   }
   running.add(key);
   try {
-    await fn({
+    return await fn({
       ops,
       port,
       channelId,
@@ -1352,6 +1585,7 @@ async function journalReadBack(
         ? { kind: "landed", list, snap }
         : { kind: "other" };
     }
+    if (overBudget(ctx, failures)) throw readBackFailure(ch, seats);
     await pause(ctx, publishBackoffMs(failures));
   }
 }
@@ -1432,7 +1666,7 @@ async function protectFromBoundary(
 ): Promise<void> {
   let boundary = first;
   let geneses = [await signBoundaryGenesis(ctx, boundary, deviceCap, wipe)];
-  persist(ctx, { v: 2, op: "protect", geneses, wipe });
+  storeBeforeSending(ctx, { v: 2, op: "protect", geneses, wipe }, null);
   for (let failures = 0; ; failures++) {
     const signed = geneses[geneses.length - 1];
     const answer = await request(
@@ -1458,7 +1692,7 @@ async function protectFromBoundary(
       return;
     }
     if (step.kind !== "resign") break;
-    let fresh: SignedSeatList;
+    let signedAll: SignedSeatList[];
     let next: string | null;
     try {
       next = await newestMessageId(ctx);
@@ -1469,14 +1703,19 @@ async function protectFromBoundary(
       if (again.kind !== "resign" || next === null) {
         throw clientFailure("protect_busy");
       }
-      fresh = await signBoundaryGenesis(ctx, next, deviceCap, wipe);
+      const fresh = await signBoundaryGenesis(ctx, next, deviceCap, wipe);
+      signedAll = [...geneses, fresh];
+      storeBeforeSending(
+        ctx,
+        { v: 2, op: "protect", geneses: signedAll, wipe },
+        { v: 2, op: "protect", geneses, wipe },
+      );
     } catch (e) {
       await giveUp(ctx, geneses, e);
       return;
     }
     boundary = next;
-    geneses = [...geneses, fresh];
-    persist(ctx, { v: 2, op: "protect", geneses, wipe });
+    geneses = signedAll;
     failures = -1;
   }
   const rb = await journalReadBack(ctx, geneses);
@@ -1522,6 +1761,7 @@ async function resumeJournal(
       });
       return null;
     }
+    storeBeforeSending(ctx, journal, journal);
     const answer = await request(
       ctx,
       "PUT",
@@ -1530,6 +1770,7 @@ async function resumeJournal(
     );
     const step = publishStep(answer, { op: "protect", failures });
     if (step.kind !== "resend") break;
+    if (overBudget(ctx, failures)) throw transientFailure(answer);
     await pause(ctx, step.delayMs);
   }
   const rb = await journalReadBack(ctx, geneses);
@@ -1540,17 +1781,13 @@ async function resumeJournal(
 }
 
 /**
- * F3's write-ahead for the wipe list: `sent` is stored BEFORE the POST. If
- * that write failed and the store still says unsent, nothing is sent: a
- * later flow would drop bytes the server may hold.
+ * F3's write-ahead for the wipe list: `sent` is stored BEFORE the POST, or
+ * nothing is sent (`storeBeforeSending`): a later flow would drop bytes the
+ * server may hold, or send what the store holds instead.
  */
 function wipeWriteAhead(ctx: Ctx, entry: StoredWipe): StoredWipe {
   const sent: StoredWipe = { ...entry, sent: true };
-  persist(ctx, sent);
-  const now = readHistoryEntry(ctx);
-  if (now !== null && now.op === "wipe" && !now.sent) {
-    throw clientFailure("publish_not_persisted");
-  }
+  storeBeforeSending(ctx, sent, null);
   return sent;
 }
 
@@ -1781,8 +2018,7 @@ export async function protect(
     if (signed === null || signed.version !== 1 || !isOwn(ctx, signed)) {
       throw clientFailure("protect_failed");
     }
-    persist(ctx, { v: 1, op: "protect", signed });
-    await publishProtect(ctx, signed);
+    await publishProtect(ctx, signed, false);
   }).catch((e: unknown) => {
     const list = flow.ctx?.landedUnfinished;
     if (list === undefined) throw e;
@@ -2245,7 +2481,12 @@ export async function recoverOwnership(
     const ctx: Ctx = { ...base, recovery: plan };
     dropRefusedRecovery(base);
     const stored = readStored(base);
-    if (stored !== null && stored !== "corrupt" && stored.recovery === true) {
+    if (
+      stored !== null &&
+      stored !== "corrupt" &&
+      stored.recovery === true &&
+      stored.flow === undefined
+    ) {
       await resolveStoredSeats(ctx, stored, null);
       return;
     }
@@ -2269,8 +2510,48 @@ export async function recoverOwnership(
       answer: "unsent",
     };
     persist(base, entry);
-    await publishSeats(ctx, entry, null);
+    // From `base` as it is now, with what it passed over
+    await publishSeats({ ...base, recovery: plan }, entry, null);
   });
+}
+
+/** Lists `listToFollow` reads before it gives up on one that stays. */
+const HISTORY_LIST_READS = 4;
+
+/**
+ * The served list, verified, that a new history list follows. Before
+ * history is shown again (`visible`), the epoch in use has to have begun
+ * under a list that hides it: what was sent since it was hidden would
+ * otherwise be handed to new members with the rest. Decided over the list
+ * just read, so it does not matter who hid it, or when. That takes a moment,
+ * so the list is read again after it.
+ */
+async function listToFollow(ctx: Ctx, visible: boolean) {
+  let landed: number | null = null;
+  for (let n = 0; n < HISTORY_LIST_READS; n++) {
+    const { list, asOfEpoch, asOfGroupId, asOfGeneration } =
+      await readSeats(ctx);
+    if (list === null) throw clientFailure("not_protected");
+    const verdict = await verifyList(
+      ctx,
+      list,
+      asOfEpoch,
+      asOfGroupId,
+      asOfGeneration,
+    );
+    if (
+      !visible ||
+      list.version === landed ||
+      asOfGroupId === null ||
+      heldFormat(list) !== 2 ||
+      bodyLine(list.body, "history") === "visible"
+    ) {
+      return { list, verdict };
+    }
+    await ctx.ops.landHiddenHistory(ctx.channelId, asOfGroupId);
+    landed = list.version;
+  }
+  throw clientFailure("history_hide_pending");
 }
 
 /**
@@ -2294,32 +2575,24 @@ export async function setHistory(
   assertHistorySetting(port, channelId);
   const history: HistorySetting = visible ? "visible" : "hidden";
   await run(ops, port, channelId, async (ctx) => {
-    const resumed = await resumeStored(ctx, null);
+    const resumed = await resumeStored(ctx, null, visible);
     if (resumed?.history === history) return;
     assertSignAllowed(ctx);
-    const snap = await readSeats(ctx);
-    if (snap.list === null) throw clientFailure("not_protected");
-    const verdict = await verifyList(
-      ctx,
-      snap.list,
-      snap.asOfEpoch,
-      snap.asOfGroupId,
-      snap.asOfGeneration,
-    );
+    const { list, verdict } = await listToFollow(ctx, visible);
     const raw = await signHistoryList(
       ctx,
       {
         seats: verdict.seats,
         deviceCap: verdict.device_cap,
-        serverList: { version: snap.list.version, body: snap.list.body },
-        format: nextFormat(port, snap.list),
+        serverList: { version: list.version, body: list.body },
+        format: nextFormat(port, list),
       },
       { kind: "set_history", history, recovery: false },
     );
     const signed = parseSigned(raw);
     if (
       signed === null ||
-      signed.version !== snap.list.version + 1 ||
+      signed.version !== list.version + 1 ||
       !isOwn(ctx, signed) ||
       bodyLine(signed.body, "history") !== history
     ) {
@@ -2424,6 +2697,8 @@ export async function wipeHistory(
  */
 function neverAccepted(e: StoredPublish): boolean {
   if (e.op !== "seats") return false;
+  // Native holds a record of it, so only `discardRecovery` may drop it.
+  if (e.flow !== undefined) return false;
   if (e.recovery === true && refusedForItsReason(e)) return true;
   if (e.recovery === true) return e.answer === "unsent";
   return (
@@ -2489,6 +2764,13 @@ export function pendingSeats(
   channelId: string,
 ): PendingSeats | null {
   const key = publishStoreKey(port.selfUserId, channelId);
+  // A stored recovery is offered for discard only, as the older one is.
+  const flow = readFlow({ port, key });
+  if (flow !== null) {
+    return discardableFlow(flow)
+      ? { kind: "seats", reasonRequired: false, discardable: !running.has(key) }
+      : null;
+  }
   const e = storedSeats({ port, key });
   if (e === null) return null;
   // FXO (FXL audit M1): no reason rides on a recovery publish (FX-R), so
@@ -2535,6 +2817,1683 @@ export function cancelPendingSeats(
   port.log("info", "[protected] pending seat list discarded", { channelId });
   return { discarded: true };
 }
+
+// ---------------------------------------------------------------------------
+// Owner recovery
+// ---------------------------------------------------------------------------
+
+/** Between two reads of a single user, under the route's 20 per 10 s. */
+export const RECOVERY_NAME_PACE_MS = 600;
+/** Times one run starts over from the preview before it gives up. */
+const RECOVERY_RESTARTS = 3;
+/** Read-backs right after an accepted write before the manager takes over. */
+const RECOVERY_READ_BACKS = 4;
+/** Between two looks at a commit of this device a recovery waits for. */
+export const OWN_COMMIT_WAIT_MS = 400;
+/**
+ * How long one run waits like that in all. Each look can take a refresh and
+ * reads of its own, so it is time that counts, not looks; the look under way
+ * then is finished.
+ */
+export const OWN_COMMIT_WAIT_MAX_MS = 10_000;
+/** Such looks at most, also where the clock is set back meanwhile. */
+const OWN_COMMIT_WAITS = 25;
+/** Between two rounds of settling older groups' commits while it waits. */
+export const OWN_COMMIT_SETTLE_MS = 2_000;
+/**
+ * How long a list that went out without an answer is waited for once it is
+ * given up: the server retries one write for up to 10 s, so a read after
+ * this shows it.
+ */
+export const RECOVERY_END_DELAY_MS = 30_000;
+
+/** The server's words for "this device has no place in the open group". */
+const NO_LEAF_REFUSAL = "seat list signer device holds no leaf";
+/**
+ * The server's words for a group id that is not the one of this channel and
+ * generation under the stored list. The same bytes as in the backend's
+ * `crates/delta/src/routes/mls/groups_create.rs` (`create`): change both
+ * together, or a first group that is in the way stays there. Kept here only.
+ */
+export const WRONG_GROUP_ID_REFUSAL =
+  "group id does not derive from the channel and generation";
+
+/** The stored recovery of a channel, or null (none, or another change). */
+function readFlow(at: StoreAt): StoredPublish | null {
+  const e = readStored(at);
+  return e !== null && e !== "corrupt" && e.flow === "recover" ? e : null;
+}
+
+/**
+ * The server cannot hold it: no PUT went out, every PUT was refused without
+ * a write, or a later answer refused it for good.
+ */
+function discardableFlow(e: StoredPublish): boolean {
+  return e.ended === true || !maybeSent(e);
+}
+
+/** It went out and no answer says the server did not take it. */
+function maybeSent(e: StoredPublish): boolean {
+  return e.answer !== "unsent" && e.answer !== "refused";
+}
+
+/** This very session signed it. An unknown id is another session. */
+function sameSession(port: ProtectedTextPort, e: StoredPublish): boolean {
+  const id = port.recovery?.sessionId() ?? null;
+  return id !== null && id !== "" && e.sessionId === id;
+}
+
+function sameList(
+  l: { version: number; body: string; signature: string },
+  s: SignedSeatList,
+): boolean {
+  return (
+    l.version === s.version &&
+    l.body === s.body &&
+    l.signature === s.signature
+  );
+}
+
+/**
+ * `port` whose waits end with `signal`, so a run never outlives the manager:
+ * its marker would otherwise keep every owner flow of the channel closed.
+ */
+function abortablePort(
+  port: ProtectedTextPort,
+  signal: AbortSignal,
+): ProtectedTextPort {
+  const race = <T>(start: () => Promise<T>) => untilAborted(signal, start);
+  const recovery = port.recovery;
+  const over: Partial<ProtectedTextPort> = {
+    invoke: (cmd, args) => race(() => port.invoke(cmd, args)),
+    api: (method, path, body, headers) =>
+      race(() =>
+        headers !== undefined
+          ? port.api(method, path, body, headers)
+          : body === undefined
+            ? port.api(method, path)
+            : port.api(method, path, body),
+      ),
+    sleep: (ms, s) => race(() => port.sleep(ms, s)),
+    ownDeviceListing: (request) => race(() => port.ownDeviceListing(request)),
+    pinCallIdentities: (userId, targets) =>
+      race(() => port.pinCallIdentities(userId, targets)),
+    ...(recovery === undefined
+      ? {}
+      : {
+          recovery: {
+            invoke: (cmd, args) => race(() => recovery.invoke(cmd, args)),
+            cancel: () => recovery.cancel(),
+            offered: () => recovery.offered(),
+            ask: () => race(() => recovery.ask()),
+            advertised: () => recovery.advertised(),
+            sessionId: () => recovery.sessionId(),
+            publishKeys: () => race(() => recovery.publishKeys()),
+          },
+        }),
+  };
+  return new Proxy(port, {
+    get(target, prop) {
+      if (Object.prototype.hasOwnProperty.call(over, prop)) {
+        return Reflect.get(over, prop);
+      }
+      const v: unknown = Reflect.get(target, prop);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+}
+
+function untilAborted<T>(
+  signal: AbortSignal,
+  start: () => Promise<T>,
+): Promise<T> {
+  if (signal.aborted) return Promise.reject(clientFailure("aborted"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(clientFailure("aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    start()
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+
+/** Whether native holds a pending recovery; undefined when it did not say. */
+async function recordPending(ctx: Ctx): Promise<boolean | undefined> {
+  try {
+    const n = await ctx.port.invoke("e2ee_text_state", {
+      channelId: ctx.channelId,
+    });
+    return n.recovery_pending === true;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * One read-back of what is signed and not confirmed, and a second one where
+ * something could be put right in between (`clearWay`).
+ */
+async function settleOnce(
+  ctx: Ctx,
+  body: unknown = undefined,
+): Promise<RecoverySettled> {
+  const s = await readBack(ctx, body);
+  if (s.kind !== "refused") return s;
+  const way = await clearWay(ctx, s.error);
+  if (way === "unchanged") return s;
+  if (way === "cleared") return readBack(ctx, undefined);
+  // Native removes the group only once it follows the new list, and not
+  // every build looks at it again once it is `left`: the list first, then
+  // the group.
+  const again = await readBack(ctx, undefined, way.refused);
+  if (again.kind === "landed" || again.kind === "superseded") {
+    await leaveRefused(ctx, way.refused);
+  }
+  return again;
+}
+
+/**
+ * This device's list is on the server and native refuses it for the group it
+ * holds. `cleared` once that has changed; `refused` names a first group the
+ * server makes under no circumstances, still held.
+ *
+ * - `mls_group_not_found`: the open group is a newer one (native derived its
+ *   id itself), so the held one is over. It is left here: a join of the newer
+ *   group does not do that, the held one would stay `active` beside it.
+ * - `malformed_text_payload` without an open group: the server never got the
+ *   first group this device made (text groups are only ever replaced, never
+ *   closed). It is sent now, by the owner's own run only. The server may
+ *   answer that no group of that id can be made: the list has changed its
+ *   format since, and the id follows from it.
+ */
+async function clearWay(
+  ctx: Ctx,
+  error: TextFlowFailure,
+): Promise<"unchanged" | "cleared" | { refused: string }> {
+  const tag = nativeTag(error);
+  const orphan = tag === "malformed_text_payload" && ctx.byOwner === true;
+  if (tag !== "mls_group_not_found" && !orphan) return "unchanged";
+  let n: TextChannelState;
+  try {
+    n = await ctx.port.invoke("e2ee_text_state", { channelId: ctx.channelId });
+  } catch {
+    return "unchanged";
+  }
+  const groupId = n.group_id;
+  if (n.state !== "active" || groupId === null) return "unchanged";
+  if (!orphan) {
+    try {
+      await ctx.port.invoke("e2ee_text_mark_left", {
+        groupId,
+        reason: "not_found",
+      });
+      return "cleared";
+    } catch {
+      return "unchanged";
+    }
+  }
+  if (!untouchedFirst(ctx, n) || (await readOpenGroup(ctx)) !== null) {
+    return "unchanged";
+  }
+  return (await sendFirstGroup(ctx, groupId))
+    ? "cleared"
+    : { refused: groupId };
+}
+
+/** The held group is a first one with this device alone in it. */
+function untouchedFirst(ctx: Ctx, n: TextChannelState): boolean {
+  const [leaf] = n.members;
+  return (
+    n.state === "active" &&
+    n.generation === 0 &&
+    n.epoch === 0 &&
+    n.members.length === 1 &&
+    leaf.user_id === ctx.port.selfUserId &&
+    leaf.device_id === ctx.port.selfDeviceId
+  );
+}
+
+/**
+ * Sends the channel's first group again. False only when the server says no
+ * group of that id can be made; any other failure rejects.
+ */
+async function sendFirstGroup(ctx: Ctx, groupId: string): Promise<boolean> {
+  const group: TextCreateGroupBody = {
+    group_id: groupId,
+    channel_id: ctx.channelId,
+    device_id: ctx.port.selfDeviceId,
+    supersedes: null,
+    kind: "Text",
+    generation: 0,
+    protocol: TEXT_PROTOCOL,
+  };
+  const a = await request(ctx, "POST", "/mls/groups", group);
+  if (
+    a.kind === "response" &&
+    a.response.status === 400 &&
+    isRecord(a.response.body) &&
+    a.response.body.type === "FailedValidation" &&
+    a.response.body.error === WRONG_GROUP_ID_REFUSAL
+  ) {
+    return false;
+  }
+  // A conflict names an open group: the next read says what it is.
+  if (
+    a.kind !== "response" ||
+    (!is2xx(a.response.status) && a.response.status !== 409)
+  ) {
+    throw transientFailure(a);
+  }
+  return true;
+}
+
+/**
+ * The server makes no group of that id and has none for the channel. Native
+ * removes the group for this reason if it is one nobody else was ever in,
+ * and else moves it to `left`. False when native took neither: the group
+ * stays as it is, which says nothing about it, and `freeFirstGroup` asks
+ * again.
+ *
+ * A shell that does not know the reason has changed nothing when it says so
+ * and is told `not_found` then. Never after any other answer, and never
+ * first: not every build takes this reason for a group that is `left`.
+ */
+async function leaveRefused(ctx: Ctx, groupId: string): Promise<boolean> {
+  // Two shells give one answer for an unknown reason and for a missing id.
+  if (typeof groupId !== "string" || groupId === "") return false;
+  const leave = (reason: TextLeftReason) =>
+    ctx.port.invoke("e2ee_text_mark_left", { groupId, reason });
+  try {
+    try {
+      await leave("id_refused");
+    } catch (e) {
+      if (!unknownLeftReason(e)) throw e;
+      await leave("not_found");
+    }
+    return true;
+  } catch (e) {
+    ctx.port.log("warn", "[protected] refused group not left", {
+      channelId: ctx.channelId,
+      groupId,
+      ...failureTag(e),
+    });
+    return false;
+  }
+}
+
+/**
+ * The answer of a shell whose `e2ee_text_mark_left` does not know the reason
+ * it was given: Electron and Android name the arguments as a whole, Tauri
+ * rejects with a text that names the one it could not read.
+ */
+export function unknownLeftReason(e: unknown): boolean {
+  if (typeof e === "string") {
+    return e.includes("invalid args `reason`") && e.includes("unknown variant");
+  }
+  const n = nativeErrorOf(e);
+  return n?.type === "invalid_argument" && n.field === "args";
+}
+
+/**
+ * `RecoveryFlows.freeFirstGroup`: a first group whose id followed from a
+ * list without a salt, on a channel whose list has one now. Without a pending
+ * recovery the app gets here when it stopped after `readBack` and before
+ * `leaveRefused`, or when the shell of that day did not know the reason.
+ *
+ * The server is asked for that very id before native is told anything. The
+ * question can't make a group: under the served list, which is this device's
+ * own and the held one, the server derives another id.
+ */
+export async function freeFirstGroup(
+  ops: GroupOps,
+  port: ProtectedTextPort,
+  channelId: string,
+): Promise<"freed" | "kept" | "retry"> {
+  if (recoveryRunning(port, channelId)) return "retry";
+  return run(ops, port, channelId, async (ctx) => {
+    const stateNow = () => port.invoke("e2ee_text_state", { channelId });
+    try {
+      const n = await stateNow();
+      const held = n.seat_list;
+      if (n.recovery_pending === true || n.group_id === null || held === null) {
+        return "retry";
+      }
+      if (
+        n.generation !== 0 ||
+        !(n.state === "left" || untouchedFirst(ctx, n)) ||
+        n.group_id !== (await textGroupId(channelId, 0))
+      ) {
+        return "kept";
+      }
+      const a = await request(ctx, "GET", `/channels/${channelId}/seats`);
+      const snap =
+        a.kind === "response" && is2xx(a.response.status)
+          ? parseSeats(a.response.body)
+          : null;
+      if (snap === null) return "retry";
+      const { list } = snap;
+      if (list !== null && heldFormat(list) !== 2) return "kept";
+      // A list or a group that is newer than what is held here: the next
+      // refresh follows it, and none of it says the group is kept.
+      if (
+        list === null ||
+        !isOwn(ctx, list) ||
+        list.version !== held.version ||
+        held.signer_user_id !== port.selfUserId ||
+        held.signer_device_id !== port.selfDeviceId ||
+        snap.asOfGroupId !== null ||
+        (await readOpenGroup({ ...ctx, retryBudget: 0 })) !== null ||
+        (await sendFirstGroup(ctx, n.group_id))
+      ) {
+        return "retry";
+      }
+      if (!(await leaveRefused(ctx, n.group_id))) return "retry";
+      const after = await stateNow();
+      if (after.group_id === null) return "freed";
+      return after.state === "left" ? "kept" : "retry";
+    } catch (e) {
+      port.log("info", "[protected] first group not freed", {
+        channelId,
+        ...failureTag(e),
+      });
+      return "retry";
+    }
+  });
+}
+
+/**
+ * The order is the point: the served list is verified (native adopts its own
+ * list there, or drops its record) and only then is the stored entry
+ * cleared. Anything short of a definite answer changes nothing.
+ *
+ * `refusedGroup`: the first group native holds and the server has just
+ * refused to make. Native reads no list without a place to measure it from,
+ * and the server names none, having no group: the held group's own beginning
+ * stands in, for this device's own list only. Everything native checks about
+ * the list itself is unchanged.
+ */
+async function readBack(
+  ctx: Ctx,
+  body: unknown,
+  refusedGroup?: string,
+): Promise<RecoverySettled> {
+  const retry: RecoverySettled = { kind: "retry", why: "unanswered" };
+  const e = readFlow(ctx);
+  const pending = await recordPending(ctx);
+  if (pending === undefined) return retry;
+  if (e === null && !pending) return { kind: "none" };
+  let raw = body;
+  if (raw === undefined) {
+    const a = await request(ctx, "GET", `/channels/${ctx.channelId}/seats`);
+    if (a.kind !== "response" || !is2xx(a.response.status)) return retry;
+    raw = a.response.body;
+  }
+  const snap = parseSeats(raw);
+  if (snap === null || snap.list === null) return retry;
+  const { list } = snap;
+  const cleared = (kind: "landed" | "superseded" | "abandoned") => {
+    clearStored(ctx);
+    ctx.port.log("info", `[protected] recovery ${kind}`, {
+      channelId: ctx.channelId,
+    });
+    return { kind } as const;
+  };
+
+  if (e !== null && sameList(list, e.signed)) {
+    const alone = refusedGroup !== undefined && snap.asOfGroupId === null;
+    try {
+      await verifyList(
+        ctx,
+        list,
+        alone ? 0 : snap.asOfEpoch,
+        alone ? refusedGroup : snap.asOfGroupId,
+        alone ? 0 : snap.asOfGeneration,
+        "asked",
+      );
+      return cleared("landed");
+    } catch (err) {
+      const still = await recordPending(ctx);
+      if (still === undefined) return retry;
+      if (still) {
+        if (nativeErrorOf(err)?.type === "seat_list_equivocation") {
+          return { kind: "retry", why: "handovers_changed" };
+        }
+        return passing(err) ? retry : { kind: "refused", error: toFailure(err) };
+      }
+      // The record is gone and native does not take the list as its own any
+      // more: from here it is a served list like any other.
+      return passing(err) ? retry : cleared("superseded");
+    }
+  }
+
+  if (e !== null && list.version >= e.signed.version) {
+    // Native judges this list before it looks at any group: the one held may
+    // be this device's own that never reached the server, with the very id
+    // of the other device's group, and commits of that one must not get
+    // near it.
+    try {
+      await verifyList(
+        ctx,
+        list,
+        snap.asOfEpoch,
+        snap.asOfGroupId,
+        snap.asOfGeneration,
+        pending ? "never" : "asked",
+      );
+      return cleared("superseded");
+    } catch (err) {
+      if (passing(err)) return retry;
+      const still = await recordPending(ctx);
+      if (still === undefined) return retry;
+      // Another device's list won and native waits to be told: the owner
+      // confirms that list afterwards, as any owner change.
+      if (still) {
+        const s = await abandon(ctx, snap, cleared);
+        return s.kind === "abandoned" ? { kind: "superseded" } : s;
+      }
+      return cleared("superseded");
+    }
+  }
+
+  // The served list is older than ours, or nothing was stored to compare.
+  if (e !== null && !pending) return cleared("abandoned");
+  if (e !== null && e.ended !== true && sameSession(ctx.port, e)) {
+    return { kind: "waiting" };
+  }
+  if (e !== null && maybeSent(e)) {
+    if (e.endedAt === undefined) {
+      // Another session's, seen for the first time: its write may still be
+      // on its way in. From here nobody sends it any more.
+      persist(ctx, { ...e, ended: true, endedAt: ctx.port.now() });
+      return { kind: "waiting" };
+    }
+    const now = ctx.port.now();
+    // The clock was moved back: nobody knows how long ago that was, so the
+    // wait starts over at the clock's new time and never lasts longer.
+    if (now < e.endedAt) persist(ctx, { ...e, endedAt: now });
+    if (now - e.endedAt < RECOVERY_END_DELAY_MS) return { kind: "waiting" };
+  }
+  return abandon(ctx, snap, cleared);
+}
+
+/**
+ * The native answers that say nothing about the list and pass by themselves:
+ * ask again later. Every other native answer is definite, one this file does
+ * not know included, so no refusal is asked for again without end.
+ */
+export const RECOVERY_PASSING_TAGS: readonly NativeErrorTag[] = [
+  "busy",
+  "storage",
+  "protector",
+  "protector_locked",
+  "mls_epoch_gap",
+  "not_enabled",
+];
+
+/**
+ * An answer that passes. Beside the tags above that is every failure that is
+ * not native's (no network, a server error, a catch-up cut short), but not a
+ * shell without the command: it has none tomorrow either.
+ */
+function passing(err: unknown): boolean {
+  const n = nativeErrorOf(err);
+  if (n === null) return !isUnavailable(err);
+  return (RECOVERY_PASSING_TAGS as readonly unknown[]).includes(n.type);
+}
+
+/**
+ * Asks native to drop its record over the list just read. Native compares
+ * first: a list of its own that did land is adopted instead.
+ */
+async function abandon(
+  ctx: Ctx,
+  snap: SeatsSnapshot,
+  cleared: (kind: "landed" | "abandoned") => RecoverySettled,
+): Promise<RecoverySettled> {
+  const { list } = snap;
+  const port = ctx.port.recovery;
+  if (list === null || port === undefined) {
+    return { kind: "retry", why: "unanswered" };
+  }
+  const input: RecoverAbandonInput = {
+    list: {
+      body: list.body,
+      signature: list.signature,
+      signer_user_id: list.signer_user_id,
+      signer_device_id: list.signer_device_id,
+      ...withAuthority(list.authority),
+    },
+    handovers: list.handovers,
+    server_owner_id: ctx.serverOwnerId,
+    ...(snap.asOfEpoch !== null ? { as_of_epoch: snap.asOfEpoch } : {}),
+    ...(snap.asOfGroupId !== null ? { as_of_group_id: snap.asOfGroupId } : {}),
+    ...(snap.asOfGeneration !== null
+      ? { as_of_generation: snap.asOfGeneration }
+      : {}),
+  };
+  let caughtUp = false;
+  let pinned = false;
+  for (;;) {
+    try {
+      const r = await port.invoke("e2ee_text_seat_list_recover_abandon", {
+        channelId: ctx.channelId,
+        userId: ctx.port.selfUserId,
+        input,
+      });
+      switch (r.outcome) {
+        case "adopted":
+          return cleared("landed");
+        case "none":
+        case "abandoned":
+          return cleared("abandoned");
+        case "handovers_changed":
+          return { kind: "retry", why: "handovers_changed" };
+        default:
+          return { kind: "retry", why: "unanswered" };
+      }
+    } catch (e) {
+      const err = nativeErrorOf(e);
+      let last: unknown = e;
+      try {
+        // Only this device's own list gets this far with a gap: another one
+        // is not measured against a group.
+        if (
+          err?.type === "mls_epoch_gap" &&
+          !caughtUp &&
+          snap.asOfEpoch !== null &&
+          snap.asOfGroupId !== null
+        ) {
+          caughtUp = true;
+          await ctx.ops.catchUp(
+            ctx.channelId,
+            snap.asOfEpoch,
+            snap.asOfGroupId,
+          );
+          continue;
+        }
+        if (
+          err?.type === "identity_pin_required" &&
+          !pinned &&
+          typeof err.user_id === "string" &&
+          typeof err.device_id === "string"
+        ) {
+          pinned = true;
+          await pinIdentity(ctx, err.user_id, err.device_id);
+          continue;
+        }
+      } catch (failed) {
+        // the record stays, and the next read-back asks again
+        last = failed;
+      }
+      ctx.port.log("warn", "[protected] recovery not abandoned", {
+        channelId: ctx.channelId,
+        type: typeof err?.type === "string" ? err.type : "unknown",
+      });
+      return passing(last)
+        ? { kind: "retry", why: "unanswered" }
+        : { kind: "refused", error: toFailure(last) };
+    }
+  }
+}
+
+/** `RecoveryFlows.stored`. */
+export function storedRecovery(
+  port: ProtectedTextPort,
+  channelId: string,
+): ReturnType<RecoveryFlows["stored"]> {
+  const key = publishStoreKey(port.selfUserId, channelId);
+  const at = { port, key };
+  const e = readFlow(at);
+  if (e !== null) {
+    return {
+      kind: "recovery",
+      sameSession: e.ended !== true && sameSession(port, e),
+      discardable: discardableFlow(e) && !running.has(key),
+    };
+  }
+  const none = { kind: "none", sameSession: false, discardable: false } as const;
+  if (readHistoryEntry(at) !== null) return { ...none, kind: "other" };
+  const other = readStored(at);
+  if (other === null || other === "corrupt" || other.recovery === true) {
+    return none;
+  }
+  return { ...none, kind: "other" };
+}
+
+/**
+ * Any owner flow of the channel is running, a recovery or not: a read-back
+ * and a discard of a recovery stand back from all of them.
+ */
+export function recoveryRunning(
+  port: ProtectedTextPort,
+  channelId: string,
+): boolean {
+  return running.has(publishStoreKey(port.selfUserId, channelId));
+}
+
+/** `RecoveryFlows.settle`: never beside a run, which settles by itself. */
+export async function settleRecovery(
+  ops: GroupOps,
+  port: ProtectedTextPort,
+  channelId: string,
+  body?: unknown,
+): Promise<RecoverySettled> {
+  if (recoveryRunning(port, channelId)) return { kind: "running" };
+  return run(ops, port, channelId, (ctx) => settleOnce(ctx, body));
+}
+
+/** `RecoveryFlows.discard`: the owner's "Discard" on a stored recovery. */
+export async function discardRecovery(
+  ops: GroupOps,
+  port: ProtectedTextPort,
+  channelId: string,
+): Promise<CancelPendingSeatsResult> {
+  if (recoveryRunning(port, channelId)) {
+    return { discarded: false, why: "busy" };
+  }
+  return run<CancelPendingSeatsResult>(ops, port, channelId, async (ctx) => {
+    const e = readFlow(ctx);
+    if (e === null) return { discarded: false, why: "none" };
+    if (!discardableFlow(e)) return { discarded: false, why: "maybe_accepted" };
+    persist(ctx, { ...e, ended: true });
+    const s = await settleOnce(ctx);
+    return s.kind === "abandoned" || s.kind === "superseded"
+      ? { discarded: true }
+      : { discarded: false, why: "maybe_accepted" };
+  });
+}
+
+/** What a step of a run asks for next: a result, or the preview again. */
+type RecoveryStep =
+  | RecoveryResult
+  /**
+   * `refused`: a list that was already signed was refused by the server.
+   * `overtaken`: the channel changed after the owner had reviewed it, over
+   * the list of version `reviewed`.
+   * `refusal`: native's answer that said so, for when it says it again.
+   */
+  | {
+      kind: "restart";
+      refused?: true;
+      overtaken?: true;
+      reviewed?: number;
+      refusal?: unknown;
+    };
+
+/**
+ * `RecoveryFlows.run`: owner recovery on this device, or the resume of one
+ * this session signed. See the file header; the manager refreshes the
+ * channel after every call, whatever it answers.
+ */
+export async function recoverChannel(
+  ops: GroupOps,
+  port: ProtectedTextPort,
+  channelId: string,
+  plan: RecoverChannelPlan,
+): Promise<RecoveryResult> {
+  const alive = abortablePort(port, plan.signal);
+  return run<RecoveryResult>(ops, alive, channelId, async (base) => {
+    const ctx: Ctx = {
+      ...base,
+      signal: plan.signal,
+      retryBudget: plan.retryBudget,
+      byOwner: true,
+    };
+    const result = await recoverySteps(ctx, plan);
+    return result.kind === "done" && (await firstGroupBlocked(ctx))
+      ? { kind: "no_group" }
+      : result;
+  });
+}
+
+async function recoverySteps(
+  ctx: Ctx,
+  plan: RecoverChannelPlan,
+): Promise<RecoveryResult> {
+  if (ctx.port.recovery === undefined) {
+    throw clientFailure("recovery_unavailable");
+  }
+  if (storedRecovery(ctx.port, ctx.channelId).kind === "other") {
+    // Native cannot see a list this device signed and has not published,
+    // so it could sign a second one at that version.
+    throw clientFailure("publish_in_flight");
+  }
+  const older = await dropOlderRecovery(ctx);
+  if (older !== null) return older;
+
+  let restarted = false;
+  let overtaken = false;
+  let reviewed: number | null = null;
+  const before = await settleOnce(ctx);
+  switch (before.kind) {
+    case "landed":
+      return { kind: "done" };
+    case "superseded":
+      return { kind: "superseded" };
+    case "refused":
+      throw before.error;
+    case "retry":
+      return {
+        kind: "pending",
+        why:
+          before.why === "handovers_changed" ? "handovers_changed" : "network",
+      };
+    case "waiting": {
+      const step = await resumeRecovery(ctx, plan);
+      if (step.kind !== "restart") return step;
+      restarted = step.refused === true;
+      overtaken = restarted;
+      break;
+    }
+    default:
+      break;
+  }
+
+  let outdated = false;
+  for (let n = 0; n < RECOVERY_RESTARTS; n++) {
+    const step = await signAndPublish(
+      ctx,
+      plan,
+      restarted,
+      overtaken,
+      reviewed,
+    );
+    if (step.kind !== "restart") return step;
+    if (step.refusal !== undefined) {
+      if (outdated) throw step.refusal;
+      outdated = true;
+    }
+    restarted ||= step.refused === true;
+    overtaken ||= restarted || step.overtaken === true;
+    reviewed = step.reviewed ?? reviewed;
+  }
+  return { kind: "changed" };
+}
+
+/**
+ * This device manages the channel and can't make its first group: native
+ * kept an earlier one as `left` (`leaveRefused`), and makes no first group
+ * for a channel it holds one of. Only the device that signed the list may make it on the
+ * server, and the ownership key moves only to a device in the open group, so
+ * the way on is a recovery on another device once this one is removed.
+ *
+ * Only for this run's own answer. The list has landed whatever these reads
+ * say, so one that fails is no failure of the run: the channel's view says
+ * it as soon as both are known.
+ */
+async function firstGroupBlocked(ctx: Ctx): Promise<boolean> {
+  try {
+    const n = await ctx.port.invoke("e2ee_text_state", {
+      channelId: ctx.channelId,
+    });
+    return n.state === "left" && (await readOpenGroup(ctx)) === null;
+  } catch (e) {
+    ctx.port.log("info", "[protected] open group not read after a recovery", {
+      channelId: ctx.channelId,
+      ...failureTag(e),
+    });
+    return false;
+  }
+}
+
+/**
+ * `RecoveryFlows.settleOther`: `resumeStored` from the owner's click. It
+ * rejects only while the change is still stored: one that was dropped, or is
+ * on the server and could not be followed here, no longer holds anything up,
+ * and the channel's own state says the rest.
+ */
+export async function settleStoredChange(
+  ops: GroupOps,
+  port: ProtectedTextPort,
+  channelId: string,
+  retryBudget: number,
+): Promise<void> {
+  await run(ops, port, channelId, async (base) => {
+    if (storedSeats(base) !== null) throw clientFailure("publish_in_flight");
+    try {
+      await resumeStored({ ...base, retryBudget }, null);
+    } catch (e) {
+      if (readStored(base) !== null) throw e;
+      port.log("info", "[protected] stored change settled", {
+        channelId,
+        ...failureTag(e),
+      });
+    }
+  });
+}
+
+/**
+ * A recovery list an earlier version of the app stored: read back, never
+ * sent. Landed: verified like any served list, and nothing is left to
+ * recover here. Not landed: dropped. Null to go on.
+ */
+async function dropOlderRecovery(ctx: Ctx): Promise<RecoveryResult | null> {
+  const e = readStored(ctx);
+  if (e === null) return null;
+  if (e === "corrupt") {
+    clearStored(ctx);
+    return null;
+  }
+  if (e.recovery !== true || e.flow !== undefined) return null;
+  const snap = await readSeats(ctx);
+  if (snap.list === null || !sameList(snap.list, e.signed)) {
+    clearStored(ctx);
+    ctx.port.log("info", "[protected] older recovery list dropped", {
+      channelId: ctx.channelId,
+    });
+    return null;
+  }
+  try {
+    await verifyList(
+      ctx,
+      snap.list,
+      snap.asOfEpoch,
+      snap.asOfGroupId,
+      snap.asOfGeneration,
+    );
+  } catch (err) {
+    if (passing(err)) return { kind: "pending", why: "read_back" };
+    // This device's own key is then confirmed in the ordinary review.
+  }
+  clearStored(ctx);
+  return { kind: "not_needed" };
+}
+
+/** The native error tag, or null. */
+function nativeTag(e: unknown): string | null {
+  const t = nativeErrorOf(e)?.type;
+  return typeof t === "string" ? t : null;
+}
+
+/** This account's registered devices, never from a cache. */
+async function freshOwnDevices(
+  ctx: Ctx,
+): Promise<{ devices: RecoverDevice[]; names: Map<string, string> }> {
+  const own = await ctx.port.ownDeviceListing({ force: true }).catch(() => {
+    if (ctx.signal.aborted) throw clientFailure("aborted");
+    throw { source: "transport" } satisfies TextFlowFailure;
+  });
+  if ((own as { stale?: unknown }).stale === true) {
+    // An old list would make a device that is still registered look gone.
+    throw { source: "transport" } satisfies TextFlowFailure;
+  }
+  const devices: RecoverDevice[] = [];
+  const names = new Map<string, string>();
+  for (const row of own.listing) {
+    if (
+      !isRecord(row) ||
+      typeof row.device_id !== "string" ||
+      typeof row.ed25519_key !== "string"
+    ) {
+      throw clientFailure("device_listing_unreadable");
+    }
+    devices.push({ device_id: row.device_id, identity_key: row.ed25519_key });
+    if (typeof row.session_name === "string" && row.session_name !== "") {
+      names.set(row.device_id, row.session_name);
+    }
+  }
+  return { devices, names };
+}
+
+interface OpenGroup {
+  groupId: string;
+  generation: number;
+  lostDeviceId: string | null;
+}
+
+/** The channel's open group; null when the server says there is none. */
+async function readOpenGroup(ctx: Ctx): Promise<OpenGroup | null> {
+  for (let failures = 0; ; failures++) {
+    const a = await request(
+      ctx,
+      "GET",
+      `/mls/channels/${ctx.channelId}/text_group`,
+    );
+    if (a.kind === "response") {
+      const { status, body } = a.response;
+      // Only the server's own answer: a 404 from anything on the way to it
+      // says nothing about the group.
+      if (status === 404 && isRecord(body) && body.type === "NotFound") {
+        return null;
+      }
+      if (is2xx(status)) {
+        const generation = isRecord(body)
+          ? nonNegativeInt(body.generation)
+          : null;
+        if (
+          isRecord(body) &&
+          typeof body.group_id === "string" &&
+          generation !== null
+        ) {
+          const lost = body.signer_lost;
+          return {
+            groupId: body.group_id,
+            generation,
+            lostDeviceId:
+              isRecord(lost) &&
+              lost.user_id === ctx.port.selfUserId &&
+              typeof lost.device_id === "string"
+                ? lost.device_id
+                : null,
+          };
+        }
+      } else if (
+        status >= 400 &&
+        status < 500 &&
+        status !== 404 &&
+        status !== 429
+      ) {
+        throw serverFailure(a.response);
+      }
+    }
+    if (overBudget(ctx, failures)) throw transientFailure(a);
+    await pause(ctx, publishBackoffMs(failures));
+  }
+}
+
+type PreviewAnswer =
+  | { kind: "review"; review: RecoverReview }
+  | { kind: "signed"; signed: SignedSeatList }
+  | RecoveryStep;
+
+/** Asks native what this device may do, over fresh reads. Shows nothing. */
+async function preview(
+  ctx: Ctx,
+  recovery: ProtectedRecoveryPort,
+  snap: SeatsSnapshot,
+  group: OpenGroup | null,
+  devices: RecoverDevice[],
+): Promise<PreviewAnswer> {
+  const { list } = snap;
+  if (list === null) throw clientFailure("not_protected");
+  let r: RecoverPreview;
+  try {
+    r = await recovery.invoke("e2ee_text_seat_list_recover_preview", {
+      channelId: ctx.channelId,
+      userId: ctx.port.selfUserId,
+      input: {
+        list: {
+          body: list.body,
+          signature: list.signature,
+          signer_user_id: list.signer_user_id,
+          signer_device_id: list.signer_device_id,
+          ...withAuthority(list.authority),
+        },
+        handovers: list.handovers,
+        lost:
+          group === null || group.lostDeviceId === null
+            ? {}
+            : { lost_device_id: group.lostDeviceId },
+        devices,
+        // 0 is "no limit" on both sides; a wrong one is refused there.
+        device_ceiling: nonNegativeInt(snap.body.entitlement_device_cap) ?? 0,
+      },
+    });
+  } catch (e) {
+    const err = nativeErrorOf(e);
+    switch (err?.type) {
+      case "recovery_not_needed":
+        return { kind: "not_needed" };
+      case "recovery_blocked_by_device":
+        return {
+          kind: "other_device",
+          deviceIds: Array.isArray(err.device_ids)
+            ? err.device_ids.filter((d): d is string => typeof d === "string")
+            : [],
+        };
+      case "busy":
+        return { kind: "busy" };
+      default:
+        throw e;
+    }
+  }
+  switch (r.outcome) {
+    case "ask_admit":
+      return { kind: "asked_to_join" };
+    case "adopt_first":
+      await verifyList(
+        ctx,
+        list,
+        snap.asOfEpoch,
+        snap.asOfGroupId,
+        snap.asOfGeneration,
+      );
+      return { kind: "restart" };
+    case "pending": {
+      const signed = parseSigned(r.signed);
+      return signed === null
+        ? { kind: "restart" }
+        : { kind: "signed", signed };
+    }
+    case "review":
+      return { kind: "review", review: r };
+    default:
+      throw clientFailure("unexpected_error");
+  }
+}
+
+/**
+ * The names of `userIds`: the server's member list once, then one read per
+ * person missing from it (someone who left is expected to be). "Not found"
+ * and "no access" are answers: that person has no name. A failure that says
+ * nothing stops the flow instead of showing a real member as unknown.
+ */
+async function readPeople(
+  ctx: Ctx,
+  userIds: readonly string[],
+): Promise<Map<string, { name: string; username: string | null }>> {
+  const names = new Map<string, { name: string; username: string | null }>();
+  const note = (v: unknown) => {
+    if (!isRecord(v) || typeof v._id !== "string") return;
+    if (typeof v.username !== "string" || !userIds.includes(v._id)) return;
+    names.set(v._id, {
+      name:
+        typeof v.display_name === "string" && v.display_name !== ""
+          ? v.display_name
+          : v.username,
+      // Without the discriminator it is not unique, so not sent as if it were
+      username:
+        v.username !== "" &&
+        typeof v.discriminator === "string" &&
+        v.discriminator !== ""
+          ? `${v.username}#${v.discriminator}`
+          : null,
+    });
+  };
+  const read = async (path: string): Promise<unknown> => {
+    for (let failures = 0; ; failures++) {
+      const a = await request(ctx, "GET", path);
+      let wait = publishBackoffMs(failures);
+      if (a.kind === "response") {
+        const { status, body } = a.response;
+        if (is2xx(status)) return body;
+        if (status === 403 || status === 404) return null;
+        if (status === 429) wait = retryAfterMs(a.response) ?? wait;
+        else if (status < 500) throw serverFailure(a.response);
+      }
+      if (overBudget(ctx, failures)) throw transientFailure(a);
+      await pause(ctx, wait);
+    }
+  };
+  const serverId = ctx.port.channelInfo(ctx.channelId)?.serverId ?? null;
+  if (serverId !== null) {
+    const members = await read(`/servers/${serverId}/members`);
+    if (isRecord(members) && Array.isArray(members.users)) {
+      members.users.forEach(note);
+    }
+  }
+  let paced = false;
+  for (const id of userIds) {
+    if (names.has(id)) continue;
+    if (paced) await pause(ctx, RECOVERY_NAME_PACE_MS);
+    paced = true;
+    note(await read(`/users/${id}`));
+  }
+  return names;
+}
+
+/**
+ * A group of the channel holds a commit of this device with no answer yet:
+ * native names those groups. A shell that names none may not know the field,
+ * so the newest group is looked at too, while it is `active`: in a
+ * `poisoned` one such a commit never ends and holds nothing up.
+ */
+async function ownCommitOpen(ctx: Ctx): Promise<boolean> {
+  try {
+    const n = await ctx.port.invoke("e2ee_text_state", {
+      channelId: ctx.channelId,
+    });
+    if (n.staged_groups !== undefined) return n.staged_groups.length > 0;
+    if (n.group_id === null || n.state !== "active") return false;
+    const staged = await ctx.port.invoke("e2ee_text_pending_commit", {
+      groupId: n.group_id,
+    });
+    return staged !== null;
+  } catch {
+    // Not known: native is asked again and says what it says
+  }
+  return false;
+}
+
+/**
+ * Asks native to sign, once no commit of this device is on its way. Native
+ * says `busy` to three things alike: such a commit, another open dialog, and
+ * the pause after a declined one, on whichever channel that was. It keeps only the first where the app can
+ * read it, and that one ends by itself, so it is waited for. The token stays
+ * good. Native looks for such a commit before its first page and again after
+ * the last one: said then, the owner sees the pages a second time.
+ *
+ * One in the newest group ends with the app's own work on that group. One in
+ * an older group has no such work left, so it is settled from here.
+ */
+async function signWhenFree(
+  ctx: Ctx,
+  sign: () => Promise<RecoverSigned>,
+): Promise<{ out: RecoverSigned } | { busy: RecoveryResult }> {
+  const { port } = ctx;
+  let waits = 0;
+  let waitedMs = 0;
+  let settledAt: number | null = null;
+  for (let askAgain = true; ; ) {
+    try {
+      return { out: await sign() };
+    } catch (e) {
+      if (nativeTag(e) !== "busy") throw e;
+    }
+    let waited = false;
+    // The time the owner takes over the pages is none of it.
+    const from = port.now();
+    while (await ownCommitOpen(ctx)) {
+      const now = port.now();
+      if (
+        waits === OWN_COMMIT_WAITS ||
+        waitedMs + now - from >= OWN_COMMIT_WAIT_MAX_MS
+      ) {
+        return { busy: { kind: "busy", settling: true } };
+      }
+      waits += 1;
+      waited = true;
+      if (settledAt === null || now - settledAt >= OWN_COMMIT_SETTLE_MS) {
+        await ctx.ops.settleOlderStages(ctx.channelId);
+        settledAt = port.now();
+      }
+      await pause(ctx, OWN_COMMIT_WAIT_MS);
+    }
+    waitedMs += port.now() - from;
+    if (waited) continue;
+    // It may have ended between native's answer and the look at it.
+    if (!askAgain) return { busy: { kind: "busy" } };
+    askAgain = false;
+  }
+}
+
+/**
+ * Preview, review, the native pages, then store and publish. `overtaken`:
+ * the owner went through a review in this run and the channel changed since.
+ * `reviewed`: the version of the list that review was over. The next one says
+ * that the list changed only where it did: a token can be dropped without.
+ */
+async function signAndPublish(
+  ctx: Ctx,
+  plan: RecoverChannelPlan,
+  restarted: boolean,
+  overtaken: boolean,
+  reviewed: number | null,
+): Promise<RecoveryStep> {
+  const { port } = ctx;
+  const recovery = port.recovery;
+  if (recovery === undefined || !(await recovery.ask())) {
+    throw clientFailure("recovery_unavailable");
+  }
+  // Nothing is signed that no session could send.
+  const sessionId = recovery.sessionId();
+  if (sessionId === null || sessionId === "") {
+    throw clientFailure("recovery_unavailable");
+  }
+  await ctx.ops.settleOlderStages(ctx.channelId);
+  const own = await freshOwnDevices(ctx);
+  const group = await readOpenGroup(ctx);
+  const snap = await readSeats(ctx);
+  const answer = await preview(ctx, recovery, snap, group, own.devices);
+  if (answer.kind === "signed") {
+    // A record nothing here signed: read back or abandoned, then again.
+    const s = await settleOnce(ctx);
+    if (s.kind === "refused") throw s.error;
+    return { kind: "restart" };
+  }
+  if (
+    (answer.kind === "not_needed" || answer.kind === "asked_to_join") &&
+    overtaken &&
+    snap.list !== null &&
+    !isOwn(ctx, snap.list)
+  ) {
+    // Another device of this account got there first: that is what the owner
+    // is told, not that there was nothing to do, nor that this device has no
+    // place yet in the group of the other one, which lets it in by itself.
+    return { kind: "other_device", deviceIds: [] };
+  }
+  if (answer.kind !== "review") return answer;
+  const { review } = answer;
+  // This shell's own pages say less than the owner has to know.
+  if (
+    review.served_device_cap === undefined ||
+    (review.held_version !== undefined && review.held_device_cap === undefined)
+  ) {
+    recovery.cancel();
+    throw clientFailure("client_outdated");
+  }
+
+  let kept: readonly string[] | null;
+  // People this device knew on the list and the server's list no longer has.
+  // They are named like the others, and nothing here can keep them.
+  const missing = review.missing ?? [];
+  const everyone = [...review.seats, ...missing];
+  const names = await readPeople(ctx, everyone);
+  // The server says nothing about someone who left; the app may still have
+  // the name. Not the username: nothing says that it still is theirs.
+  const gone = missing.filter((id) => !names.has(id));
+  for (const { user_id, name } of port.displayNames(gone)) {
+    if (name !== "") names.set(user_id, { name, username: null });
+  }
+  const named = (userId: string): RecoveryNamed => ({
+    userId,
+    name: names.get(userId)?.name ?? null,
+    username: names.get(userId)?.username ?? null,
+  });
+  const device = (deviceId: string): RecoveryOwnDevice => ({
+    deviceId,
+    name: own.names.get(deviceId) ?? null,
+  });
+  try {
+    const released = plan.released(
+      review.seats,
+      snap.body,
+      review.base_version,
+    );
+    kept = await untilAborted(plan.signal, () =>
+      plan.review({
+        review,
+        people: review.seats.map((userId) => ({
+          ...named(userId),
+          self: userId === port.selfUserId,
+          added: review.added.includes(userId),
+          released: userId !== port.selfUserId && released.includes(userId),
+        })),
+        missing: missing.map(named),
+        devices: [
+          ...new Set([
+            review.this_device_id,
+            review.signer_device_id,
+            ...(review.held_signer_device_id === undefined
+              ? []
+              : [review.held_signer_device_id]),
+          ]),
+        ].map(device),
+        restarted:
+          restarted || (reviewed !== null && review.base_version !== reviewed),
+      }),
+    );
+  } catch (e) {
+    recovery.cancel();
+    throw e;
+  }
+  if (kept === null) {
+    recovery.cancel();
+    return { kind: "cancelled" };
+  }
+  const keep = new Set(kept);
+  if (
+    !keep.has(port.selfUserId) ||
+    [...keep].some((id) => !review.seats.includes(id))
+  ) {
+    recovery.cancel();
+    throw clientFailure("invalid_argument");
+  }
+
+  // From here no commit is built for the channel, so the pages are answered
+  // over the state they show.
+  plan.signing(true);
+  try {
+    let out: RecoverSigned;
+    try {
+      const signed = await signWhenFree(ctx, () =>
+        recovery.invoke("e2ee_text_seat_list_recover_commit", {
+          userId: port.selfUserId,
+          input: {
+            token: review.token,
+            seats: review.seats.filter((id) => keep.has(id)),
+            display_names: everyone.flatMap((id) => {
+              const p = names.get(id);
+              if (p === undefined) return [];
+              return [
+                {
+                  user_id: id,
+                  name: p.name,
+                  ...(p.username === null ? {} : { username: p.username }),
+                },
+              ];
+            }),
+            device_names: own.devices.flatMap((d) => {
+              const name = own.names.get(d.device_id);
+              return name === undefined
+                ? []
+                : [{ device_id: d.device_id, name }];
+            }),
+            ...(ctx.channelName ? { channel_name: ctx.channelName } : {}),
+          },
+        }),
+      );
+      if ("busy" in signed) return signed.busy;
+      out = signed.out;
+    } catch (e) {
+      const err = nativeErrorOf(e);
+      if (err?.type === "declined") return { kind: "cancelled" };
+      // The store moved during the pages, or the token was dropped.
+      if (
+        err?.type === "seat_list_behind" ||
+        (err?.type === "invalid_argument" && err.field === "token")
+      ) {
+        return {
+          kind: "restart",
+          overtaken: true,
+          reviewed: review.base_version,
+        };
+      }
+      // This device followed a newer list since the review, so the one that
+      // was reviewed looks like an old one to native. The next preview is made
+      // over a fresh read: a server that does serve an old list is refused
+      // there, and the owner is told that.
+      if (
+        err?.type === "recovery_refused_rollback" ||
+        err?.type === "recovery_refused_changed"
+      ) {
+        return {
+          kind: "restart",
+          overtaken: true,
+          reviewed: review.base_version,
+          refusal: e,
+        };
+      }
+      throw e;
+    }
+    const signed = parseSigned(out?.signed);
+    if (
+      signed === null ||
+      signed.version !== review.version ||
+      !isOwn(ctx, signed)
+    ) {
+      throw clientFailure("publish_refused");
+    }
+    persist(ctx, {
+      v: 1,
+      op: "seats",
+      signed,
+      recovery: true,
+      flow: "recover",
+      reason: typeof out.reason === "string" ? out.reason : "",
+      sessionId,
+      answer: "unsent",
+    });
+  } finally {
+    plan.signing(false);
+  }
+  return publishRecovery(ctx, plan);
+}
+
+/**
+ * Sends a stored recovery of this session again, once native shows that it
+ * still holds the very same list.
+ */
+async function resumeRecovery(
+  ctx: Ctx,
+  plan: RecoverChannelPlan,
+): Promise<RecoveryStep> {
+  const e = readFlow(ctx);
+  const recovery = ctx.port.recovery;
+  if (e === null || recovery === undefined) return { kind: "restart" };
+  if (e.ended === true) return (await endRecovery(ctx)) ?? { kind: "changed" };
+  const snap = await readSeats(ctx);
+  const group = await readOpenGroup(ctx);
+  const own = await freshOwnDevices(ctx);
+  let answer: PreviewAnswer | null = null;
+  try {
+    answer = await preview(ctx, recovery, snap, group, own.devices);
+  } catch (err) {
+    // This shell stopped offering recovery: what it holds can still end.
+    if (!isUnavailable(err)) throw err;
+  }
+  if (answer?.kind === "busy") return answer;
+  if (
+    answer?.kind === "signed" &&
+    sameList(answer.signed, e.signed) &&
+    isOwn(ctx, e.signed)
+  ) {
+    return publishRecovery(ctx, plan);
+  }
+  const ended = await endRecovery(ctx);
+  return ended ?? { kind: "changed" };
+}
+
+function isUnavailable(e: unknown): boolean {
+  return (
+    isRecord(e) && e.source === "client" && e.reason === "recovery_unavailable"
+  );
+}
+
+/**
+ * The stored recovery is over: it is never sent again. One more read-back
+ * decides whether it landed after all, and otherwise native drops its
+ * record. A list that went out without an answer may still be on its way in:
+ * it is dropped only on a second read, `RECOVERY_END_DELAY_MS` later. Null
+ * once it is gone; a result when it is not.
+ */
+async function endRecovery(ctx: Ctx): Promise<RecoveryResult | null> {
+  const e = readFlow(ctx);
+  if (e !== null) {
+    persist(ctx, {
+      ...e,
+      ended: true,
+      ...(maybeSent(e) ? { endedAt: e.endedAt ?? ctx.port.now() } : {}),
+    });
+  }
+  let s = await settleOnce(ctx);
+  if (s.kind === "waiting") {
+    await pause(ctx, RECOVERY_END_DELAY_MS);
+    s = await settleOnce(ctx);
+  }
+  if (s.kind === "landed") return { kind: "done" };
+  if (s.kind === "superseded") return { kind: "superseded" };
+  if (s.kind === "refused") throw s.error;
+  if (s.kind !== "retry" && s.kind !== "waiting") return null;
+  return {
+    kind: "pending",
+    why:
+      s.kind === "retry" && s.why === "handovers_changed"
+        ? "handovers_changed"
+        : "read_back",
+  };
+}
+
+/** The server's answer in a failure, or null for any other failure. */
+function serverAnswer(
+  e: unknown,
+): { status: number; type: string | null; body: Record<string, unknown> } | null {
+  if (!isRecord(e) || e.source !== "server") return null;
+  return {
+    status: typeof e.status === "number" ? e.status : 0,
+    type: typeof e.type === "string" ? e.type : null,
+    body: isRecord(e.body) ? e.body : {},
+  };
+}
+
+/** `InSlowmode` counts in seconds; null when it names no wait. */
+function slowmodeMs(body: Record<string, unknown>): number | null {
+  const s = body.retry_after;
+  return typeof s === "number" && Number.isFinite(s) && s >= 0
+    ? Math.ceil(s * 1000)
+    : null;
+}
+
+/** The stored list may go out: this session still is the one that signed. */
+function assertOwnSession(ctx: Ctx, e: StoredPublish): void {
+  if (!sameSession(ctx.port, e) || e.ended === true) {
+    throw clientFailure("publish_in_flight");
+  }
+}
+
+/** The replacement group (when one is open), the list, then the read-back. */
+async function publishRecovery(
+  ctx: Ctx,
+  plan: RecoverChannelPlan,
+): Promise<RecoveryStep> {
+  const stored = readFlow(ctx);
+  if (stored === null) return { kind: "restart" };
+  const replaced = await replaceGroup(ctx, plan, stored);
+  if (replaced !== null) return replaced;
+  let current = readFlow(ctx) ?? stored;
+  const { signed } = current;
+  for (let failures = 0; ; failures++) {
+    assertOwnSession(ctx, current);
+    const clean = current.answer === "unsent" || current.answer === "refused";
+    current = writeAhead(ctx, current);
+    const answer = await request(
+      ctx,
+      "PUT",
+      `/channels/${ctx.channelId}/seats`,
+      dataSeatList(signed),
+      reasonHeader(current.reason ? current.reason : null),
+    );
+    const step = publishStep(answer, { op: "seats", failures });
+    if (step.kind === "resolved_ok") break;
+    if (step.kind === "resend") {
+      if (clean && step.cause === "rate_limited") {
+        current = { ...current, answer: "refused" };
+        persist(ctx, current);
+      }
+      // No answer says nothing about the list: it stays for the resume.
+      if (overBudget(ctx, failures)) return { kind: "pending", why: "network" };
+      await pause(ctx, step.delayMs);
+      continue;
+    }
+    if (clean) persist(ctx, { ...current, answer: "refused" });
+    return refusedRecovery(
+      ctx,
+      plan,
+      signed,
+      answer.kind === "response"
+        ? serverFailure(answer.response)
+        : clientFailure("publish_refused"),
+    );
+  }
+  for (let failures = 0; ; failures++) {
+    const s = await settleOnce(ctx);
+    switch (s.kind) {
+      case "landed":
+        return { kind: "done" };
+      case "superseded":
+        return { kind: "superseded" };
+      case "abandoned":
+      case "none":
+        return { kind: "changed" };
+      case "refused":
+        throw s.error;
+      default:
+        break;
+    }
+    if (s.kind === "retry" && s.why === "handovers_changed") {
+      return { kind: "pending", why: "handovers_changed" };
+    }
+    if (failures >= RECOVERY_READ_BACKS) {
+      return { kind: "pending", why: "read_back" };
+    }
+    await pause(ctx, publishBackoffMs(failures));
+  }
+}
+
+/**
+ * Creates the replacement group when one is open and it is not this
+ * device's own already. Null to go on to the write.
+ */
+async function replaceGroup(
+  ctx: Ctx,
+  plan: RecoverChannelPlan,
+  e: StoredPublish,
+): Promise<RecoveryStep | null> {
+  const g = await readOpenGroup(ctx);
+  if (g === null) return null;
+  // Created before, and the open group has moved on: it is this device's, or
+  // another device's, and then the write itself is refused.
+  if (e.group !== undefined && e.group.supersedes !== g.groupId) return null;
+  assertOwnSession(ctx, e);
+  // Before a group is created for a list that then can't be sent
+  storeBeforeSending(
+    ctx,
+    { ...e, group: { supersedes: g.groupId, generation: g.generation } },
+    e,
+  );
+  try {
+    await plan.createGroup(g.groupId, g.generation);
+    return null;
+  } catch (err) {
+    const answer = serverAnswer(err);
+    if (answer === null) {
+      const tag = nativeTag(err);
+      if (tag !== null && !passing(err)) throw err;
+      if (isRecord(err) && err.source === "client") throw err;
+      return { kind: "pending", why: "network" };
+    }
+    if (answer.type === "InSlowmode") {
+      return {
+        kind: "wait_until_tomorrow",
+        retryAfterMs: slowmodeMs(answer.body),
+      };
+    }
+    if (answer.status === 429 || answer.status >= 500) {
+      return { kind: "pending", why: "network" };
+    }
+    return refusedRecovery(ctx, plan, e.signed, err);
+  }
+}
+
+/**
+ * A definite refusal of the group or of the list. The bytes are finished
+ * with; what the owner is told depends on the reason.
+ */
+async function refusedRecovery(
+  ctx: Ctx,
+  plan: RecoverChannelPlan,
+  signed: SignedSeatList,
+  failure: unknown,
+): Promise<RecoveryStep> {
+  const { status, type, body } = serverAnswer(failure) ?? {
+    status: 0,
+    type: null,
+    body: {} as Record<string, unknown>,
+  };
+  ctx.port.log("warn", "[protected] recovery refused", {
+    channelId: ctx.channelId,
+    type: type ?? "unknown",
+  });
+  if (type === "SeatListNamesRemovedUsers" && Array.isArray(body.users)) {
+    plan.noteReleased(
+      signed.version - 1,
+      body.users.filter((u): u is string => typeof u === "string"),
+    );
+  }
+  const ended = await endRecovery(ctx);
+  // Overtaken: the answer below says why, or the change is signed again over
+  // the list that won.
+  if (ended !== null && ended.kind !== "superseded") return ended;
+  if (
+    type === "NotOwner" ||
+    (type === "FailedValidation" && body.error === NO_LEAF_REFUSAL)
+  ) {
+    return { kind: "other_device", deviceIds: [] };
+  }
+  // The same change signed over what the server holds now can still land.
+  if (
+    type === "SeatListNamesRemovedUsers" ||
+    type === "RemovalReasonRequired" ||
+    (type === "FailedValidation" &&
+      typeof body.error === "string" &&
+      body.error.includes("stored version")) ||
+    status === 409
+  ) {
+    return { kind: "restart", refused: true };
+  }
+  if (ended !== null) return ended;
+  throw failure;
+}
+
+/** The recovery flow the bridge hands the manager. */
+export const recoveryFlows: RecoveryFlows = {
+  stored: storedRecovery,
+  settle: settleRecovery,
+  run: recoverChannel,
+  discard: discardRecovery,
+  settleOther: settleStoredChange,
+  freeFirstGroup,
+};
 
 /**
  * S2 (R27): the owner devices to offer when the server reports

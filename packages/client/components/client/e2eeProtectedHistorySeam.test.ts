@@ -1257,9 +1257,14 @@ test("e2ee.ts (RA5): a sign-out dispose forgets the stored history lines on the 
   );
   const teardown = bridgeMember("disposeProtected");
   assert.ok(ts.isMethodDeclaration(teardown) && teardown.body);
+  // Before both, only the end of a confirmation that is still open.
   assert.deepEqual(
-    teardown.body.statements.slice(0, 2).map((s) => code(s)),
-    ["this.#ptSignedOut=true;", "this.#protectedDispose();"],
+    teardown.body.statements.slice(0, 3).map((s) => code(s)),
+    [
+      "this.#protectedRecoveryCancel();",
+      "this.#ptSignedOut=true;",
+      "this.#protectedDispose();",
+    ],
   );
 });
 
@@ -1316,6 +1321,8 @@ type DisposeRig = {
   cleared: number;
   /** Calls the dispose made to the translation router's `purgeSensitive`. */
   purges: number;
+  /** Confirmations the teardown ended (a stand-in: the real one is native). */
+  recoveryCancels: number;
 };
 
 /**
@@ -1353,6 +1360,8 @@ function disposeRig(
   reveals = 0;
   cleared = 0;
   purges = 0;
+  recoveryCancels = 0;
+  #protectedRecoveryCancel() { this.recoveryCancels++; }
   #client = {
     user: USER,
     clearAllPreProtectReveals: () => { this.reveals++; },
@@ -1482,6 +1491,7 @@ test("FT4: a sign-out with no manager deletes this user's lines and nothing else
   // The rest of the teardown ran as before.
   assert.equal(rig.reveals, 1);
   assert.equal(rig.cleared, 1);
+  assert.equal(rig.recoveryCancels, 1);
   // Idempotent: a second hook finds nothing more to delete.
   rig.signOut();
   assert.deepEqual(storage.keys(), [...KEEP].sort());
@@ -1528,6 +1538,7 @@ test("FT4: a dispose that is not a sign-out deletes nothing, with or without a m
   assert.equal(storage.touches, 0);
   assert.deepEqual(storage.keys(), [...U1_LINES, ...KEEP].sort());
   assert.equal(rig.reveals, 3);
+  assert.equal(rig.recoveryCancels, 0);
 });
 
 test("FT4: no signed-in user: nothing is touched", () => {
@@ -1724,7 +1735,8 @@ test("e2ee.ts: the manager's deps carry the history toggle, the wipe and the SDK
   assert.equal(
     code(owner[0]),
     "owner:{protect,setSeats,signOwnerDevices,moveOwnerKey,pendingSeats," +
-      "cancelPendingSeats,recoverOwnership,setHistory,wipeHistory,}",
+      "cancelPendingSeats,recoverOwnership,setHistory,wipeHistory," +
+      "recovery:recoveryFlows,}",
   );
   // Both names are the owner flows, not something local to the bridge.
   const imports: string[] = [];

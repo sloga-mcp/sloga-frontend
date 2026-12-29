@@ -165,6 +165,12 @@ function protectedToastIsAlert(kind: ProtectedToastKind): boolean {
     case "history_mismatch":
     case "history_too_large":
       return true;
+    // The owner's own recovery of a channel came to nothing.
+    case "recovery_superseded":
+      return true;
+    // An earlier change of the owner's did not go through.
+    case "history_still_hidden":
+      return true;
     default: {
       const _exhaustive: never = kind;
       return true;

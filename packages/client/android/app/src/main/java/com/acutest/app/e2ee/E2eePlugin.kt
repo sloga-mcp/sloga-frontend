@@ -804,6 +804,28 @@ private const val DOWNGRADE_CONFIRM_DELAY_MS: Long = GROWTH_CONFIRM_DELAY_MS
 internal val GENERIC_CALL_REFUSED: Set<String> = setOf("e2ee_split_begin")
 
 /**
+ * Whether this app offers owner recovery of a protected channel. The library
+ * always has the commands, so this is the only thing that keeps them off.
+ * It stays `false` until the recovery dialog's pages have been shown on an
+ * Android device and looked at, with ten long names on a page and pages of
+ * different heights: a dialog nobody has seen is not a check. Turning it on
+ * needs no new library.
+ *
+ * Off, the capability answers `0` and a recovery can't be started: preview
+ * and commit are refused before the engine is asked. Abandon and cancel work
+ * either way, so a recovery an earlier build left pending can still be given
+ * up.
+ */
+internal const val OWNER_RECOVERY_DIALOG_CHECKED = false
+
+/**
+ * The refusal of a command that starts a recovery, or null while recovery is
+ * [offered]: the answer of a shell without the command (the desktop shell's).
+ */
+internal fun ownerRecoveryRefusal(offered: Boolean): String? =
+    if (offered) null else "{\"type\":\"invalid_argument\",\"field\":\"command\"}"
+
+/**
  * The page event for message rows the core removed (Slice 1, plan F6), the
  * desktop event of the same name: `{removed: [[conversation, id], ...]}`, ids
  * only, never content, and nothing when no row was removed. The webview takes
@@ -874,11 +896,11 @@ internal fun keyguardBlocks(locked: Boolean?): Boolean = locked != false
  *    `acceptIdentityChange`, the recovery-code flows `backupCreate` /
  *    `backupRotate` / `backupRestore`, and `splitBegin` (make this install
  *    a separate device; `call()` refuses `e2ee_split_begin` by name).
- *  - The four protected-text dialog commands `textSeatListSign` /
+ *  - The five protected-text dialog commands `textSeatListSign` /
  *    `textOwnerConfirmChange` / `textOwnerHandoverSign` /
- *    `textAuthoritySign` (S2), whose gate is in Rust: the native method
- *    runs the whole flow and asks [TextConfirmDialog] only when the user
- *    must answer.
+ *    `textAuthoritySign` (S2) / `textSeatListRecoverCommit`, whose gate is
+ *    in Rust: the native method runs the whole flow and asks
+ *    [TextConfirmDialog] only when the user must answer.
  *  - `textCapability`, the webview's probe of the protected-text plane.
  *  - `attachmentUpload` / `attachmentFetch` move attachment CIPHERTEXT
  *    between the Rust core and Autumn natively, so multi-megabyte payloads
@@ -987,6 +1009,11 @@ class E2eePlugin : Plugin() {
             throw E2eeException.Failure("{\"type\":\"unavailable\"}")
         }
         resolveJson(call, command(call.data.toString()))
+    }
+
+    /** Throws [ownerRecoveryRefusal] while owner recovery is off here. */
+    private fun requireOwnerRecovery() {
+        ownerRecoveryRefusal(OWNER_RECOVERY_DIALOG_CHECKED)?.let { throw E2eeException.Failure(it) }
     }
 
     private fun requireString(call: PluginCall, key: String): String =
@@ -1597,6 +1624,23 @@ class E2eePlugin : Plugin() {
                 "e2ee_text_attachment_prepare" -> resolveText(call) { textAttachmentPrepare(engine, call) }
                 "e2ee_text_attachment_budget" -> resolveText(call) { engine.textAttachmentBudget(it) }
                 "e2ee_text_attachment_release" -> resolveText(call) { engine.textAttachmentRelease(it) }
+                // Owner recovery: everything but the commit, which is a
+                // dialog method. While it is off ([OWNER_RECOVERY_DIALOG_CHECKED])
+                // the capability is this app's own `0` and preview is refused;
+                // giving a pending recovery up is not. Cancel takes no
+                // argument and never opens the store: the page sends it on
+                // every load.
+                "e2ee_text_recovery_capability" ->
+                    resolveText(call) { if (OWNER_RECOVERY_DIALOG_CHECKED) engine.textRecoveryCapability() else "0" }
+                "e2ee_text_seat_list_recover_preview" ->
+                    resolveText(call) {
+                        requireOwnerRecovery()
+                        engine.textSeatListRecoverPreview(it)
+                    }
+                "e2ee_text_seat_list_recover_abandon" ->
+                    resolveText(call) { engine.textSeatListRecoverAbandon(it) }
+                "e2ee_text_seat_list_recover_cancel" ->
+                    resolveText(call) { engine.textSeatListRecoverCancel() }
                 // NOT here by design:
                 // the other eight file commands of protected channels: the
                 // bytes, the blob ids and the fetch state stay native (the
@@ -1604,11 +1648,13 @@ class E2eePlugin : Plugin() {
                 // below), render is the WebView interceptor's, and Android has
                 // no export;
                 // e2ee_text_seat_list_sign, e2ee_text_owner_confirm_change,
-                // e2ee_text_owner_handover_sign and e2ee_text_authority_sign
+                // e2ee_text_owner_handover_sign, e2ee_text_authority_sign and
+                // e2ee_text_seat_list_recover_commit
                 // (each may need a native dialog the Rust flow asks for, and
-                // authority_sign always does: the dedicated textSeatListSign /
+                // the last two always do: the dedicated textSeatListSign /
                 // textOwnerConfirmChange / textOwnerHandoverSign /
-                // textAuthoritySign methods below); e2ee_mark_verified +
+                // textAuthoritySign / textSeatListRecoverCommit methods
+                // below); e2ee_mark_verified +
                 // e2ee_accept_identity_change (they raise how far this device
                 // trusts a peer's keys: "verified by you", or a new key that
                 // then receives their messages; so they are native-dialog-gated
@@ -3022,7 +3068,9 @@ class E2eePlugin : Plugin() {
     // Protected channels: the text plane's dialog commands (S7 D2/D3)
     //
     // `e2ee_text_seat_list_sign`, `e2ee_text_owner_confirm_change`,
-    // `e2ee_text_owner_handover_sign` and (S2) `e2ee_text_authority_sign`
+    // `e2ee_text_owner_handover_sign`, (S2) `e2ee_text_authority_sign` and
+    // `e2ee_text_seat_list_recover_commit` (which asks once per page, one
+    // dialog after another, under one hold of the slot)
     // are gated in RUST: each native method runs the whole flow (preview,
     // decline lockout, the core's copy, the
     // dialog, then the commit bound to exactly that preview), and no preview
@@ -3122,6 +3170,20 @@ class E2eePlugin : Plugin() {
     @PluginMethod
     fun textAuthoritySign(call: PluginCall) {
         runTextDialog(call) { args, confirm -> engine().textAuthoritySign(args, confirm) }
+    }
+
+    /**
+     * Sign the list an owner recovery builds:
+     * `e2ee_text_seat_list_recover_commit`. Always asks, once per page, and
+     * only the last page signs; a decline on any page signs nothing. Refused
+     * while owner recovery is off. Resolves `{json}` (`RecoverSigned`).
+     */
+    @PluginMethod
+    fun textSeatListRecoverCommit(call: PluginCall) {
+        runTextDialog(call) { args, confirm ->
+            requireOwnerRecovery()
+            engine().textSeatListRecoverCommit(args, confirm)
+        }
     }
 
     /**

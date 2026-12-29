@@ -23,6 +23,8 @@ import {
   type ProtectedTextHistoryDeps,
   type ProtectedTextPortExtensions,
   BACKUP_REFRESH_EPOCHS,
+  HIDDEN_HISTORY_TRIES,
+  HIDDEN_HISTORY_WAIT_MS,
   HISTORY_LINK_PAGE,
   HISTORY_LINK_PAGE_ONE,
   HISTORY_UPDATE_TRIES,
@@ -3305,6 +3307,276 @@ test("own Update (RB4): not started, and not counted, behind another Update in f
     [],
     "the reads behind the other Update counted for nothing",
   );
+  m.dispose();
+});
+
+/**
+ * A channel whose list hides history while the epoch in use began under one
+ * that showed it. `hidden` holds the epochs native recorded as hidden,
+ * `flips` whether the epoch in use was one each time history was shown.
+ */
+function hiddenLate(env: Env, over: { signer?: string } = {}) {
+  env.wonLink = null;
+  env.ownerDevice();
+  const list = env.state().seat_list;
+  assert.ok(list);
+  env.state().history_setting = "visible";
+  const hidden = new Set<number>();
+  const mark = () => {
+    if (env.state().history_setting === "hidden") {
+      hidden.add(env.state().epoch ?? -1);
+    }
+  };
+  for (const cmd of ["e2ee_text_commit_won", "e2ee_text_process"] as const) {
+    const inner = env.handlers[cmd] as (a: never) => unknown;
+    env.handlers[cmd] = ((a: never) => {
+      const out = inner(a);
+      mark();
+      return out;
+    }) as never;
+  }
+  breaker(env);
+  const flips: boolean[] = [];
+  const newList = (history: "visible" | "hidden", signer = DEV) => {
+    const l = env.state().seat_list;
+    assert.ok(l);
+    env.state().seat_list = {
+      ...l,
+      version: l.version + 1,
+      signer_device_id: signer,
+    };
+    env.state().history_setting = history;
+  };
+  const deps = fakeDeps(env, {
+    owner: {
+      setHistory: async (ops, _port, ch, visible) => {
+        if (visible) {
+          await ops.landHiddenHistory(ch, G0);
+          flips.push(hidden.has(env.state().epoch ?? -1));
+        }
+        newList(visible ? "visible" : "hidden");
+      },
+    },
+  });
+  return {
+    deps,
+    flips,
+    hidden,
+    /** The list hides history; no commit has begun an epoch under it. */
+    hide: () => newList("hidden", over.signer),
+  };
+}
+
+const HIDE_PENDING = { source: "client", reason: "history_hide_pending" };
+const failingUpdate = (env: Env) => {
+  const inner = env.handlers.e2ee_text_update;
+  const s = { fails: true };
+  env.handlers.e2ee_text_update = (a) => {
+    if (s.fails) throw { type: "internal", message: "no" };
+    return inner!(a);
+  };
+  return s;
+};
+
+test("shown again: not before an epoch began hidden, also once every try of the owed Update is used up", async () => {
+  const env = new Env();
+  const h = hiddenLate(env);
+  const broken = failingUpdate(env);
+  const m = await ready(env, h.deps);
+  await m.setHistoryVisible(CH, false);
+  for (let i = 0; i < 6; i++) {
+    await m.refresh(CH, "manual");
+    await env.advance(0);
+  }
+  assert.equal(updates(env), HISTORY_UPDATE_TRIES, "none left");
+  assert.equal(env.state().epoch, 3, "still the epoch from before");
+  await assert.rejects(
+    m.setHistoryVisible(CH, true),
+    (e) => (assert.deepEqual(e, HIDE_PENDING), true),
+  );
+  assert.equal(updates(env), HISTORY_UPDATE_TRIES + HIDDEN_HISTORY_TRIES);
+  assert.equal(env.state().history_setting, "hidden", "nothing was signed");
+  assert.deepEqual(h.flips, []);
+  // The next click lands it.
+  broken.fails = false;
+  await m.setHistoryVisible(CH, true);
+  await env.advance(0);
+  assert.deepEqual(h.flips, [true]);
+  m.dispose();
+});
+
+test("shown again: an Update that landed in this session is not made twice", async () => {
+  const env = new Env();
+  const h = hiddenLate(env);
+  const m = await ready(env, h.deps);
+  await m.setHistoryVisible(CH, false);
+  await env.advance(0);
+  assert.equal(updates(env), 1);
+  assert.deepEqual([...h.hidden], [4]);
+  // Another member's commit under the same list begins a hidden one too.
+  env.state().epoch = 5;
+  h.hidden.add(5);
+  await m.setHistoryVisible(CH, true);
+  assert.equal(updates(env), 1, "known to be hidden");
+  assert.deepEqual(h.flips, [true]);
+  m.dispose();
+});
+
+test("shown again: a commit that loses to another device's is followed by one of its own", async () => {
+  const env = new Env();
+  const h = hiddenLate(env);
+  const broken = failingUpdate(env);
+  const m = await ready(env, h.deps);
+  h.hide();
+  broken.fails = false;
+  let loses = 1;
+  env.routes.push((method, path) => {
+    if (method !== "POST" || !path.endsWith("/commits") || loses-- <= 0) {
+      return undefined;
+    }
+    const winning = {
+      group_id: G0,
+      epoch: 4,
+      committer: { user_id: PEER, device_id: PEER_DEV },
+      commit: "THEIRS",
+      added: [],
+      removed: [],
+    };
+    return ok({ result: "Lost", winning }, 409);
+  });
+  await m.setHistoryVisible(CH, true);
+  assert.equal(env.calls("e2ee_text_commit_lost").length, 1);
+  assert.equal(env.calls("e2ee_text_commit_won").length, 1);
+  assert.equal(updates(env), 2);
+  assert.deepEqual(h.flips, [true]);
+  m.dispose();
+});
+
+test("shown again: the app was restarted between the hiding and its Update", async () => {
+  const env = new Env();
+  const h = hiddenLate(env);
+  const first = await ready(env, h.deps);
+  first.dispose();
+  h.hide();
+  // Nothing of an earlier session is taken for a proof, the stored line
+  // least of all.
+  env.storeMap.set(
+    `${PROTECTED_HISTORY_EPOCH_KEY_PREFIX}${SELF}:${CH}`,
+    JSON.stringify({ g: G0, s: "hidden" }),
+  );
+  const m = await ready(env, h.deps);
+  assert.equal(updates(env), 0, "nothing is owed as far as it can tell");
+  await m.setHistoryVisible(CH, true);
+  assert.equal(updates(env), 1);
+  assert.deepEqual(h.flips, [true]);
+  m.dispose();
+});
+
+test("shown again: another device of the owner hid it, this one shows it", async () => {
+  const env = new Env();
+  const h = hiddenLate(env, { signer: "dev-other" });
+  const m = await ready(env, h.deps);
+  h.hide();
+  await m.refresh(CH, "event");
+  await env.advance(0);
+  assert.equal(updates(env), 0, "the other device's to make");
+  await m.setHistoryVisible(CH, true);
+  assert.equal(updates(env), 1);
+  assert.deepEqual(h.flips, [true]);
+  m.dispose();
+});
+
+test("shown again: refused after a while without an answer, for another group and beside a recovery; nothing is left hanging", async () => {
+  // The server never answers the commit.
+  {
+    const env = new Env();
+    const h = hiddenLate(env);
+    const m = await ready(env, h.deps);
+    h.hide();
+    env.routes.push((method, path) =>
+      method === "POST" && path.endsWith("/commits") ? "transport" : undefined,
+    );
+    env.routes.push((method, path) =>
+      method === "GET" && path.includes("from_epoch=")
+        ? "transport"
+        : undefined,
+    );
+    const p = m.setHistoryVisible(CH, true);
+    const refused = assert.rejects(
+      p,
+      (e) => (assert.deepEqual(e, HIDE_PENDING), true),
+    );
+    await env.advance(HIDDEN_HISTORY_WAIT_MS - 1);
+    assert.equal(env.views.get(CH)?.publishInFlight, true);
+    await env.advance(1);
+    await refused;
+    assert.equal(env.views.get(CH)?.publishInFlight, false);
+    assert.deepEqual(h.flips, []);
+    m.dispose();
+  }
+  // The open group is not the one held here.
+  {
+    const env = new Env();
+    const h = hiddenLate(env);
+    const m = await ready(env, h.deps);
+    h.hide();
+    env.state().group_id = G1;
+    await assert.rejects(m.landHiddenHistory(CH, G0), HIDE_PENDING);
+    assert.equal(updates(env), 0);
+    m.dispose();
+  }
+  // Native commits nothing while a recovery is pending.
+  {
+    const env = new Env();
+    const h = hiddenLate(env);
+    const m = await ready(env, h.deps);
+    h.hide();
+    env.state().recovery_pending = true;
+    await assert.rejects(m.setHistoryVisible(CH, true), {
+      source: "native",
+      error: { type: "recovery_pending", channel_id: CH },
+    });
+    assert.equal(updates(env), 0);
+    assert.deepEqual(h.flips, []);
+    m.dispose();
+  }
+  // The state can't be read: an older answer decides nothing.
+  {
+    const env = new Env();
+    const h = hiddenLate(env);
+    const m = await ready(env, h.deps);
+    h.hide();
+    env.handlers.e2ee_text_state = () => {
+      throw { type: "storage", code: "x" };
+    };
+    await assert.rejects(m.setHistoryVisible(CH, true), HIDE_PENDING);
+    assert.deepEqual(h.flips, []);
+    m.dispose();
+  }
+});
+
+test("shown again: a list that changed under the Update is no proof, and one that shows history needs none", async () => {
+  const env = new Env();
+  const h = hiddenLate(env);
+  const m = await ready(env, h.deps);
+  h.hide();
+  // Every commit meets a newer list: which one it carried is not known.
+  const won = env.handlers.e2ee_text_commit_won!;
+  let moving = true;
+  env.handlers.e2ee_text_commit_won = (a) => {
+    const out = won(a);
+    if (moving) h.hide();
+    return out;
+  };
+  await assert.rejects(m.setHistoryVisible(CH, true), HIDE_PENDING);
+  assert.equal(updates(env), 1 + HIDDEN_HISTORY_TRIES, "the owed one first");
+  moving = false;
+  await m.setHistoryVisible(CH, true);
+  assert.deepEqual(h.flips, [true]);
+  await env.advance(0);
+  const before = updates(env);
+  await m.landHiddenHistory(CH, G0);
+  assert.equal(updates(env), before, "shown: nothing to land");
   m.dispose();
 });
 

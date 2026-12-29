@@ -11,7 +11,9 @@
  */
 import type {
   ProtectedChannelView,
+  ProtectedSeatsResponse,
   ProtectedTextGroupResponse,
+  RecoveryOwnDevice,
   TextChannelState,
 } from "./protectedTextTypes.ts";
 
@@ -89,6 +91,10 @@ export interface ResecureInputs {
   selfUserId: string;
   /** NOT on the view: `port.selfDeviceId`. */
   selfDeviceId: string;
+  /** For `recoveryOffer` only. */
+  seats?: Pick<ProtectedSeatsResponse, "list"> | null;
+  /** For `recoveryOffer` only. */
+  recovery?: ProtectedChannelView["recovery"];
 }
 
 export interface ResecureEscalation {
@@ -129,6 +135,220 @@ function finish(
     now >= escalateAtMs;
   const action = escalated ? offered : null;
   return { cause, escalateAtMs, escalated, action };
+}
+
+/** What the owner is offered for a channel whose managing device is gone. */
+export type RecoveryOffer =
+  | { kind: "none" }
+  /** A recovery of the channel is running in this window. */
+  | { kind: "running" }
+  /**
+   * A recovery signed in this session is not on the server: offered whatever
+   * the server says now. `discardable`: "Discard" would end it as well.
+   */
+  | { kind: "resume"; discardable: boolean }
+  /** Another stored change of this channel has to be finished first. */
+  | { kind: "finish_change" }
+  /**
+   * The same for a stored protect or history wipe. Nothing on the screens
+   * finishes or discards one: the next owner change settles it first.
+   */
+  | { kind: "change_unsettled" }
+  /**
+   * This device manages the channel and can't make its first group: nothing
+   * to press here, the way on is another device.
+   */
+  | { kind: "no_group" }
+  /** It is not known yet whether it can. */
+  | { kind: "no_group_yet" }
+  /** `recoverOwnership`: a shell or a server without the recovery flow. */
+  | { kind: "old" }
+  /** `recoverChannel`. */
+  | { kind: "recover" }
+  /**
+   * Another device of this account manages the channel: use it, or remove it
+   * from the account. Empty when the server refused without naming one.
+   */
+  | { kind: "other_device"; devices: RecoveryOwnDevice[] };
+
+export type RecoveryOfferInputs = Pick<
+  ResecureInputs,
+  "serverGroup" | "selfUserId" | "selfDeviceId" | "seats" | "recovery"
+>;
+
+/**
+ * The devices the served authority lists; empty when it has none or its line
+ * is not readable. For comparisons only: native reads and checks the
+ * authority itself.
+ */
+export function servedOwnerDevices(
+  seats: Pick<ProtectedSeatsResponse, "list"> | null | undefined,
+): { deviceId: string; key: string }[] {
+  const body = seats?.list?.authority?.body;
+  if (typeof body !== "string") return [];
+  const line = body.split("\n").find((l) => l.startsWith("owner_devices:"));
+  if (line === undefined) return [];
+  const out: { deviceId: string; key: string }[] = [];
+  for (const entry of line.slice("owner_devices:".length).split(",")) {
+    const dot = entry.indexOf(".");
+    if (dot <= 0) return [];
+    out.push({ deviceId: entry.slice(0, dot), key: entry.slice(dot + 1) });
+  }
+  return out;
+}
+
+/** Base64 of one key, however the two sides spell it. */
+const sameKey = (a: string, b: string): boolean => {
+  const plain = (k: string) =>
+    k.replace(/=+$/, "").replace(/-/g, "+").replace(/_/g, "/");
+  return plain(a) === plain(b);
+};
+
+/**
+ * The one offer rule for every place that offers owner recovery. Asked with
+ * `resecureInputs(channelId)`. It decides what is shown, nothing else: the
+ * engine decides what may be signed, and its own answer (`recovery.notice`)
+ * wins over what is worked out here.
+ *
+ * An unread device listing (`ownDevices` null, also after a failed fetch)
+ * is never read as "that device is gone".
+ */
+export function recoveryOffer(i: RecoveryOfferInputs | null): RecoveryOffer {
+  if (i === null) return { kind: "none" };
+  const self = i.selfUserId;
+  const dev = i.selfDeviceId;
+  if (!nonEmpty(self) || !nonEmpty(dev)) return { kind: "none" };
+  const lost = i.serverGroup?.signer_lost ?? null;
+  const reported =
+    lost !== null &&
+    lost.cause === "device_revoked" &&
+    lost.user_id === self &&
+    nonEmpty(lost.device_id) &&
+    lost.device_id !== dev;
+  const r = i.recovery;
+  if (r === undefined) return { kind: reported ? "old" : "none" };
+
+  if (r.running) return { kind: "running" };
+  if (r.stored === "recovery") {
+    return r.resume
+      ? { kind: "resume", discardable: r.discardable }
+      : { kind: "none" };
+  }
+  if (r.firstGroup === "blocked") return { kind: "no_group" };
+  if (r.firstGroup === "waiting") return { kind: "no_group_yet" };
+  if (!r.available) return { kind: reported ? "old" : "none" };
+
+  const own = r.ownDevices;
+  const l = i.seats?.list ?? null;
+  // The list's signer is a device of this account that is not registered any
+  // more, on a channel where no open group carries a report of it.
+  const gone =
+    l !== null &&
+    l.signer_user_id === self &&
+    l.signer_device_id !== dev &&
+    own !== null &&
+    !own.some((d) => d.deviceId === l.signer_device_id) &&
+    (r.noGroup || r.signerGone);
+  if (!reported && !gone) return { kind: "none" };
+  // While that change is still being sent it is nobody's leftover.
+  if (r.stored === "other" && !r.busy) {
+    return { kind: r.seatChange ? "finish_change" : "change_unsettled" };
+  }
+
+  const named = (deviceId: string): RecoveryOwnDevice =>
+    own?.find((d) => d.deviceId === deviceId) ?? { deviceId, name: null };
+  if (r.notice?.kind === "other_device") {
+    return { kind: "other_device", devices: r.notice.deviceIds.map(named) };
+  }
+  const listed = servedOwnerDevices(i.seats);
+  if (own !== null && !listed.some((d) => d.deviceId === dev)) {
+    const lostId = lostSignerId(i);
+    const others = own.filter(
+      (d) =>
+        d.deviceId !== dev &&
+        d.deviceId !== lostId &&
+        listed.some(
+          (e) =>
+            e.deviceId === d.deviceId &&
+            (d.key === undefined || sameKey(e.key, d.key)),
+        ),
+    );
+    if (others.length > 0) return { kind: "other_device", devices: others };
+  }
+  return { kind: "recover" };
+}
+
+/**
+ * The device of this account that managed the channel and is said to be
+ * gone: the one the server reports, else the one that signed the list.
+ */
+function lostSignerId(i: RecoveryOfferInputs): string | null {
+  const lost = i.serverGroup?.signer_lost ?? null;
+  if (
+    lost !== null &&
+    lost.cause === "device_revoked" &&
+    lost.user_id === i.selfUserId &&
+    nonEmpty(lost.device_id) &&
+    lost.device_id !== i.selfDeviceId
+  ) {
+    return lost.device_id;
+  }
+  const l = i.seats?.list ?? null;
+  return l !== null && l.signer_user_id === i.selfUserId
+    ? l.signer_device_id
+    : null;
+}
+
+/**
+ * Whether the screens may say that device is no longer in the device list:
+ * only over a listing that was read for this question and lacks it.
+ */
+export function signerUnlisted(i: RecoveryOfferInputs | null): boolean {
+  const own = i?.recovery?.ownDevices ?? null;
+  if (i === null || own === null) return false;
+  const id = lostSignerId(i);
+  return id !== null && !own.some((d) => d.deviceId === id);
+}
+
+/** What the recovery card stands in for on the screens around it. */
+export interface RecoveryCovers {
+  /** The line that the owner's signing device was signed out. */
+  signerLine: boolean;
+  /**
+   * The ordinary change of the owner's devices: a recovery leaves out what
+   * that change would carry forward.
+   */
+  ownerDevices: boolean;
+  /** The box about a stored change: here it is the recovery itself. */
+  storedChange: boolean;
+}
+
+/**
+ * The one reading of what a screen leaves out beside the recovery card. A
+ * running recovery hides what it hides before and after it runs.
+ */
+export function recoveryCovers(offer: RecoveryOffer): RecoveryCovers {
+  const { kind } = offer;
+  switch (kind) {
+    case "none":
+    case "old":
+    case "no_group":
+    case "no_group_yet":
+      return { signerLine: false, ownerDevices: false, storedChange: false };
+    case "finish_change":
+    case "change_unsettled":
+    case "other_device":
+      return { signerLine: true, ownerDevices: false, storedChange: false };
+    case "recover":
+      return { signerLine: true, ownerDevices: true, storedChange: false };
+    case "resume":
+    case "running":
+      return { signerLine: true, ownerDevices: true, storedChange: true };
+    default: {
+      const _exhaustive: never = kind;
+      return { signerLine: false, ownerDevices: false, storedChange: false };
+    }
+  }
 }
 
 /**
