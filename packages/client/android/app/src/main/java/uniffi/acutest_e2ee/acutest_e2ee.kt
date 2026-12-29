@@ -1108,6 +1108,16 @@ internal open class UniffiVTableCallbackInterfaceTextConfirm(
 
 
 
+
+
+
+
+
+
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -1417,7 +1427,17 @@ fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_pin_own_devices(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_process(
 ): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_recovery_capability(
+): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_remove(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_seat_list_recover_abandon(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_seat_list_recover_cancel(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_seat_list_recover_commit(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_seat_list_recover_preview(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_seat_list_sign(
 ): Short
@@ -1795,7 +1815,17 @@ fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_pin_own_devices(`ptr`: Pointer
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_process(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_recovery_capability(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_remove(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_seat_list_recover_abandon(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_seat_list_recover_cancel(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_seat_list_recover_commit(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,`confirm`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_seat_list_recover_preview(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_seat_list_sign(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,`confirm`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -2396,7 +2426,22 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_process() != 8050.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_recovery_capability() != 60546.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_remove() != 50494.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_seat_list_recover_abandon() != 60934.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_seat_list_recover_cancel() != 13947.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_seat_list_recover_commit() != 59199.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_seat_list_recover_preview() != 24281.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_seat_list_sign() != 27493.toShort()) {
@@ -4537,11 +4582,53 @@ public interface E2eeEngineInterface {
     fun `textProcess`(`argsJson`: kotlin.String): kotlin.String
     
     /**
+     * The version of the owner recovery surface, JSON `1`. Touches no
+     * engine and no file. Whether a recovery can be started here is the
+     * plugin's own switch on top of this.
+     */
+    fun `textRecoveryCapability`(): kotlin.String
+    
+    /**
      * `e2ee_text_remove`: JSON `SubmitMlsCommitPayload`.
      * `pendingRemovalUsers` and `pendingDeviceTargets` are required
      * (possibly empty). Never provisions.
      */
     fun `textRemove`(`argsJson`: kotlin.String): kotlin.String
+    
+    /**
+     * `e2ee_text_seat_list_recover_abandon`: JSON `RecoverAbandon`. Gives
+     * the channel's pending recovery up, or adopts the served list when it
+     * is the one this device signed. No dialog. Never provisions.
+     */
+    fun `textSeatListRecoverAbandon`(`argsJson`: kotlin.String): kotlin.String
+    
+    /**
+     * `e2ee_text_seat_list_recover_cancel`: JSON `null`. Drops every open
+     * recovery token, as `ShellEngine::text_seat_list_recover_cancel`: no
+     * argument, no dialog, no consent slot. It NEVER opens the store: an
+     * engine that is not open holds no token. The lock is the engine's
+     * only, which no dialog holds, so this answers while the recovery pages
+     * are on screen; they stay, and confirming them signs nothing. A
+     * poisoned lock still drops the tokens.
+     */
+    fun `textSeatListRecoverCancel`(): kotlin.String
+    
+    /**
+     * `e2ee_text_seat_list_recover_commit`: JSON `RecoverSigned`. ALWAYS
+     * asks `confirm`, once per page: core's recovery dialog names every
+     * person who keeps, gets or loses access, and only the last page signs.
+     * A decline on any page signs nothing, and a page confirmed too fast is
+     * asked again. The names in `input` only label the pages. Writes the
+     * channel's pending record.
+     */
+    fun `textSeatListRecoverCommit`(`argsJson`: kotlin.String, `confirm`: TextConfirm): kotlin.String
+    
+    /**
+     * `e2ee_text_seat_list_recover_preview`: JSON `RecoverPreview`. Adopts
+     * and signs nothing; an open recovery answers with a single-use token
+     * this engine keeps in memory. No dialog. Never provisions.
+     */
+    fun `textSeatListRecoverPreview`(`argsJson`: kotlin.String): kotlin.String
     
     /**
      * `e2ee_text_seat_list_sign`: JSON `SignedSeatList`. A list that seats
@@ -7564,6 +7651,23 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
 
     
     /**
+     * The version of the owner recovery surface, JSON `1`. Touches no
+     * engine and no file. Whether a recovery can be started here is the
+     * plugin's own switch on top of this.
+     */override fun `textRecoveryCapability`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_recovery_capability(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * `e2ee_text_remove`: JSON `SubmitMlsCommitPayload`.
      * `pendingRemovalUsers` and `pendingDeviceTargets` are required
      * (possibly empty). Never provisions.
@@ -7573,6 +7677,85 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
     callWithPointer {
     uniffiRustCallWithError(E2eeException) { _status ->
     UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_remove(
+        it, FfiConverterString.lower(`argsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * `e2ee_text_seat_list_recover_abandon`: JSON `RecoverAbandon`. Gives
+     * the channel's pending recovery up, or adopts the served list when it
+     * is the one this device signed. No dialog. Never provisions.
+     */
+    @Throws(E2eeException::class)override fun `textSeatListRecoverAbandon`(`argsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_seat_list_recover_abandon(
+        it, FfiConverterString.lower(`argsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * `e2ee_text_seat_list_recover_cancel`: JSON `null`. Drops every open
+     * recovery token, as `ShellEngine::text_seat_list_recover_cancel`: no
+     * argument, no dialog, no consent slot. It NEVER opens the store: an
+     * engine that is not open holds no token. The lock is the engine's
+     * only, which no dialog holds, so this answers while the recovery pages
+     * are on screen; they stay, and confirming them signs nothing. A
+     * poisoned lock still drops the tokens.
+     */
+    @Throws(E2eeException::class)override fun `textSeatListRecoverCancel`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_seat_list_recover_cancel(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * `e2ee_text_seat_list_recover_commit`: JSON `RecoverSigned`. ALWAYS
+     * asks `confirm`, once per page: core's recovery dialog names every
+     * person who keeps, gets or loses access, and only the last page signs.
+     * A decline on any page signs nothing, and a page confirmed too fast is
+     * asked again. The names in `input` only label the pages. Writes the
+     * channel's pending record.
+     */
+    @Throws(E2eeException::class)override fun `textSeatListRecoverCommit`(`argsJson`: kotlin.String, `confirm`: TextConfirm): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_seat_list_recover_commit(
+        it, FfiConverterString.lower(`argsJson`),FfiConverterTypeTextConfirm.lower(`confirm`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * `e2ee_text_seat_list_recover_preview`: JSON `RecoverPreview`. Adopts
+     * and signs nothing; an open recovery answers with a single-use token
+     * this engine keeps in memory. No dialog. Never provisions.
+     */
+    @Throws(E2eeException::class)override fun `textSeatListRecoverPreview`(`argsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_seat_list_recover_preview(
         it, FfiConverterString.lower(`argsJson`),_status)
 }
     }
@@ -8148,8 +8331,9 @@ public object FfiConverterTypeKeyProtector: FfiConverter<KeyProtector, Pointer> 
 
 
 /**
- * Kotlin-implemented native dialog for the four protected-text dialog
- * commands.
+ * Kotlin-implemented native dialog for the five protected-text dialog
+ * commands. The owner recovery commit calls `confirm` once per page, and
+ * again for a page confirmed too fast.
  *
  * BLOCKING: each method returns only once the user has answered, or the
  * dialog could not be shown or was torn down (which must answer
@@ -8173,8 +8357,9 @@ public interface TextConfirm {
 }
 
 /**
- * Kotlin-implemented native dialog for the four protected-text dialog
- * commands.
+ * Kotlin-implemented native dialog for the five protected-text dialog
+ * commands. The owner recovery commit calls `confirm` once per page, and
+ * again for a page confirmed too fast.
  *
  * BLOCKING: each method returns only once the user has answered, or the
  * dialog could not be shown or was torn down (which must answer
