@@ -5,11 +5,14 @@ import { Motion, Presence } from "solid-motionone";
 import { css } from "styled-system/css";
 
 import { Settings, SettingsConfigurations } from "@revolt/app";
+import { useDevice } from "@revolt/common";
 import { useState } from "@revolt/state";
 import { DialogProps } from "@revolt/ui";
 import { SlideDrawer } from "@revolt/ui/components/navigation/SlideDrawer";
 
 import { Modals } from "../types";
+
+import { settingsStartOnPage } from "./settingsStartPane";
 
 /**
  * Modal to display server information
@@ -18,6 +21,7 @@ export function SettingsModal(
   props: DialogProps & Modals & { type: "settings" },
 ) {
   const { setDiagDrawer } = useState();
+  const { layout } = useDevice();
   // eslint-disable-next-line solid/reactivity
   const config = SettingsConfigurations[props.config];
 
@@ -27,7 +31,11 @@ export function SettingsModal(
   createEffect(
     on(contRef, (cont) => {
       if (!cont || sDrawer) return;
-      sDrawer = new SlideDrawer(cont, rootRef!);
+      sDrawer = new SlideDrawer(
+        cont,
+        rootRef!,
+        settingsStartOnPage(layout(), props.config, props.context?.page),
+      );
       setDiagDrawer(sDrawer);
     }),
   );

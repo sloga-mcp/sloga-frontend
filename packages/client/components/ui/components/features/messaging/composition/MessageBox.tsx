@@ -53,9 +53,9 @@ interface Props {
   initialValue: readonly [string];
 
   /**
-   * Node replacement
+   * Node replacement, see `TextEditor2`
    */
-  nodeReplacement?: readonly [string | "_focus"];
+  nodeReplacement?: readonly [string | "_focus", "unfocused"?];
 
   /**
    * Text content

@@ -68,6 +68,7 @@ const COLUMNS = 10;
 export function EmojiPicker() {
   const client = useClient();
   const state = useState();
+  const { screenKeyboard } = useContext(CompositionMediaPickerContext);
 
   const [filter, setFilter] = createSignal("");
 
@@ -140,12 +141,13 @@ export function EmojiPicker() {
   return (
     <Stack>
       <TextField
-        autoFocus
+        autoFocus={!screenKeyboard}
         variant="filled"
         placeholder="Search for emojis..."
         value={filter()}
         onMouseDown={(e) => {
-          e.preventDefault();
+          // Blocks focusing by hand too, which a phone relies on
+          if (!screenKeyboard) e.preventDefault();
           e.stopPropagation();
           e.stopImmediatePropagation();
         }}

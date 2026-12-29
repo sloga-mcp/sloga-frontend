@@ -1161,10 +1161,10 @@ export type EditingState = {
 
 /**
  * Composer setter that replaces the editor contents (`[text]`) or focuses it
- * (`["_focus"]`)
+ * (`["_focus"]`). `"unfocused"` replaces without focusing, see `TextEditor2`
  */
 export type NodeReplacementSetter = Setter<
-  readonly [string | "_focus"] | undefined
+  readonly [string | "_focus", "unfocused"?] | undefined
 >;
 
 type NodeReplacementEntry = {
