@@ -854,6 +854,9 @@ const STRUCT_FIELDS = [
   "attachment_max_size: Option<u64>",
   "attachments_per_message: Option<usize>",
   "owner_recovery: bool",
+  "servers: bool",
+  "server_max_text_channels: u32",
+  "server_sizes: Vec<ProtectedServerSizeFeature>",
 ];
 
 /** `pub name: type,` of every struct field, generics included. */

@@ -155,8 +155,8 @@ rule(
     ],
     [
       "a missing row stops the jump half way",
-      "listRef!.children.item(row)?.scrollIntoView({",
-      "(listRef!.children as unknown as Element[])[row].scrollIntoView({",
+      "      if (index === -1) return;\n\n      listRef?.children[index + (atStart() ? 1 : 0)]?.scrollIntoView({",
+      "      (listRef!.children as unknown as Element[])[index].scrollIntoView({",
     ],
   ],
 );
