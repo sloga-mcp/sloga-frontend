@@ -25,10 +25,11 @@ import {
   RETRY_BUSY_MAX_MS,
   RETRY_CHANNELS_MAX,
   type SeatAskFailure,
-  type SeatAskStorage,
+  type SeatAsked,
   readSeatAsked,
   seatAskFailure,
   seatAskSent,
+  seatAskStorage,
   seatAskedNow,
   seatNotice,
   serverShieldGlyph,
@@ -406,14 +407,9 @@ export function ProtectedServerSeatNote(props: { server: Server }) {
 // The note and the panel show the same request: a new one is read by both.
 const [askVersion, setAskVersion] = createSignal(0);
 
-/** Where requests are remembered; a page may be denied it. */
-function askStorage(): SeatAskStorage | undefined {
-  try {
-    return localStorage;
-  } catch {
-    return undefined;
-  }
-}
+/** When this person joined, by the server's clock. */
+const joinedAtMs = (server: Server): number | undefined =>
+  server.member?.joinedAt?.getTime();
 
 /** "Ask for a seat", and what became of it. */
 function SeatAskAction(props: { server: Server }) {
@@ -438,7 +434,12 @@ function SeatAskAction(props: { server: Server }) {
     const me = client().user?.id;
     if (!me) return null;
     return seatAskedNow(
-      readSeatAsked(askStorage(), me, props.server.id),
+      readSeatAsked(
+        seatAskStorage(),
+        me,
+        props.server.id,
+        joinedAtMs(props.server),
+      ),
       Date.now(),
     );
   };
@@ -452,15 +453,20 @@ function SeatAskAction(props: { server: Server }) {
     const c = client();
     const me = c.user?.id;
     if (asking() !== null || !me) return;
+    const remember = (asked: SeatAsked) =>
+      writeSeatAsked(seatAskStorage(), me, server.id, asked, {
+        nowMs: Date.now(),
+        joinedAtMs: joinedAtMs(server),
+      });
     setFailure(null);
     setAsking(server.id);
     try {
       await server.requestSeat();
-      writeSeatAsked(askStorage(), me, server.id, seatAskSent(Date.now()));
+      remember(seatAskSent(Date.now()));
     } catch (error) {
       const why = seatAskFailure(error, Date.now());
       if (why.kind === "wait") {
-        writeSeatAsked(askStorage(), me, server.id, why.asked);
+        remember(why.asked);
       } else {
         setFailure({ serverId: server.id, why });
         // It says something else than this app knows: ask what holds now

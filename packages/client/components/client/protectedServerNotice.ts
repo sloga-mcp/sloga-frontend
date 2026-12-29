@@ -173,7 +173,15 @@ export interface SeatNoticeInput {
   ownerId: string | null | undefined;
   selfId: string | null | undefined;
   snapshot:
-    | Pick<ServerSnapshot, "state" | "self_seated" | "channels" | "unreadable">
+    | Pick<
+        ServerSnapshot,
+        | "mode"
+        | "state"
+        | "unknown_state"
+        | "self_seated"
+        | "channels"
+        | "unreadable"
+      >
     | undefined;
   /** The text channels in the channel list, in its order. */
   textChannelIds: readonly string[];
@@ -186,7 +194,7 @@ export function seatNotice(i: SeatNoticeInput): SeatNotice {
   if (!i.selfId || i.ownerId === i.selfId) return { kind: "none" };
   if (snapshot.self_seated !== true) {
     if (snapshot.unreadable.size > 0) return { kind: "none" };
-    return { kind: "no_seat", closed: seatsClosed(snapshot.state) };
+    return { kind: "no_seat", closed: seatsClosed(snapshot) };
   }
   const seated: string[] = [];
   const unseated: string[] = [];
@@ -200,8 +208,10 @@ export function seatNotice(i: SeatNoticeInput): SeatNotice {
     : { kind: "some", seated, unseated };
 }
 
-function seatsClosed(state: ServerSnapshot["state"]): SeatsClosed | null {
-  switch (state) {
+function seatsClosed(
+  s: Pick<ServerSnapshot, "mode" | "state" | "unknown_state">,
+): SeatsClosed | null {
+  switch (s.state) {
     case "grace":
       return "grace";
     case "frozen":
@@ -209,11 +219,14 @@ function seatsClosed(state: ServerSnapshot["state"]): SeatsClosed | null {
     case "terminated":
     case "ending":
       return "stopped";
-    case "active":
+    // Without a size the server refuses every request. An answer always came
+    // here: a word this app doesn't know, or "ordinary", is not that.
     case null:
+      return s.mode === "protected" && !s.unknown_state ? "stopped" : null;
+    case "active":
       return null;
     default: {
-      const _exhaustive: never = state;
+      const _exhaustive: never = s.state;
       return null;
     }
   }
@@ -298,40 +311,82 @@ function secondsLeft(error: unknown): number | null {
 export interface SeatAskStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+/** Where requests are remembered; a page may be denied it. */
+export function seatAskStorage(): SeatAskStorage | undefined {
+  try {
+    return localStorage;
+  } catch {
+    return undefined;
+  }
 }
 
 const askKey = (userId: string, serverId: string) =>
   `protected-seat-asked:${userId}:${serverId}`;
 
-/** The last request from this device; anything unreadable is none. */
+/**
+ * The last request from this device; anything unreadable is none. Nor does
+ * one count from before this person joined (`joinedAtMs`, undefined when not
+ * known): the server forgets a request when they leave, so they can ask again.
+ */
 export function readSeatAsked(
   storage: SeatAskStorage | undefined,
   userId: string,
   serverId: string,
+  joinedAtMs: number | undefined,
 ): SeatAsked | null {
   try {
     const raw = storage?.getItem(askKey(userId, serverId)) ?? null;
     if (raw === null) return null;
-    const v = JSON.parse(raw) as Partial<SeatAsked> | null;
+    const v = JSON.parse(raw) as
+      | (Partial<SeatAsked> & { writtenAtMs?: unknown })
+      | null;
     if (typeof v?.againAtMs !== "number") return null;
     if (v.sentAtMs !== null && typeof v.sentAtMs !== "number") return null;
+    if (typeof v.writtenAtMs !== "number") return null;
+    if (joinedAtMs !== undefined && v.writtenAtMs < joinedAtMs) return null;
     return { sentAtMs: v.sentAtMs, againAtMs: v.againAtMs };
   } catch {
     return null;
   }
 }
 
-/** Kept for the words only; a full store loses nothing else. */
+/**
+ * Kept for the words only; a full store loses nothing else. Dated now, but
+ * never before `joinedAtMs`: that is the server's time, and a request made on
+ * a device whose clock is slow would be forgotten at once.
+ */
 export function writeSeatAsked(
   storage: SeatAskStorage | undefined,
   userId: string,
   serverId: string,
   asked: SeatAsked,
+  at: { nowMs: number; joinedAtMs: number | undefined },
 ): void {
+  const joined = Number.isFinite(at.joinedAtMs) ? at.joinedAtMs! : 0;
+  const writtenAtMs = Math.max(at.nowMs, joined);
   try {
-    storage?.setItem(askKey(userId, serverId), JSON.stringify(asked));
+    storage?.setItem(
+      askKey(userId, serverId),
+      JSON.stringify({ ...asked, writtenAtMs }),
+    );
   } catch {
     // The server still says no to a second one
+  }
+}
+
+/** This person got a seat there, or left: the next request is a new one. */
+export function forgetSeatAsked(
+  storage: SeatAskStorage | undefined,
+  userId: string,
+  serverId: string,
+): void {
+  try {
+    storage?.removeItem(askKey(userId, serverId));
+  } catch {
+    // It ends by itself after a day
   }
 }
 

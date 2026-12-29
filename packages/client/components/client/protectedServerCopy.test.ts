@@ -355,7 +355,7 @@ rule(
     );
     assert.match(
       closed("deleted"),
-      /for good.*messages were deleted from our servers, and its files are deleted too.*You can leave/,
+      /for good.*messages were deleted from our servers\. Its files are deleted too, normally within about two days, unless the law makes us keep them longer\. You can leave/,
     );
     for (const text of [closed(), closed("deleting"), closed("deleted")]) {
       assert.doesNotMatch(text, /stay|encrypted|any more/, text);

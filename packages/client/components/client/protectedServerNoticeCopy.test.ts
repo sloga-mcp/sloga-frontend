@@ -514,14 +514,16 @@ test("a channel that isn't this server's says which of the two it is", () => {
 });
 
 test("where the state says there are no new seats, nobody can ask for one", () => {
-  // Control: answer null for "grace" in seatsClosed
+  // Controls: answer null for "grace" in seatsClosed, or without a size
   const closed = (state: "grace" | "frozen" | "ending" | "active" | null) => {
     const n = seatNotice({
       pinned: true,
       ownerId: "owner",
       selfId: "me",
       snapshot: {
+        mode: "protected",
         state,
+        unknown_state: false,
         self_seated: false,
         channels: new Map(),
         unreadable: new Set(),
@@ -545,8 +547,12 @@ test("where the state says there are no new seats, nobody can ask for one", () =
     /no new seats/,
     "the shield's panel",
   );
-  // Without a size the owner still has to choose one: a request can wait
-  assert.equal(closed(null), null);
+  // Without a size there are none either, and the server takes no request
+  assert.equal(closed(null), "stopped");
+  assert.equal(
+    copy.seatCopy.closed("stopped"),
+    "There are no new seats in this server right now.",
+  );
   assert.equal(closed("active"), null);
 });
 

@@ -168,6 +168,15 @@ export function checkState(answer: Answer): void {
     return;
   }
   assert.ok("slot_cap" in body && "slots_used" in body, "both seat numbers");
+  // No state: nothing was ever granted
+  if (!("state" in body)) assert.equal(body.slot_cap, 0, "no grant, no seats");
+  assert.equal("device_cap" in body, body.slot_cap !== 0, "a grant has both");
+  assert.ok(
+    !("messages" in body) ||
+      body.state === "expired" ||
+      body.state === "terminated",
+    "only of a server that is over",
+  );
   assert.equal("channels" in body, body.self_seated, "only for the seated");
   if (!body.self_seated) assert.ok(!("unreadable_channels" in body));
   for (const c of (body.channels ?? []) as Answer[]) {

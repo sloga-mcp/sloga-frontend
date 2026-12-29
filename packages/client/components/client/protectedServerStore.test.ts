@@ -12,6 +12,11 @@ import {
   stateAnswer,
 } from "./protectedServerAnswers.testing.ts";
 import {
+  readSeatAsked,
+  seatAskSent,
+  writeSeatAsked,
+} from "./protectedServerNotice.ts";
+import {
   channelTiedTo,
   installServerSnapshots,
   protectedShieldServer,
@@ -36,16 +41,20 @@ async function rig(
     /** The parent channel of a thread. */
     threads?: Record<string, string>;
     types?: Record<string, string>;
+    /** Servers this person has no seat in. */
+    seatless?: string[];
   },
 ) {
   const { pinned, named, remembered = {}, lists = {} } = over;
   const { listing = {}, parents = {}, types = {}, threads = {} } = over;
+  const { seatless = [] } = over;
   const followed: string[] = [];
-  const on = new Map<string, () => void>();
+  const on = new Map<string, (server?: { id: string }) => void>();
   let onEvent: (event: unknown) => void = () => undefined;
   const asked: string[] = [];
   const servers = [...new Set([...pinned, ...Object.values(named)])];
   const client = {
+    user: { id: "ME" },
     servers: {
       toList: () => servers.map((id) => ({ id })),
       has: (id: string) => servers.includes(id),
@@ -84,7 +93,8 @@ async function rig(
     isProtectedChannel: () => true,
     authenticationHeader: ["X", "y"],
     options: { baseURL: "" },
-    on: (name: string, fn: () => void) => void on.set(name, fn),
+    on: (name: string, fn: (server?: { id: string }) => void) =>
+      void on.set(name, fn),
     events: {
       on: (_: string, fn: (event: unknown) => void) => (onEvent = fn),
     },
@@ -100,7 +110,7 @@ async function rig(
           id,
           (lists[id] ?? []).map((c) => channelAnswer(c)),
           {
-            self_seated: true,
+            self_seated: !seatless.includes(id),
           },
         ),
     };
@@ -112,8 +122,59 @@ async function rig(
   // The store reads on a timer of 0 ms
   await new Promise((resolve) => setTimeout(resolve, 5));
   await settle();
-  return { client, store, asked, followed, end, event: (e: unknown) => onEvent(e) };
+  return {
+    client,
+    store,
+    asked,
+    followed,
+    end,
+    event: (e: unknown) => onEvent(e),
+    left: (id: string) => on.get("serverDelete")?.({ id }),
+  };
 }
+
+// Controls: drop `forgetAsked` where a server is read, or where it is left;
+// or forget whenever a server is read: each fails.
+test("a request for a seat is forgotten once there is a seat, and when the server is left", async (t) => {
+  const kept = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => kept.get(k) ?? null,
+    setItem: (k: string, v: string) => void kept.set(k, v),
+    removeItem: (k: string) => void kept.delete(k),
+  };
+  const before = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    value: storage,
+    configurable: true,
+  });
+  const now = Date.now();
+  const remembered = (server: string) =>
+    readSeatAsked(storage, "ME", server, undefined) !== null;
+  const servers = ["P", "Q", "R"];
+  for (const id of servers) {
+    writeSeatAsked(storage, "ME", id, seatAskSent(now), {
+      nowMs: now,
+      joinedAtMs: undefined,
+    });
+  }
+  const seatless = ["Q", "R"];
+  const r = await rig(t, { pinned: servers, named: {}, seatless });
+  try {
+    assert.deepEqual(servers.map(remembered), [false, true, true]);
+    // The owner gives one
+    seatless.shift();
+    r.store?.readNow("Q");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await settle();
+    assert.deepEqual(servers.map(remembered), [false, false, true]);
+    r.left("R");
+    assert.deepEqual(servers.map(remembered), [false, false, false]);
+  } finally {
+    r.end();
+    if (before) Object.defineProperty(globalThis, "localStorage", before);
+    else delete (globalThis as { localStorage?: unknown }).localStorage;
+  }
+});
 
 // Control: take the remembered server first whether it is Protected or not,
 // and this fails: the channel has no server's shield at all.

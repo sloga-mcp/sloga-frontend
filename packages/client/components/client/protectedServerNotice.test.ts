@@ -21,6 +21,7 @@ import {
   causeWithHold,
   channelCauseNote,
   channelCauseOffer,
+  forgetSeatAsked,
   isCheckingCause,
   messagesReadable,
   ownerConfirmHoldOf,
@@ -134,7 +135,9 @@ const seats = (over: Partial<SeatNoticeInput> = {}): SeatNoticeInput => ({
   ownerId: "owner",
   selfId: "me",
   snapshot: {
+    mode: "protected",
     state: "active",
+    unknown_state: false,
     self_seated: false,
     channels: new Map(),
     unreadable: new Set(),
@@ -153,12 +156,7 @@ test("no seat is said only where the server clearly said so", () => {
   assert.equal(
     seatNotice(
       seats({
-        snapshot: {
-          state: "active",
-          self_seated: false,
-          channels: new Map(),
-          unreadable: new Set(["a"]),
-        },
+        snapshot: { ...seats().snapshot!, unreadable: new Set(["a"]) },
       }),
     ).kind,
     "none",
@@ -166,26 +164,36 @@ test("no seat is said only where the server clearly said so", () => {
 });
 
 test("a server that takes nobody new says so instead of offering a request", () => {
-  // Control: answer null for "grace" in seatsClosed
-  const closedIn = (state: "active" | "grace" | "frozen" | "expired" | null) =>
-    seatNotice(seats({ snapshot: { ...seats().snapshot!, state } }));
-  for (const state of ["frozen", "expired"] as const) {
+  // Controls: answer null for "grace" in seatsClosed; answer null without a
+  // size; drop `unknown_state` or the kind of server
+  const closedIn = (
+    state: "active" | "grace" | "frozen" | "expired" | null,
+    over: object = {},
+  ) =>
+    seatNotice(seats({ snapshot: { ...seats().snapshot!, state, ...over } }));
+  for (const state of ["frozen", "expired", null] as const) {
     assert.deepEqual(
       closedIn(state),
       { kind: "no_seat", closed: "stopped" },
-      state,
+      `${state}`,
     );
   }
   assert.deepEqual(closedIn("grace"), { kind: "no_seat", closed: "grace" });
-  for (const state of ["active", null] as const) {
-    assert.deepEqual(closedIn(state), { kind: "no_seat", closed: null });
-  }
+  const open = { kind: "no_seat", closed: null };
+  assert.deepEqual(closedIn("active"), open);
+  // There a missing state says nothing about a size
+  assert.deepEqual(closedIn(null, { unknown_state: true }), open);
+  assert.deepEqual(closedIn(null, { mode: "ordinary" }), open);
+  // Before the first answer nothing is said at all
+  assert.deepEqual(seatNotice(seats({ snapshot: undefined })), {
+    kind: "none",
+  });
 });
 
 test("seats in some channels: which, in the list's order, and only told ones", () => {
   // Control: drop the `unreadable.has(id)` part
   const snapshot = {
-    state: "active" as const,
+    ...seats().snapshot!,
     self_seated: true,
     channels: new Map([
       ["c", entry(true)],
@@ -252,32 +260,83 @@ test("what a refused request means", () => {
   assert.equal(seatAskFailure(new Error("offline"), NOW).kind, "failed");
 });
 
-test("the remembered request is per person and server, and junk is none", () => {
-  // Control: leave the user out of the key
+function asks() {
   const kept = new Map<string, string>();
   const storage = {
     getItem: (k: string) => kept.get(k) ?? null,
     setItem: (k: string, v: string) => void kept.set(k, v),
+    removeItem: (k: string) => void kept.delete(k),
   };
+  return { kept, storage };
+}
+const JOINED = NOW - 60_000;
+const at = { nowMs: NOW, joinedAtMs: JOINED };
+
+test("the remembered request is per person and server, and junk is none", () => {
+  // Control: leave the user out of the key
+  const { kept, storage } = asks();
   const asked = seatAskSent(NOW);
-  writeSeatAsked(storage, "me", "s1", asked);
-  assert.deepEqual(readSeatAsked(storage, "me", "s1"), asked);
-  assert.equal(readSeatAsked(storage, "me", "s2"), null);
-  assert.equal(readSeatAsked(storage, "other", "s1"), null);
+  writeSeatAsked(storage, "me", "s1", asked, at);
+  assert.deepEqual(readSeatAsked(storage, "me", "s1", JOINED), asked);
+  assert.equal(readSeatAsked(storage, "me", "s2", JOINED), null);
+  assert.equal(readSeatAsked(storage, "other", "s1", JOINED), null);
+  // Written by an earlier version: nobody knows when
+  for (const k of kept.keys()) kept.set(k, JSON.stringify(asked));
+  assert.equal(readSeatAsked(storage, "me", "s1", JOINED), null);
   for (const k of kept.keys()) kept.set(k, "{");
-  assert.equal(readSeatAsked(storage, "me", "s1"), null);
-  assert.equal(readSeatAsked(undefined, "me", "s1"), null);
-  writeSeatAsked(
-    {
-      getItem: () => null,
-      setItem: () => {
-        throw new Error("full");
-      },
-    },
-    "me",
-    "s1",
-    asked,
-  );
+  assert.equal(readSeatAsked(storage, "me", "s1", JOINED), null);
+  assert.equal(readSeatAsked(undefined, "me", "s1", JOINED), null);
+  const denied = () => {
+    throw new Error("full");
+  };
+  const none = { getItem: denied, setItem: denied, removeItem: denied };
+  writeSeatAsked(none, "me", "s1", asked, at);
+  forgetSeatAsked(none, "me", "s1");
+  assert.equal(readSeatAsked(none, "me", "s1", JOINED), null);
+});
+
+test("a request from before this person joined again doesn't count", () => {
+  // Controls: drop the `joinedAtMs` line in readSeatAsked; date a "wait" by
+  // the time it ends; drop the Math.max in writeSeatAsked
+  const { storage } = asks();
+  // One sent, and one the server said was there already, almost over
+  const wait = { sentAtMs: null, againAtMs: NOW + 1000 };
+  for (const asked of [seatAskSent(NOW), wait]) {
+    writeSeatAsked(storage, "me", "s1", asked, at);
+    const read = (joined?: number) =>
+      readSeatAsked(storage, "me", "s1", joined);
+    assert.deepEqual(read(JOINED), asked);
+    assert.deepEqual(read(NOW), asked);
+    assert.equal(read(NOW + 1), null, "left, and joined again");
+    // Not known (yet): no reason to offer a second request
+    assert.deepEqual(read(undefined), asked);
+    assert.deepEqual(read(NaN), asked);
+  }
+  // A slow clock here, against the server's
+  const slow = { nowMs: NOW, joinedAtMs: NOW + 3_600_000 };
+  writeSeatAsked(storage, "me", "s1", seatAskSent(NOW), slow);
+  assert.ok(readSeatAsked(storage, "me", "s1", slow.joinedAtMs));
+  for (const joinedAtMs of [undefined, NaN]) {
+    writeSeatAsked(storage, "me", "s1", wait, { nowMs: NOW, joinedAtMs });
+    assert.deepEqual(readSeatAsked(storage, "me", "s1", JOINED), wait);
+  }
+});
+
+test("a request is forgotten for one person and one server alone", () => {
+  // Control: do nothing in forgetSeatAsked
+  const { storage } = asks();
+  const asked = seatAskSent(NOW);
+  for (const [who, server] of [
+    ["me", "s1"],
+    ["me", "s2"],
+    ["other", "s1"],
+  ]) {
+    writeSeatAsked(storage, who, server, asked, at);
+  }
+  forgetSeatAsked(storage, "me", "s1");
+  assert.equal(readSeatAsked(storage, "me", "s1", JOINED), null);
+  assert.deepEqual(readSeatAsked(storage, "me", "s2", JOINED), asked);
+  assert.deepEqual(readSeatAsked(storage, "other", "s1", JOINED), asked);
 });
 
 test("a channel's cause: the shield's own first, the owner's device only on red", () => {

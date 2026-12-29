@@ -706,8 +706,10 @@ test("the grant's state: every word the server has, an unknown one and none", ()
     "state_unknown",
     "server_state_newer",
   );
+  // Nothing was ever granted: no seats and no device limit either
+  const never = { state: undefined, slot_cap: 0, device_cap: undefined };
   expectServer(
-    input({ snapshot: snap({ state: undefined }) }),
+    input({ snapshot: snap(never) }),
     "checking",
     "server_state_unknown",
   );

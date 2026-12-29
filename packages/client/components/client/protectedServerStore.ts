@@ -7,6 +7,7 @@ import { createSignal } from "solid-js";
 import type { Client } from "stoat.js";
 
 import type { E2EEBridge } from "./e2ee";
+import { forgetSeatAsked, seatAskStorage } from "./protectedServerNotice.ts";
 import { channelServer } from "./protectedServerPolicy.ts";
 import {
   type ServerSnapshot,
@@ -215,6 +216,12 @@ export function installServerSnapshots(client: Client): () => void {
     log: (msg, info) => console.warn(`[protected] ${msg}`, info),
   });
 
+  /** What this device remembers of a request for a seat there has ended. */
+  const forgetAsked = (serverId: string) => {
+    const me = client.user?.id;
+    if (me) forgetSeatAsked(seatAskStorage(), me, serverId);
+  };
+
   const [version, setVersion] = createSignal(0);
   // The servers that name each channel, for each channel by itself
   const named = new Map<string, ReturnType<typeof namingSignal>>();
@@ -225,6 +232,7 @@ export function installServerSnapshots(client: Client): () => void {
   store.subscribe((changed) => {
     if (changed !== null) {
       for (const [id, [, set]] of named) set(store.naming(id));
+      if (store.snapshotOf(changed)?.self_seated) forgetAsked(changed);
     }
     setVersion((n) => n + 1);
     if (changed !== null || !canBind(client)) return;
@@ -259,8 +267,12 @@ export function installServerSnapshots(client: Client): () => void {
   client.on("serverProtectionChanged", (serverId) => {
     if (live) store.protectionChanged(serverId);
   });
+  // Left, or gone. The SDK keeps the old membership with its date when the
+  // person joins again before a restart, so the date alone doesn't tell.
   client.on("serverDelete", (server) => {
-    if (live) store.forget(server.id);
+    if (!live) return;
+    store.forget(server.id);
+    forgetAsked(server.id);
   });
   client.events.on("event", (event) => {
     // A change of any channel of a server; the store drops what it need not

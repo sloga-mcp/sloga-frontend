@@ -103,7 +103,9 @@ import type { ServerSnapshot } from "./protectedServerTypes.ts";
 import { KeyedQueue } from "./protectedServers.ts";
 import {
   type HistoryOwnerNoticeKind,
+  type ShieldServerFlags,
   computeShieldState,
+  explainShield,
   historyFloorNotice,
   historyOwnerNotice,
   SHIELD_LOUD_GROUP_ERRORS,
@@ -3859,12 +3861,30 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   }
 
   /**
-   * Two servers claim the channel, so whose people are in it isn't known.
+   * Two servers claim the channel, or this device holds it or its server
+   * otherwise than the server says, so whose people are in it isn't known.
    * That closes the message box, and "Retry" on a failed message must not get
    * round it.
    */
   #refuseServerConflict(rec: ChannelRec): void {
-    if (this.#serverConflict(rec.id)) throw this.#redRefusal(rec);
+    if (this.#serverConflict(rec.id) || this.#shieldConflict(rec)) {
+      throw this.#redRefusal(rec);
+    }
+  }
+
+  /**
+   * Whether the channel's shield is red for that reason. Only in a Protected
+   * server: elsewhere there is nothing to compare, and nothing is asked.
+   */
+  #shieldConflict(rec: ChannelRec): boolean {
+    try {
+      const server = this.#port.shieldServer?.(rec.id);
+      if (server === undefined) return false;
+      const why = explainShield(this.#shieldInputs(rec, server));
+      return why?.cause === "conflict";
+    } catch {
+      return this.#inProtectedServer(rec.id);
+    }
   }
 
   /**
@@ -9215,22 +9235,25 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   /** The channel's shield as the views have it; null when it can't be told. */
   #shieldOf(rec: ChannelRec): string | null {
     try {
-      const info = this.#port.channelInfo(rec.id);
-      return computeShieldState(
-        shieldInputsFromView(
-          this.#view(rec),
-          {
-            serverProtected: info ? info.serverProtected : !rec.stripped,
-            locallyPinned: info ? info.locallyPinned : true,
-            capable: true,
-            server: this.#port.shieldServer?.(rec.id),
-          },
-          this.#port.now(),
-        ),
-      );
+      const server = this.#port.shieldServer?.(rec.id);
+      return computeShieldState(this.#shieldInputs(rec, server));
     } catch {
       return null;
     }
+  }
+
+  #shieldInputs(rec: ChannelRec, server: ShieldServerFlags | undefined) {
+    const info = this.#port.channelInfo(rec.id);
+    return shieldInputsFromView(
+      this.#view(rec),
+      {
+        serverProtected: info ? info.serverProtected : !rec.stripped,
+        locallyPinned: info ? info.locallyPinned : true,
+        capable: true,
+        server,
+      },
+      this.#port.now(),
+    );
   }
 
   /** OR-10: the list and pin state a withheld Review is bound to. */

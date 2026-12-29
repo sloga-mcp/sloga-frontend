@@ -351,7 +351,7 @@ function closedServerCopy(
     case "deleting":
       return t`Sloga closed this server for good. Its text channels and calls have stopped. That can't be undone. Its messages can't be read anymore. They and its files are being deleted from our servers, normally within about two days. In some cases the law makes us keep them longer. You can leave the server, and its owner can delete it.`;
     case "deleted":
-      return t`Sloga closed this server for good. Its text channels and calls have stopped. That can't be undone. Its messages were deleted from our servers, and its files are deleted too, normally within about two days. You can leave the server, and its owner can delete it.`;
+      return t`Sloga closed this server for good. Its text channels and calls have stopped. That can't be undone. Its messages were deleted from our servers. Its files are deleted too, normally within about two days, unless the law makes us keep them longer. You can leave the server, and its owner can delete it.`;
     default: {
       const _exhaustive: never = messages;
       return closedServerCopy(undefined);

@@ -14016,6 +14016,136 @@ test("while two servers claim the channel a message is refused at once, by Retry
   m.dispose();
 });
 
+/** What the shield is told of the server, and native of the channel. */
+const boundTo = (over: Partial<ServerSnapshot> = {}, more: object = {}) => ({
+  channelId: CH,
+  checking: false,
+  snapshot: {
+    server_id: "SERVER",
+    mode: "protected",
+    state: "active",
+    unknown_state: false,
+    channels: new Map(),
+    unreadable: new Set<string>(),
+    conflicts: new Map(),
+    outdated: false,
+    ...over,
+  } as unknown as ServerSnapshot,
+  ...more,
+});
+const IN_ORDER = { server_bound: "SERVER", owner_signer: "known" } as const;
+
+/** Every way the shield says "conflict", and how each begins and ends. */
+const CONFLICTS: [string, object, Partial<TextChannelState>][] = [
+  ["the store names another owner", boundTo({ owner_conflict: true }), {}],
+  [
+    "the store holds the channel elsewhere",
+    boundTo({ conflicts: new Map([[CH, "other_owner"]]) as never }),
+    {},
+  ],
+  ["another owner is pinned", boundTo({}, { boundOwner: "SOMEONE" }), {}],
+  ["an ordinary server's channel", boundTo(), { server_ordinary: true }],
+  ["another server's channel", boundTo(), { server_bound: "OTHER" }],
+];
+
+// Controls: ask the shield nothing in `#refuseServerConflict`; or drop one of
+// the ways in the shield's own `serverConflict`: each fails.
+for (const [what, server, native] of CONFLICTS) {
+  test(`Retry doesn't get round a red shield: ${what}`, async () => {
+    const refusal = { source: "client", reason: "not_allowed" };
+    const env = Object.assign(new SignerEnv(), {
+      serverConflict: () => false,
+      told: boundTo() as object,
+      shieldServer(this: { told: object }) {
+        return this.told;
+      },
+    });
+    const begins = () => {
+      env.told = server;
+      env.states.set(CH, st({ ...IN_ORDER, ...native }));
+    };
+    const ends = () => {
+      env.told = boundTo();
+      env.states.set(CH, st(IN_ORDER));
+    };
+    ends();
+    const m = signerManager(env as never);
+    await m.refresh(CH, "open");
+    begins();
+    await m.refresh(CH, "manual");
+    for (let i = 0; i < 2; i++) {
+      await assert.rejects(m.send(CH, "x", [], false, "k"), refusal);
+    }
+    assert.equal(env.cids.length, 0, "nothing is encrypted");
+    // Found between the encrypt and the POST
+    ends();
+    await m.refresh(CH, "manual");
+    env.onEncrypt = begins;
+    await assert.rejects(m.send(CH, "x", [], false, "k"), refusal);
+    assert.equal(env.cids.length, 1);
+    assert.deepEqual(env.posts(), []);
+    // Over: Retry sends it
+    env.onEncrypt = () => undefined;
+    ends();
+    await m.refresh(CH, "manual");
+    await m.send(CH, "x", [], false, "k");
+    assert.equal(env.posts().length, 1);
+    m.dispose();
+  });
+}
+
+// Control: refuse where the shield can't be told whatever the channel is, and
+// this fails.
+test("a protected channel outside a Protected server is sent to as before", async () => {
+  const traces: unknown[] = [];
+  for (const shieldServer of [
+    undefined,
+    () => undefined,
+    () => {
+      throw new Error("not there");
+    },
+  ]) {
+    const env = Object.assign(new SignerEnv(), {
+      shieldServer,
+      serverConflict: () => false,
+    });
+    env.protectedChannels.clear();
+    // As native has such a channel, and one an older engine tells of
+    for (const native of [{ server_ordinary: true as const }, {}]) {
+      env.states.set(CH, st(native));
+      const m = signerManager(env as never);
+      await m.refresh(CH, "open");
+      const from = env.posts().length;
+      await m.send(CH, "x", [], false, `k${JSON.stringify(native)}`);
+      assert.equal(env.posts().length, from + 1);
+      // What goes on after the send, to its end
+      await env.advance(1_000);
+      m.dispose();
+    }
+    traces.push(env.trace);
+  }
+  // Step for step what an app does that knows no servers
+  assert.ok((traces[0] as unknown[]).length > 0);
+  for (const trace of traces) assert.deepEqual(trace, traces[0]);
+});
+
+// Control: answer "no conflict" where the shield can't be told.
+test("in a Protected server a shield that can't be told refuses", async () => {
+  const env = Object.assign(new SignerEnv(), {
+    shieldServer: () => {
+      throw new Error("not there");
+    },
+  });
+  const m = signerManager(env as never);
+  await m.refresh(CH, "open");
+  await assert.rejects(m.send(CH, "x", [], false, "k"), {
+    source: "client",
+    reason: "not_allowed",
+  });
+  assert.deepEqual(env.posts(), []);
+  m.dispose();
+});
+
 // Control: post after the wait whatever the shield says; or call one in doubt
 // unsent: each fails.
 test("a wait ends with the message box closed for a failed check: nothing is posted, and only what may be there stays stored", async () => {

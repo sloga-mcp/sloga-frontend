@@ -9903,8 +9903,8 @@ msgid "Sloga closed this server for good. Its text channels and calls have stopp
 msgstr "Sloga closed this server for good. Its text channels and calls have stopped. That can't be undone. Its messages can't be read anymore. They and its files are being deleted from our servers, normally within about two days. In some cases the law makes us keep them longer. You can leave the server, and its owner can delete it."
 
 #: components/client/protectedServerCopy.ts
-msgid "Sloga closed this server for good. Its text channels and calls have stopped. That can't be undone. Its messages were deleted from our servers, and its files are deleted too, normally within about two days. You can leave the server, and its owner can delete it."
-msgstr "Sloga closed this server for good. Its text channels and calls have stopped. That can't be undone. Its messages were deleted from our servers, and its files are deleted too, normally within about two days. You can leave the server, and its owner can delete it."
+msgid "Sloga closed this server for good. Its text channels and calls have stopped. That can't be undone. Its messages were deleted from our servers. Its files are deleted too, normally within about two days, unless the law makes us keep them longer. You can leave the server, and its owner can delete it."
+msgstr "Sloga closed this server for good. Its text channels and calls have stopped. That can't be undone. Its messages were deleted from our servers. Its files are deleted too, normally within about two days, unless the law makes us keep them longer. You can leave the server, and its owner can delete it."
 
 #: components/client/protectedServerCopy.ts
 msgid "There are no new seats, and no new text or voice channels can be made. Everyone who has a seat can go on reading, writing and sharing files, and calls work."

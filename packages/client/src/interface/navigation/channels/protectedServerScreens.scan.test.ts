@@ -174,6 +174,21 @@ test("a seat is asked for by a press only, and ids stay out of the log", () => {
   }
 });
 
+test("a remembered request is read and written with the day this person joined", () => {
+  // Control: leave the join date out of either call
+  once(
+    SHIELD,
+    "readSeatAsked( seatAskStorage(), me, props.server.id, joinedAtMs(props.server), )",
+  );
+  once(
+    SHIELD,
+    "writeSeatAsked(seatAskStorage(), me, server.id, asked, { nowMs: Date.now(), joinedAtMs: joinedAtMs(server), })",
+  );
+  once(SHIELD, "server.member?.joinedAt?.getTime();");
+  once(SHIELD, "remember(seatAskSent(Date.now()));");
+  once(SHIELD, "remember(why.asked);");
+});
+
 test("channels are named, never by their ids", () => {
   // Control: fall back to the id
   assert.equal(

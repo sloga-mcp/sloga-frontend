@@ -16317,9 +16317,10 @@ export class E2EEBridge implements E2EEAdapter {
   /** The snapshot acted on last, per server (its `fetchedAt`). */
   readonly #ptServerSeen = new Map<string, number>();
   /**
-   * Why native's list of Protected servers is not read yet; nothing written
-   * unencrypted goes into any server until it is. Empty: read, or there is
-   * none. The screen for it offers `retryProtectedServerList`.
+   * Why native's list of Protected servers is not read yet. Nothing written
+   * unencrypted goes into any server until it is read, or
+   * `SERVER_LIST_WAIT_MS` has passed. Empty: read, or there is none. The
+   * screen for it offers `retryProtectedServerList`.
    */
   readonly protectedServerCheck = new ReactiveMap<"state", NativeListProblem>();
   /** The shell's capability bits, once it answered. */
