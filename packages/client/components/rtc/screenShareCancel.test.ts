@@ -14,8 +14,13 @@ test("a browser picker cancel (NotAllowedError) is a cancel", () => {
 });
 
 test("the Electron shell's callback(null) shape is a cancel", () => {
-  const error = new DOMException("Error starting capture", "AbortError");
-  assert.equal(isScreenShareCancel(error), true);
+  for (const text of [
+    "Error starting capture", // Electron 40
+    "Invalid capture constraints", // Electron 45
+  ]) {
+    const error = new DOMException(text, "AbortError");
+    assert.equal(isScreenShareCancel(error), true, text);
+  }
 });
 
 test("a real capture failure still surfaces", () => {
