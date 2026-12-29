@@ -59,9 +59,10 @@ function EntranceSoundBody() {
   /** The select's value for the currently chosen server scope. */
   const current = () => {
     if (serverId() === ALL_SERVERS) return globalChoice() || NO_SOUND;
-    const map = overrides();
-    if (!Object.prototype.hasOwnProperty.call(map, serverId())) return INHERIT;
-    return map[serverId()] || NO_SOUND;
+    // Read by key: `hasOwnProperty` on a store is not tracked, so the select
+    // kept its old value after the first choice for a server
+    const choice: string | undefined = overrides()[serverId()];
+    return choice === undefined ? INHERIT : choice || NO_SOUND;
   };
 
   function choose(value: string) {
@@ -72,10 +73,17 @@ function EntranceSoundBody() {
       );
       return;
     }
-    const map = { ...overrides() };
-    if (value === INHERIT) delete map[serverId()];
-    else map[serverId()] = value === NO_SOUND ? ENTRANCE_NONE : value;
-    state.settings.setValue("soundboard:entrance_servers", map);
+    // The store merges what it is given, so a key that is merely left out
+    // stays; `undefined` removes it
+    state.settings.setValue("soundboard:entrance_servers", {
+      ...overrides(),
+      [serverId()]:
+        value === INHERIT
+          ? (undefined as never)
+          : value === NO_SOUND
+            ? ENTRANCE_NONE
+            : value,
+    });
   }
 
   /** The concrete sound id the current scope resolves to (for preview). */
