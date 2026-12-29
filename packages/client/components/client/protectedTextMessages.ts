@@ -221,6 +221,16 @@ function readEntry(
   return { entry, lostFiles: raw.includes('"blobIds"') };
 }
 
+/** Whether an earlier try under this key left its bytes: it may be delivered. */
+export function hasStoredSend(
+  port: ProtectedTextPort,
+  channelId: string,
+  key: string,
+): boolean {
+  const k = sendStoreKey(port.selfUserId, channelId, key);
+  return parseEntry(port.store.get(k) ?? memo.get(k) ?? null) !== null;
+}
+
 function saveEntry(port: ProtectedTextPort, k: string, e: StoredSend) {
   const raw = JSON.stringify({
     nonce: e.nonce,
@@ -625,10 +635,15 @@ async function uploadFilesAgain(
   return { localIds, blobIds };
 }
 
+/** A send that was held back while an earlier try may have been delivered. */
+export type HeldInDoubt = TextFlowFailure & { inDoubt: true };
+
 /** What a send may tell the manager beside `GroupOps`. */
 export interface SendOps {
   /** A send whose outcome stays unknown was answered `not_member`. */
   sendNotMember(channelId: string): void;
+  /** Why no message may be posted now, asked before every POST. Never rejects. */
+  postRefusal(channelId: string): Promise<TextFlowFailure | null>;
 }
 
 // ---------------------------------------------------------------------------
@@ -758,10 +773,38 @@ export async function encryptAndSend(
       throw TRANSPORT; // disposed; the entry stays for the next attempt
     }
   };
+  /**
+   * A POST the manager refused was not made, so nothing new is known of the
+   * send: bytes that may have been delivered stay stored. Any other are
+   * dropped and their files released, and a later try encrypts anew.
+   */
+  const heldBack = async (refusal: TextFlowFailure): Promise<SendAnswer> => {
+    if (priorUnknown) {
+      throw { ...refusal, inDoubt: true } satisfies HeldInDoubt;
+    }
+    deleteEntry(port, k);
+    if (await foundBound(port, channelId, current())) return confirmBound();
+    throw aborted() ? SEND_STOPPED : refusal;
+  };
+  /** The manager's answer, or null as soon as the send is stopped. */
+  const refusalNow = async (): Promise<TextFlowFailure | null> => {
+    const ask = (ops as Partial<SendOps>).postRefusal?.(channelId);
+    const signal = opts?.signal;
+    if (ask === undefined || signal === undefined) return (await ask) ?? null;
+    let stopped: () => void = () => undefined;
+    const stopping = new Promise<null>((r) => (stopped = () => r(null)));
+    signal.addEventListener("abort", stopped);
+    try {
+      return await Promise.race([ask, stopping]);
+    } finally {
+      signal.removeEventListener("abort", stopped);
+    }
+  };
   /** POST the entry after `delayMs`, and not before a 429's wait is over. */
   const post = async (delayMs = 0): Promise<SendAnswer> => {
     let ms = delayMs;
     let waited = 0;
+    let asked = false;
     for (;;) {
       if (aborted()) return stop();
       const held = rateLimitLeft(port, channelId);
@@ -779,9 +822,17 @@ export async function encryptAndSend(
         waited = held.until;
         ms = Math.max(ms, held.ms);
       }
-      if (ms <= 0) break;
+      if (ms <= 0) {
+        if (asked) break;
+        // Asked after the last wait, and what came meanwhile is looked at
+        const refusal = await refusalNow();
+        asked = true;
+        if (refusal && !aborted()) return heldBack(refusal);
+        continue;
+      }
       await pause(ms, opts?.signal ?? never);
       ms = 0;
+      asked = false;
     }
     posts++;
     try {

@@ -86,6 +86,12 @@ export function AnnotationCapture(props: {
     // without even a self-mirror.
     const channel = voice.channel();
     if (!channel) return;
+    // Drawing is refused in this call: nothing is sent, not even a last flush
+    if (voice.annotations.refused) {
+      pending = [];
+      props.onRefused();
+      return;
+    }
     const batch = pending.slice(0, MAX_STROKES_PER_BATCH);
     pending = pending.slice(MAX_STROKES_PER_BATCH);
     seq += 1;

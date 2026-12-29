@@ -21,7 +21,10 @@ import { styled } from "styled-system/jsx";
 import { type E2EEBridge, useClient } from "@revolt/client";
 import { protectedFileState } from "@revolt/client/protectedAttachmentPolicy";
 import { fileStateCopy, noticeCopy } from "@revolt/client/protectedCopy";
-import { protectedNoticeForError } from "@revolt/client/protectedShield";
+import {
+  type ProtectedNoticeKind,
+  protectedNoticeForError,
+} from "@revolt/client/protectedShield";
 import { protectedFileStates } from "@revolt/client/protectedTextMessages";
 import type {
   FileMeta,
@@ -204,6 +207,12 @@ function ProtectedAttachment(props: {
       ),
     ),
   );
+
+  /** A notice's words here: all channels of a Protected server share storage. */
+  const fileNotice = (kind: ProtectedNoticeKind, max: number | null) =>
+    noticeCopy(kind, max, null, null, {
+      sharedPool: client().isInPinnedServer(props.channelId),
+    });
 
   const attempts = () => fileAttemptsOf(props.e2ee);
   const key = createMemo(() =>
@@ -388,7 +397,7 @@ function ProtectedAttachment(props: {
       if (recheckAfter(error)) recheck();
       const ui = protectedNoticeForError(error, { op: "download" });
       if (ui.kind === "notice") {
-        showError(new Error(noticeCopy(ui.notice, ui.max)));
+        showError(new Error(fileNotice(ui.notice, ui.max)));
       }
     } finally {
       saving = false;
@@ -469,10 +478,10 @@ function ProtectedAttachment(props: {
     // a 429's wait is named only while it runs, with what is left of it
     if (refused && held()) {
       const left = refused.max === null ? null : Math.ceil(heldMs() / 1000);
-      return noticeCopy(refused.notice, left);
+      return fileNotice(refused.notice, left);
     }
     if (refused && refused.retryAt === null) {
-      return noticeCopy(refused.notice, refused.max);
+      return fileNotice(refused.notice, refused.max);
     }
     // a preview that would not load, with no Save to fall back on
     if (broken() && state() === "ready" && !canSave()) {

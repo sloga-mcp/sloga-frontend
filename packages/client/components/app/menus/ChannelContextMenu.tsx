@@ -54,6 +54,8 @@ export function ChannelContextMenu(props: { channel: Channel }) {
   const protTankShown = () => {
     const current = client();
     if (current?.isProtectedChannel(props.channel.id) !== true) return false;
+    // A Protected server is funded as a whole, never one channel of it
+    if (props.channel.server?.protectedMode) return false;
     // The upstream stoat-api config type has no `prot`
     const advert = (
       current.configuration?.features as { prot?: unknown } | undefined

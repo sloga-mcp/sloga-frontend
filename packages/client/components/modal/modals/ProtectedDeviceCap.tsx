@@ -60,7 +60,8 @@ export interface ProtectedDeviceCapProps {
  * bridge to open the channel again (`protectedOpen`). The server owner also
  * gets "Raise the device limit": the same signed seats re-signed with the
  * entitlement's device cap; disabled while that cap is unknown (`null`),
- * and on any device but the one that signs the list (a line says so).
+ * and on any device but the one that signs the list (a line says so). Not in
+ * a Protected server, whose limit is fixed.
  */
 export function ProtectedDeviceCapModal(
   props: DialogProps & ProtectedDeviceCapProps,
@@ -168,12 +169,16 @@ export function ProtectedDeviceCapModal(
     }
   }
 
+  /** A Protected server's limit is the same in every channel, and stays. */
+  const raiseOffered = () =>
+    viewerIsOwner() && !props.channel.server?.protectedMode;
+
   /** The owner's "Raise the device limit" signing plan; null = disabled. */
   const raisePlan = createMemo(() => {
     const api = ui();
     const snap = snapshot();
     const owner = ownerId();
-    if (!viewerIsOwner() || api === null || snap === null || owner === null) {
+    if (!raiseOffered() || api === null || snap === null || owner === null) {
       return null;
     }
     if (!api.protectedTextCapable()) return null;
@@ -234,7 +239,11 @@ export function ProtectedDeviceCapModal(
         });
       }
       setError(
-        errorUiCopy(answer, { removedUserNames: displayNames, failure: err }),
+        errorUiCopy(answer, {
+          removedUserNames: displayNames,
+          signing: true,
+          failure: err,
+        }),
       );
       return;
     } finally {
@@ -388,7 +397,7 @@ export function ProtectedDeviceCapModal(
           </For>
         </Rows>
 
-        <Show when={viewerIsOwner()}>
+        <Show when={raiseOffered()}>
           <OwnerLine>
             <Button
               size="sm"

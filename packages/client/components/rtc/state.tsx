@@ -178,6 +178,7 @@ import {
   useClientLifecycle,
   useSound,
 } from "@revolt/client";
+import { voiceCopy } from "@revolt/client/protectedServerNoticeCopy";
 import { voiceModeFlagsNow } from "@revolt/client/voiceModeFlags";
 import { CONFIGURATION, tauriInvoke } from "@revolt/common";
 import { classifyCall } from "@revolt/common/lib/translationSensitivity";
@@ -371,11 +372,13 @@ import {
   type ResolvedCallVoiceMode,
   callVoiceModeForConnection,
   deviceSetupMattersInCall,
+  joinWaitsForServerList,
   legAnswerStopsKeylessLeg,
   mayNameEncryptedOnly,
   mustAbandonUnencryptable,
   openCallMayReleaseSetupHold,
   openCallProbeReleases,
+  pinEndsCall,
   plaintextForbidden,
 } from "./voiceCallModePolicy";
 import {
@@ -1969,8 +1972,14 @@ class Voice {
    * is minted `can_publish_data: false`, so the SFU silently drops every
    * packet a speaker publishes. Finalized lines POST to the server, which
    * fans a `CallCaption` event to the call's participants.
+   *
+   * In a Protected server the recognizer is never started, its own restarts
+   * included, and no line goes out or comes in.
    */
-  readonly captions = new LiveCaptions(createCaptionEngine);
+  readonly captions = new LiveCaptions(
+    () => createCaptionEngine(() => !this.callInPinnedServer()),
+    () => this.callInPinnedServer(),
+  );
   /**
    * Screen-share annotations (tech-support mode §2): relayed ink batches
    * per sharer surface + the mirrored draw-consent state. Attached on
@@ -1979,7 +1988,9 @@ class Voice {
    * ENFORCED server-side — the mirror here only drives affordances and
    * closes the revoke-beats-stroke event race.
    */
-  readonly annotations = new LiveAnnotations();
+  readonly annotations = new LiveAnnotations(undefined, () =>
+    this.callInPinnedServer(),
+  );
   /** Palette INDEX the local user draws with (bounded by the fixed table). */
   annotationColor: Accessor<number>;
   #setAnnotationColor: Setter<number>;
@@ -2095,7 +2106,7 @@ class Voice {
    * captions used to share it and no longer do, because the SFU was dropping
    * everything they published.
    */
-  readonly remoteControl = new RemoteControl();
+  readonly remoteControl = new RemoteControl(() => this.callInPinnedServer());
   /**
    * Watch together (synced YouTube/Jellyfin playback in the call). Owned
    * here for the same reason as remote control: the player element must
@@ -3442,6 +3453,21 @@ class Voice {
       return plain;
     }, false);
 
+    // A server can turn out to be a Protected one while a call in it is up
+    // or being set up (the device's own list was read late). The mode is
+    // fixed when a connection starts, so the call ends and Rejoin joins again.
+    createEffect(() => {
+      const channel = this.channel();
+      if (
+        channel &&
+        pinEndsCall({
+          resolved: this.callVoiceModeResolved(),
+          pinnedServer: channel.inPinnedServer,
+        })
+      )
+        untrack(() => this.#endCallForPin(channel));
+    });
+
     // "Ask for a turn" requests (pass-the-controller slice 2). Same
     // app-lifetime, private-topic shape as captions above — a
     // `CallControlRequest` reaches every session of the sharer, so drop
@@ -3516,6 +3542,7 @@ class Voice {
       channel: () => this.channel(),
       connected: () => this.state() === "CONNECTED",
       localUserId: () => this.getClient()?.user?.id,
+      refused: () => this.callInPinnedServer(),
     });
     createEffect(() => {
       const client = this.getClient();
@@ -3898,6 +3925,15 @@ class Voice {
       )
     ) {
       this.onErr(new Error(this.#joinRefusalText(channel, latchedReason)));
+      return false;
+    }
+    // This device's own list of Protected servers isn't read yet, so no call
+    // in a server starts, and the call the user is in stays up. The rejoin
+    // loop says nothing and tries again by itself.
+    if (this.joinWaitsForServers(channel)) {
+      const waiting = new Error(voiceCopy.joinWaits());
+      if (opts?.rejoinAttempt) throw waiting;
+      this.onErr(waiting);
       return false;
     }
     // 🔴 Retire the involuntary-drop marker as soon as a join STARTS, not only
@@ -4980,10 +5016,11 @@ class Voice {
         room.localParticipant.identity,
         this.getClient()?.user?.id ?? "",
       );
-      void channel
-        .fetchAnnotationConsent()
-        .then((entries) => this.annotations.seedConsent(entries))
-        .catch(() => {});
+      if (!this.callInPinnedServer())
+        void channel
+          .fetchAnnotationConsent()
+          .then((entries) => this.annotations.seedConsent(entries))
+          .catch(() => {});
       // Watch together: a late joiner has missed every session event —
       // GET it (retries once if ingress has not written our voice state
       // yet). Flag-dark builds simply get a 404 or nothing to render.
@@ -6027,10 +6064,15 @@ class Voice {
       // the token check that can drop one). Only a connection on a token it
       // did not mint takes the mode carried from the call it was moved from.
       // No await between the generation check above and the gate below.
+      // A server this device holds as Protected comes before both, and while
+      // the device's list isn't read the attempt goes no further.
+      if (this.joinWaitsForServers(channel))
+        throw new Error(voiceCopy.joinWaits());
       const voiceMode = callVoiceModeForConnection({
         joined: !preMintedAuth,
         reply: auth,
         carried: opts?.carriedVoiceMode,
+        pinnedServer: channel.inPinnedServer,
       });
       // The call forbids unencrypted media and this app joined unable to
       // encrypt: it never reaches the call. The server refuses such a join
@@ -6492,6 +6534,34 @@ class Voice {
       resumePrefetchAbort?.abort();
     }
     return true;
+  }
+
+  /**
+   * End the call because its server turned out to be a Protected one
+   * (`pinEndsCall`). The channel stays on the card as DISCONNECTED, the state
+   * the Rejoin button shows in; a rejoin is an ordinary join that takes the
+   * pin in. Any rejoin loop ends too, as in `#handleVoiceMove`.
+   */
+  #endCallForPin(channel: Channel): void {
+    const wasUp = this.state() !== "DISCONNECTED";
+    this.#rejoinSeq++;
+    this.#cancelRejoinWait?.();
+    this.disconnect();
+    batch(() => {
+      this.#setChannel(channel);
+      this.#setState("DISCONNECTED");
+    });
+    if (!wasUp) return;
+    if (this.#snackbar) {
+      this.#snackbar.show({
+        message: voiceCopy.ended(),
+        autoCloseDelay: 8000,
+        closeable: true,
+        messageLine: 2,
+      });
+    } else {
+      this.onErr(new Error(voiceCopy.ended()));
+    }
   }
 
   disconnect(opts?: { discardMls?: boolean }) {
@@ -7677,6 +7747,18 @@ class Voice {
     if (!destination) return;
     // Frozen: the msgid of the success notice below carries this name.
     const destName = destination.name;
+
+    // The device's own list of Protected servers isn't read: nothing joins,
+    // and the call that was moved away is over. The card offers Rejoin.
+    if (this.joinWaitsForServers(destination)) {
+      this.disconnect();
+      batch(() => {
+        this.#setChannel(destination);
+        this.#setState("DISCONNECTED");
+      });
+      this.onErr(new Error(voiceCopy.joinWaits()));
+      return;
+    }
 
     // Both read immediately before the first `connect()`, for the `false`
     // branch at the end: the generation tells a latched answer (which leaves
@@ -14190,6 +14272,26 @@ class Voice {
   }
 
   /**
+   * Whether a join of `channel` has to wait for this device's own list of
+   * Protected servers (`joinWaitsForServerList`), or for the answer about
+   * this one server while the others' is there. Reactive, for the join
+   * buttons as well as for `connect()`.
+   */
+  joinWaitsForServers(channel: Channel): boolean {
+    const client = this.getClient();
+    const bridge = client?.e2ee as E2EEBridge | undefined;
+    const { serverId } = channel;
+    const unasked = bridge?.protectedChannelUnasked(channel.id);
+    return joinWaitsForServerList({
+      gate: unasked ? "checking" : client?.protectedServers.gate,
+      channelType: channel.type,
+      serverId,
+      // Any server counts, so only whether there is one is told
+      rememberedServerId: client?.seenInServer(channel.id) ? "seen" : undefined,
+    });
+  }
+
+  /**
    * Whether a refusal latch still holds for `channel`, whatever attempt is in
    * flight. F4 asks from INSIDE `#connectAttempt`, where `connect()` has
    * already set `joinPending` to this very channel, so `joinBlocked(channel)`
@@ -14302,7 +14404,7 @@ class Voice {
         // Same words as the app-wide error text for this refusal (errors.ts).
         return t`Guest access is turned off right now.`;
       case "MediaE2EEDisabled":
-        return t`Encrypted calls are turned off on this server right now.`;
+        return t`Calls here are paused right now, because encrypted calls are switched off.`;
       case "VoiceModeAppTooOld":
         return t`This channel only allows encrypted calls, and this version of the app is too old for it. Update the app to join.`;
       case "VoiceModeNeedsDevice":
@@ -15166,7 +15268,7 @@ class Voice {
   async #announceRcCapable(channel: Channel, gen: number): Promise<void> {
     if (!(await this.remoteControl.supported())) return;
     for (let attempt = 0; attempt < 2; attempt++) {
-      if (gen !== this.#connectGen) return;
+      if (gen !== this.#connectGen || this.callInPinnedServer()) return;
       try {
         await channel.announceRcCapable();
         return;
@@ -15190,13 +15292,22 @@ class Voice {
    */
   async requestControlTurn(sharerId: string): Promise<number | undefined> {
     const channel = this.channel();
-    if (!channel) return undefined;
+    if (!channel || this.callInPinnedServer()) return undefined;
     try {
       return await channel.requestControlTurn(sharerId);
     } catch (error) {
       console.error("control turn request failed", error);
       return undefined;
     }
+  }
+
+  /**
+   * Let one person in the call draw on this user's shared screen. Refused,
+   * with no request made, in a Protected server.
+   */
+  async allowDrawing(userId: string): Promise<boolean> {
+    if (this.callInPinnedServer()) return false;
+    return (await this.channel()?.allowAnnotator(userId)) ?? false;
   }
 
   /** Clear one pending request — the sharer queued the asker, or dismissed. */
@@ -15327,6 +15438,19 @@ class Voice {
    */
   callPlaintextForbidden(): boolean {
     return plaintextForbidden(this.callVoiceModeResolved()?.mode);
+  }
+
+  /**
+   * Whether the call is in a server this device holds as Protected: it was
+   * joined as one, or the device has learned it since. Reactive. Captions,
+   * watch-together, drawing and remote control all ask this and do nothing
+   * there. False outside a call.
+   */
+  callInPinnedServer(): boolean {
+    return (
+      this.callVoiceModeResolved()?.source === "pinned" ||
+      this.channel()?.inPinnedServer === true
+    );
   }
 
   /**

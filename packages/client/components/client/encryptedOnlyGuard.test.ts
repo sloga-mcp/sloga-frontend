@@ -1,7 +1,7 @@
 // Unit spec for the Encrypted-only plain write guard. Run with Node's
 // built-in runner from packages/client:
 //   node --test --conditions=browser components/client/encryptedOnlyGuard.test.ts
-// Declared test count: 46 (the runner also exits 0 when it finds no tests at
+// Declared test count: 51 (the runner also exits 0 when it finds no tests at
 // all, so compare this against its pass count). The dm_mark tests drive the
 // app's real marks store (`dmMarks.ts`); every other test runs with that
 // store never loaded. `ENCRYPTED_ONLY_MODALS_DIR=<dir>` reads the dialogs
@@ -23,7 +23,13 @@ import { beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import type { Channel, Client, PlainWriteKind } from "stoat.js";
-import { EncryptedOnlyBlockedError } from "stoat.js";
+import {
+  EncryptedOnlyBlockedError,
+  PROTECTED_SERVER_REASON,
+  SERVER_CHECKING_REASON,
+  SERVER_WRITE_KINDS,
+  Client as SdkClient,
+} from "stoat.js";
 
 import { encryptionRequiredSide } from "./apiErrorType.ts";
 import { bindDmMarksSource, dmMarks } from "./dmMarks.ts";
@@ -1356,6 +1362,112 @@ test("the refusal is the SDK's error and reads as an encryption refusal", () => 
   );
   assert.doesNotThrow(() => guard!(f.text, "upload"));
   assert.doesNotThrow(() => guard!(f.saved, "send"));
+});
+
+// ---------------------------------------------------------------------------
+// Protected servers, over the SDK's real client
+// ---------------------------------------------------------------------------
+
+const ORDINARY = "01ORDINARYAAAAAAAAAAAAAAAA";
+const PLAIN = "01PLAINAAAAAAAAAAAAAAAAAAA";
+const VOICE = "01VOICEAAAAAAAAAAAAAAAAAAA";
+
+/** A real client holding TEXT and VOICE in SERVER, PLAIN in ORDINARY. */
+function sdk(): Client {
+  const config = { features: { autumn: {}, january: {} } };
+  const client = new SdkClient(
+    { autoReconnect: false } as never,
+    config as never,
+  );
+  const add = (data: Record<string, unknown>) =>
+    client.channels.getOrCreate(data._id as string, data as never);
+  add({ _id: TEXT, channel_type: "TextChannel", server: SERVER });
+  add({ _id: VOICE, channel_type: "TextChannel", server: SERVER, voice: {} });
+  add({ _id: PLAIN, channel_type: "TextChannel", server: ORDINARY });
+  add({ _id: DM, channel_type: "DirectMessage", recipients: [PEER] });
+  add({ _id: GROUP, channel_type: "Group", recipients: [PEER] });
+  installPlainWriteGuard(client);
+  return client;
+}
+
+/** What the app's guard says to one write, asked as the app asks it. */
+function asked(client: Client, id: string, kind: string): string | null {
+  try {
+    checkPlainWrite(client, client.channels.get(id)!, kind as PlainWriteKind);
+    return null;
+  } catch (error) {
+    assert.ok(error instanceof EncryptedOnlyBlockedError);
+    return error.reason;
+  }
+}
+
+const EVERY_KIND = [...ALL_KINDS, ...SERVER_WRITE_KINDS];
+
+/** What the private chats answer to every kind, to compare before and after. */
+function privateAnswers(client: Client): (string | null)[] {
+  const answers = [DM, GROUP].flatMap((id) =>
+    EVERY_KIND.map((kind) => asked(client, id, kind)),
+  );
+  assert.ok(answers.includes(null));
+  return answers;
+}
+
+test("a Protected server takes no plain write of any kind", () => {
+  // Control: without the `plainWriteRefusal` lines every kind gets by
+  const client = sdk();
+  const chats = privateAnswers(client);
+  client.protectedServers.add(SERVER);
+  for (const kind of EVERY_KIND) {
+    assert.equal(asked(client, TEXT, kind), PROTECTED_SERVER_REASON, kind);
+    assert.equal(asked(client, VOICE, kind), PROTECTED_SERVER_REASON, kind);
+    assert.equal(asked(client, PLAIN, kind), null, kind);
+  }
+  assert.deepEqual(privateAnswers(client), chats);
+});
+
+test("while the device's own list isn't read, no server takes one", () => {
+  // Control: the same lines
+  const client = sdk();
+  const chats = privateAnswers(client);
+  client.protectedServers.setChecking();
+  for (const kind of EVERY_KIND) {
+    assert.equal(asked(client, TEXT, kind), SERVER_CHECKING_REASON, kind);
+    assert.equal(asked(client, PLAIN, kind), SERVER_CHECKING_REASON, kind);
+  }
+  assert.deepEqual(privateAnswers(client), chats);
+  client.protectedServers.setNative("unavailable");
+  assert.equal(asked(client, PLAIN, "send"), null);
+});
+
+test("the server twin refuses the same way", () => {
+  // Control: `installPlainWriteGuard` without the twin -> not a function
+  const client = sdk();
+  const ask = (id: string) => () =>
+    client.plainServerWriteGuard!(id, "calendar");
+  client.protectedServers.add(SERVER);
+  assert.throws(ask(SERVER), { reason: PROTECTED_SERVER_REASON });
+  assert.doesNotThrow(ask(ORDINARY));
+  client.protectedServers.setChecking();
+  assert.throws(ask(ORDINARY), { reason: SERVER_CHECKING_REASON });
+});
+
+test("an encrypted-only chat still takes the writes that only servers refuse", () => {
+  // Control: without the `isServerWriteKind` line a text search in a marked
+  // group is refused
+  const f = fake({ own: true, peer: true, groupMarked: true });
+  setLatch(f.me);
+  for (const kind of SERVER_WRITE_KINDS) {
+    for (const channel of [f.dm, f.group, f.saved]) {
+      assert.doesNotThrow(() => checkPlainWrite(f.client, channel, kind));
+    }
+  }
+  assert.notEqual(refusal(f, f.group, "send"), null);
+});
+
+test("the SDK's client answers for itself, so the guard is never skipped", () => {
+  const { plainWriteRefusal, plainServerWriteRefusal } = SdkClient.prototype;
+  assert.equal(typeof plainWriteRefusal, "function");
+  assert.equal(typeof plainServerWriteRefusal, "function");
 });
 
 // ---------------------------------------------------------------------------

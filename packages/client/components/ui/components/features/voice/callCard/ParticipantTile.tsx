@@ -238,6 +238,7 @@ export function ParticipantTile(props: TileProps) {
     // attribute needed.
     !isScreenLeg(participant.identity) &&
     rcSupported() &&
+    !voice.callInPinnedServer() &&
     !controlling();
 
   async function askForTurn() {

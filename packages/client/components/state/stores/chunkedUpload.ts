@@ -77,6 +77,9 @@ function resetAfterMs(raw: string | null): number {
  * @param file File to upload
  * @param onProgress Real progress across all parts, 0..1
  * @param onProcessing Server-side assembly phase indicator
+ * @param mayUpload Asked before the session is opened, before every attempt
+ * of every part and before the file is put together; a rejection stops the
+ * upload and is passed on as it is
  * @returns Attachment id, usable exactly like a single-POST upload response
  */
 export async function uploadFileChunked(
@@ -84,15 +87,22 @@ export async function uploadFileChunked(
   file: File,
   onProgress: (fraction: number) => void,
   onProcessing: (processing: boolean) => void,
+  mayUpload: () => Promise<void>,
 ): Promise<string> {
   try {
-    return await uploadOnce(client, file, onProgress, onProcessing);
+    return await uploadOnce(client, file, onProgress, onProcessing, mayUpload);
   } catch (error) {
     // One full restart if the session itself was lost (expired/aborted) —
     // transient part failures are retried inside uploadOnce and do NOT
     // restart the whole upload
     if (error instanceof ChunkedUploadError && error.sessionLost) {
-      return await uploadOnce(client, file, onProgress, onProcessing);
+      return await uploadOnce(
+        client,
+        file,
+        onProgress,
+        onProcessing,
+        mayUpload,
+      );
     }
     throw error;
   } finally {
@@ -105,11 +115,13 @@ async function uploadOnce(
   file: File,
   onProgress: (fraction: number) => void,
   onProcessing: (processing: boolean) => void,
+  mayUpload: () => Promise<void>,
 ): Promise<string> {
   const baseUrl = `${client.configuration!.features.autumn.url}/attachments/upload`;
   const [authHeader, authHeaderValue] = client.authenticationHeader;
   const headers: Record<string, string> = { [authHeader]: authHeaderValue };
 
+  await mayUpload();
   const created = await jsonRequest<CreateResponse>(
     `${baseUrl}/create`,
     "POST",
@@ -163,6 +175,8 @@ async function uploadOnce(
       let attempt = 0;
 
       while (attempt < PART_RETRY_DELAYS.length + 1) {
+        // Outside the try: a refusal is not a failed attempt to repeat
+        await mayUpload();
         try {
           const outcome = await putPart(
             `${baseUrl}/${session}/part/${n}`,
@@ -220,6 +234,7 @@ async function uploadOnce(
   });
 
   await Promise.all(workers);
+  await mayUpload();
 
   onProgress(1);
   onProcessing(true);

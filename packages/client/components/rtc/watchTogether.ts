@@ -124,6 +124,12 @@ export interface WatchContext {
   connected: Accessor<boolean>;
   /** This user's id (for host detection). */
   localUserId: Accessor<string | undefined>;
+  /**
+   * Whether the call takes no watch session at all (a Protected server):
+   * none is started, fetched, taken, handed over or written. Ending one is
+   * still allowed.
+   */
+  refused: Accessor<boolean>;
 }
 
 export class WatchTogether {
@@ -303,6 +309,10 @@ export class WatchTogether {
     this.#ctx = ctx;
   }
 
+  #refused(): boolean {
+    return this.#ctx?.refused() === true;
+  }
+
   /** Are WE the host of the current session? */
   isHost(): boolean {
     const s = this.session();
@@ -357,6 +367,7 @@ export class WatchTogether {
     // client starting a session must not make dark clients spawn a hidden
     // autoplaying iframe they have no UI to stop.
     if (!CONFIGURATION.ENABLE_WATCH_TOGETHER) return;
+    if (this.#refused()) return;
     const s = detail.session;
     // A reordered update for a session we already saw END (delta's PATCH fan
     // and voice-ingress' leave fan are two processes with no ordering) must
@@ -463,7 +474,7 @@ export class WatchTogether {
    */
   async refetch(retry = false) {
     const ch = this.#ctx?.channel();
-    if (!ch) return;
+    if (!ch || this.#refused()) return;
     const r = await ch.fetchWatch();
     if (r.ok) {
       this.#noteClock(r);
@@ -484,6 +495,10 @@ export class WatchTogether {
   async start(media: WatchMediaData, hostListId?: string): Promise<boolean> {
     const ch = this.#ctx?.channel();
     if (!ch) return false;
+    if (this.#refused()) {
+      this.#setError("EncryptionRequired");
+      return false;
+    }
     this.#setBusy(true);
     this.#setError(undefined);
     // Set BEFORE the create lands so #ensureProvider builds the host's
@@ -513,6 +528,10 @@ export class WatchTogether {
   async handoff(userId: string): Promise<boolean> {
     const ch = this.#ctx?.channel();
     if (!ch) return false;
+    if (this.#refused()) {
+      this.#setError("EncryptionRequired");
+      return false;
+    }
     this.#setBusy(true);
     this.#setError(undefined);
     try {
@@ -1265,7 +1284,7 @@ export class WatchTogether {
     const ch = this.#ctx?.channel();
     const s = this.session();
     const p = this.#provider;
-    if (!ch || !s || !this.isHost()) {
+    if (!ch || !s || !this.isHost() || this.#refused()) {
       this.#queued = undefined;
       return;
     }

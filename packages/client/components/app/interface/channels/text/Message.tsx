@@ -70,6 +70,7 @@ import { MessageStatus } from "@revolt/ui/components/features/messaging/elements
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
 import { MessageContextMenu } from "../../../menus/MessageContextMenu";
+import { useActionRefusal } from "../../../menus/useActionRefusal";
 import {
   floatingUserMenus,
   floatingUserMenusFromMessage,
@@ -217,6 +218,7 @@ export function Message(props: Props) {
   const e2ee = useE2EE();
   // Read in the media reply's handler only, never while rendering
   const modals = useModals();
+  const actionRefusal = useActionRefusal();
 
   const [isHovering, setIsHovering] = createSignal(false);
   const [reactPicker, setReactPicker] = createSignal<MediaPickerProps>();
@@ -276,17 +278,26 @@ export function Message(props: Props) {
     return t`From another server`;
   };
 
+  /** Only what the channel refuses is said; the rest stays as it was */
+  const actionFailed = (error: unknown) => {
+    const said = actionRefusal(props.message.channelId, error);
+    if (said === null) throw error;
+    modals.showError(said);
+  };
+
   /**
    * React with an emoji
    * @param emoji Emoji
    */
-  const react = (emoji: string) => props.message.react(emoji);
+  const react = (emoji: string) =>
+    props.message.react(emoji).catch(actionFailed);
 
   /**
    * Remove emoji reaction
    * @param emoji Emoji
    */
-  const unreact = (emoji: string) => props.message.unreact(emoji);
+  const unreact = (emoji: string) =>
+    props.message.unreact(emoji).catch(actionFailed);
 
   /**
    * Whether this is a local E2EE row; it has no server copy, so server

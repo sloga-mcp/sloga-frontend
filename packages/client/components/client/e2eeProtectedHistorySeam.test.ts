@@ -1362,6 +1362,7 @@ function disposeRig(
   purges = 0;
   recoveryCancels = 0;
   #protectedRecoveryCancel() { this.recoveryCancels++; }
+  #protectedManagerChanged() {}
   #client = {
     user: USER,
     clearAllPreProtectReveals: () => { this.reveals++; },

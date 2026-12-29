@@ -535,7 +535,7 @@ test("S5 the native dialog runs only from the recover button, shown only while o
   const render = renderBlock();
   assert.match(
     render,
-    /<Show when=\{recoverOffered\(channel\.id\)\}>\s*<Line>\{noticeCopy\("owner_device_lost"\)\}<\/Line>\s*<div>\s*<Button\s+variant="filled"\s+isDisabled=\{busy\(\) !== null\}\s+onPress=\{\(\) => void recover\(channel\.id\)\}\s*>\s*\{panelCopy\.recoverOwnership\(\)\}\s*<\/Button>\s*<\/div>\s*<\/Show>\s*<ProtectedRecoveryCard\s+channel=\{channel\}\s+disabled=\{busy\(\) !== null\}\s*\/>/,
+    /<Show when=\{recoverOffered\(channel\.id\)\}>\s*<Line>\s*\{noticeCopy\("owner_device_lost", null, null, null, \{\s*ownerUser: owner\(\),\s*\}\)\}\s*<\/Line>\s*<div>\s*<Button\s+variant="filled"\s+isDisabled=\{busy\(\) !== null\}\s+onPress=\{\(\) => void recover\(channel\.id\)\}\s*>\s*\{panelCopy\.recoverOwnership\(\)\}\s*<\/Button>\s*<\/div>\s*<\/Show>\s*<ProtectedRecoveryCard\s+channel=\{channel\}\s+disabled=\{busy\(\) !== null\}\s*\/>/,
   );
   assert.equal(count(render, "<ProtectedRecoveryCard"), 1);
   // Nothing runs on its own but two reads. The own device listing (U11b:
@@ -664,7 +664,10 @@ test("S7 no id is ever rendered; the channel name is the only channel field show
     "channelId, text",
   ]);
   assert.equal(
-    count(BODY, "const text = errorUiCopy(answer, { failure: err });"),
+    count(
+      BODY,
+      "const text = errorUiCopy(answer, { signing: true, failure: err });",
+    ),
     2,
   );
   // U11b: a picker row shows the session name or "Unnamed device"; the
@@ -727,7 +730,7 @@ test("S10 failures map through protectedNoticeForError op owner and errorUiCopy,
   const fn = recoverFn();
   assert.match(
     fn,
-    /\} catch \(err\) \{\s*const answer = protectedNoticeForError\(err, \{ op: "owner" \}\);\s*const text = errorUiCopy\(answer, \{ failure: err \}\);\s*if \(text\) \{/,
+    /\} catch \(err\) \{\s*const answer = protectedNoticeForError\(err, \{ op: "owner" \}\);\s*const text = errorUiCopy\(answer, \{ signing: true, failure: err \}\);\s*if \(text\) \{/,
   );
   assert.ok(!CODE.includes(".message"), "never an error's message");
   assert.match(fn, /\} finally \{\s*setBusy\(null\);\s*\}/);
@@ -736,7 +739,7 @@ test("S10 failures map through protectedNoticeForError op owner and errorUiCopy,
   const mv = moveFn();
   assert.match(
     mv,
-    /\} catch \(err\) \{\s*const answer = protectedNoticeForError\(err, \{ op: "owner" \}\);\s*const text = errorUiCopy\(answer, \{ failure: err \}\);\s*if \(text\) \{/,
+    /\} catch \(err\) \{\s*const answer = protectedNoticeForError\(err, \{ op: "owner" \}\);\s*const text = errorUiCopy\(answer, \{ signing: true, failure: err \}\);\s*if \(text\) \{/,
   );
   assert.match(mv, /\} finally \{\s*setBusy\(null\);\s*\}/);
 });

@@ -2191,6 +2191,7 @@ export const STORED_ADMIT_REASONS: readonly TextRefreshReason[] = [
   "start",
   "event",
   "manual",
+  "background",
 ];
 
 /**
@@ -2204,6 +2205,7 @@ const REFRESH_REASON_RANK: Record<TextRefreshReason, number> = {
   interval: 3,
   event: 3,
   manual: 3,
+  background: 3,
   start: 2,
   commit: 1,
   resecuring: 1,

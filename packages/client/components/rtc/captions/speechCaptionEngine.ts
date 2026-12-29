@@ -126,6 +126,15 @@ export class WebSpeechCaptionEngine implements CaptionEngine {
   #restartTimer: ReturnType<typeof setTimeout> | undefined;
   /** Consecutive restarts that produced no result — drives restart backoff. */
   #failures = 0;
+  readonly #mayListen: () => boolean;
+
+  /**
+   * @param mayListen Asked before every start of the recognizer, the engine's
+   * own restarts included.
+   */
+  constructor(mayListen: () => boolean = () => true) {
+    this.#mayListen = mayListen;
+  }
 
   start(lang: string, onResult: (result: CaptionResult) => void) {
     const Ctor = getRecognitionCtor();
@@ -143,6 +152,10 @@ export class WebSpeechCaptionEngine implements CaptionEngine {
   }
 
   #spinUp(Ctor: SpeechRecognitionCtor) {
+    if (!this.#mayListen()) {
+      this.stop();
+      return;
+    }
     const rec = new Ctor();
     rec.lang = this.#lang;
     rec.continuous = true;

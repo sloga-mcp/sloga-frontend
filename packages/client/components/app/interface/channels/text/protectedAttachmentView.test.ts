@@ -380,7 +380,12 @@ test("chunked: size alone sends a file to the card, never its type", () => {
     }
   }
   // what is on the device opens in a hold; nothing is fetched in one
-  for (const hold of ["not_ready", "downloads_frozen", "deleted"] as const) {
+  for (const hold of [
+    "not_ready",
+    "downloads_frozen",
+    "deleted",
+    "deleting",
+  ] as const) {
     assert.equal(at(meta({ size: big, state: "ready" }), { hold }), "card");
     assert.equal(at(meta({ size: big }), { hold }), "row", hold);
   }
@@ -525,9 +530,36 @@ test("H1: not allowed is one calm line; a stopped tank has its own; nothing is o
   for (const allowed of [true, false]) {
     assert.equal(hold(allowed, frozen), "downloads_frozen");
     assert.equal(hold(allowed, deleted), "deleted");
+    // A Protected server that is over: its files go later than its state
+    for (const cause of [
+      "server_expired",
+      "server_terminated",
+      "server_stopped",
+    ]) {
+      const over = { state: "frozen", notice: "tank_deleted", cause } as never;
+      assert.equal(hold(allowed, over), "deleting", cause);
+    }
+    // Closed by Sloga: the files go, whatever the notice is called
+    const closed = {
+      state: "frozen",
+      notice: "tank_frozen",
+      cause: "server_terminated",
+    } as never;
+    assert.equal(hold(allowed, closed), "deleting");
+    const paused = {
+      state: "frozen",
+      notice: "tank_frozen",
+      cause: "server_frozen",
+    } as never;
+    assert.equal(hold(allowed, paused), "downloads_frozen");
   }
 
-  for (const h of ["not_ready", "downloads_frozen", "deleted"] as const) {
+  for (const h of [
+    "not_ready",
+    "downloads_frozen",
+    "deleted",
+    "deleting",
+  ] as const) {
     assert.equal(show(meta(), IDLE, false, h), h);
     assert.equal(fileTone(h), "quiet");
     // what is on the device already still opens (D-8)
@@ -553,6 +585,13 @@ test("H1: not allowed is one calm line; a stopped tank has its own; nothing is o
   }
   // purged files say so, whatever native last said of them
   assert.equal(show(unavailable(), IDLE, false, "deleted"), "deleted");
+  // Native's verdict is not the server's word that this file is gone; its
+  // own answer to a fetch is
+  assert.equal(show(unavailable(), IDLE, false, "deleting"), "deleting");
+  const lacks = afterFetch(meta(), meta({ state: "pending" })).work;
+  assert.equal(show(meta(), lacks, false, "deleting"), "deleted");
+  const failed = afterFetch(meta(), null).work;
+  assert.equal(show(meta(), failed, false, "deleting"), "deleting");
   assert.equal(show(unavailable(), IDLE, false, "not_ready"), "unavailable");
   // a refusal from before is not the line then
   assert.equal(shownRefusal("not_ready", refusalOf({})), null);
@@ -970,6 +1009,7 @@ test("tone: grey for a file that is not here, a plain card for a failed one, no 
     not_ready: "quiet",
     downloads_frozen: "quiet",
     deleted: "quiet",
+    deleting: "quiet",
   });
   assert.equal(fileTone("later" as never), "problem");
   assert.equal(refusalTone("file_load_failed"), "problem");

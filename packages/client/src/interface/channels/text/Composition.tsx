@@ -78,6 +78,20 @@ import {
   isProtectedSendError,
   waitsForRecovery,
 } from "@revolt/client/protectedSendError";
+import { serverStateKey } from "@revolt/client/protectedServerCopy";
+import {
+  causeWithHold,
+  channelCauseNote,
+  plainBlock,
+  plainRefusal,
+} from "@revolt/client/protectedServerNotice";
+import {
+  channelCauseCopy,
+  channelFailureCopy,
+  plainBlockCopy,
+  tryAgainCopy,
+} from "@revolt/client/protectedServerNoticeCopy";
+import { serverSnapshotsOf } from "@revolt/client/protectedServerStore";
 import {
   type ProtectedAction,
   type ProtectedComposerMode,
@@ -99,7 +113,9 @@ import {
 } from "@revolt/client/protectedStorageMeter";
 import type { ProtectedChannelView } from "@revolt/client/protectedTextTypes";
 import {
+  noteProtTankRefusal,
   useProtectedMessage,
+  useProtectedServer,
   useProtectedShield,
 } from "@revolt/client/useProtectedChannel";
 import { MAIN_CTX, useWindowCtx } from "@revolt/client/windowCtx";
@@ -519,6 +535,28 @@ export function MessageComposition(props: Props) {
     },
   );
 
+  /**
+   * Any other channel this device sends nothing plain into: the server calls
+   * it ordinary while this device holds its server as Protected, or which
+   * servers those are is not read yet. The guard refuses the send anyway;
+   * this says so before anyone types.
+   */
+  const protectedServer = useProtectedServer(() => props.channel.serverId);
+  /** A server this channel may belong to is new here, and not asked about yet */
+  const serverUnasked = () =>
+    e2ee?.protectedChannelUnasked(props.channel.id) === true;
+  const plainServerBlock = createMemo(() =>
+    protectedChannel()
+      ? null
+      : plainBlock(
+          plainRefusal(
+            client().plainWriteRefusal(props.channel.id),
+            serverUnasked(),
+          ),
+          protectedServer.protectedServerCheck(),
+        ),
+  );
+
   /** Whether this device can use the channel; files are not asked before */
   const protectedCapable = createMemo(
     () => protectedChannel() && protectedShield()?.capable === true,
@@ -664,7 +702,9 @@ export function MessageComposition(props: Props) {
       const high = humanFileSize(E2EE_CHUNKED_THRESHOLD);
       return t`Files larger than ${low} and up to ${high} can't be sent in this channel.`;
     }
-    return attachRefusalCopy(decision);
+    return attachRefusalCopy(decision, {
+      sharedPool: props.channel.inPinnedServer,
+    });
   }
 
   /**
@@ -679,6 +719,37 @@ export function MessageComposition(props: Props) {
     );
   };
 
+  /** What Sloga's servers last said of the channel's server */
+  const serverSnapshot = (channel: Channel) =>
+    serverSnapshotsOf(client())?.reader.snapshotOf(channel.serverId ?? "");
+
+  const protectedCause = () => {
+    const shield = protectedShield();
+    return shield
+      ? channelCauseNote({
+          state: shield.state,
+          cause: shield.cause,
+          seatListError: shield.view?.seatListError,
+          signerRemoved: shield.view?.signerRemoved,
+        })
+      : null;
+  };
+  /** As in the pill: why the owner's new device can't be accepted now. */
+  const ownerHold = createMemo(() => {
+    const serverId = props.channel.serverId;
+    if (protectedCause() !== "owner_unknown" || !serverId) return null;
+    // It ends by time too, so it is asked again with the store's clock
+    serverSnapshotsOf(client())?.reader.now();
+    return e2ee?.protectedServerOwnerConfirm(serverId)?.hold ?? null;
+  });
+  /** What a Protected server adds to the notice, the pill's words. */
+  const protectedCauseText = (): string | null => {
+    const note = causeWithHold(protectedCause(), ownerHold());
+    if (note === null) return null;
+    const messages = serverSnapshot(props.channel)?.messages;
+    return channelCauseCopy(note, null, false, messages)?.[0] ?? null;
+  };
+
   /**
    * FXU: this device runs the D21 successor itself, so a poisoned-group
    * notice reads "Re-securing with a new group..." here only (the pill's
@@ -686,6 +757,11 @@ export function MessageComposition(props: Props) {
    */
   const protectedSigningDevice = () =>
     signingDeviceOf(protectedShield(), protectedSelfIds(client()));
+  /** The channel is this account's own: the pill's words for its owner. */
+  const protectedOwnerUser = () => {
+    const self = client()?.user?.id;
+    return self !== undefined && props.channel.server?.ownerId === self;
+  };
 
   /**
    * D10: the manager found no delivered row for an orphan send. Shown in
@@ -1043,6 +1119,10 @@ export function MessageComposition(props: Props) {
     if (protectedMode !== undefined && protectedMode !== "enabled") {
       return false;
     }
+    // Refused by what this device knows of the server (the draft is kept)
+    if (plainServerBlock()) {
+      return false;
+    }
     // Encrypted-only chats: a send here would be refused, so the reason
     // shows in place of the editor (the draft is kept)
     if (encryptedOnlyBlock()) {
@@ -1115,11 +1195,13 @@ export function MessageComposition(props: Props) {
           null,
           null,
           props.channel.name ?? null,
-          { signingDevice: protectedSigningDevice() },
+          {
+            signingDevice: protectedSigningDevice(),
+            ownerUser: protectedOwnerUser(),
+          },
         );
-        return line.draftKept
-          ? `${notice} ${composerCopy.draftKept()}`
-          : notice;
+        const said = protectedCauseText() ?? notice;
+        return line.draftKept ? `${said} ${composerCopy.draftKept()}` : said;
       }
       default: {
         const _exhaustive: never = line;
@@ -1127,6 +1209,20 @@ export function MessageComposition(props: Props) {
       }
     }
   };
+
+  /** The list could not be read: a person can have it read again */
+  const plainBlockedAction = () =>
+    plainServerBlock() === "checking_failed"
+      ? {
+          label: tryAgainCopy(),
+          onClick: () => {
+            protectedServer.retryProtectedServerList().catch(() => {
+              // The words above the button still say what is wrong
+              console.warn("[protected] server list not read");
+            });
+          },
+        }
+      : undefined;
 
   /**
    * Composer notice while the viewer is timed out, in place of the generic
@@ -1136,6 +1232,11 @@ export function MessageComposition(props: Props) {
     const protectedText = protectedBlockedText();
     if (protectedText) {
       return protectedText;
+    }
+
+    const plain = plainServerBlock();
+    if (plain) {
+      return plainBlockCopy(plain, protectedServer.protectedServerCheck());
     }
 
     const block = encryptedOnlyBlock();
@@ -2422,13 +2523,15 @@ export function MessageComposition(props: Props) {
       await state.draft.sendDraft(client(), channel);
     } catch (error) {
       storageCalledFull(channel.id, error);
+      // Closes the box, and in a Protected server asks why
+      noteProtTankRefusal(client(), channel.id, error);
       // The channel's recovery began as this was sent. Nothing went wrong:
       // the message is back in the composer or in a row that says it waits
       if (waitsForRecovery(error)) return;
       openModal({
         type: "error2",
         error: new Error(
-          protectedSendErrorText(error, notice, files.length > 0),
+          protectedSendErrorText(error, notice, files.length > 0, channel),
         ),
       });
     }
@@ -2444,16 +2547,27 @@ export function MessageComposition(props: Props) {
    * @param error Rejection from sendDraft
    * @param notice The shield's notice of the channel it was sent in
    * @param files Whether the message had files
+   * @param channel The channel it was sent in
    */
   function protectedSendErrorText(
     error: unknown,
     notice: ProtectedNoticeKind,
     files: boolean,
+    channel: Channel,
   ): string {
     const cause = isProtectedSendError(error) ? error.failure : error;
     if (isFilesRefusal(cause)) return composerCopy.filesRefused();
+    const ui = protectedSendErrorUi(cause, notice, files);
+    const snapshot = serverSnapshot(channel);
     return (
-      errorUiCopy(protectedSendErrorUi(cause, notice, files)) ??
+      channelFailureCopy(
+        cause,
+        ui,
+        channel.inPinnedServer,
+        serverStateKey(snapshot),
+        snapshot?.messages,
+      ) ??
+      errorUiCopy(ui) ??
       noticeCopy("send_refused")
     );
   }
@@ -4065,7 +4179,11 @@ export function MessageComposition(props: Props) {
         }
         sendingAllowed={sendingAllowed()}
         blockedText={blockedText()}
-        blockedAction={protectedBlockedAction() ?? encryptedOnlyBlockedAction()}
+        blockedAction={
+          protectedBlockedAction() ??
+          plainBlockedAction() ??
+          encryptedOnlyBlockedAction()
+        }
         autoCompleteSearchSpace={searchSpace}
         updateDraftSelection={(start, end) =>
           state.draft.setSelection(props.channel.id, start, end)

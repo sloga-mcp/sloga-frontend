@@ -433,8 +433,9 @@ test("C4 every end of a run is shown somewhere, but a cancel", () => {
   // A failure always has a line.
   assert.match(
     CODE,
-    /\} catch \(error\) \{\s*const answer = protectedNoticeForError\(error, \{ op: "owner" \}\);\s*const text = recoveryFailureCopy\(answer, error\);/,
+    /\} catch \(error\) \{\s*const answer = protectedNoticeForError\(error, \{ op: "owner" \}\);\s*const text = recoveryFailureCopy\(answer, error, channel\.inPinnedServer\);/,
   );
+  assert.equal(CODE.split("channel.inPinnedServer").length - 1, 3);
   // A line about a recovery that is still out ends with it.
   assert.match(
     CODE,

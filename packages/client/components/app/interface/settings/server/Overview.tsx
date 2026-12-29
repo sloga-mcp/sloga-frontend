@@ -57,6 +57,12 @@ export default function ServerOverview(props: ServerSettingsProps) {
    */
   const isOwner = () => props.server.ownerId === client().user?.id;
 
+  /**
+   * A Protected server has no join and leave messages, no public listing and
+   * no guests: the server refuses them, so none of them is offered.
+   */
+  const inProtectedServer = () => props.server.protectedMode === true;
+
   const discoveryStatus = () =>
     props.server.discoverable
       ? "listed"
@@ -426,69 +432,79 @@ export default function ServerOverview(props: ServerSettingsProps) {
             label={t`Server Description`}
             placeholder={t`This server is about...`}
           />
-          <Text class="title" size="small">
-            <Trans>System message channels</Trans>
-          </Text>
-          <Column>
-            <Form2.Select
-              label={t`User Joined`}
-              control={editGroup.controls.sys_user_joined}
-            >
-              <MenuItem value="none">
-                <Trans>Disabled</Trans>
-              </MenuItem>
-              <For each={channels()}>
-                {(element) => (
-                  <MenuItem value={element.value}>{element.item.name}</MenuItem>
-                )}
-              </For>
-            </Form2.Select>
-          </Column>
-          <Column>
-            <Form2.Select
-              label={t`User Left`}
-              control={editGroup.controls.sys_user_left}
-            >
-              <MenuItem value="none">
-                <Trans>Disabled</Trans>
-              </MenuItem>
-              <For each={channels()}>
-                {(element) => (
-                  <MenuItem value={element.value}>{element.item.name}</MenuItem>
-                )}
-              </For>
-            </Form2.Select>
-          </Column>
-          <Column>
-            <Form2.Select
-              label={t`User Kicked`}
-              control={editGroup.controls.sys_user_kicked}
-            >
-              <MenuItem value="none">
-                <Trans>Disabled</Trans>
-              </MenuItem>
-              <For each={channels()}>
-                {(element) => (
-                  <MenuItem value={element.value}>{element.item.name}</MenuItem>
-                )}
-              </For>
-            </Form2.Select>
-          </Column>
-          <Column>
-            <Form2.Select
-              label={t`User Banned`}
-              control={editGroup.controls.sys_user_banned}
-            >
-              <MenuItem value="none">
-                <Trans>Disabled</Trans>
-              </MenuItem>
-              <For each={channels()}>
-                {(element) => (
-                  <MenuItem value={element.value}>{element.item.name}</MenuItem>
-                )}
-              </For>
-            </Form2.Select>
-          </Column>
+          <Show when={!inProtectedServer()}>
+            <Text class="title" size="small">
+              <Trans>System message channels</Trans>
+            </Text>
+            <Column>
+              <Form2.Select
+                label={t`User Joined`}
+                control={editGroup.controls.sys_user_joined}
+              >
+                <MenuItem value="none">
+                  <Trans>Disabled</Trans>
+                </MenuItem>
+                <For each={channels()}>
+                  {(element) => (
+                    <MenuItem value={element.value}>
+                      {element.item.name}
+                    </MenuItem>
+                  )}
+                </For>
+              </Form2.Select>
+            </Column>
+            <Column>
+              <Form2.Select
+                label={t`User Left`}
+                control={editGroup.controls.sys_user_left}
+              >
+                <MenuItem value="none">
+                  <Trans>Disabled</Trans>
+                </MenuItem>
+                <For each={channels()}>
+                  {(element) => (
+                    <MenuItem value={element.value}>
+                      {element.item.name}
+                    </MenuItem>
+                  )}
+                </For>
+              </Form2.Select>
+            </Column>
+            <Column>
+              <Form2.Select
+                label={t`User Kicked`}
+                control={editGroup.controls.sys_user_kicked}
+              >
+                <MenuItem value="none">
+                  <Trans>Disabled</Trans>
+                </MenuItem>
+                <For each={channels()}>
+                  {(element) => (
+                    <MenuItem value={element.value}>
+                      {element.item.name}
+                    </MenuItem>
+                  )}
+                </For>
+              </Form2.Select>
+            </Column>
+            <Column>
+              <Form2.Select
+                label={t`User Banned`}
+                control={editGroup.controls.sys_user_banned}
+              >
+                <MenuItem value="none">
+                  <Trans>Disabled</Trans>
+                </MenuItem>
+                <For each={channels()}>
+                  {(element) => (
+                    <MenuItem value={element.value}>
+                      {element.item.name}
+                    </MenuItem>
+                  )}
+                </For>
+              </Form2.Select>
+            </Column>
+          </Show>
           <Text class="title" size="small">
             <Trans>Voice</Trans>
           </Text>
@@ -534,7 +550,7 @@ export default function ServerOverview(props: ServerSettingsProps) {
           </Row>
         </Column>
       </form>
-      <Show when={isOwner()}>
+      <Show when={isOwner() && !inProtectedServer()}>
         <Column>
           <Text class="title" size="small">
             <Trans>Public discovery</Trans>
@@ -584,7 +600,7 @@ export default function ServerOverview(props: ServerSettingsProps) {
           </CategoryButton.Group>
         </Column>
       </Show>
-      <Show when={isOwner() && guestsEnabled()}>
+      <Show when={isOwner() && !inProtectedServer() && guestsEnabled()}>
         <Column>
           <CategoryButton.Group>
             <CategoryButton

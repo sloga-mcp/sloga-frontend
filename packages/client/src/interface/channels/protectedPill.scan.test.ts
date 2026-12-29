@@ -361,7 +361,8 @@ describe("P2 D15 review wiring", () => {
     );
     assert.match(
       PILL_CODE,
-      /const ownerPin = \(\) => pillOwnerPin\(view\(\), shield\(\)\?\.reviewOffered\);/,
+      // Not beside words about an owner device that isn't known
+      /const ownerPin = \(\) =>\s*ownerLineFits\(cause\(\)\)\s*\? pillOwnerPin\(view\(\), shield\(\)\?\.reviewOffered\)\s*: null;/,
     );
     assert.match(
       PILL_CODE,
@@ -436,7 +437,11 @@ describe("P4 error path", () => {
       /protectedNoticeForError\(error, \{ op: "owner" \}\)/,
       "object ctx, op owner",
     );
-    assert.match(body, /errorUiCopy\(answer, \{ failure: error \}\)/);
+    // Re-creating the group signs no list
+    assert.match(
+      body,
+      /errorUiCopy\(answer, \{ signing: op === "recover", failure: error \}\)/,
+    );
     assert.doesNotMatch(PILL_CODE, /\.message\b/);
     assert.doesNotMatch(PILL_CODE, /String\(error\)/);
   });
@@ -447,6 +452,28 @@ describe("P4 error path", () => {
     assert.match(
       PILL_CODE,
       /if \(s\.cap !== null\) return panelCopy\.seatsUsed\(s\.used, s\.cap\);/,
+    );
+    // Control: leave the branch out, and one channel shows the server's cap
+    assert.match(
+      PILL_CODE,
+      /if \(props\.channel\.server\?\.protectedMode\) \{\s*return seatCopy\.inChannel\(s\.used\);\s*\}\s*if \(s\.cap !== null\)/,
+    );
+  });
+
+  it("the owner of a lost device gets the owner's words", () => {
+    // Control: leave `ownerUser` out of either call
+    assert.equal(count(PILL_CODE, /ownerUser: ownerUser\(\),/g), 2);
+    assert.match(
+      PILL_CODE,
+      /\{\(kind\) => \(\s*<PanelNote>\s*\{noticeCopy\(kind\(\), null, null, null, \{\s*ownerUser: ownerUser\(\),\s*\}\)\}/,
+    );
+  });
+
+  it("an empty list of unread channels says nothing", () => {
+    // Control: drop the length check; an empty array still shows the line
+    assert.match(
+      PILL_CODE,
+      /if \(ids\.length === 0\) return null;\s*return ids\.map\(/,
     );
   });
 });
@@ -538,6 +565,7 @@ type Self = { userId?: string | null; deviceId?: string | null };
 const reviewOffered =
   fn<(v: AnyView, offered: unknown) => boolean>("pillReviewOffered");
 const showsDetails = fn<(s: string) => boolean>("pillShowsDetails");
+const saysEncrypted = fn<(s: string) => boolean>("pillSaysEncrypted");
 const ownerAlert = fn<(v: AnyView) => boolean>("pillOwnerAlert");
 const displayName =
   fn<(name: unknown, id: string) => string | null>("pillDisplayName");
@@ -652,6 +680,16 @@ describe("P7 S2 pure decisions (U2)", () => {
     for (const s of SHIELD_STATES) {
       assert.equal(showsDetails(s), want[s], s);
     }
+  });
+
+  it("messages are called encrypted only where this device checked it", () => {
+    // Control: answer true for "unverified", or show the line without asking
+    assert.deepEqual(SHIELD_STATES.filter(saysEncrypted), ["protected"]);
+    assert.match(
+      PILL_CODE,
+      /<Show when=\{pillSaysEncrypted\(stateNow\(\)\)\}>\s*<PanelLine>\{panelCopy\.encrypted\(\)\}<\/PanelLine>\s*<\/Show>/,
+    );
+    assert.equal(PILL_CODE.split("panelCopy.encrypted()").length, 2);
   });
 
   it("D38: the device-cap screen only for capacity device_cap", () => {
@@ -960,7 +998,7 @@ describe("P8 S2 wiring (U2)", () => {
     assert.equal(count(PILL_CODE, /<ProtectedRecoveryCard\b/g), 1);
     assert.match(
       PILL_CODE,
-      /<ProtectedRecoveryCard\s+channel=\{props\.channel\}\s+reasonShown=\{notice\(\) === "signer_gone"\}\s+disabled=\{busyOp\(\) !== null\}\s*\/>/,
+      /<ProtectedRecoveryCard\s+channel=\{props\.channel\}\s+reasonShown=\{\s*notice\(\) === "signer_gone" \|\|\s*\(notice\(\) === "owner_device_lost" && ownerUser\(\)\)\s*\}\s+disabled=\{busyOp\(\) !== null\}\s*\/>/,
     );
     assert.match(
       PILL_CODE,
@@ -1033,10 +1071,12 @@ describe("P8 S2 wiring (U2)", () => {
       PILL_CODE,
       /openModal\(\{\s*type: "protected_device_cap",\s*channel: props\.channel,\s*\}\);/,
     );
-    // both modals are union members (L9): no cast, and one opener each
+    // the modals are union members (L9): no cast, and one opener each (the
+    // third is the safety code of a Protected server's owner)
     assert.equal(count(PILL_CODE, /\bas unknown as\b/g), 0);
     assert.doesNotMatch(PILL_CODE, /\bModalRequest\b/);
-    assert.equal(count(PILL_CODE, /\bopenModal\(/g), 2);
+    assert.equal(count(PILL_CODE, /\bopenModal\(/g), 3);
+    assert.equal(count(PILL_CODE, /type: "e2ee_verify"/g), 1);
     assert.equal(count(PILL_CODE, /(?<!function )\bopenDeviceCap\(\)/g), 1);
   });
 
@@ -1082,13 +1122,27 @@ describe("FXU poisoned notice ctx", () => {
       PILL_CODE,
       /const ownerUser = \(\) => \{\s*const self = client\(\)\?\.user\?\.id;\s*return self !== undefined && props\.channel\.server\?\.ownerId === self;\s*\};/,
     );
-    // one rule read, one ctx; the lost-signer line takes no shield notice
+    // one rule read, one ctx; the lost-signer line takes no shield notice,
+    // only who reads it
     assert.equal(count(PILL_CODE, /\bsigningDeviceOf\(/g), 1);
     assert.equal(count(PILL_CODE, /\bsigningDevice: /g), 1);
     assert.equal(count(PILL_CODE, /\bnoticeCopy\(kind\(\)/g), 2);
     assert.match(
       PILL_CODE,
-      /<Show when=\{signerLost\(\)\}>\s*\{\(kind\) => <PanelNote>\{noticeCopy\(kind\(\)\)\}<\/PanelNote>\}/,
+      /<Show when=\{signerLostSaid\(\) \? null : signerLost\(\)\}>\s*\{\(kind\) => \(\s*<PanelNote>\s*\{noticeCopy\(kind\(\), null, null, null, \{\s*ownerUser: ownerUser\(\),\s*\}\)\}\s*<\/PanelNote>\s*\)\}/,
+    );
+  });
+
+  it("a lost device is said once, and never not at all", () => {
+    // Left out only while the first line, with the same words, is drawn.
+    // Control: drop either half of the reading
+    assert.match(
+      PILL_CODE,
+      /const signerLostSaid = \(\) =>\s*causeLines\(\) === null && notice\(\) === signerLost\(\);/,
+    );
+    assert.match(
+      PILL_CODE,
+      /<Show when=\{causeLines\(\) === null\}>\s*<Show when=\{notice\(\)\}>\s*\{\(kind\) => \(\s*<PanelNote>\s*\{noticeCopy\(kind\(\), /,
     );
   });
 });

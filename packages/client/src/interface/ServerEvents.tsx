@@ -40,6 +40,7 @@ import { styled } from "styled-system/jsx";
 import { SOFTRES_CREATION_ENABLED } from "@revolt/app";
 import { useClient } from "@revolt/client";
 import { isGuestUser } from "@revolt/client/guestPolicy";
+import { voiceCopy } from "@revolt/client/protectedServerNoticeCopy";
 import { useDevice } from "@revolt/common";
 import { Keybind, KeybindAction } from "@revolt/keybinds";
 import { useModals } from "@revolt/modal";
@@ -152,7 +153,8 @@ export const ServerEvents: Component = () => {
       // A guest never asks for events, so the page stays on its empty state.
       if (isGuestUser(client().user)) return undefined;
       const s = server();
-      if (!s) return undefined;
+      // A Protected server has no calendar, so nothing is asked either
+      if (!s || s.protectedMode === true) return undefined;
       const { from, to } = windowRange();
       return [s.id, from, to] as const;
     },
@@ -160,9 +162,11 @@ export const ServerEvents: Component = () => {
       client()!.calendarEvents.listForServer(serverId, from, to),
   );
 
-  /** Whether the server has the events feature disabled. */
+  /** Whether there is no calendar here; a Protected server never has one. */
   const featureDisabled = createMemo(
-    () => (events.error as { type?: string })?.type === "FeatureDisabled",
+    () =>
+      server()?.protectedMode === true ||
+      (events.error as { type?: string })?.type === "FeatureDisabled",
   );
 
   // Flatten series → per-occurrence instances.
@@ -1233,9 +1237,15 @@ function EventDetail(props: {
   const connectedHere = () =>
     voice.state() === "CONNECTED" && voice.channel()?.id === voiceChannel()?.id;
 
+  // Joining waits until this device knows which servers are protected
+  const joinWaits = () => {
+    const channel = voiceChannel();
+    return !!channel && !connectedHere() && voice.joinWaitsForServers(channel);
+  };
+
   async function joinChannel() {
     const channel = voiceChannel();
-    if (!channel) return;
+    if (!channel || joinWaits()) return;
     try {
       if (!connectedHere()) await voice.connect(channel);
       navigate(`/server/${props.server.id}/channel/${channel.id}`);
@@ -1357,13 +1367,22 @@ function EventDetail(props: {
           OUTSIDE the RSVP gate: the creator has no RSVP row but must see it. */}
       <Show when={canJoin()}>
         <RsvpBar>
-          <Button variant="filled" onPress={joinChannel}>
+          <Button
+            variant="filled"
+            onPress={joinChannel}
+            isDisabled={joinWaits()}
+          >
             <Symbol size={18}>call</Symbol>
             &nbsp;
             <Show when={!connectedHere()} fallback={<Trans>Open channel</Trans>}>
               <Trans>Join channel</Trans>
             </Show>
           </Button>
+          <Show when={joinWaits()}>
+            <Text class="body" size="small">
+              {voiceCopy.joinWaits()}
+            </Text>
+          </Show>
         </RsvpBar>
       </Show>
 
@@ -1798,7 +1817,10 @@ function CreateForm(props: {
       if (attachmentCount() >= MAX_ATTACHMENTS) break;
       setUploading((n) => n + 1);
       try {
-        const id = await client().uploadFile("attachments", file);
+        // Named, so the upload is judged by this server and no other
+        const id = await client().uploadFile("attachments", file, undefined, {
+          serverId: props.server.id,
+        });
         setNewFiles((prev) => [...prev, { id, name: file.name }]);
       } catch (error) {
         showError(error);

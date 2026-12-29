@@ -24,6 +24,8 @@ export interface InviteSource {
   memberCount?: number;
   serverIcon?: { previewUrl?: string };
   serverBanner?: { originalUrl?: string };
+  serverProtected?: boolean;
+  serverOwnerStaff?: boolean;
 }
 
 export type InviteBadge = "official" | "verified";
@@ -47,6 +49,11 @@ export type InviteCardView =
        * The user is already a member, so the button opens the server
        */
       joined: boolean;
+      /**
+       * Only for a Protected server. `ownerStaff` is undefined when the
+       * server didn't say
+       */
+      protection?: { ownerStaff: boolean | undefined };
     };
 
 /**
@@ -109,6 +116,9 @@ export function inviteCardView(
     memberCount: invite.memberCount ?? 0,
     establishedAt: ulidTime(invite.serverId),
     joined: isMember(invite.serverId),
+    ...(invite.serverProtected === true
+      ? { protection: { ownerStaff: invite.serverOwnerStaff } }
+      : {}),
   };
 }
 

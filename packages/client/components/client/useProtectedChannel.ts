@@ -14,6 +14,8 @@
  * - S5b: the shield reads the tank stage from `client.protTanks`;
  *   `noteProtTankRefusal` latches a `ProtTankFrozen` refusal as `Frozen`
  *   until the next tank read (contracts 22.1 item 3).
+ * - `useProtectedServer(serverId)`: the shield of a Protected server, and
+ *   what its screens need of the bridge. Sends nothing by itself.
  *
  * Chat windows are same-realm children of the main window
  * (`childWindow.ts`): every component inside them runs in the main realm
@@ -37,6 +39,7 @@ import {
   createSignal,
   on,
   onCleanup,
+  untrack,
 } from "solid-js";
 
 import type { Channel, Client } from "stoat.js";
@@ -44,6 +47,19 @@ import type { Channel, Client } from "stoat.js";
 import { useClient } from ".";
 import type { E2EEBridge } from "./e2ee";
 import { IS_OVERLAY_WINDOW, IS_POPOUT_WINDOW } from "./popout.ts";
+import type { NativeListProblem } from "./protectedServerNative";
+import {
+  type ServerShieldChannel,
+  type ServerShieldExplanation,
+  explainServerShield,
+} from "./protectedServerShield.ts";
+import {
+  protectedServerChecking,
+  protectedShieldServer,
+  serverOfChannel,
+  serverSnapshotsOf,
+} from "./protectedServerStore.ts";
+import type { ServerBatchProgress } from "./protectedServerTypes";
 import {
   type ProtTankRefusalLatch,
   type ShieldExplanation,
@@ -236,10 +252,11 @@ const [tankRefusals, setTankRefusals] = createSignal<
  * Records a `ProtTankFrozen` refusal for `channelId`: the shield reads the
  * tank as `Frozen` until the next tank read (or the latch bound). Call it
  * from the catch of a protected send, react or pin; any other error is
- * ignored. Returns whether it latched.
+ * ignored. In a Protected server its state is asked for at once: it says why.
+ * Returns whether it latched.
  */
 export function noteProtTankRefusal(
-  client: Pick<Client, "protTanks"> | undefined,
+  client: Client | undefined,
   channelId: string,
   error: unknown,
   nowMs: number = Date.now(),
@@ -256,6 +273,12 @@ export function noteProtTankRefusal(
     }
     next.set(channelId, latch);
     return next;
+  });
+  untrack(() => {
+    const { serverId } = serverOfChannel(client, channelId);
+    if (serverId && client.protectedServers.has(serverId)) {
+      serverSnapshotsOf(client)?.store.readNow(serverId);
+    }
   });
   return true;
 }
@@ -333,7 +356,11 @@ export function useProtectedShield(
     const e2ee = c.e2ee as E2EEBridge | undefined;
     const status = e2ee?.status.get("state");
     const v = view();
-    const nowMs = Math.max(now(), Date.now());
+    const server = protectedShieldServer(c, id);
+    const timer = now();
+    // The age of a snapshot is measured with the clock it was stamped with
+    const nowMs =
+      server === undefined ? Math.max(timer, Date.now()) : Date.now();
     const explanation = explainShield(
       shieldInputsFromView(
         v,
@@ -354,6 +381,7 @@ export function useProtectedShield(
             tankRefusals().get(id),
             nowMs,
           ),
+          ...(server === undefined ? {} : { server }),
         },
         nowMs,
       ),
@@ -362,6 +390,189 @@ export function useProtectedShield(
     return { ...explanation, view: v, serverProtected, locallyPinned, capable };
   });
   return shield;
+}
+
+/** How long a finished batch is still shown. */
+const BATCH_DONE_SHOWN_MS = 60_000;
+
+/** Every channel is done: none waits and none was left out. */
+const batchFinished = (p: ServerBatchProgress): boolean =>
+  p.done.length > 0 && p.waiting.length === 0 && p.leftOut.length === 0;
+
+/** Finished batches whose end is already on its way. */
+const endingBatches = new WeakSet<ServerBatchProgress>();
+
+/**
+ * Takes a finished batch off the screens a minute after it was first shown,
+ * and out of the storage it would come back from. Another batch that came
+ * meanwhile is left alone.
+ */
+function endBatchLater(bridge: E2EEBridge, batch: ServerBatchProgress): void {
+  if (endingBatches.has(batch)) return;
+  endingBatches.add(batch);
+  setTimeout(() => {
+    const { serverId } = batch;
+    const shown = bridge.protectedServerBatches;
+    if (shown.get(serverId) !== batch) return;
+    const owner = bridge.protectedServerOwner();
+    // A new channel's result can stand in front of a batch that is not over
+    const stored = owner?.progress(serverId) ?? null;
+    if (stored !== null && !batchFinished(stored)) {
+      shown.set(serverId, stored);
+      return;
+    }
+    owner?.dismiss(serverId);
+    shown.delete(serverId);
+  }, BATCH_DONE_SHOWN_MS);
+}
+
+export interface ProtectedServerView {
+  /**
+   * The shield with its reason and the channels it is about; null for a
+   * server this device doesn't hold as Protected.
+   */
+  shield: Accessor<ServerShieldExplanation | null>;
+  /** Why this device's list of Protected servers is not read yet. */
+  protectedServerCheck: Accessor<NativeListProblem | undefined>;
+  /**
+   * How far the owner's work on this server is; undefined without any. A
+   * finished one goes after a minute, one with a channel left out stays.
+   */
+  protectedServerBatch: Accessor<ServerBatchProgress | undefined>;
+  /** One refresh of a channel, now. */
+  retryNow(channelId: string): void;
+  /** Reads what this device's store holds again, and this server. */
+  retryProtectedServerList(): Promise<void>;
+}
+
+/** View of a Protected server: it sends nothing by itself. */
+export function useProtectedServer(
+  serverId: MaybeAccessor<string | undefined>,
+): ProtectedServerView {
+  const client = useClient();
+  const ui = useProtectedUi();
+  const bridge = () => client()?.e2ee as E2EEBridge | undefined;
+  const [now, setNow] = createSignal(Date.now());
+
+  /** The id, only while this device holds the server as Protected. */
+  const pinned = createMemo((): string | null => {
+    const id = access(serverId);
+    return id && client()?.protectedServers.has(id) ? id : null;
+  });
+
+  /**
+   * Every held channel tied to the server, whoever ties it: the server's list,
+   * this device's memory, the channel itself (threads too) or the snapshot.
+   */
+  const channelsOf = (
+    c: Client,
+    id: string,
+  ): { channel: Channel; listed: boolean }[] => {
+    const server = c.servers.get(id);
+    if (!server) return [];
+    const all = new Map<string, { channel: Channel; listed: boolean }>();
+    const add = (channel: Channel | undefined, listed: boolean) => {
+      if (channel && !all.has(channel.id)) {
+        all.set(channel.id, { channel, listed });
+      }
+    };
+    for (const channel of server.channels) add(channel, true);
+    for (const channel of server.mislabelledChannels) add(channel, false);
+    for (const channel of server.unlistedChannels) add(channel, false);
+    const snapshot = serverSnapshotsOf(c)?.reader.snapshotOf(id);
+    for (const ids of [snapshot?.channels.keys(), snapshot?.unreadable]) {
+      for (const channelId of ids ?? []) add(c.channels.get(channelId), false);
+    }
+    return [...all.values()];
+  };
+
+  // A wrong member list turns red by time alone, in any of the channels.
+  createEffect(() => {
+    const id = pinned();
+    const c = client();
+    if (!id || !c) return;
+    now();
+    const at = Date.now();
+    const waits = channelsOf(c, id)
+      .map(({ channel }) =>
+        shieldRecheckInMs(ui()?.protectedChannels.get(channel.id), at),
+      )
+      .filter((ms) => ms !== null);
+    if (waits.length === 0) return;
+    const timer = setTimeout(() => setNow(Date.now()), Math.min(...waits) + 1);
+    onCleanup(() => clearTimeout(timer));
+  });
+
+  const shield = createMemo((): ServerShieldExplanation | null => {
+    const id = pinned();
+    const c = client();
+    if (!id || !c) return null;
+    now();
+    const nowMs = Date.now();
+    const api = ui();
+    const capable = api?.protectedTextCapable() === true;
+
+    const channels = channelsOf(c, id).map(
+      ({ channel, listed }): ServerShieldChannel => ({
+        channel,
+        listed,
+        shield: shieldInputsFromView(
+          api?.protectedChannels.get(channel.id),
+          {
+            serverProtected: serverProtectedOf(
+              channel.isProtected,
+              c.isProtectedFlagStripped(channel.id),
+            ),
+            locallyPinned: c.protectedPins.has(channel.id),
+            capable,
+            tankStage: effectiveTankStage(
+              c.protTanks.get(channel.id),
+              tankRefusals().get(channel.id),
+              nowMs,
+            ),
+            server: protectedShieldServer(c, channel.id),
+          },
+          nowMs,
+        ),
+      }),
+    );
+    return explainServerShield(
+      {
+        serverId: id,
+        pinned: true,
+        storeFailed: c.protectedServers.storeFailed,
+        gate: protectedServerChecking(c, id) ? "checking" : "open",
+        canBind: bridge()?.protectedServerCanBind() === true,
+        snapshot: serverSnapshotsOf(c)?.reader.snapshotOf(id),
+        channels,
+      },
+      nowMs,
+    );
+  });
+
+  const batch = createMemo((): ServerBatchProgress | undefined => {
+    const id = access(serverId);
+    return id ? bridge()?.protectedServerBatches.get(id) : undefined;
+  });
+  createEffect(() => {
+    const b = bridge();
+    const p = batch();
+    if (b && p && batchFinished(p)) endBatchLater(b, p);
+  });
+
+  return {
+    shield,
+    protectedServerCheck: () => bridge()?.protectedServerCheck.get("state"),
+    protectedServerBatch: batch,
+    retryNow: (channelId) => bridge()?.retryNow(channelId),
+    retryProtectedServerList: async () => {
+      await bridge()?.retryProtectedServerList();
+      const c = client();
+      const id = pinned();
+      // With a new snapshot the store is asked about this server again
+      if (c && id) serverSnapshotsOf(c)?.store.readNow(id);
+    },
+  };
 }
 
 /**

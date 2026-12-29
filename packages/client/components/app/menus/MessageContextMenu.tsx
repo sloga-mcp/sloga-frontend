@@ -51,6 +51,7 @@ import {
 } from "./ContextMenu";
 import { selectedTextInMessage } from "./messageSelection";
 import { timedMessageRefuses } from "./timedMessageActions";
+import { useActionRefusal } from "./useActionRefusal";
 
 /**
  * One-click reactions shown across the top of the menu. These are the exact
@@ -132,6 +133,7 @@ export function MessageContextMenu(props: {
   const e2ee = useE2EE();
   const { t } = useLingui();
   const { openModal, showError } = useModals();
+  const actionRefusal = useActionRefusal();
 
   /**
    * Whether the viewer is a temporary guest. A guest gets no Forward,
@@ -279,6 +281,18 @@ export function MessageContextMenu(props: {
   const hasReacted = (emoji: string) =>
     !!props.message!.reactions.get(emoji)?.has(user()!.id);
 
+  /** A reaction or a pin that failed */
+  function actionFailed(error: unknown) {
+    showError(actionRefusal(props.message!.channelId, error) ?? error);
+  }
+
+  /** Only what the channel refuses is said; the rest stays as it was */
+  function actionFailedQuietly(error: unknown) {
+    const said = actionRefusal(props.message!.channelId, error);
+    if (said === null) throw error;
+    showError(said);
+  }
+
   /**
    * Toggle a quick reaction, same as clicking it in the reaction bar
    */
@@ -286,7 +300,7 @@ export function MessageContextMenu(props: {
     (hasReacted(emoji)
       ? props.message!.unreact(emoji)
       : props.message!.react(emoji)
-    ).catch(showError);
+    ).catch(actionFailed);
   }
 
   /**
@@ -628,9 +642,9 @@ export function MessageContextMenu(props: {
             icon={MdPin}
             onClick={() => {
               if (props.message!.pinned) {
-                props.message!.unpin().catch(showError);
+                props.message!.unpin().catch(actionFailed);
               } else {
-                props.message!.pin().catch(showError);
+                props.message!.pin().catch(actionFailed);
               }
             }}
           >
@@ -666,14 +680,18 @@ export function MessageContextMenu(props: {
         >
           <ContextMenuSubMenu
             icon={MdDeleteSweep}
-            onClick={() => props.message!.clearReactions()}
+            onClick={() =>
+              props.message!.clearReactions().catch(actionFailedQuietly)
+            }
             destructive
             buttonContent={<Trans>Remove reaction</Trans>}
           >
             <For each={[...props.message!.reactions.keys()]}>
               {(key) => (
                 <ContextMenuButton
-                  onClick={() => props.message!.unreact(key, true)}
+                  onClick={() =>
+                    props.message!.unreact(key, true).catch(actionFailedQuietly)
+                  }
                 >
                   <Switch fallback={<UnicodeEmoji emoji={key} />}>
                     <Match when={key.length === 26}>
@@ -694,7 +712,9 @@ export function MessageContextMenu(props: {
         >
           <ContextMenuButton
             symbol={MdSentimentContent}
-            onClick={() => props.message!.clearReactions()}
+            onClick={() =>
+              props.message!.clearReactions().catch(actionFailedQuietly)
+            }
             destructive
           >
             <Trans>Remove all reactions</Trans>

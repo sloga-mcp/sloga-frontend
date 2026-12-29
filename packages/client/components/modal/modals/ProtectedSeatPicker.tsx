@@ -14,7 +14,9 @@ import { ProtectedChannelUnavailable } from "stoat.js";
 
 import { styled } from "styled-system/jsx";
 
+import { AccountLine } from "@revolt/app/interface/settings/server/protected/Identity";
 import { useClient } from "@revolt/client";
+import { shownLabels } from "@revolt/client/protectedAccountName";
 import {
   errorUiCopy,
   noticeCopy,
@@ -43,6 +45,8 @@ import {
   seatUntilText,
   seatUsedCount,
 } from "@revolt/client/protectedSeatUiPolicy";
+import { namedAccount } from "@revolt/client/protectedServerCopy";
+import { seatCopy } from "@revolt/client/protectedServerNoticeCopy";
 import {
   type ProtectedErrorUi,
   protectedNoticeForError,
@@ -75,6 +79,7 @@ const REMOVAL_RECHECK_MS = 30_000;
 interface SeatRow {
   candidate: SeatCandidate;
   name: string;
+  username: string | null;
   avatar?: string;
   /** Seated now but this client can't see ViewChannel for them. */
   withoutAccess: boolean;
@@ -116,9 +121,13 @@ export function ProtectedSeatPickerModal(
   const client = useClient();
   const shield = useProtectedShield(() => props.channel.id);
 
-  // The pinned props are fixed for the modal's life.
+  // The pinned props are fixed for the modal's life. In a Protected server
+  // the cap is the whole server's: one channel's count says nothing of what
+  // is left, so nothing is refused here for it and the server decides.
   // eslint-disable-next-line solid/reactivity
-  const slotCap = seatCapOf(props.slotCap);
+  const inServer = props.channel.server?.protectedMode === true;
+  // eslint-disable-next-line solid/reactivity
+  const slotCap = inServer ? null : seatCapOf(props.slotCap);
 
   const ownerId = () => props.channel.server?.ownerId ?? null;
   const viewerIsOwner = () => {
@@ -238,9 +247,11 @@ export function ProtectedSeatPickerModal(
       if (!candidate || !seatListed(candidate, current(), owner, dropped())) {
         continue;
       }
+      const labels = shownLabels(member.displayName, member.user);
       byId.set(candidate.id, {
         candidate,
-        name: member.displayName ?? candidate.id,
+        name: labels.name ?? candidate.id,
+        username: labels.username,
         avatar: member.animatedAvatarURL,
         withoutAccess:
           current().has(candidate.id) &&
@@ -255,6 +266,7 @@ export function ProtectedSeatPickerModal(
     for (const id of owner === null ? currentIds() : [owner, ...current()]) {
       if (byId.has(id)) continue;
       const user = c.users.get(id);
+      const labels = shownLabels(user?.displayName, user);
       byId.set(id, {
         candidate: {
           id,
@@ -262,7 +274,8 @@ export function ProtectedSeatPickerModal(
           privileged: user?.privileged === true,
           canView: false,
         },
-        name: user?.displayName ?? id,
+        name: labels.name ?? id,
+        username: labels.username,
         avatar: user?.animatedAvatarURL,
         withoutAccess: id !== owner && loaded(),
       });
@@ -284,7 +297,8 @@ export function ProtectedSeatPickerModal(
       const username = client().users.get(row.candidate.id)?.username ?? "";
       return (
         row.name.toLowerCase().includes(search) ||
-        username.toLowerCase().includes(search)
+        username.toLowerCase().includes(search) ||
+        `@${row.username ?? ""}`.toLowerCase().includes(search)
       );
     });
     const seated = matched.filter(
@@ -421,7 +435,7 @@ export function ProtectedSeatPickerModal(
     return protectedNoticeForError(err, { op: "owner" });
   }
 
-  /** Display names for the refusal copy; null when not known here. */
+  /** Name and @username for a sentence; null when not known here. */
   function displayNames(userIds: readonly string[]): (string | null)[] {
     const c = client();
     return userIds.map((id) => {
@@ -429,7 +443,10 @@ export function ProtectedSeatPickerModal(
         server: props.channel.serverId,
         user: id,
       });
-      return member?.displayName ?? c.users.get(id)?.displayName ?? null;
+      const user = c.users.get(id);
+      return namedAccount(
+        shownLabels(member?.displayName ?? user?.displayName, user),
+      );
     });
   }
 
@@ -453,13 +470,13 @@ export function ProtectedSeatPickerModal(
       if (requested.has(id) || c.users.get(id)) continue;
       requested.add(id);
       c.users.fetch(id).catch(() => {
-        // the row reads "Unknown member"; nothing else depends on it
+        // the row reads "Unknown user"; nothing else depends on it
       });
     }
   });
 
   /** S2 D39 local msgid: a user this client can't name (never the id). */
-  const unknownMember = () => t`Unknown member`;
+  const unknownMember = () => t`Unknown user`;
   /** A display name for the S2 sections, never an id. */
   const nameOf = (id: string): string =>
     displayNames([id])[0] ?? unknownMember();
@@ -526,7 +543,12 @@ export function ProtectedSeatPickerModal(
         setError(notPersistedLine());
       } else {
         setError(
-          errorUiCopy(ui, { removedUserNames: displayNames, failure: err }),
+          errorUiCopy(ui, {
+            removedUserNames: displayNames,
+            signing: true,
+            sharedPool: inServer,
+            failure: err,
+          }),
         );
       }
     } finally {
@@ -566,7 +588,9 @@ export function ProtectedSeatPickerModal(
       }
       setNote(discardLine(outcome));
     } catch (err) {
-      setError(errorUiCopy(errorUiOf(err), { failure: err }));
+      setError(
+        errorUiCopy(errorUiOf(err), { sharedPool: inServer, failure: err }),
+      );
     } finally {
       setPending(false);
     }
@@ -584,7 +608,13 @@ export function ProtectedSeatPickerModal(
       await api.authoritySign(props.channel.id, devices);
     } catch (err) {
       // `none` (native Declined) maps to null: nothing shown
-      setError(errorUiCopy(errorUiOf(err), { failure: err }));
+      setError(
+        errorUiCopy(errorUiOf(err), {
+          signing: true,
+          sharedPool: inServer,
+          failure: err,
+        }),
+      );
     } finally {
       setPending(false);
     }
@@ -695,7 +725,6 @@ export function ProtectedSeatPickerModal(
 
   return (
     <Dialog
-      minWidth={420}
       show={props.show}
       onClose={close}
       title={seatPickerCopy.title()}
@@ -789,7 +818,9 @@ export function ProtectedSeatPickerModal(
 
         <Counter aria-live="polite">
           {slotCap === null ? (
-            <span>{unknownCapLine(used())}</span>
+            <span>
+              {inServer ? seatCopy.inChannel(used()) : unknownCapLine(used())}
+            </span>
           ) : (
             <>
               <span>{settingsCopy.seatsUsed(used(), slotCap)}</span>
@@ -843,6 +874,14 @@ export function ProtectedSeatPickerModal(
                   <Avatar src={row.avatar} fallback={row.name} size={24} />
                   <SeatText>
                     <SeatName>{row.name}</SeatName>
+                    <AccountLine
+                      username={row.username}
+                      id={
+                        row.name === row.candidate.id
+                          ? undefined
+                          : row.candidate.id
+                      }
+                    />
                     <Show when={block() === "staff"}>
                       <SeatNote>
                         {/* C16: local msgid */}
@@ -856,15 +895,17 @@ export function ProtectedSeatPickerModal(
                       </SeatNote>
                     </Show>
                   </SeatText>
-                  {/* S2 D39: the seated user's devices in the group. */}
-                  <Show when={devicesOf(row) !== null}>
-                    <SeatDevices data-devices>
-                      {devicesLine(devicesOf(row) ?? 0)}
-                    </SeatDevices>
-                  </Show>
-                  <Show when={isOwner()}>
-                    <Badge>{settingsCopy.ownerBadge()}</Badge>
-                  </Show>
+                  <SeatEnd>
+                    {/* S2 D39: the seated user's devices in the group. */}
+                    <Show when={devicesOf(row) !== null}>
+                      <SeatDevices data-devices>
+                        {devicesLine(devicesOf(row) ?? 0)}
+                      </SeatDevices>
+                    </Show>
+                    <Show when={isOwner()}>
+                      <Badge>{settingsCopy.ownerBadge()}</Badge>
+                    </Show>
+                  </SeatEnd>
                 </SeatButton>
               );
             }}
@@ -1318,7 +1359,9 @@ const Rows = styled("div", {
 const SeatButton = styled("button", {
   base: {
     display: "flex",
+    flexWrap: "wrap",
     alignItems: "center",
+    flexShrink: 0,
     gap: "var(--gap-sm)",
     padding: "8px 10px",
     borderRadius: "8px",
@@ -1335,22 +1378,28 @@ const SeatButton = styled("button", {
   },
 });
 
+// With less room than this for the name, what follows it goes below
 const SeatText = styled("span", {
   base: {
     display: "flex",
     flexDirection: "column",
-    flexGrow: 1,
+    flex: "1 1 140px",
     minWidth: 0,
   },
 });
 
-const SeatName = styled("span", {
+const SeatEnd = styled("span", {
   base: {
-    fontSize: "0.9rem",
-    whiteSpace: "nowrap",
-    overflow: "hidden",
-    textOverflow: "ellipsis",
+    display: "flex",
+    alignItems: "center",
+    gap: "var(--gap-sm)",
+    marginInlineStart: "auto",
   },
+});
+
+// A line that can't break would push the dialog past a phone's screen
+const SeatName = styled("span", {
+  base: { fontSize: "0.9rem", overflowWrap: "anywhere" },
 });
 
 const SeatNote = styled("span", {

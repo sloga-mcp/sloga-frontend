@@ -66,6 +66,16 @@ const PAGE = read(
   "../app/interface/settings/channel/protected/ProtectedChannelSettings.tsx",
 );
 
+test("a row names the account too: names can be the same", () => {
+  assert.ok(
+    COMPONENT.includes(
+      "<span>{who().name}</span> <AccountLine username={who().username} />",
+    ),
+  );
+  assert.ok(COMPONENT.includes("username: labels.username,"));
+  assert.doesNotMatch(COMPONENT, /nowrap/i);
+});
+
 const id = (n: number) => `01H${String(n).padStart(23, "0")}`;
 const A = id(1);
 const B = id(2);
@@ -545,9 +555,10 @@ test("B8 the component asks only from the heading and Retry; no timer", () => {
   assert.ok(code.includes("<Size>{humanFileSize(row.bytes)}</Size>"));
   assert.ok(
     code.includes(
-      "name: member?.displayName ?? user?.displayName ?? t`Unknown member`,",
+      "const labels = shownLabels(member?.displayName ?? user?.displayName, user);",
     ),
   );
+  assert.ok(code.includes("name: labels.name ?? t`Unknown user`,"));
   assert.equal((code.match(/[>{]\s*\{?row\.userId/g) ?? []).length, 0);
   // names are fetched for the rows shown, so never before it is opened
   assert.ok(code.includes("const rows = listed()?.rows ?? []; untrack("));
@@ -597,6 +608,19 @@ test("B9 one mount, on the owner's page, under the meter", () => {
   assert.doesNotMatch(PAGE, /storageMembers|protected_storage/);
 
   // no other file mounts it, reads it or names the route
+  const people = read(
+    "SERVER_PEOPLE_TSX",
+    "../app/interface/settings/server/protected/PeopleAndSeats.tsx",
+  );
+  assert.ok(
+    people.includes(
+      'import { StorageMemberLookups } from "@revolt/client/protectedStorageMembers";',
+    ),
+  );
+  assert.doesNotMatch(
+    people,
+    /<ProtectedStorageMembers|storageMembersOf|protected_storage/,
+  );
   const root = fileURLToPath(new URL("../..", import.meta.url));
   const users: string[] = [];
   const walked = { files: 0 };
@@ -622,6 +646,8 @@ test("B9 one mount, on the owner's page, under the meter", () => {
   assert.deepEqual(users.sort(), [
     `${page}ProtectedChannelSettings.tsx`,
     `${page}ProtectedStorageMembers.tsx`,
+    // Only its lookups of people the app has not loaded: no storage is read
+    "components/app/interface/settings/server/protected/PeopleAndSeats.tsx",
     "components/client/protectedStorageMembers.ts",
   ]);
 });

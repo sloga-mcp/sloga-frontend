@@ -1452,3 +1452,48 @@ test("owner_recovery is on for the boolean true alone; absent is off", async () 
     false,
   );
 });
+
+// ---------------------------------------------------------------------------
+// servers
+// ---------------------------------------------------------------------------
+
+// Control: take any truthy `servers`, or drop the check of the numbers.
+test("the servers part is strict, and moves nothing else", () => {
+  const base = { enabled: true, default_device_cap: 5, formats_v2: true };
+  const good = {
+    servers: true,
+    server_max_text_channels: 25,
+    server_sizes: [
+      { seats: 25, devices: 5 },
+      { seats: 50, devices: 3 },
+    ],
+  };
+  const plain = parseProtectedChannelsFeature(base);
+  assert.equal("servers" in plain, false);
+  assert.deepEqual(parseProtectedChannelsFeature({ ...base, ...good }), {
+    ...plain,
+    servers: { maxTextChannels: 25, sizes: good.server_sizes },
+  });
+  for (const over of [
+    { servers: false },
+    { servers: "true" },
+    { servers: 1 },
+    { servers: undefined },
+    { server_max_text_channels: undefined },
+    { server_max_text_channels: 0 },
+    { server_max_text_channels: -1 },
+    { server_max_text_channels: 2.5 },
+    { server_max_text_channels: "25" },
+    { server_sizes: undefined },
+    { server_sizes: {} },
+    { server_sizes: [null] },
+    { server_sizes: [{ seats: 25 }] },
+    { server_sizes: [{ seats: "25", devices: 5 }] },
+  ]) {
+    assert.deepEqual(
+      parseProtectedChannelsFeature({ ...base, ...good, ...over }),
+      plain,
+      JSON.stringify(over),
+    );
+  }
+});

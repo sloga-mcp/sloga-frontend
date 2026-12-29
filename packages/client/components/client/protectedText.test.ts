@@ -32,7 +32,15 @@ import {
   OwnListingCache,
 } from "./protectedOwnListing.ts";
 import { TEXT_PROTOCOL } from "./protectedPlatform.ts";
+import {
+  toProtectedSendError,
+  waitsForRecovery,
+} from "./protectedSendError.ts";
 import { validReason } from "./protectedRemovalReasonPolicy.ts";
+import type {
+  ServerSnapshot,
+  SnapshotChannel,
+} from "./protectedServerTypes.ts";
 import {
   computeShieldState,
   explainShield,
@@ -53,6 +61,7 @@ import {
   JOIN_ADMIT_WINDOW_MS,
   joinIntentHeld,
   KEY_PACKAGE_PUT_429_BUDGET,
+  PROTECTED_OWNER_UNKNOWN_KEY_PREFIX,
   PROTECTED_RECOVERY_REFUSED_KEY_PREFIX,
   PROTECTED_REFUSAL_PACE_KEY_PREFIX,
   ProtectedTextManager,
@@ -60,14 +69,24 @@ import {
   RECOVERY_WATCH_MAX_MS,
   REPLACED_GROUPS_MAX,
   RECOVERY_WATCH_START_MS,
+  SERVER_KNOWN_ASK_MAX_MS,
   recoverySeats,
   REFETCH_403_PARK_BUDGET,
   STALE_SEATS_REFETCH_BUDGET,
   STICKY_GROUP_ERRORS,
+  POST_READ_TRIES,
+  REMOVAL_WAIT_MS,
+  SEND_WAIT_READ_MS,
   WON_ROW_READ_BUDGET,
 } from "./protectedText.ts";
 import { textGroupId } from "./protectedTextIds.ts";
-import { decryptRow, protectedFileStates } from "./protectedTextMessages.ts";
+import {
+  _resetMessageFlowsForTest,
+  decryptRow,
+  encryptAndSend,
+  protectedFileStates,
+  sendStoreKey,
+} from "./protectedTextMessages.ts";
 import {
   _resetOwnerFlowsForTest,
   publishStoreKey,
@@ -98,6 +117,7 @@ import type {
   ProtectedTextManagerDeps,
   ProtectedTextPort,
   RecoveryReviewer,
+  SeatListServer,
   TextApiResponse,
   TextChannelState,
   TextCommand,
@@ -12413,5 +12433,1694 @@ test("readGroupOnly: a refresh that overtook the read and got no group itself do
     env.views.get(CH)?.serverGroup?.signer_lost?.device_id,
     GONE_DEV,
   );
+  m.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// Protected servers, and leaves the server's data causes
+// ---------------------------------------------------------------------------
+
+/** An envelope that native can't take, then the Welcome that brings it back. */
+function leavesAndReturns(env: Env) {
+  let n = 0;
+  env.handlers.e2ee_text_process = (a) => {
+    if (a.envelope.content_type !== "mls_welcome") {
+      throw { type: "catch_up_leaf_unresolvable", group_id: G0, epoch: 4 };
+    }
+    env.states.set(CH, st());
+    return outcome({
+      kind: "welcome_joined",
+      epoch: 3,
+      group_id: a.envelope.group_id,
+    });
+  };
+  return {
+    async leave(m: ProtectedTextManager) {
+      m.onEnvelope(envelope(`X${++n}`, 4));
+      await env.advance(1_000);
+    },
+    async welcome(m: ProtectedTextManager) {
+      m.onEnvelope(envelope(`W${++n}`, 3, { content_type: "mls_welcome" }));
+      await env.advance(1_000);
+      assert.equal(env.state().state, "active");
+    },
+  };
+}
+
+const intentsSent = (env: Env) => env.api$("POST", /join_intent$/).length;
+
+// Control: let `#mayRejoin` always answer yes, and this fails (an ordinary
+// channel: the rule is for every protected one).
+test("forced leaves: joined again at once, after 1 and 5 minutes, then once an hour or at the person's Retry; a restart forgives nothing", async () => {
+  const env = new Env();
+  const m = make(env);
+  await m.refresh(CH, "open");
+  const s = leavesAndReturns(env);
+
+  await s.leave(m);
+  assert.equal(intentsSent(env), 1, "the first: as before");
+  assert.equal(env.views.get(CH)?.rejoin, undefined);
+  await s.welcome(m);
+
+  await s.leave(m);
+  assert.equal(intentsSent(env), 1);
+  assert.equal(env.views.get(CH)?.rejoin?.state, "waiting");
+  await env.advance(58_000);
+  assert.equal(intentsSent(env), 1);
+  await env.advance(5_000);
+  assert.equal(intentsSent(env), 2, "after a minute");
+  await s.welcome(m);
+
+  await s.leave(m);
+  await env.advance(290_000);
+  assert.equal(intentsSent(env), 2);
+  await env.advance(15_000);
+  assert.equal(intentsSent(env), 3, "after five");
+  await s.welcome(m);
+
+  await s.leave(m);
+  assert.equal(env.views.get(CH)?.rejoin?.state, "stopped");
+  silence(m.refresh(CH, "interval"));
+  silence(m.refresh(CH, "event"));
+  await env.advance(59 * 60_000);
+  assert.equal(intentsSent(env), 3, "not within the hour");
+  await env.advance(3 * 60_000);
+  assert.ok(intentsSent(env) > 3, "after an hour, by itself");
+  await s.welcome(m);
+  await s.leave(m);
+  assert.equal(env.views.get(CH)?.rejoin?.state, "stopped", "once, not again");
+  const stopped = intentsSent(env);
+  m.dispose();
+
+  const again = make(env);
+  silence(again.refresh(CH, "open"));
+  await env.advance(60_000);
+  assert.equal(intentsSent(env), stopped);
+  assert.equal(env.views.get(CH)?.rejoin?.state, "stopped");
+  again.retryNow(CH);
+  await env.advance(1_000);
+  assert.equal(intentsSent(env), stopped + 1, "Retry");
+  await s.welcome(again);
+  await s.leave(again);
+  assert.equal(env.views.get(CH)?.rejoin?.state, "stopped");
+  assert.equal(intentsSent(env), stopped + 1);
+  again.dispose();
+});
+
+test("forced leaves: an hour in the group and the next one is the first again", async () => {
+  const env = new Env();
+  const m = make(env);
+  await m.refresh(CH, "open");
+  const s = leavesAndReturns(env);
+  await s.leave(m);
+  await s.welcome(m);
+  await env.advance(61 * 60_000);
+  const sent = intentsSent(env);
+  await s.leave(m);
+  assert.equal(intentsSent(env), sent + 1);
+  assert.equal(env.views.get(CH)?.rejoin, undefined);
+  m.dispose();
+});
+
+/** A bridge that knows of Protected servers. */
+class ServerEnv extends Env {
+  protectedChannels = new Set<string>();
+  verifiedFor: SeatListServer | "not_yet" | null = null;
+  inProtectedServer(channelId: string) {
+    return this.protectedChannels.has(channelId);
+  }
+  seatListServer() {
+    return this.verifiedFor;
+  }
+}
+
+// Control: drop the spread of `seatListServer` in `#verifySeats`, and this
+// fails.
+test("a list is verified for its server, or as an ordinary one, or with neither key", async () => {
+  for (const [server, keys] of [
+    [{ serverId: "SERVER" }, { serverId: "SERVER" }],
+    [{ ordinary: true }, { ordinary: true }],
+    [null, {}],
+  ] as [SeatListServer | null, Record<string, unknown>][]) {
+    const env = new ServerEnv();
+    env.verifiedFor = server;
+    const m = make(env);
+    await m.refresh(CH, "open");
+    const a = env.calls("e2ee_text_seat_list_verify")[0] as unknown as Record<
+      string,
+      unknown
+    >;
+    const { serverId, ordinary } = a;
+    assert.deepEqual(
+      Object.fromEntries(
+        Object.entries({ serverId, ordinary }).filter(
+          ([k]) => Object.hasOwn(a, k),
+        ),
+      ),
+      keys,
+    );
+    m.dispose();
+  }
+});
+
+// Control: verify a first list while the server is not known, and this fails.
+test("a first list waits until its server is known, a held one does not; nobody waits for ever", async () => {
+  for (const nudged of [true, false]) {
+    const env = new ServerEnv();
+    env.states.set(CH, noGroup(CH, { seat_list: null }));
+    env.verifiedFor = "not_yet";
+    const m = make(env);
+    const verifies = () => env.calls("e2ee_text_seat_list_verify");
+    silence(m.start());
+    silence(m.open(CH));
+    await env.advance(120_000);
+    assert.equal(verifies().length, 0, "judged by nothing");
+    env.verifiedFor = { serverId: "SERVER" };
+    if (nudged) m.serverKnown();
+    await env.advance(nudged ? 0 : SERVER_KNOWN_ASK_MAX_MS);
+    assert.ok(verifies().length > 0, nudged ? "told" : "found by itself");
+    for (const a of verifies()) {
+      assert.equal((a as { serverId?: string }).serverId, "SERVER");
+    }
+    m.dispose();
+  }
+  const env = new ServerEnv();
+  env.verifiedFor = "not_yet";
+  const m = make(env);
+  await m.refresh(CH, "open");
+  const [held] = env.calls("e2ee_text_seat_list_verify");
+  assert.ok(held, "as before");
+  assert.ok(!("serverId" in held) && !("ordinary" in held));
+  assert.ok(!("0" in held), "and nothing else in its place");
+  m.dispose();
+});
+
+// Control: drop any one of the checks of `#serverConflict`, and this fails.
+test("while two servers claim a channel nothing is verified, joined or claimed for it", async () => {
+  const w = await manyChannels(1, PEOPLE.slice(0, 1));
+  const [ch] = w.channels;
+  const conflict = Object.assign(w.env, {
+    disputed: true,
+    serverConflict(this: { disputed: boolean }) {
+      return this.disputed;
+    },
+  });
+  const count = () => ({
+    verifies: w.env.calls("e2ee_text_seat_list_verify").length,
+    claims: w.env.api$("POST", /claim$/).length,
+    joins: intentsSent(w.env),
+  });
+  const before = count();
+  w.m.onJoinRequest(askFor(ch, w.groupOf(ch), PEOPLE[0]), false);
+  await w.m.refresh(ch, "event");
+  await w.env.advance(30_000);
+  assert.deepEqual(count(), before);
+  conflict.disputed = false;
+  w.m.onJoinRequest(askFor(ch, w.groupOf(ch), PEOPLE[0]), false);
+  await w.m.refresh(ch, "event");
+  await w.env.advance(30_000);
+  assert.ok(count().verifies > before.verifies);
+  assert.equal(count().claims, before.claims + 1);
+
+  // Out of the group: no place is asked for, and a running join ends
+  const gid = w.groupOf(ch);
+  w.env.states.set(
+    ch,
+    noGroup(ch, {
+      self_seated: true,
+      verdict: "no_group",
+      seat_list: st().seat_list,
+    }),
+  );
+  w.env.routes.unshift((method, path) =>
+    method === "GET" && /text_group$/.test(path)
+      ? ok(groupBody({ channel_id: ch, group_id: gid, members: [] }))
+      : undefined,
+  );
+  conflict.disputed = true;
+  silence(w.m.refresh(ch, "open"));
+  await assert.rejects(w.m.ensureJoined(ch), { reason: "rejoin_held" });
+  await w.env.advance(60_000);
+  assert.equal(count().joins, before.joins);
+  conflict.disputed = false;
+  silence(w.m.ensureJoined(ch));
+  await w.env.advance(1_000);
+  const running = count().joins;
+  assert.ok(running > before.joins);
+  conflict.disputed = true;
+  await w.env.advance(30 * 60_000);
+  assert.equal(count().joins, running);
+  w.m.dispose();
+});
+
+// Control: start the time anew with each start, or let a start without a
+// judged list end it, and this fails.
+test("since when an owner device is unknown is kept across a restart, and ends when it is known", async () => {
+  const env = new ServerEnv();
+  const at = env.clock;
+  const known = env.handlers.e2ee_text_seat_list_verify;
+  const unknown = () => {
+    throw {
+      type: "server_owner_mismatch",
+      server_id: "SERVER",
+      signer_user_id: OWNER,
+      signer_device_id: "NEW",
+      removed: false,
+    };
+  };
+  env.states.set(CH, st({ server_bound: "SERVER" }));
+  env.handlers.e2ee_text_seat_list_verify = unknown as never;
+  const m = make(env);
+  await m.refresh(CH, "open");
+  assert.equal(m.unknownOwners("SERVER")[0]?.sinceMs, at);
+  m.dispose();
+
+  await env.advance(9 * 60_000);
+  let list = false;
+  env.handlers.e2ee_text_seat_list_verify = ((a: never) => {
+    if (!list) throw { type: "busy" };
+    return unknown.call(a);
+  }) as never;
+  const again = make(env);
+  await again.refresh(CH, "open");
+  assert.deepEqual(again.unknownOwners("SERVER"), [], "not judged yet");
+  list = true;
+  await again.refresh(CH, "event");
+  assert.equal(again.unknownOwners("SERVER")[0]?.sinceMs, at);
+  env.handlers.e2ee_text_seat_list_verify = known;
+  await again.refresh(CH, "event");
+  assert.deepEqual(again.unknownOwners("SERVER"), []);
+  again.dispose();
+  assert.deepEqual(env.storeKeys(PROTECTED_OWNER_UNKNOWN_KEY_PREFIX), []);
+  // A time ahead of the clock counts from now
+  env.storeMap.set(
+    `${PROTECTED_OWNER_UNKNOWN_KEY_PREFIX}${SELF}:${CH}`,
+    String(env.clock + 60_000),
+  );
+  env.handlers.e2ee_text_seat_list_verify = unknown as never;
+  const last = make(env);
+  await last.refresh(CH, "open");
+  assert.equal(last.unknownOwners("SERVER")[0]?.sinceMs, env.clock);
+  last.dispose();
+});
+
+// Control: take `#refuseSignerRemoved` out of `send`, and this fails.
+test("a channel signed by a removed owner device: nothing is sent, reading goes on", async () => {
+  const env = new Env();
+  env.states.set(CH, st({ server_bound: "SERVER", owner_signer: "removed" }));
+  const m = make(env);
+  await m.refresh(CH, "open");
+  await assert.rejects(m.send(CH, "hello", [], false, "k"), {
+    source: "client",
+    reason: "signer_removed",
+  });
+  assert.equal(env.sends.length, 0);
+  assert.equal(env.views.get(CH)?.signerRemoved, true);
+  m.onMessage(
+    { id: "M1", channelId: CH, authorId: PEER, nonce: CID2, encrypted: null },
+    true,
+  );
+  await env.advance(0);
+  assert.equal(env.msgViews.get("M1")?.status, "ok");
+  // Repaired
+  env.states.set(CH, st({ server_bound: "SERVER", owner_signer: "known" }));
+  await m.refresh(CH, "event");
+  assert.equal(env.views.get(CH)?.signerRemoved, undefined);
+  await m.send(CH, "hello", [], false, "k");
+  assert.deepEqual(env.sends, ["hello"]);
+  m.dispose();
+});
+
+const channelNo = (i: number) =>
+  `01J9Z3K4M5N6P7Q8R9S0T1V2${i}0`;
+
+/**
+ * `count` channels of one Protected server, each with its own group, on a
+ * server that counts requests as the real one does.
+ */
+async function manyChannels(count: number, people: string[]) {
+  const env = new ServerEnv();
+  env.states.clear();
+  const channels = Array.from({ length: count }, (_, i) => channelNo(i));
+  const groups = new Map<string, string>();
+  for (const ch of channels) {
+    const gid = await textGroupId(ch, 0);
+    groups.set(gid, ch);
+    env.protectedChannels.add(ch);
+    env.states.set(
+      ch,
+      st({
+        channel_id: ch,
+        group_id: gid,
+        members: [mem(SELF, DEV), mem(OWNER, OWNER_DEV)],
+      }),
+    );
+  }
+  const groupOf = (ch: string) => env.state(ch).group_id as string;
+  const seated = [OWNER, SELF, ...people];
+  const pending = new Map<string, PendingCommit>();
+  const adding = new Map<string, MlsMemberDevice>();
+  env.handlers.e2ee_text_pending_commit = (a) => pending.get(a.groupId) ?? null;
+  env.handlers.e2ee_text_admit = (a) => {
+    const gid = a.request.group_id;
+    const p = commitPayload(
+      (env.state(groups.get(gid)).epoch ?? 0) + 1,
+      `ADM-${gid}-${a.request.user_id}`,
+    );
+    assert.equal(pending.has(gid), false, "one stage per group at a time");
+    pending.set(gid, { epoch: p.epoch, commit_b64: p.commit });
+    const added = {
+      user_id: a.request.user_id,
+      device_id: a.request.device_id,
+    };
+    adding.set(gid, added);
+    return { ...p, welcome: "WEL", added: [added] };
+  };
+  env.handlers.e2ee_text_commit_won = (a) => {
+    const s = env.state(groups.get(a.groupId));
+    const d = adding.get(a.groupId);
+    if (d) s.members = [...s.members, mem(d.user_id, d.device_id)];
+    s.epoch = a.wonEpoch;
+    pending.delete(a.groupId);
+    return outcome({ epoch: a.wonEpoch, group_id: a.groupId });
+  };
+  // The server's own limits, per login and 10 seconds
+  const windows = new Map<string, { from: number; used: number }>();
+  const limited: string[] = [];
+  const bucket = (path: string): [string, number] | null => {
+    if (path === "/mls/key_packages/claim") return ["claim", 120];
+    const own = /^\/mls\/(groups|channels)\/([^/]+)/.exec(path);
+    if (own) return [`${own[1]}:${own[2]}`, 60];
+    return path.startsWith("/mls") ? ["mls", 60] : null;
+  };
+  env.routes.push((method, path, body) => {
+    const b = bucket(path);
+    if (b !== null) {
+      const w = windows.get(b[0]);
+      if (!w || env.clock - w.from >= 10_000) {
+        windows.set(b[0], { from: env.clock, used: 1 });
+      } else if (++w.used > b[1]) {
+        limited.push(path);
+        return ok({ retry_after: 5_000 }, 429);
+      }
+    }
+    const seats = /^\/channels\/([^/]+)\/seats$/.exec(path);
+    if (method === "GET" && seats) {
+      return ok(
+        seatsBody({
+          as_of_group_id: groupOf(seats[1]),
+          as_of_epoch: env.state(seats[1]).epoch,
+          seats: seated.map((user_id) => ({ user_id, seated_at: "" })),
+        }),
+      );
+    }
+    const group = /^\/mls\/channels\/([^/]+)\/text_group$/.exec(path);
+    if (method === "GET" && group) {
+      const s = env.state(group[1]);
+      return ok(
+        groupBody({
+          channel_id: group[1],
+          group_id: s.group_id,
+          current_epoch: s.epoch,
+          members: s.members.map(({ user_id, device_id }) => ({
+            user_id,
+            device_id,
+          })),
+        }),
+      );
+    }
+    if (method === "POST" && path === "/mls/key_packages/claim") {
+      const { targets } = body as { targets: MlsMemberDevice[] };
+      return ok({
+        results: targets.map((t) => ({
+          ...t,
+          status: "Claimed",
+          key_package_ref: `KP-${t.user_id}`,
+          key_package: "KP",
+          mls_signature_key: "MSK",
+          binding_signature: "BS",
+          reused: false,
+        })),
+      });
+    }
+    return undefined;
+  });
+  env.handlers.e2ee_text_seat_list_verify = () => ({
+    status: "accepted",
+    version: 1,
+    seats: seated,
+    device_cap: 5,
+    signer_user_id: OWNER,
+    signer_device_id: OWNER_DEV,
+    pinned_now: false,
+  });
+  const m = make(env);
+  for (const ch of channels) m.channelProtected(ch);
+  silence(m.start());
+  await env.advance(120_000);
+  limited.length = 0;
+  return { env, m, channels, groupOf, limited };
+}
+
+const askFor = (ch: string, group_id: string, user_id: string) => ({
+  group_id,
+  channel_id: ch,
+  user_id,
+  device_id: `dev-${user_id}`,
+  key_package_ref: `KPR-${user_id}`,
+  signature: `SIG-${user_id}-${ch}`,
+});
+
+const PEOPLE = Array.from({ length: 10 }, (_, i) => `UNEW${i}`);
+
+// Control: answer false in `#inProtectedServer` (one claim per person and
+// channel, as for a single channel), and this fails: requests are refused.
+test("10 people come into 10 channels while a call starts: no request is refused for its rate", async () => {
+  const w = await manyChannels(10, PEOPLE);
+  const claims = () => w.env.api$("POST", /claim$/);
+  const before = claims().length;
+  for (const user of PEOPLE) {
+    for (const ch of w.channels) {
+      w.m.onJoinRequest(askFor(ch, w.groupOf(ch), user), false);
+    }
+  }
+  // The call claims for 40 devices, one request each, as calls do
+  let call = 0;
+  for (let i = 0; i < 40; i++) {
+    await w.env.advance(100);
+    await w.env.api("POST", "/mls/key_packages/claim", {
+      targets: [{ user_id: "UCALL", device_id: `${i}` }],
+    });
+    call++;
+  }
+  await w.env.advance(300_000);
+  assert.deepEqual(w.limited, []);
+  for (const ch of w.channels) {
+    const inside = w.env.state(ch).members.map((x) => x.user_id);
+    for (const user of PEOPLE) assert.ok(inside.includes(user), `${user} ${ch}`);
+  }
+  assert.ok(
+    claims().length - before - call <= 20,
+    `${claims().length - before - call} claims`,
+  );
+  w.m.dispose();
+});
+
+test("outside a Protected server a request is claimed as before: at once, one device each", async () => {
+  const w = await manyChannels(1, PEOPLE.slice(0, 2));
+  w.env.protectedChannels.clear();
+  const from = w.env.api$("POST", /claim$/).length;
+  const [ch] = w.channels;
+  w.m.onJoinRequest(askFor(ch, w.groupOf(ch), PEOPLE[0]), false);
+  await w.env.advance(0);
+  const claims = w.env.api$("POST", /claim$/).slice(from);
+  assert.deepEqual(
+    claims.map((c) => (c.body as { targets: unknown[] }).targets),
+    [[{ user_id: PEOPLE[0], device_id: `dev-${PEOPLE[0]}` }]],
+  );
+  w.m.dispose();
+});
+
+/** The server's own count: 5 claims a minute for one device of a group. */
+function countingClaims(env: Env, limit = 5) {
+  const claims: { targets: string[]; refused: boolean }[] = [];
+  /** How many keys each device has given. */
+  const used = new Map<string, number>();
+  const at = new Map<string, number[]>();
+  env.routes.unshift((method, path, body) => {
+    if (method !== "POST" || path !== "/mls/key_packages/claim") return undefined;
+    const { group_id: group, targets } = body as {
+      group_id: string;
+      targets: MlsMemberDevice[];
+    };
+    const one = { targets: targets.map((t) => t.user_id), refused: false };
+    claims.push(one);
+    for (const t of targets) {
+      const key = `${group}:${t.user_id}`;
+      const live = (at.get(key) ?? []).filter((c) => env.clock - c < 60_000);
+      if (live.length >= limit) {
+        one.refused = true;
+        return ok({ type: "InSlowmode", retry_after: 60 }, 429);
+      }
+      at.set(key, [...live, env.clock]);
+      used.set(t.user_id, (used.get(t.user_id) ?? 0) + 1);
+    }
+    return undefined;
+  });
+  return { claims, used, at };
+}
+
+// Control: hold the group back at "too many claims" as before, and this
+// fails: the others wait a minute, and their keys are gone.
+test("one device over its limit holds back nobody else", async () => {
+  const w = await manyChannels(1, PEOPLE.slice(0, 4));
+  const [ch] = w.channels;
+  const c = countingClaims(w.env);
+  // Another device of this login has used it up
+  c.at.set(
+    `${w.groupOf(ch)}:${PEOPLE[2]}`,
+    Array.from({ length: 5 }, () => w.env.clock),
+  );
+  for (const user of PEOPLE.slice(0, 4)) {
+    w.m.onJoinRequest(askFor(ch, w.groupOf(ch), user), false);
+  }
+  await w.env.advance(20_000);
+  const inside = w.env.state(ch).members.map((x) => x.user_id);
+  for (const user of [PEOPLE[0], PEOPLE[1], PEOPLE[3]]) {
+    assert.ok(inside.includes(user), user);
+  }
+  assert.ok(!inside.includes(PEOPLE[2]));
+  // It is asked for again once its time is over, and not before
+  const asked = () =>
+    c.claims.filter((x) => x.targets.includes(PEOPLE[2])).length;
+  const before = asked();
+  w.m.onJoinRequest(askFor(ch, w.groupOf(ch), PEOPLE[2]), false);
+  await w.env.advance(20_000);
+  assert.equal(asked(), before);
+  await w.env.advance(60_000);
+  w.m.onJoinRequest(askFor(ch, w.groupOf(ch), PEOPLE[2]), false);
+  await w.env.advance(20_000);
+  assert.ok(w.env.state(ch).members.some((x) => x.user_id === PEOPLE[2]));
+  w.m.dispose();
+});
+
+// Control: drop the count of this device's own claims, and this fails.
+test("a device whose claims are used up is not asked for beside others", async () => {
+  const w = await manyChannels(1, PEOPLE.slice(0, 2));
+  const [ch] = w.channels;
+  const c = countingClaims(w.env);
+  // It comes back again and again, and is never let in
+  const admit = w.env.handlers.e2ee_text_admit;
+  w.env.handlers.e2ee_text_admit = (a) => {
+    if (a.request.user_id === PEOPLE[0]) throw { type: "storage" };
+    return admit?.(a) as never;
+  };
+  for (let i = 0; i < 7; i++) {
+    w.m.onJoinRequest(
+      { ...askFor(ch, w.groupOf(ch), PEOPLE[0]), key_package_ref: `K${i}` },
+      false,
+    );
+    await w.env.advance(3_000);
+  }
+  w.m.onJoinRequest(askFor(ch, w.groupOf(ch), PEOPLE[1]), false);
+  await w.env.advance(3_000);
+  assert.deepEqual(
+    c.claims.filter((x) => x.refused),
+    [],
+  );
+  assert.equal(c.used.get(PEOPLE[1]), 1);
+  assert.ok(w.env.state(ch).members.some((x) => x.user_id === PEOPLE[1]));
+  w.m.dispose();
+});
+
+// Control: start the admissions beside the removals, and this fails.
+test("after a restart stored removals go before stored requests to come in", async () => {
+  const w = await manyChannels(1, PEOPLE.slice(0, 1));
+  const [ch] = w.channels;
+  const { env } = w;
+  const gid = w.groupOf(ch);
+  env.states.set(ch, {
+    ...env.state(ch),
+    members: [mem(SELF, DEV), mem(OWNER, OWNER_DEV), mem(PEER, PEER_DEV)],
+  });
+  w.m.dispose();
+  const order: string[] = [];
+  const admit = env.handlers.e2ee_text_admit;
+  env.handlers.e2ee_text_admit = (a) => {
+    order.push("admit");
+    return admit?.(a) as never;
+  };
+  let removed = false;
+  env.handlers.e2ee_text_remove = () => {
+    order.push("remove");
+    return {
+      ...commitPayload((env.state(ch).epoch ?? 0) + 1, "REM"),
+      removed: [{ user_id: PEER, device_id: PEER_DEV }],
+    };
+  };
+  const won = env.handlers.e2ee_text_commit_won;
+  env.handlers.e2ee_text_commit_won = (a) => {
+    if (!removed) {
+      removed = true;
+      const s = env.state(ch);
+      s.members = s.members.filter((x) => x.user_id !== PEER);
+    }
+    return won?.(a) as never;
+  };
+  env.routes.unshift((method, path) =>
+    method === "GET" && path === `/mls/channels/${ch}/text_group`
+      ? ok(
+          groupBody({
+            channel_id: ch,
+            group_id: gid,
+            current_epoch: env.state(ch).epoch,
+            pending_removals: removed ? [] : [{ user_id: PEER, created_at: "" }],
+            join_requests: [
+              { ...askFor(ch, gid, PEOPLE[0]), created_at: "", rejoin: false },
+            ],
+          }),
+        )
+      : undefined,
+  );
+  // The group is read once more before the removal, and that takes its time
+  let reads = 0;
+  const api = env.api.bind(env);
+  env.api = async (...a) => {
+    if (a[0] === "GET" && /text_group$/.test(a[1]) && reads++ > 0) {
+      await env.sleep(5_000, new AbortController().signal);
+    }
+    return api(...a);
+  };
+  const again = make(env);
+  silence(again.refresh(ch, "open"));
+  await env.advance(120_000);
+  assert.equal(order[0], "remove");
+  assert.ok(order.includes("admit"), "and then the others");
+  again.dispose();
+});
+
+const snapshotOfMany = (
+  w: Awaited<ReturnType<typeof manyChannels>>,
+  over: (ch: string) => Partial<SnapshotChannel>,
+): ServerSnapshot => ({
+  server_id: "SERVER",
+  mode: "protected",
+  state: "active",
+  unknown_state: false,
+  slot_cap: 25,
+  slots_used: 3,
+  device_cap: 5,
+  self_seated: true,
+  channels: new Map(
+    w.channels.map((ch) => [
+      ch,
+      {
+        channel_id: ch,
+        group_id: w.groupOf(ch),
+        generation: 0,
+        epoch: 3,
+        list_version: 1,
+        self_seated: true,
+        pending_removals: [],
+        pending_device_removals: [],
+        signer_lost: null,
+        join_requests: [],
+        ...over(ch),
+      },
+    ]),
+  ),
+  unreadable: new Set(),
+  conflicts: new Map(),
+  fetchedAt: 0,
+  outdated: false,
+});
+
+// Control: skip `onServerSnapshot`'s queue (nothing is refreshed), and this
+// fails: a request in a channel that was never opened waits for good.
+test("a snapshot: a request stored in a channel that was never opened is served", async () => {
+  const w = await manyChannels(3, PEOPLE.slice(0, 1));
+  const [, ch] = w.channels;
+  const request = {
+    ...askFor(ch, w.groupOf(ch), PEOPLE[0]),
+    created_at: "",
+    rejoin: false,
+  };
+  w.env.routes.unshift((method, path) =>
+    method === "GET" && path === `/mls/channels/${ch}/text_group`
+      ? ok(
+          groupBody({
+            channel_id: ch,
+            group_id: w.groupOf(ch),
+            current_epoch: w.env.state(ch).epoch,
+            join_requests: [request],
+          }),
+        )
+      : undefined,
+  );
+  const reads = () => w.env.api$("GET", /text_group$/).length;
+  const before = reads();
+  w.m.onServerSnapshot(snapshotOfMany(w, () => ({})));
+  await w.env.advance(30_000);
+  assert.equal(reads(), before, "up to date: nothing is read");
+  w.m.onServerSnapshot(
+    snapshotOfMany(w, (id) =>
+      id === ch ? { join_requests: [request as never] } : {},
+    ),
+  );
+  await w.env.advance(120_000);
+  assert.ok(w.env.state(ch).members.some((x) => x.user_id === PEOPLE[0]));
+  w.m.dispose();
+});
+
+// Control: leave `readInTurn` empty, and this fails.
+test("the owner's page has channels read again, also those that are up to date", async () => {
+  const w = await manyChannels(3, []);
+  const read = () =>
+    w.env.api$("GET", /\/seats$/).map((c) => c.path.split("/")[2]);
+  const before = read().length;
+  w.m.readInTurn(w.channels.slice(1));
+  await w.env.advance(60_000);
+  assert.deepEqual(
+    [...new Set(read().slice(before))].sort(),
+    w.channels.slice(1).sort(),
+  );
+  w.m.dispose();
+  w.m.readInTurn(w.channels);
+});
+
+// Control: start the refresh of every channel at once, and this fails.
+test("a snapshot: channels are joined two at a time, the open one not last, each by one poster", async () => {
+  const w = await manyChannels(6, []);
+  const { env } = w;
+  const out = (ch: string) =>
+    env.states.set(
+      ch,
+      noGroup(ch, {
+        self_seated: true,
+        verdict: "no_group",
+        seat_list: st().seat_list,
+      }),
+    );
+  const ids = new Map(w.channels.map((ch) => [ch, w.groupOf(ch)]));
+  for (const ch of w.channels) out(ch);
+  env.routes.unshift((method, path) => {
+    const g = /^\/mls\/channels\/([^/]+)\/text_group$/.exec(path);
+    return method === "GET" && g
+      ? ok(groupBody({ channel_id: g[1], group_id: ids.get(g[1]), members: [] }))
+      : undefined;
+  });
+  const last = w.channels[5];
+  // Ahead of what the manager last read, so each of them has to be looked at
+  const snapshot = snapshotOfMany(w, (ch) => ({
+    group_id: ids.get(ch),
+    epoch: 4,
+  }));
+  silence(w.m.open(last));
+  const sent = () =>
+    env.api$("POST", /join_intent$/).map((c) => c.path.split("/")[3]);
+  w.m.onServerSnapshot(snapshot);
+  await env.advance(0);
+  assert.ok(sent().length <= 3, `${sent().length} at once`);
+  assert.ok(sent().includes(ids.get(last) ?? ""), "the open one among them");
+  await env.advance(8_000);
+  assert.equal(new Set(sent()).size, 6);
+  // Snapshots, events and the interval during the running joins
+  const before = sent().length;
+  for (let i = 0; i < 5; i++) w.m.onServerSnapshot({ ...snapshot });
+  for (const ch of w.channels) silence(w.m.refresh(ch, "event"));
+  await env.advance(1_000);
+  assert.equal(sent().length, before, "nobody posts a second request");
+  w.m.dispose();
+});
+
+// Control: drop the loop over the server's channels in `serverChanged`, and
+// this fails.
+test("\"server changed\" in any answer reads every held channel of that server again, once", async () => {
+  const w = await manyChannels(4, []);
+  const seatReads = () =>
+    w.env.api$("GET", /\/seats$/).map((c) => c.path.split("/")[2]);
+  let told = false;
+  const verify = w.env.handlers.e2ee_text_seat_list_verify;
+  w.env.handlers.e2ee_text_seat_list_verify = (a) => {
+    const v = verify?.(a);
+    if (told || typeof v !== "object") return v as never;
+    told = true;
+    return { ...v, server_changed: "SERVER" } as never;
+  };
+  const from = seatReads().length;
+  await w.m.refresh(w.channels[0], "event");
+  await w.env.advance(60_000);
+  const read = seatReads().slice(from);
+  assert.deepEqual([...new Set(read)].sort(), [...w.channels].sort());
+  assert.ok(read.length <= 12, `${read.length} reads`);
+  w.m.dispose();
+});
+
+// Control: leave `server` out of `#trackResecuring`, and this fails.
+test("a channel of a Protected server is re-secured while its server's answer is missing; elsewhere nothing changes", async () => {
+  const env = new ServerEnv();
+  const snapshot = {
+    server_id: "SERVER",
+    channels: new Map([
+      [
+        CH,
+        {
+          channel_id: CH,
+          group_id: G0,
+          generation: 0,
+          epoch: 3,
+          list_version: 1,
+          self_seated: true,
+          pending_removals: [],
+          pending_device_removals: [],
+          signer_lost: null,
+          join_requests: [],
+        },
+      ],
+    ]),
+    unreadable: new Set<string>(),
+    conflicts: new Map(),
+    fetchedAt: 0,
+    outdated: false,
+  } as unknown as ServerSnapshot;
+  let known: ServerSnapshot | undefined;
+  let pinned = true;
+  const m = make(
+    Object.assign(env, {
+      shieldServer: (channelId: string) =>
+        pinned ? { channelId, snapshot: known, checking: false } : undefined,
+    }),
+  );
+  silence(m.start());
+  await m.refresh(CH, "open");
+  assert.equal(typeof env.views.get(CH)?.resecuringSinceMs, "number");
+  known = { ...snapshot, fetchedAt: env.clock };
+  m.onServerSnapshot(known);
+  assert.equal(env.views.get(CH)?.resecuringSinceMs, null, "it came");
+  m.dispose();
+
+  pinned = false;
+  const plain = make(env);
+  await plain.refresh(CH, "open");
+  assert.equal(env.views.get(CH)?.resecuringSinceMs, null);
+  plain.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// The owner's new device is confirmed, its list isn't in yet
+// ---------------------------------------------------------------------------
+
+const BLOB_1 = "01BLOB1";
+const BLOB_2 = "01BLOB2";
+const FILE = { localIds: ["L1"], blobIds: [BLOB_1] };
+
+/** The real send flow over a channel of a Protected server. */
+class SignerEnv extends ServerEnv {
+  /** Cids native minted, in order. */
+  cids: string[] = [];
+  released: string[] = [];
+  /** Runs inside native's encrypt. */
+  onEncrypt: () => void = () => undefined;
+  /** Answers of the message POSTs, then the message is taken. */
+  answers: ("transport" | TextApiResponse)[] = [];
+
+  constructor() {
+    super();
+    _resetMessageFlowsForTest();
+    this.protectedChannels.add(CH);
+    this.signer("known");
+    this.handlers.e2ee_text_encrypt = () => {
+      this.onEncrypt();
+      const cid = `${CID1.slice(0, -1)}${this.cids.length}`;
+      this.cids.push(cid);
+      return {
+        nonce: cid,
+        encrypted: { ...SENT_PAYLOAD, ciphertext: `CT-${cid}` },
+      } as never;
+    };
+    this.routes.push((method, path, body) => {
+      if (method !== "POST" || path !== `/channels/${CH}/messages`) {
+        return undefined;
+      }
+      return (
+        this.answers.shift() ??
+        ok({ _id: "MSENT", channel: CH, author: SELF, ...(body as object) })
+      );
+    });
+  }
+
+  signer(owner_signer: TextChannelState["owner_signer"]) {
+    this.states.set(CH, st({ server_bound: "SERVER", owner_signer }));
+  }
+
+  posts() {
+    return this.api$("POST", /\/messages$/).map(
+      (c) => (c.body as { nonce: string }).nonce,
+    );
+  }
+
+  refreshes() {
+    return this.api$("GET", /\/seats$/).length;
+  }
+
+  attachments = {
+    blobIds: () => [BLOB_1],
+    release: async (_channelId: string, cid: string) => {
+      this.released.push(cid);
+      return 1;
+    },
+    reupload: async (): Promise<string[]> => [BLOB_2],
+  };
+}
+
+const signerManager = (env: SignerEnv) =>
+  make(env, fakeDeps(env, { messages: { encryptAndSend } }));
+
+/** The message sent under `nonce`, as the server lists it. */
+const foundRow = (nonce: string) => ({
+  _id: "MSENT",
+  nonce,
+  channel: CH,
+  author: SELF,
+  encrypted: { ...SENT_PAYLOAD, ciphertext: `CT-${nonce}` },
+});
+
+/** How a send ended; null while it has not. */
+function outcomeNow(p: Promise<unknown>) {
+  const end: { value: unknown } = { value: null };
+  p.then(
+    () => (end.value = "sent"),
+    (e: unknown) => (end.value = e),
+  );
+  return end;
+}
+
+// Control: refuse in `send` instead of waiting; ask again with every send; or
+// never end the wait: each fails.
+test("the owner's device not known yet: new sends wait, ask once, and go out by themselves, once each", async () => {
+  const env = new SignerEnv();
+  env.signer("unknown");
+  const m = signerManager(env);
+  await m.refresh(CH, "event");
+  const asked = env.refreshes();
+  const ends = ["a", "b"].map((k) => outcomeNow(m.send(CH, k, [], false, k)));
+  await env.advance(60 * 60_000);
+  assert.deepEqual(
+    ends.map((e) => e.value),
+    [null, null],
+  );
+  assert.equal(env.calls("e2ee_text_encrypt").length, 0);
+  assert.deepEqual(env.posts(), []);
+  assert.equal(env.refreshes(), asked + 1, "one refresh for both");
+
+  // What ends it goes on
+  m.onMessage(
+    { id: "M1", channelId: CH, authorId: PEER, nonce: CID2, encrypted: null },
+    true,
+  );
+  await env.advance(0);
+  assert.equal(env.msgViews.get("M1")?.status, "ok", "reading");
+  silence(
+    m.removeDevices(CH, [{ user_id: PEER, device_id: PEER_DEV }], {
+      rejoinIntent: null,
+    }),
+  );
+  await env.advance(60_000);
+  assert.equal(env.calls("e2ee_text_remove").length, 1, "removing");
+  assert.equal(env.calls("e2ee_text_commit_won").length, 1);
+  assert.deepEqual(env.posts(), []);
+
+  // The new list
+  env.signer("known");
+  m.onChannelChanged(CH, ["seats"]);
+  await env.advance(CHANNEL_CHANGED_COALESCE_MS);
+  assert.deepEqual(
+    ends.map((e) => e.value),
+    ["sent", "sent"],
+  );
+  assert.deepEqual(env.posts(), env.cids);
+  assert.equal(env.cids.length, 2);
+  // The next time is a new one: it asks once more
+  env.signer("unknown");
+  await m.refresh(CH, "event");
+  const before = env.refreshes();
+  silence(m.send(CH, "c", [], false, "c"));
+  await env.advance(60_000);
+  assert.equal(env.refreshes(), before + 1);
+  m.dispose();
+});
+
+// Control: post what is stored without asking, or after the wait instead of
+// looking for it: each fails.
+test("a message stored before a reload is not posted while the owner's device is unknown, then looked for only", async () => {
+  for (const read of [true, false]) {
+    const env = new SignerEnv();
+    env.signer("unknown");
+    env.storeMap.set(
+      sendStoreKey(SELF, CH, "k"),
+      JSON.stringify({ nonce: CID2, encrypted: SENT_PAYLOAD }),
+    );
+    const m = signerManager(env);
+    if (read) await m.refresh(CH, "open");
+    const asked = env.refreshes();
+    const end = outcomeNow(m.send(CH, "x", [], false, "k"));
+    await env.advance(10 * 60_000);
+    assert.equal(end.value, null, `read: ${read}`);
+    assert.deepEqual(env.posts(), []);
+    assert.equal(env.refreshes(), asked + 1);
+    assert.ok(env.storeMap.has(sendStoreKey(SELF, CH, "k")), "still kept");
+    env.signer("known");
+    await m.refresh(CH, "event");
+    await env.advance(60_000);
+    // It may have been delivered and deleted since
+    assert.deepEqual(end.value, { source: "client", reason: "maybe_unsent" });
+    assert.deepEqual(env.posts(), []);
+    assert.equal(env.cids.length, 0, "never encrypted again");
+    m.dispose();
+  }
+});
+
+// Control: hold back the first POST only; or post on the next try when the
+// message could not be looked for: each fails.
+test("an automatic retry waits as well, and then looks for the message instead of posting it again", async () => {
+  for (const there of ["yes", "no", "no answer"]) {
+    const env = new SignerEnv();
+    const m = signerManager(env);
+    await m.refresh(CH, "open");
+    env.answers = ["transport"];
+    const end = outcomeNow(m.send(CH, "x", [], false, "k"));
+    await env.advance(0);
+    assert.equal(env.posts().length, 1);
+    // Not read here yet: the retry itself asks native
+    env.signer("unknown");
+    await env.advance(30 * 60_000);
+    assert.equal(env.posts().length, 1);
+    assert.ok(env.storeMap.has(sendStoreKey(SELF, CH, "k")), "may be there");
+    assert.equal(end.value, null);
+    env.routes.push((method, path) =>
+      method !== "GET" || !path.includes("/messages")
+        ? undefined
+        : there === "no answer"
+          ? "transport"
+          : ok(there === "yes" ? [foundRow(env.cids[0])] : []),
+    );
+    env.signer("known");
+    await m.refresh(CH, "event");
+    await env.advance(60 * 60_000);
+    const unknown = { source: "client", reason: "maybe_unsent" };
+    assert.deepEqual(
+      end.value,
+      { yes: "sent", no: unknown, "no answer": { ...unknown, inDoubt: true } }[
+        there
+      ],
+      there,
+    );
+    assert.equal(env.posts().length, 1, there);
+    assert.equal(env.cids.length, 1);
+    assert.equal(env.storeMap.has(SEND_KEY), there === "no answer", there);
+    if (there === "no answer") {
+      env.routes.pop();
+      const again = outcomeNow(m.send(CH, "x", [], false, "k"));
+      await env.advance(60_000);
+      assert.deepEqual(again.value, unknown);
+      assert.equal(env.posts().length, 1, "looked for first");
+    }
+    m.dispose();
+  }
+});
+
+// Control: post without asking native; or keep the files with the dropped
+// message: each fails.
+test("the owner's device becomes unknown before native's encrypt: that message is dropped, never posted, and encrypted anew later", async () => {
+  for (const files of [undefined, FILE]) {
+    const env = new SignerEnv();
+    const m = signerManager(env);
+    await m.refresh(CH, "open");
+    env.onEncrypt = () => env.signer("unknown");
+    const end = outcomeNow(m.send(CH, "x", [], false, "k", files));
+    await env.advance(10 * 60_000);
+    assert.equal(end.value, null);
+    assert.equal(env.cids.length, 1);
+    assert.deepEqual(env.posts(), []);
+    assert.equal(env.storeMap.has(sendStoreKey(SELF, CH, "k")), false);
+    assert.deepEqual(env.released, files ? [env.cids[0]] : []);
+    assert.equal(env.views.get(CH)?.native?.owner_signer, "unknown");
+    env.onEncrypt = () => undefined;
+    env.signer("known");
+    await m.refresh(CH, "event");
+    await env.advance(0);
+    assert.equal(end.value, "sent");
+    assert.equal(env.cids.length, 2);
+    assert.deepEqual(env.posts(), [env.cids[1]]);
+    m.dispose();
+  }
+});
+
+// Control: take a failed read for "known", or ask once only: each fails.
+test("native does not say after an encrypt whether the owner's device is known: nothing is posted", async () => {
+  const env = new SignerEnv();
+  const m = signerManager(env);
+  await m.refresh(CH, "open");
+  const read = env.handlers.e2ee_text_state;
+  let reads = 0;
+  env.onEncrypt = () => {
+    env.handlers.e2ee_text_state = () => {
+      reads++;
+      throw { type: "busy" };
+    };
+  };
+  const end = outcomeNow(m.send(CH, "x", [], false, "k", FILE));
+  await env.advance(60_000);
+  assert.equal((end.value as { reason?: string }).reason, "state_unavailable");
+  assert.equal(reads, POST_READ_TRIES);
+  assert.deepEqual(env.posts(), []);
+  assert.deepEqual(env.released, env.cids);
+  // Busy once: asked again, and sent
+  reads = 0;
+  env.onEncrypt = () => {
+    env.handlers.e2ee_text_state = (args) => {
+      if (reads++ === 0) throw { type: "busy" };
+      return read!(args);
+    };
+  };
+  silence(m.send(CH, "x", [], false, "k", FILE));
+  await env.advance(1_000);
+  assert.deepEqual(env.posts(), [env.cids[1]]);
+  m.dispose();
+});
+
+// Control: leave the check out of `refuseWhileRecovering`, and this fails.
+test("files wait too: none is prepared or uploaded, and a send that uploads them again goes on by itself", async () => {
+  const env = new SignerEnv();
+  const m = signerManager(env);
+  await m.refresh(CH, "open");
+  m.refuseWhileRecovering(CH);
+  let uploads = 0;
+  // As the bridge does it
+  env.attachments.reupload = async () => {
+    if (uploads === 0) {
+      env.signer("unknown");
+      await m.refresh(CH, "event");
+    }
+    try {
+      m.refuseWhileRecovering(CH);
+    } catch (e) {
+      assert.equal(waitsForRecovery(toProtectedSendError(e)), true);
+      uploads++;
+      throw toProtectedSendError(e);
+    }
+    return [BLOB_2];
+  };
+  const spent = ok({ type: "ProtectedBlobInvalid" }, 400);
+  env.answers = [spent, spent];
+  const end = outcomeNow(m.send(CH, "x", [], false, "k", FILE));
+  await env.advance(10 * 60_000);
+  assert.equal(uploads, 1);
+  assert.equal(end.value, null);
+  assert.equal(env.posts().length, 1);
+  env.signer("known");
+  await m.refresh(CH, "event");
+  await env.advance(60_000);
+  assert.equal(end.value, "sent");
+  assert.equal(new Set(env.posts()).size, 3);
+  m.dispose();
+});
+
+// Control: wait without the signal, or without ending at a strip, and this
+// fails.
+test("a waiting send ends when it is stopped, refused for good, or the app closes", async () => {
+  const waiting = async () => {
+    const env = new SignerEnv();
+    env.signer("unknown");
+    const m = signerManager(env);
+    await m.refresh(CH, "event");
+    const stop = new AbortController();
+    const end = outcomeNow(
+      m.send(CH, "x", [], false, "k", undefined, { signal: stop.signal }),
+    );
+    await env.advance(1_000);
+    assert.equal(end.value, null);
+    return { env, m, stop, end };
+  };
+  const ways: [string, (w: Awaited<ReturnType<typeof waiting>>) => unknown][] =
+    [
+      ["send_stopped", (w) => w.stop.abort()],
+      ["flag_stripped", (w) => w.m.flagStripped(CH)],
+      ["disposed", (w) => w.m.dispose()],
+      [
+        "signer_removed",
+        (w) => {
+          w.env.signer("removed");
+          return w.m.refresh(CH, "event");
+        },
+      ],
+    ];
+  for (const [reason, end] of ways) {
+    const w = await waiting();
+    await end(w);
+    await w.env.advance(1_000);
+    assert.equal((w.end.value as { reason?: string })?.reason, reason);
+    assert.equal(w.env.cids.length, 0, reason);
+    assert.deepEqual(w.env.posts(), [], reason);
+    w.m.dispose();
+  }
+});
+
+// Control: ask native in every channel, and this fails.
+test("a channel of an ordinary server, or a native part without the field: not one call more", async () => {
+  for (const over of [{ server_ordinary: true as const }, {}]) {
+    for (const read of [true, false]) {
+      const env = new SignerEnv();
+      env.protectedChannels.clear();
+      env.states.set(CH, st(over));
+      env.answers = ["transport"];
+      const m = signerManager(env);
+      if (read) await m.refresh(CH, "open");
+      const from = env.trace.length;
+      const end = outcomeNow(m.send(CH, "x", [], false, "k"));
+      await env.advance(60_000);
+      assert.equal(end.value, "sent");
+      const post = `POST /channels/${CH}/messages`;
+      assert.deepEqual(env.trace.slice(from, env.trace.lastIndexOf(post) + 1), [
+        "e2ee_text_encrypt",
+        post,
+        post,
+      ]);
+      m.dispose();
+    }
+  }
+});
+
+const LIMITED = () => ok({ type: "InSlowmode", retry_after: 5 }, 429);
+const STALE = () =>
+  ok({ type: "ProtectedChannelResecuring", reason: "stale_epoch" }, 409);
+const SEND_KEY = sendStoreKey(SELF, CH, "k");
+
+/** A send whose first POST got `first`; `stop` stops it. */
+async function afterFirst(first: "transport" | TextApiResponse) {
+  const env = new SignerEnv();
+  const m = signerManager(env);
+  await m.refresh(CH, "open");
+  env.answers = [first];
+  const stop = new AbortController();
+  const end = outcomeNow(
+    m.send(CH, "x", [], false, "k", FILE, { signal: stop.signal }),
+  );
+  await env.advance(0);
+  assert.equal(env.posts().length, 1);
+  return { env, m, end, stop };
+}
+
+// Control: let "removed" through in `postRefusal`, and this fails.
+test("the owner's device is removed on the way: nothing more is posted, and only what may be there stays stored", async () => {
+  const removed = { source: "client", reason: "signer_removed" };
+  // While native encrypts
+  const env = new SignerEnv();
+  const m = signerManager(env);
+  await m.refresh(CH, "open");
+  env.onEncrypt = () => env.signer("removed");
+  await assert.rejects(m.send(CH, "x", [], false, "k", FILE), removed);
+  assert.deepEqual(env.posts(), []);
+  assert.deepEqual(env.released, env.cids);
+  assert.equal(env.storeMap.has(SEND_KEY), false);
+  assert.equal(env.views.get(CH)?.signerRemoved, true, "the composer says it");
+  m.dispose();
+  // Before a retry, straight away or after a wait
+  for (const [first, kept] of [
+    [LIMITED(), false],
+    ["transport", true],
+  ] as const) {
+    for (const waited of [false, true]) {
+      const w = await afterFirst(first);
+      if (waited) {
+        w.env.signer("unknown");
+        await w.env.advance(60_000);
+        assert.equal(w.end.value, null);
+      }
+      w.env.signer("removed");
+      if (waited) await w.m.refresh(CH, "event");
+      await w.env.advance(60_000);
+      const at = `kept: ${kept}, waited: ${waited}`;
+      const { source, reason } = w.end.value as Record<string, unknown>;
+      assert.deepEqual({ source, reason }, removed, at);
+      assert.equal(w.env.posts().length, 1, at);
+      assert.equal(w.env.storeMap.has(SEND_KEY), kept, at);
+      assert.deepEqual(w.env.released, kept ? [] : w.env.cids, at);
+      w.m.dispose();
+    }
+  }
+});
+
+// Control: treat a held POST as a lost one, and this fails.
+test("held back with nothing delivered: encrypted anew after the wait, and stopped it was not sent", async () => {
+  const w = await afterFirst(LIMITED());
+  w.env.signer("unknown");
+  await w.env.advance(10 * 60_000);
+  assert.equal(w.end.value, null);
+  assert.equal(w.env.storeMap.has(SEND_KEY), false);
+  assert.deepEqual(w.env.released, w.env.cids);
+  w.env.answers = [STALE()];
+  w.env.signer("known");
+  await w.m.refresh(CH, "event");
+  await w.env.advance(60_000);
+  assert.equal(w.end.value, "sent");
+  assert.deepEqual(w.env.posts(), w.env.cids);
+  assert.equal(w.env.cids.length, 3, "none posted twice");
+  w.m.dispose();
+
+  const s = await afterFirst(LIMITED());
+  s.env.signer("unknown");
+  await s.env.advance(60_000);
+  s.stop.abort();
+  await s.env.advance(60_000);
+  assert.equal((s.end.value as { reason?: string }).reason, "send_stopped");
+  assert.equal(s.env.posts().length, 1);
+  s.m.dispose();
+});
+
+// Control: hand on the refusal of a send in doubt as it is; post after the
+// wait whatever native says; or start without a look at what is stored: each
+// fails.
+test("held back while an earlier try may have been delivered: never called unsent, and not posted where native would not encrypt", async () => {
+  type Held = Pick<Awaited<ReturnType<typeof afterFirst>>, "env" | "m">;
+  const unknown = { source: "client", reason: "maybe_unsent" };
+  const ways: [string, (w: Held) => void][] = [
+    ["stripped", (w) => w.m.flagStripped(CH)],
+    ["closed", (w) => w.m.dispose()],
+    ["deleted", (w) => (w.env.channelInfo = () => null as never)],
+    ["no seat", (w) => (w.env.state().self_seated = false)],
+    ["verdict", (w) => (w.env.state().verdict = "not_seated")],
+    [
+      "no answer",
+      (w) => {
+        w.env.handlers.e2ee_text_state = () => {
+          throw { type: "busy" };
+        };
+      },
+    ],
+  ];
+  for (const [name, change] of ways) {
+    const w = await afterFirst("transport");
+    if (name !== "no answer") {
+      w.env.signer("unknown");
+      await w.env.advance(60_000);
+      assert.equal(w.end.value, null, name);
+      w.env.signer("known");
+    }
+    change(w);
+    if (name !== "closed") await w.m.refresh(CH, "event");
+    await w.env.advance(60_000);
+    // Without a seat it can still be looked for, and is not there. After a
+    // wait that needs a message box that is not red.
+    const looked = (waited: boolean) =>
+      name === "verdict" || (name === "no seat" && !waited);
+    const endOf = (waited: boolean) =>
+      looked(waited) ? unknown : { ...unknown, inDoubt: true };
+    assert.deepEqual(w.end.value, endOf(true), name);
+    assert.equal(w.env.posts().length, 1, name);
+    assert.equal(w.env.storeMap.has(SEND_KEY), !looked(true), name);
+    w.m.dispose();
+    if (name === "no answer") continue;
+
+    // Stored by a try before a reload, with and without a wait
+    for (const waits of [true, false]) {
+      const env = new SignerEnv();
+      env.storeMap.set(
+        SEND_KEY,
+        JSON.stringify({ nonce: CID2, encrypted: SENT_PAYLOAD }),
+      );
+      const m = signerManager(env);
+      if (waits) env.signer("unknown");
+      await m.refresh(CH, "open");
+      const send = () => outcomeNow(m.send(CH, "x", [], false, "k"));
+      const early = waits ? send() : null;
+      await env.advance(60_000);
+      if (waits) env.signer("known");
+      change({ env, m });
+      if (name !== "closed") await m.refresh(CH, "event");
+      // Without a wait the server answers for a channel that is gone, and
+      // nothing starts once the app closes
+      if ((name === "deleted" || name === "closed") && !waits) {
+        m.dispose();
+        continue;
+      }
+      const last = early ?? send();
+      await env.advance(60_000);
+      assert.deepEqual(last.value, endOf(waits), `${name}, waits: ${waits}`);
+      assert.deepEqual(env.posts(), [], name);
+      assert.equal(env.storeMap.has(SEND_KEY), !looked(waits), name);
+      m.dispose();
+    }
+  }
+  // Stopped: looked for, as ever, and never posted again
+  const w = await afterFirst("transport");
+  w.env.signer("unknown");
+  await w.env.advance(60_000);
+  w.stop.abort();
+  await w.env.advance(60_000);
+  assert.equal((w.end.value as { reason?: string }).reason, "maybe_unsent");
+  assert.equal(w.env.posts().length, 1);
+  w.m.dispose();
+});
+
+// Control: wait for the reads of others alone, and this fails.
+test("a wait nobody ends: native is asked once a minute for all of a channel's sends, the server never", async () => {
+  const env = new SignerEnv();
+  env.signer("unknown");
+  const m = signerManager(env);
+  await m.refresh(CH, "event");
+  const ends = ["a", "b"].map((k) => outcomeNow(m.send(CH, k, [], false, k)));
+  await env.advance(1_000);
+  const from = env.trace.length;
+  await env.advance(10 * SEND_WAIT_READ_MS);
+  assert.deepEqual(
+    env.trace.slice(from).filter((t) => !t.startsWith("reported ")),
+    Array.from({ length: 10 }, () => "e2ee_text_state"),
+  );
+  env.signer("known");
+  await env.advance(SEND_WAIT_READ_MS);
+  assert.deepEqual(
+    ends.map((e) => e.value),
+    ["sent", "sent"],
+  );
+  m.dispose();
+});
+
+// Control: count the answer after an encrypt also after a wait, and this
+// fails.
+test("native is asked after the last wait before a POST: another message's limit, a locked queue", async () => {
+  const env = new SignerEnv();
+  const m = signerManager(env);
+  await m.refresh(CH, "open");
+  env.answers = [ok({ type: "InSlowmode", retry_after: 600 }, 429)];
+  const stop = new AbortController();
+  silence(m.send(CH, "a", [], false, "a", undefined, { signal: stop.signal }));
+  await env.advance(0);
+  // Encrypted, and held by the first one's limit
+  const end = outcomeNow(m.send(CH, "b", [], false, "b"));
+  await env.advance(0);
+  assert.equal(env.cids.length, 2);
+  stop.abort();
+  env.signer("unknown");
+  await env.advance(20 * 60_000);
+  assert.equal(end.value, null);
+  assert.equal(env.posts().length, 1);
+  env.signer("known");
+  await m.refresh(CH, "event");
+  await env.advance(1_000);
+  assert.equal(end.value, "sent");
+  assert.deepEqual(env.posts(), [env.cids[0], env.cids[2]]);
+  m.dispose();
+});
+
+// Control: end the wait with the owner's device alone, or without a limit:
+// each fails.
+test("the new list leaves someone out: a waiting message goes once that person is out of the group, or is refused in the end", async () => {
+  for (const removed of [true, false]) {
+    const env = new SignerEnv();
+    env.signer("unknown");
+    env.onEncrypt = () => {
+      if (env.state().verdict === "roster_mismatch") {
+        throw { type: "roster_mismatch", group_id: G0, users: [PEER] };
+      }
+    };
+    const m = signerManager(env);
+    await m.refresh(CH, "event");
+    const end = outcomeNow(m.send(CH, "x", [], false, "k"));
+    await env.advance(1_000);
+    env.signer("known");
+    env.state().verdict = "roster_mismatch";
+    await m.refresh(CH, "event");
+    await env.advance(REMOVAL_WAIT_MS / 2);
+    assert.equal(end.value, null);
+    assert.deepEqual(env.posts(), []);
+    if (removed) {
+      env.signer("known");
+      await m.refresh(CH, "commit");
+      await env.advance(0);
+      assert.equal(end.value, "sent");
+      assert.equal(env.posts().length, 1);
+    } else {
+      await env.advance(REMOVAL_WAIT_MS);
+      const refused = end.value as unknown as { error?: { type?: string } };
+      assert.equal(refused?.error?.type, "roster_mismatch");
+      assert.deepEqual(env.posts(), []);
+    }
+    m.dispose();
+  }
+});
+
+// Control: post after the wait whatever the shield says; or call one in doubt
+// unsent: each fails.
+test("a wait ends with the message box closed for a failed check: nothing is posted, and only what may be there stays stored", async () => {
+  const failed = "seat_list_equivocation";
+  const ways: [string, (env: SignerEnv) => void, object][] = [
+    [
+      "the list",
+      (env) => {
+        env.handlers.e2ee_text_seat_list_verify = () => {
+          throw { type: failed, channel_id: CH };
+        };
+      },
+      { source: "native", error: { type: failed, channel_id: CH } },
+    ],
+    [
+      "servers disagree",
+      (env) => Object.assign(env, { serverConflict: () => true }),
+      { source: "client", reason: "not_allowed" },
+    ],
+    [
+      "no shield",
+      (env) =>
+        Object.assign(env, {
+          shieldServer: () => {
+            throw new Error("not there");
+          },
+        }),
+      { source: "client", reason: "not_allowed" },
+    ],
+  ];
+  for (const [what, set, refusal] of ways) {
+    for (const stored of [false, true]) {
+      const env = new SignerEnv();
+      env.signer("unknown");
+      if (stored) {
+        env.storeMap.set(
+          SEND_KEY,
+          JSON.stringify({ nonce: CID2, encrypted: SENT_PAYLOAD }),
+        );
+      }
+      const m = signerManager(env);
+      await m.refresh(CH, "event");
+      const end = outcomeNow(m.send(CH, "x", [], false, "k"));
+      await env.advance(1_000);
+      assert.equal(end.value, null);
+      set(env);
+      await m.refresh(CH, "event");
+      assert.equal(end.value, null, "still waits");
+      env.signer("known");
+      await env.advance(SEND_WAIT_READ_MS);
+      const unknown = { source: "client", reason: "maybe_unsent" };
+      assert.deepEqual(
+        end.value,
+        stored ? { ...unknown, inDoubt: true } : refusal,
+        what,
+      );
+      assert.deepEqual(env.posts(), [], what);
+      assert.equal(env.cids.length, 0);
+      assert.equal(env.storeMap.has(SEND_KEY), stored);
+      m.dispose();
+    }
+  }
+});
+
+// Control: wait for the removal only where the owner's device is unknown when
+// the send comes back, and this fails.
+test("the new list comes while a held message's files are released: it waits for the removal as well", async () => {
+  const w = await afterFirst(LIMITED());
+  w.env.signer("unknown");
+  w.env.onEncrypt = () => {
+    if (w.env.state().verdict === "roster_mismatch") {
+      throw { type: "roster_mismatch", group_id: G0, users: [PEER] };
+    }
+  };
+  w.env.attachments.release = async (_channelId, cid) => {
+    w.env.released.push(cid);
+    w.env.signer("known");
+    w.env.state().verdict = "roster_mismatch";
+    await w.m.refresh(CH, "event");
+    return 1;
+  };
+  await w.env.advance(REMOVAL_WAIT_MS / 2);
+  assert.equal(w.end.value, null);
+  assert.deepEqual(w.env.released, [w.env.cids[0]]);
+  w.env.signer("known");
+  await w.m.refresh(CH, "commit");
+  await w.env.advance(1_000);
+  assert.equal(w.end.value, "sent");
+  assert.equal(w.env.posts().length, 2);
+  w.m.dispose();
+});
+
+// Control: read on in a channel that is gone, or leave its sends waiting: each
+// fails.
+test("a deleted channel ends its waits and the read once a minute", async () => {
+  for (const how of ["closed", "forgotten", "neither"]) {
+    const env = new SignerEnv();
+    env.signer("unknown");
+    const m = signerManager(env);
+    await m.refresh(CH, "event");
+    const end = outcomeNow(m.send(CH, "x", [], false, "k"));
+    await env.advance(1_000);
+    env.channelInfo = () => null as never;
+    const from = env.trace.length;
+    if (how === "closed") m.close(CH);
+    if (how === "forgotten") m.forgetChannel(CH);
+    await env.advance(how === "neither" ? SEND_WAIT_READ_MS : 0);
+    assert.deepEqual(
+      end.value,
+      { source: "client", reason: "invalid_channel" },
+      how,
+    );
+    await env.advance(60 * 60_000);
+    assert.deepEqual(env.trace.slice(from), [], how);
+    m.dispose();
+  }
+  // Only left: the wait goes on
+  const env = new SignerEnv();
+  env.signer("unknown");
+  const m = signerManager(env);
+  await m.refresh(CH, "event");
+  const end = outcomeNow(m.send(CH, "x", [], false, "k"));
+  await env.advance(1_000);
+  m.close(CH);
+  await env.advance(SEND_WAIT_READ_MS);
+  assert.equal(end.value, null);
+  m.dispose();
+});
+
+// Control: forget what a recovery held back, and this fails.
+test("a retry in doubt that this device's recovery held back is looked for, not posted", async () => {
+  const env = new SignerEnv();
+  env.storeMap.set(
+    SEND_KEY,
+    JSON.stringify({ nonce: CID2, encrypted: SENT_PAYLOAD }),
+  );
+  const m = signerManager(env);
+  await m.refresh(CH, "open");
+  env.state().recovery_pending = true;
+  await m.refresh(CH, "event");
+  const held = outcomeNow(m.send(CH, "x", [], false, "k"));
+  await env.advance(0);
+  assert.equal(waitsForRecovery(toProtectedSendError(held.value)), true);
+  delete env.state().recovery_pending;
+  await m.refresh(CH, "event");
+  const end = outcomeNow(m.send(CH, "x", [], false, "k"));
+  await env.advance(60_000);
+  assert.deepEqual(end.value, { source: "client", reason: "maybe_unsent" });
+  assert.deepEqual(env.posts(), []);
+  m.dispose();
+});
+
+// Control: wait for native's answer without the signal, and this fails.
+test("stopped while native does not answer before the POST: the send ends, unsent", async () => {
+  const env = new SignerEnv();
+  const m = signerManager(env);
+  await m.refresh(CH, "open");
+  env.onEncrypt = () => {
+    env.handlers.e2ee_text_state = () => new Promise(() => undefined) as never;
+  };
+  const stop = new AbortController();
+  const end = outcomeNow(
+    m.send(CH, "x", [], false, "k", undefined, { signal: stop.signal }),
+  );
+  await env.advance(1_000);
+  assert.equal(end.value, null);
+  stop.abort();
+  await env.advance(0);
+  const stopped = end.value as unknown as { reason?: string } | null;
+  assert.equal(stopped?.reason, "send_stopped");
+  assert.deepEqual(env.posts(), []);
+  assert.equal(env.storeMap.has(SEND_KEY), false);
   m.dispose();
 });

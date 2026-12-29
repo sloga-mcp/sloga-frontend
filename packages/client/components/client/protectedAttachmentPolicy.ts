@@ -309,6 +309,8 @@ export const PROTECTED_FILE_STATES = [
   "not_ready",
   "downloads_frozen",
   "deleted",
+  // its Protected server is over: the server deletes them, but not at once
+  "deleting",
 ] as const;
 
 export type ProtectedFileState = (typeof PROTECTED_FILE_STATES)[number];

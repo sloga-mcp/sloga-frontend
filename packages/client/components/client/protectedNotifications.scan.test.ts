@@ -166,6 +166,44 @@ test("N1 a protected row is recognised by `encrypted` or by its channel", () => 
   assert.equal(isProtectedRow(message(), ["other"]), false);
 });
 
+/** `isRefusedRow` from the worker, over a client that holds `pinned`. */
+function isRefusedRow(
+  msg: ReturnType<typeof message>,
+  pinned: string[],
+): boolean {
+  const fn = run(
+    `${moduleFunction("isRefusedRow")}\nreturn isRefusedRow;`,
+    {},
+  ) as (m: unknown, c: unknown) => boolean;
+  return fn(msg, { isInPinnedServer: (id: string) => pinned.includes(id) });
+}
+
+test("N1 a readable row of a Protected server is refused, an encrypted one isn't", () => {
+  // Control: `isRefusedRow` returning false -> the first line fails
+  assert.equal(isRefusedRow(message(), ["c1"]), true);
+  assert.equal(
+    isRefusedRow(message({ encrypted: { ciphertext: "x" } }), ["c1"]),
+    false,
+  );
+  assert.equal(isRefusedRow(message(), ["other"]), false);
+});
+
+test("N1 a refused row leaves onMessage before the sound and the payload", () => {
+  // Control: the worker without the early return fails here
+  const onMessage = between(
+    SRC,
+    "  async function onMessage(message: Message) {",
+    "\n  /**\n   * Handle incoming voice call",
+  );
+  const left = onMessage.indexOf(
+    "if (isRefusedRow(message, receiver)) return;",
+  );
+  assert.ok(left > onMessage.lastIndexOf("await conversationE2EEMode"));
+  assert.ok(left < onMessage.indexOf("const policy"));
+  assert.ok(left < onMessage.indexOf("const titleFor"));
+  assert.ok(left < onMessage.search(/playSound|showNotification|showToast/));
+});
+
 test("N1 onMessage decides the row on the receiving client, before the policy", () => {
   const onMessage = between(
     SRC,

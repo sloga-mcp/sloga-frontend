@@ -134,7 +134,9 @@ export function useDraftRetry(props: Props): () => void {
       const high = humanFileSize(E2EE_CHUNKED_THRESHOLD);
       return t`Files larger than ${low} and up to ${high} can't be sent in this channel.`;
     }
-    return attachRefusalCopy(decision);
+    return attachRefusalCopy(decision, {
+      sharedPool: props.channel.inPinnedServer,
+    });
   }
 
   /**

@@ -403,7 +403,9 @@ test("O7: non-protected source is byte-identical to 7a1e03ca", () => {
         "",
       ],
       [
-        gated('props.channel.type === "TextChannel"'),
+        gated(
+          '!inProtectedServer() &&\n          props.channel.type === "TextChannel"',
+        ),
         '      <Show when={props.channel.type === "TextChannel" && canManageChannel()}>\n',
       ],
       [
@@ -415,7 +417,7 @@ test("O7: non-protected source is byte-identical to 7a1e03ca", () => {
         "",
       ],
       [
-        "  const canConfigureAfk = () =>\n    !typeTogglesHidden() &&\n    props.channel.isVoice &&\n    !!props.channel.serverId &&\n    canManageServer();\n",
+        "  const canConfigureAfk = () =>\n    !typeTogglesHidden() &&\n    !inProtectedServer() &&\n    props.channel.isVoice &&\n    !!props.channel.serverId &&\n    canManageServer();\n",
         "  const canConfigureAfk = () =>\n    props.channel.isVoice && !!props.channel.serverId && canManageServer();\n",
       ],
     ],
@@ -427,6 +429,12 @@ test("O7: non-protected source is byte-identical to 7a1e03ca", () => {
       [
         "\n  /**\n   * The info form's save.",
         "      throw error;\n    }\n  }\n",
+      ],
+      // The line that stands in place of the call encryption mode in a
+      // Protected server. The test for one is in the first cut.
+      [
+        "      <Show when={inProtectedServer() && props.channel.isVoice}>\n",
+        "        </Text>\n      </Show>\n\n",
       ],
       // The call encryption mode came after the checkpoint. It is not a
       // protected addition, so it is taken out whole, like one: its state

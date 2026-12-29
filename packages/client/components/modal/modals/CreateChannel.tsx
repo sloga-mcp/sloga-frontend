@@ -48,10 +48,26 @@ import {
 import { useModals } from "..";
 import { Modals } from "../types";
 
+import { CreateProtectedChannel } from "./CreateProtectedChannel";
+
 /**
- * Modal to create a new server channel
+ * Modal to create a new server channel. A Protected server has its own,
+ * also when the app learns that it is one while this is open.
  */
 export function CreateChannelModal(
+  props: DialogProps & Modals & { type: "create_channel" },
+) {
+  return (
+    <Show
+      when={props.server.protectedMode}
+      fallback={<CreateOrdinaryChannel {...props} />}
+    >
+      <CreateProtectedChannel {...props} />
+    </Show>
+  );
+}
+
+function CreateOrdinaryChannel(
   props: DialogProps & Modals & { type: "create_channel" },
 ) {
   const { t } = useLingui();

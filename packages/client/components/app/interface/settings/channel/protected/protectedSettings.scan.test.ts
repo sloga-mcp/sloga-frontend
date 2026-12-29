@@ -492,8 +492,15 @@ describe("protected channel settings (C11)", () => {
     // Rendering: the unknown line for a null slot cap, never seatsUsed(…, 0).
     assert.match(
       LIST_BODY,
-      /\{slotCap\(\) === null\s*\? unknownCapLine\(used\(\)\)\s*: settingsCopy\.seatsUsed\(used\(\), slotCap\(\)!\)\}/,
+      /const cap = slotCap\(\);\s*return cap === null\s*\? unknownCapLine\(used\(\)\)\s*: settingsCopy\.seatsUsed\(used\(\), cap\);/,
     );
+    // The server's cap is never read as the channel's own
+    assert.match(
+      LIST_BODY,
+      /const usedLine = \(\) => \{\s*if \(props\.channel\.server\?\.protectedMode\) return seatCopy\.inChannel\(used\(\)\);/,
+    );
+    assert.match(LIST_BODY, />\s*\{usedLine\(\)\}\s*<\/span>/);
+    assert.equal(LIST_BODY.split("settingsCopy.seatsUsed(").length, 2);
     assert.match(
       LIST_BODY,
       /const slotCap = \(\) => seatCount\(props\.seats\.slot_cap\);/,
@@ -540,7 +547,7 @@ describe("protected channel settings (C11)", () => {
       block,
       /onPress=\{\(\) => setConfirmId\(null\)\}\s*>\s*<Trans>Cancel<\/Trans>/,
     );
-    assert.match(block, /\{removeConfirmLine\(who\(\)\.name\)\}/);
+    assert.match(block, /\{removeConfirmLine\(who\(\)\.inText\)\}/);
     // The row's Remove only arms the confirm.
     assert.match(
       LIST_BODY,
@@ -688,8 +695,13 @@ describe("protected channel settings (C11)", () => {
     // as authority_needs_v2, replaces the catch-all notice).
     assert.match(
       PAGE_BODY,
-      /return errorUiCopy\(ui, \{ removedUserNames: displayNames, failure: err \}\);/,
+      /return errorUiCopy\(ui, \{\s*removedUserNames: displayNames,\s*signing,\s*failure: err,\s*sharedPool: props\.channel\.server\?\.protectedMode === true,\s*\}\);/,
     );
+    // Only the grant and the discard sign nothing
+    assert.equal((PAGE_BODY.match(/errorText\(err, false\)/g) ?? []).length, 2);
+    for (const fn of ["staffGrantFirst", "discard"]) {
+      assert.match(pageFn(fn), /setError\(errorText\(err, false\)\);/, fn);
+    }
     assert.equal(
       (PAGE_BODY.match(/\berrorUiCopy\(/g) ?? []).length,
       1,
@@ -1339,7 +1351,7 @@ describe("protected channel settings (C11)", () => {
     assert.doesNotMatch(block, /who\(\)\.name/, "the id fallback");
     assert.match(
       LIST_BODY,
-      /const known = member\?\.displayName \?\? user\?\.displayName \?\? null;/,
+      /const labels = shownLabels\(member\?\.displayName \?\? user\?\.displayName, user\);\s*const known = labels\.name;/,
     );
   });
 
@@ -1516,12 +1528,14 @@ describe("protected channel settings (C11)", () => {
       /const askReason = \(\) => stored\(\)\?\.reasonRequired === true;/,
     );
     // Every S2 failure goes through errorText (one errorUiCopy, S8).
-    for (const name of ["resignDevices", "discard"]) {
-      assert.match(
-        pageFn(name),
-        /\} catch \(err\) \{\s*(?:\/\/[^\n]*\s*)?setError\(errorText\(err\)\);/,
-        name,
-      );
+    // The discard signs nothing, and says so.
+    for (const [name, call] of [
+      ["resignDevices", "setError(errorText(err));"],
+      ["discard", "setError(errorText(err, false));"],
+    ]) {
+      const [, after = ""] = pageFn(name).split("} catch (err) {");
+      const first = after.replace(/^\s*\/\/[^\n]*/, "").trimStart();
+      assert.ok(first.startsWith(call), name);
     }
   });
 
@@ -1650,7 +1664,7 @@ describe("protected channel settings (C11)", () => {
       "utf8",
     );
     const shared = [
-      "Unknown member",
+      "Unknown user",
       "Released seats",
       "Counts toward the seat limit until ${until}",
       "People on your signed list who no longer have seats: ${count}",
@@ -2187,5 +2201,24 @@ describe("protected channel settings (C11)", () => {
     );
     // Never a styled() wrapper around the component.
     assert.doesNotMatch(PAGE, /styled\(\s*Button\b/);
+  });
+
+  test("S39 every name on the page has the @username with it, and wraps", () => {
+    const line = "<AccountLine username={who().username}";
+    // Seated and removed by the server: the id where no username is known
+    assert.equal(LIST_BODY.split(`${line} id={who().id} />`).length - 1, 2);
+    // Released
+    assert.equal(LIST_BODY.split(`${line} />`).length - 1, 1);
+    assert.equal(LIST_BODY.match(/<RowName>/g)?.length, 3);
+    // Sentences: who loses the seat, and who is left off
+    assert.match(LIST_BODY, /removeConfirmLine\(who\(\)\.inText\)/);
+    assert.match(LIST_BODY, /ids\.map\(\(id\) => person\(id\)\.inText\)/);
+    assert.match(LIST_BODY, /inText: namedAccount\(labels\) \?\? userId,/);
+    assert.match(
+      PAGE_BODY,
+      /return namedAccount\(\s*shownLabels\(member\?\.displayName \?\? user\?\.displayName, user\),?\s*\);/,
+    );
+    assert.doesNotMatch(LIST, /nowrap/i);
+    assert.match(LIST, /const RowName = [\s\S]{0,80}?overflowWrap: "anywhere"/);
   });
 });

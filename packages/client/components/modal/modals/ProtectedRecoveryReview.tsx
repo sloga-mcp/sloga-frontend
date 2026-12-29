@@ -7,7 +7,7 @@ import { styled } from "styled-system/jsx";
 import { useClient } from "@revolt/client";
 import { recoveryReviewCopy } from "@revolt/client/protectedCopy";
 import {
-  recoveryLabel,
+  recoveryDeviceLabel,
   recoveryLabels,
   recoverySharedLabels,
 } from "@revolt/client/protectedRecoveryLabels";
@@ -62,7 +62,7 @@ export function ProtectedRecoveryReviewModal(
   const sections = recoverySections(people, review.held_version !== undefined);
   const shared = recoverySharedLabels([...people, ...missing]);
   const lowerThan = recoveryLowerThan(review);
-  const signerName = recoveryLabel(
+  const signerName = recoveryDeviceLabel(
     devices.find((d) => d.deviceId === review.signer_device_id)?.name ?? null,
   );
 
@@ -465,6 +465,9 @@ const PersonId = styled("span", {
   base: {
     fontSize: "0.7rem",
     fontFamily: "monospace",
+    // It fits one line on a phone; where it doesn't, the lines share it
+    letterSpacing: "normal",
+    textWrap: "balance",
     overflowWrap: "anywhere",
     userSelect: "text",
     color: "var(--md-sys-color-on-surface-variant)",

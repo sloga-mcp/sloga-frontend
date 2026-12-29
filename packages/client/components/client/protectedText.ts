@@ -87,6 +87,21 @@ import {
 } from "./protectedRouter.ts";
 import { nativeHistoryInput, ulidTimeMs } from "./protectedRowPolicy.ts";
 import {
+  type ForcedLeaves,
+  type UnknownOwner,
+  CLAIM_TARGETS_MAX,
+  ClaimBudget,
+  RequestPacer,
+  forcedLeave,
+  forcedLeaveJoined,
+  forcedLeaveRetry,
+  parseForcedLeaves,
+  rejoinStep,
+  snapshotWork,
+} from "./protectedServerPolicy.ts";
+import type { ServerSnapshot } from "./protectedServerTypes.ts";
+import { KeyedQueue } from "./protectedServers.ts";
+import {
   type HistoryOwnerNoticeKind,
   computeShieldState,
   historyFloorNotice,
@@ -97,10 +112,12 @@ import {
 } from "./protectedShield.ts";
 import { TextIdIndex, textGroupId } from "./protectedTextIds.ts";
 import {
+  type HeldInDoubt,
   type RowOps,
   type WalkAnswer,
   type WalkBatch,
   blobListKey,
+  hasStoredSend,
   newWalkBatch,
   parseStoredBlobIds,
   plainRowInput,
@@ -119,6 +136,7 @@ import {
   type SendAction,
   type SendContext,
   type SendTrigger,
+  type StoredJoinRequest,
   type StoredWelcome,
   type SubmitAction,
   type SubmitContext,
@@ -338,6 +356,32 @@ export const PROTECTED_REFUSAL_PACE_KEY_PREFIX =
   "protected-welcome-refusal-pace:";
 
 /**
+ * Storage key prefix (`<prefix><userId>:<channelId>`) of how often a channel
+ * made this device leave and join again, so neither a reload nor a manager
+ * rebuild starts the count over. Counts and times only.
+ */
+export const PROTECTED_FORCED_LEAVE_KEY_PREFIX = "protected-forced-leaves:";
+/**
+ * Since when a channel's owner device is not known here:
+ * `protected-owner-unknown:<user>:<channel>`. Kept, or every restart would
+ * begin the wait before the confirmation again.
+ */
+export const PROTECTED_OWNER_UNKNOWN_KEY_PREFIX = "protected-owner-unknown:";
+
+/** How soon, and at last how often, a first list's server is asked about. */
+export const SERVER_KNOWN_ASK_MS = 1_000;
+export const SERVER_KNOWN_ASK_MAX_MS = 10_000;
+
+/** Join requests that arrive within this long are served together. */
+export const ADMIT_COLLECT_MS = 250;
+
+/** Between two channels of one place in a server's queue. */
+export const SERVER_PASS_GAP_MS = 750;
+
+/** After news about a server's owner devices, its channels are read again. */
+export const SERVER_REREAD_COALESCE_MS = 250;
+
+/**
  * FXP F-L6 (MJ-1): the e2ee bridge caches the own-device listing this long
  * (`#protectedOwnListing`) and serves the cached one when a refresh fails;
  * an entry older than this was served after a failed fetch.
@@ -364,6 +408,15 @@ const REFUSAL_GRANT_REASONS: readonly TextRefreshReason[] = [
  * fresh leaf citing it, and native poisons the group on this device.
  */
 export const JOIN_ADMIT_WINDOW_MS = 60_000;
+
+/** Times native is asked for the state before a message POST. */
+export const POST_READ_TRIES = 5;
+
+/** How often native, never the server, is asked again while sends wait. */
+export const SEND_WAIT_READ_MS = 60_000;
+
+/** The most a send waits for the removals of the list it waited for. */
+export const REMOVAL_WAIT_MS = 120_000;
 
 /** Decrypted views remembered for cache-restore re-requests. */
 const VIEW_CACHE_MAX = 5_000;
@@ -592,6 +645,15 @@ function clientFailure(reason: string): TextFlowFailure {
   return { source: "client", reason };
 }
 
+/** One device's place in one group, as a claim names it. */
+function claimKey(r: {
+  group_id: string;
+  user_id: string;
+  device_id: string;
+}): string {
+  return `${r.group_id}:${r.user_id}:${r.device_id}`;
+}
+
 /**
  * S7 C9: `port` with only `invoke` replaced, for the owner and message
  * flows, so their commands (the per-message decrypt included) pass the
@@ -646,6 +708,40 @@ function ownDevicesOf(listing: readonly unknown[]): RecoveryOwnDevice[] | null {
 }
 
 const DISPOSED: TextFlowFailure = { source: "client", reason: "disposed" };
+/** An earlier try may have been delivered: "may not have been sent". */
+const OUTCOME_UNKNOWN: HeldInDoubt = {
+  source: "client",
+  reason: "maybe_unsent",
+  inDoubt: true,
+};
+/** Has the send flow look for a message and never post it. */
+const LOOK_ONLY = new AbortController();
+LOOK_ONLY.abort();
+
+/** The `error` of every `signerPending`, which tells it from native's own. */
+const signerPendings = new WeakSet<object>();
+
+/**
+ * Nothing was sent, as the list's owner device isn't known here yet: the
+ * answer a channel being recovered gives, so the message or file waits.
+ */
+function signerPending(channelId: string): TextFlowFailure {
+  const error = { type: "recovery_pending", channel_id: channelId } as const;
+  signerPendings.add(error);
+  return { source: "native", error };
+}
+
+function isClientReason(err: unknown, reason: string): boolean {
+  return isFlowFailure(err) && err.source === "client" && err.reason === reason;
+}
+
+function isRecovering(err: unknown): boolean {
+  return nativeErrorOf(err)?.type === "recovery_pending";
+}
+
+function isSignerPending(err: unknown): boolean {
+  return isRecord(err) && isRecord(err.error) && signerPendings.has(err.error);
+}
 
 function isDisposed(e: unknown): boolean {
   return isFlowFailure(e) && e.source === "client" && e.reason === "disposed";
@@ -1137,7 +1233,7 @@ interface ChannelRec {
   refreshAgain: boolean;
   /** FX-J2 NEW-5: the strongest reason of the calls coalesced meanwhile. */
   refreshAgainReason: TextRefreshReason | null;
-  removalInFlight: boolean;
+  removalRun: Promise<void> | null;
   /** The in-flight Update; later callers await it (W4b audit M1). */
   updating: Promise<void> | null;
   successorInFlight: boolean;
@@ -1257,6 +1353,12 @@ interface ChannelRec {
   historyUpdateTries: Map<string, number>;
   /** State reads native answered; a failed one keeps the state before it. */
   stateReads: number;
+  /** The next state read, for the sends that wait on one. */
+  stateWait: Deferred | null;
+  /** The one refresh of a wait for the owner device was asked for. */
+  signerAsked: boolean;
+  /** Sends that may have been delivered and were not found yet, by key. */
+  lookFirst: Set<string>;
   /** S4 (R-W4-41): an own Update of `#historyUpdateOwed` is running. */
   historyUpdateBusy: boolean;
   /**
@@ -1313,6 +1415,25 @@ interface ChannelRec {
   groupReadPending: boolean;
   /** Its reads in a row that got no answer. */
   groupReadTries: number;
+  /** Live join requests of a Protected server's channel, not served yet. */
+  admitWaiting: StoredJoinRequest[];
+  admitCollecting: boolean;
+  /** Leaves the server's data caused (`#noteForcedLeave`); null: none. */
+  forcedLeaves: ForcedLeaves | null;
+  /** The timer that joins again after such a wait runs. */
+  rejoinTimer: boolean;
+  /**
+   * Since when the channel's owner device is one this device does not know
+   * as an owner of the server; null while it is known.
+   */
+  ownerUnknownSinceMs: number | null;
+  /**
+   * That time is from before this start, and no list was judged since: it
+   * neither ends nor counts until one is.
+   */
+  ownerUnknownStored: boolean;
+  /** Native said that device was removed. */
+  ownerRemoved: boolean;
 }
 
 type ProcessResult = "ok" | "held" | "parked" | "dropped";
@@ -1431,6 +1552,19 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
    * admissions into that group until its `retry_after` (never a notice).
    */
   readonly #claimHold = new Map<string, number>();
+  /** Claims of Protected servers' channels, under the login's one limit. */
+  readonly #claimPacer = new RequestPacer();
+  /** The same claims, counted per device and per person. */
+  readonly #claimBudget = new ClaimBudget();
+  /** Devices the server allows no claim for yet (`claimKey`), until when. */
+  readonly #targetHold = new Map<string, number>();
+  /** Channels whose first list waits for `seatListServer` to be known. */
+  readonly #serverWaiting = new Set<string>();
+  #serverWaitRuns = false;
+  /** Since when the server says it can't read a channel, per server. */
+  readonly #unreadable = new Map<string, ReadonlyMap<string, number>>();
+  /** What a batch claimed for the admission about to run; null: refused. */
+  readonly #claimedEarly = new Map<string, MlsClaimedKeyPackage | null>();
   readonly #firstSightQueue: { rec: ChannelRec; groupOnly: boolean }[] = [];
   #firstSightRunning = false;
   #firstSightWindowStart = 0;
@@ -1477,6 +1611,9 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     string,
     { row: ProtectedMessageRow; live: boolean }
   >();
+  /** Servers whose channels are about to be read again. */
+  readonly #serverRereads = new Set<string>();
+  readonly #serverQueue = new KeyedQueue(2, (id) => this.#serverPass(id));
   /** S4: owner toasts raised this session (`kind:channel:holder`). */
   readonly #ownerToasted = new Set<string>();
   /** S4: new epoch rows since the last backup refresh request. */
@@ -1629,6 +1766,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       rec.historyUpdateTries.clear();
     }
     this.#firstSightQueue.length = 0;
+    this.#serverQueue.close();
     this.#walkPending.clear();
     this.#rows.clear();
     this.#floorRefused.clear();
@@ -1648,6 +1786,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     if (rec) {
       rec.historyEpoch = null;
       rec.historyLineKept = null;
+      this.#endStateWait(rec);
     }
     this.#dropHistoryLines([this.#historyEpochKeyOf(channelId)]);
   }
@@ -1732,6 +1871,8 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
           rec.stripped = true;
           this.#log("warn", "flag stripped", { channelId });
         }
+        // A waiting send is refused now
+        this.#endStateWait(rec);
         // S4: the channel left the protected set: its pending link duties,
         // PUT retries and walk stop. A restored flag starts from new ones.
         rec.historyCtl.abort();
@@ -1747,6 +1888,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     if (rec.openCtl === null) {
       const ctl = new AbortController();
       rec.openCtl = ctl;
+      this.#serverQueue.first(channelId);
       this.#background(this.#intervalLoop(rec, ctl.signal));
     }
     // Opening is the manual retry of a stalled join (design 9.1 6d); the
@@ -1778,6 +1920,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     if (!rec) return;
     rec.openCtl?.abort();
     rec.openCtl = null;
+    if (this.#gone(rec)) this.#endStateWait(rec);
   }
 
   stateOf(channelId: string): ManagerState | null {
@@ -3155,7 +3298,10 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       this.#retryUnheld(channelId);
       return;
     }
-    if (rec.refreshing || rec.manualPending) return;
+    // A person's retry also ends a wait after forced leaves. The refresh then
+    // runs even beside one that has already passed the join.
+    const granted = this.#grantRejoin(rec);
+    if ((rec.refreshing || rec.manualPending) && !granted) return;
     this.#resetLeafMissing(rec, "manual");
     rec.manualPending = true;
     this.#background(
@@ -3186,6 +3332,11 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
    * S3: `send` encrypts `files` into the envelope and posts their ids.
    * `opts.signal` stops it (`encryptAndSend`): nothing is encrypted or posted
    * after it fires; after a post of unknown outcome the send is confirmed.
+   *
+   * While the list's owner device isn't known here the send waits and goes on
+   * by itself. Stopped meanwhile, it goes to the flow, which ends it. One that
+   * an earlier try may have delivered is only looked for after a wait: it may
+   * have been deleted since, and a second POST would bring it back.
    */
   readonly sendsFiles = true as const;
 
@@ -3199,29 +3350,76 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     opts?: ProtectedSendOptions,
   ): Promise<ProtectedSendOutcome> {
     const rec = await this.#register(channelId);
-    if (rec.stripped) throw clientFailure("flag_stripped");
-    this.#refuseWhileRecovering(rec);
     let rest: [ProtectedSendFiles?, ProtectedSendOptions?] = [];
     if (opts !== undefined) rest = [files, opts];
     else if (files !== undefined) rest = [files];
     let out: ProtectedSendOutcome;
-    try {
-      out = await this.#deps.messages.encryptAndSend(
-        this,
-        this.#flowPort,
-        channelId,
-        text,
-        replies,
-        silent,
-        key,
-        ...rest,
-      );
-    } catch (err) {
-      // W4d X#5: the DS holds no leaf of this device: wipe and rejoin.
-      if (isNotMemberRefusal(err)) {
-        this.#background(this.#leaveNotMember(rec));
+    // An earlier try may have been delivered: its bytes are stored, and "not
+    // sent" is never said of it.
+    let inDoubt =
+      this.#hasOwnerSigner(rec) && hasStoredSend(this.#port, channelId, key);
+    if (inDoubt && rec.native === null) {
+      await this.#readState(rec);
+      inDoubt = this.#hasOwnerSigner(rec);
+    }
+    let held = false;
+    let waited = false;
+    const resumed = rec.lookFirst.delete(key);
+    for (;;) {
+      const stopped = opts?.signal?.aborted === true;
+      let asked = false;
+      let look = false;
+      try {
+        if (rec.stripped) throw clientFailure("flag_stripped");
+        this.#refuseWhileRecovering(rec);
+        this.#refuseSignerRemoved(rec);
+        const waits = !stopped && (held || this.#signerUnknown(rec));
+        if ((waits || waited) && this.#gone(rec)) {
+          throw clientFailure("invalid_channel");
+        }
+        if (waits) {
+          held = false;
+          waited = true;
+          await this.#sendsAgain(rec, opts?.signal);
+          continue;
+        }
+        if (waited && !stopped) this.#refuseAfterWait(rec);
+        look = inDoubt && (waited || resumed || !this.#sendable(rec));
+        if (look) rest = [files, { ...opts, signal: LOOK_ONLY.signal }];
+        asked = true;
+        out = await this.#deps.messages.encryptAndSend(
+          this,
+          this.#flowPort,
+          channelId,
+          text,
+          replies,
+          silent,
+          key,
+          ...rest,
+        );
+        break;
+      } catch (err) {
+        if (asked && !look) inDoubt = isRecord(err) && err.inDoubt === true;
+        // Held back by `postRefusal` or before the encrypt
+        if (isSignerPending(err)) {
+          held = true;
+          continue;
+        }
+        if (inDoubt && !isClientReason(err, "maybe_unsent")) {
+          rec.lookFirst.add(key);
+          // Tried again by itself when the recovery is over
+          if (!asked && !waited && isRecovering(err)) throw err;
+          if (isClientReason(err, "signer_removed")) {
+            throw { ...(err as TextFlowFailure), inDoubt } as HeldInDoubt;
+          }
+          throw OUTCOME_UNKNOWN;
+        }
+        // W4d X#5: the DS holds no leaf of this device: wipe and rejoin.
+        if (isNotMemberRefusal(err)) {
+          this.#background(this.#leaveNotMember(rec));
+        }
+        throw err;
       }
-      throw err;
     }
     // W4d X#4 (replaces the D22 typed-plaintext shortcut): the own view
     // comes from ONE native decrypt of the delivered row (live: false),
@@ -3561,6 +3759,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       return;
     }
     if (rec.join) return (rec.join as JoinState).promise;
+    if (!this.#mayRejoin(rec)) throw clientFailure("rejoin_held");
     const js: JoinState = {
       promise: Promise.resolve(),
       welcome: deferred(),
@@ -3607,7 +3806,180 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
    */
   refuseWhileRecovering(channelId: string): void {
     const rec = this.#channels.get(channelId);
-    if (rec !== undefined) this.#refuseWhileRecovering(rec);
+    if (rec === undefined) return;
+    this.#refuseWhileRecovering(rec);
+    this.#refuseSignerRemoved(rec);
+    if (this.#signerUnknown(rec)) {
+      this.#askForSigner(rec);
+      throw signerPending(channelId);
+    }
+  }
+
+  /**
+   * The channel's list was signed by an owner device that was removed since:
+   * nothing is sent there until the owner repaired it. Reading, catching up
+   * and letting devices in go on, which the repair may need.
+   */
+  #refuseSignerRemoved(rec: ChannelRec): void {
+    if (rec.native?.owner_signer === "removed") {
+      throw clientFailure("signer_removed");
+    }
+  }
+
+  /**
+   * The owner's new device is confirmed and its list isn't in yet. The new
+   * list may leave out people the old one names, so nothing new is sent until
+   * it is here. Everything that brings it goes on.
+   */
+  #signerUnknown(rec: ChannelRec): boolean {
+    return rec.native?.owner_signer === "unknown";
+  }
+
+  /**
+   * Whether that can be so at all: only in a channel of a Protected server,
+   * or in one not read yet that may be.
+   */
+  #hasOwnerSigner(rec: ChannelRec): boolean {
+    if (rec.native !== null) return rec.native.owner_signer !== undefined;
+    return (
+      this.#inProtectedServer(rec.id) ||
+      this.#port.seatListServer?.(rec.id) === "not_yet"
+    );
+  }
+
+  /** What native takes a message for, as last read. */
+  #sendable(rec: ChannelRec): boolean {
+    return rec.native?.verdict === "ok" && rec.native.self_seated;
+  }
+
+  /** The channel was deleted, or this person is no longer shown it. */
+  #gone(rec: ChannelRec): boolean {
+    return this.#port.channelInfo(rec.id) === null;
+  }
+
+  /**
+   * What closes the message box refuses a message that waited, too: a list
+   * that failed its check or servers that disagree. A person left in the group
+   * is native's to refuse.
+   */
+  #refuseAfterWait(rec: ChannelRec): void {
+    const shield = this.#shieldOf(rec);
+    const red =
+      shield === null ||
+      (shield === "unverified" && rec.native?.verdict !== "roster_mismatch");
+    if (!red && !this.#serverConflict(rec.id)) return;
+    const loud: readonly string[] = [
+      ...SHIELD_LOUD_SEAT_LIST_ERRORS,
+      ...SHIELD_LOUD_GROUP_ERRORS,
+    ];
+    const type = [rec.seatListError, this.#shownGroupError(rec)].find(
+      (tag) => tag !== null && loud.includes(tag),
+    );
+    throw type
+      ? toFailure({ type, channel_id: rec.id })
+      : clientFailure("not_allowed");
+  }
+
+  /** One refresh for a whole wait; later ones come with the usual reads. */
+  #askForSigner(rec: ChannelRec): void {
+    if (rec.signerAsked) return;
+    rec.signerAsked = true;
+    this.#background(this.refresh(rec.id, "send_refused"));
+  }
+
+  /**
+   * The next state read, whoever makes it; one of its own when none comes for
+   * a while, so that no wait hangs on a missed event.
+   */
+  #nextState(rec: ChannelRec): Promise<void> {
+    if (rec.stateWait !== null) return rec.stateWait.promise;
+    const next = deferred();
+    rec.stateWait = next;
+    this.#background(
+      this.#sleep(SEND_WAIT_READ_MS).then(async () => {
+        if (rec.stateWait !== next) return;
+        if (!this.#gone(rec)) await this.#readState(rec);
+        // A read that failed ends this turn as well
+        if (rec.stateWait === next) this.#endStateWait(rec);
+        this.#emit(rec);
+      }),
+    );
+    return next.promise;
+  }
+
+  #endStateWait(rec: ChannelRec): void {
+    rec.stateWait?.resolve();
+    rec.stateWait = null;
+  }
+
+  /**
+   * Until waiting sends can go on, or have to be refused, or `stop` fires.
+   * The new list may leave people out: native takes nothing before they are
+   * out of the group, so that is waited for too, a limited time.
+   */
+  async #sendsAgain(rec: ChannelRec, stop?: AbortSignal): Promise<void> {
+    if (this.#signerUnknown(rec)) this.#askForSigner(rec);
+    const over = deferred();
+    const ends = [this.#abort.signal, ...(stop ? [stop] : [])];
+    for (const s of ends) s.addEventListener("abort", over.resolve);
+    let removal: Promise<void> | null = null;
+    let late = false;
+    try {
+      while (!late && !ends.some((s) => s.aborted)) {
+        if (rec.stripped || this.#gone(rec)) break;
+        if (!this.#signerUnknown(rec)) {
+          if (rec.native?.verdict !== "roster_mismatch") break;
+          if (rec.native.owner_signer === "removed") break;
+          removal ??= this.#sleep(REMOVAL_WAIT_MS).then(
+            () => {
+              late = true;
+            },
+            () => undefined,
+          );
+        }
+        await Promise.race([
+          this.#nextState(rec),
+          over.promise,
+          ...(removal ? [removal] : []),
+        ]);
+      }
+    } finally {
+      for (const s of ends) s.removeEventListener("abort", over.resolve);
+    }
+    this.#checkAlive();
+  }
+
+  /**
+   * `SendOps`: asked right before every message POST, so a first one, a
+   * repeated one and one stored before a reload alike. Native is asked anew:
+   * a confirmation or a removal changes its answer at once, the state held
+   * here only with the next read. Asked a few times; an answer that does not
+   * come refuses.
+   */
+  async postRefusal(channelId: string): Promise<TextFlowFailure | null> {
+    const rec = this.#channels.get(channelId);
+    if (rec === undefined || !this.#hasOwnerSigner(rec)) return null;
+    try {
+      const read = () =>
+        this.#enqueue(rec.id, async () => {
+          const before = rec.stateReads;
+          await this.#readStateDirect(rec);
+          return rec.stateReads !== before;
+        });
+      for (let tries = 1; !(await read()); tries++) {
+        if (tries >= POST_READ_TRIES) throw clientFailure("state_unavailable");
+        await this.#sleep(publishBackoffMs(tries - 1));
+      }
+      this.#checkAlive();
+      const unknown = this.#signerUnknown(rec);
+      if (!unknown && rec.native?.owner_signer !== "removed") return null;
+      this.#emit(rec);
+      this.#refuseSignerRemoved(rec);
+      this.#askForSigner(rec);
+      return signerPending(channelId);
+    } catch (err) {
+      return toFailure(err);
+    }
   }
 
   /**
@@ -3919,6 +4291,11 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
 
   /** A join request for an indexed group (D19 admission). */
   onJoinRequest(req: MlsJoinRequest, rejoin: boolean): void {
+    const rec = this.#channels.get(req.channel_id);
+    if (rec !== undefined && this.#inProtectedServer(req.channel_id)) {
+      this.#collectAdmission(rec, { request: req, rejoin });
+      return;
+    }
     this.#background(this.#admit(req, rejoin));
   }
 
@@ -4165,8 +4542,10 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
               type: viewTagOf(err),
             });
           }
+          this.#noteForcedLeave(rec);
           await this.#readStateDirect(rec);
           this.#emit(rec);
+          if (!this.#mayRejoin(rec)) return "dropped";
         }
         this.#background(this.ensureJoined(rec.id));
         return "dropped";
@@ -4320,6 +4699,10 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       }
       // (f) Joined: a recorded capacity refusal is over.
       rec.capacity = null;
+      this.#keepForcedLeaves(
+        rec,
+        forcedLeaveJoined(rec.forcedLeaves, this.#port.now()),
+      );
       const js = rec.join;
       if (js) {
         // Eviction-loop guard: a processed Welcome cancels every retry.
@@ -4430,6 +4813,23 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       });
       return;
     }
+    if (this.#serverConflict(rec.id)) {
+      this.#log("warn", "verify skipped: servers disagree about the channel", {
+        channelId: rec.id,
+      });
+      return;
+    }
+    const server = this.#port.seatListServer?.(rec.id) ?? null;
+    const held =
+      server === "not_yet"
+        ? (rec.native ?? (await this.#readState(rec)))
+        : null;
+    if (server === "not_yet" && (held?.seat_list ?? null) === null) {
+      // The first list decides which owner device native takes as known.
+      // Nothing is shown or sent here meanwhile: no list is held.
+      this.#awaitServer(rec.id);
+      return;
+    }
     // F-L4b: the server's `list.authority` rides along whatever the signer
     // (the owner flow's `withAuthority` rule): a body naming an authority
     // verifies only with it, so a recovery list reaches the 4.7 owner-change
@@ -4455,6 +4855,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       asOfEpoch: withAsOf ? seats.as_of_epoch : null,
       asOfGroupId: withAsOf ? seats.as_of_group_id : null,
       asOfGeneration: withAsOf ? (seats.as_of_generation ?? null) : null,
+      ...(server === "not_yet" ? null : server),
     };
     // OR-10: only the verify right after a confirm can show it unsettled.
     const confirmed = rec.confirmedSigner;
@@ -4465,6 +4866,8 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       );
       rec.seatListError = null;
       rec.ownerChangeUnlisted = null;
+      rec.ownerRemoved = false;
+      rec.ownerUnknownStored = false;
       this.#noteOwnerNotice(rec, verdict.owner_notice);
       return;
     } catch (err) {
@@ -4586,6 +4989,13 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         case "mls_group_not_found":
           // D24: a newer generation exists; take the join path.
           this.#background(this.ensureJoined(rec.id));
+          break;
+        case "server_owner_mismatch":
+          // Tried again after the server's other channels caught up: every
+          // snapshot and every `server_changed` refreshes this one too.
+          this.#noteOwnerUnknown(rec);
+          rec.ownerRemoved =
+            native?.type === "server_owner_mismatch" && native.removed;
           break;
         default:
           // seat_list_behind keeps the held state (resecuring);
@@ -4739,7 +5149,9 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       !outdated &&
       (rec.capacity === null || reason === "open") &&
       (reason !== "start" || n.state === "left");
-    if (wantsJoin && !rec.join) this.#background(this.ensureJoined(rec.id));
+    if (wantsJoin && !rec.join && this.#mayRejoin(rec)) {
+      this.#background(this.ensureJoined(rec.id));
+    }
   }
 
   /**
@@ -4779,16 +5191,39 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       });
     }
     if (fresh.length === 0) return;
-    const run = (async () => {
-      for (const { request, rejoin } of fresh) {
-        if (this.#disposed) return;
-        await this.#admit(request, rejoin);
-      }
-    })().finally(() => {
+    const run = (
+      this.#inProtectedServer(rec.id)
+        ? this.#admitBatch(rec, fresh)
+        : (async () => {
+            for (const { request, rejoin } of fresh) {
+              if (this.#disposed) return;
+              await this.#admit(request, rejoin);
+            }
+          })()
+    ).finally(() => {
       if (rec.storedAdmit === run) rec.storedAdmit = null;
     });
     rec.storedAdmit = run;
     this.#background(run);
+  }
+
+  /** Whether someone the server released still has a place in the group. */
+  #removalsDue(rec: ChannelRec): boolean {
+    const n = rec.native;
+    const g = rec.serverGroup;
+    if (!n || !g || !holdsCurrentGroup(n) || n.group_id !== g.group_id) {
+      return false;
+    }
+    const self = this.#port.selfUserId;
+    const dev = this.#port.selfDeviceId;
+    return (
+      g.pending_removals.length > 0 ||
+      pendingDeviceTargetsOf(g, n, self, dev).some((d) =>
+        n.members.some(
+          (m) => m.user_id === d.user_id && m.device_id === d.device_id,
+        ),
+      )
+    );
   }
 
   /** The routine commits a refresh can reveal, for the group both hold. */
@@ -4797,14 +5232,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     const n = rec.native;
     const g = rec.serverGroup;
     if (!n || !g || !holdsCurrentGroup(n) || n.group_id !== g.group_id) return;
-    const self = this.#port.selfUserId;
-    const dev = this.#port.selfDeviceId;
-    const leafPending = pendingDeviceTargetsOf(g, n, self, dev).some((d) =>
-      n.members.some(
-        (m) => m.user_id === d.user_id && m.device_id === d.device_id,
-      ),
-    );
-    if (g.pending_removals.length > 0 || leafPending) {
+    if (this.#removalsDue(rec)) {
       this.#background(this.#commitPendingRemovals(rec));
     } else if (n.epoch !== null && n.epoch < g.current_epoch) {
       // W4d X#9: not while an owner change is parked; the catch-up would
@@ -4973,6 +5401,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       if (js.cancelled) return;
       this.#checkAlive();
       this.#refuseWhileRecovering(rec);
+      if (this.#serverConflict(rec.id)) throw clientFailure("server_conflict");
       // FXF: a Welcome for the server's group waits, parked, for the
       // owner-change confirm (D15). Its Add is pending: no re-broadcast and
       // no rejoin (members would evict and re-add this device each time)
@@ -6069,7 +6498,120 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   // Admission (D19)
   // -------------------------------------------------------------------------
 
-  async #admit(req: MlsJoinRequest, rejoin: boolean): Promise<void> {
+  /** `ProtectedTextPort.inProtectedServer`; every other channel is as before. */
+  #inProtectedServer(channelId: string): boolean {
+    return this.#port.inProtectedServer?.(channelId) === true;
+  }
+
+  /**
+   * A Protected server lets one person into many channels at once, and every
+   * member's app hears of it. Requests that arrive together are collected,
+   * so their keys are claimed in one request, and served one after another:
+   * two commits of one group at a time would only refuse each other.
+   */
+  #collectAdmission(rec: ChannelRec, one: StoredJoinRequest): void {
+    rec.admitWaiting.push(one);
+    if (rec.admitCollecting) return;
+    rec.admitCollecting = true;
+    this.#background(
+      (async () => {
+        try {
+          while (rec.admitWaiting.length > 0) {
+            await this.#sleep(ADMIT_COLLECT_MS);
+            // Beside the stored ones it would stage over their commit
+            while (rec.storedAdmit) {
+              await rec.storedAdmit.catch(() => undefined);
+            }
+            const run = this.#admitBatch(rec, rec.admitWaiting.splice(0));
+            rec.storedAdmit = run;
+            try {
+              await run;
+            } finally {
+              if (rec.storedAdmit === run) rec.storedAdmit = null;
+            }
+          }
+        } finally {
+          rec.admitCollecting = false;
+        }
+      })(),
+    );
+  }
+
+  /** One stagger and one claim for all of them, then each in order. */
+  async #admitBatch(
+    rec: ChannelRec,
+    requests: readonly StoredJoinRequest[],
+  ): Promise<void> {
+    if (this.#serverConflict(rec.id)) return;
+    const keys: string[] = [];
+    try {
+      const self = this.#port.selfUserId;
+      const dev = this.#port.selfDeviceId;
+      const before = await this.#readState(rec);
+      if (!before || !holdsCurrentGroup(before)) return;
+      if (this.#removalsDue(rec)) {
+        // Who was let go goes first, or the new ones would be let in beside
+        // them. A stage from before a restart is settled before either.
+        const { group_id: groupId } = before;
+        if (groupId !== null && !this.#busy(groupId)) {
+          await this.#resumeStage(rec);
+        }
+        await this.#commitPendingRemovals(rec);
+      }
+      await this.#sleep(leafStaggerMs(ownLeafIndex(before, self, dev)));
+      const n = await this.#readState(rec);
+      if (!n || !holdsCurrentGroup(n) || this.#recoveryGuarded(rec)) return;
+      if (!rec.seats) await this.refresh(rec.id, "commit");
+      const asked = new Set<string>();
+      const wanted = requests.filter(
+        ({ request: r, rejoin }) =>
+          !rejoin &&
+          !asked.has(claimKey(r)) &&
+          asked.add(claimKey(r)) &&
+          r.group_id === n.group_id &&
+          !(r.user_id === self && r.device_id === dev) &&
+          rec.seats?.seats.some((s) => s.user_id === r.user_id) === true &&
+          !n.members.some(
+            (m) => m.user_id === r.user_id && m.device_id === r.device_id,
+          ) &&
+          (n.seat_list === null ||
+            admitHasRoom(n.members, r.user_id, n.seat_list.device_cap)),
+      );
+      const held = this.#claimHold.get(n.group_id ?? "");
+      if (
+        n.group_id !== null &&
+        !(held !== undefined && this.#port.now() < held)
+      ) {
+        for (let i = 0; i < wanted.length; i += CLAIM_TARGETS_MAX) {
+          const part = wanted.slice(i, i + CLAIM_TARGETS_MAX);
+          const got = await this.#claimTargets(
+            n.group_id,
+            part.map(({ request: r }) => ({
+              user_id: r.user_id,
+              device_id: r.device_id,
+            })),
+          );
+          for (const { request: r } of part) {
+            const key = claimKey(r);
+            keys.push(key);
+            this.#claimedEarly.set(key, got.get(claimKey(r)) ?? null);
+          }
+        }
+      }
+      for (const { request, rejoin } of requests) {
+        if (this.#disposed) return;
+        await this.#admit(request, rejoin, true);
+      }
+    } finally {
+      for (const key of keys) this.#claimedEarly.delete(key);
+    }
+  }
+
+  async #admit(
+    req: MlsJoinRequest,
+    rejoin: boolean,
+    staggered = false,
+  ): Promise<void> {
     const ref = this.#index.get(req.group_id);
     if (!ref || ref.channelId !== req.channel_id) {
       this.#log("warn", "join request for an unknown channel", {
@@ -6107,7 +6649,9 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
           return;
         }
       }
-      await this.#sleep(leafStaggerMs(ownLeafIndex(n, self, dev)));
+      if (!staggered) {
+        await this.#sleep(leafStaggerMs(ownLeafIndex(n, self, dev)));
+      }
       await this.#readState(rec);
       n = rec.native;
       if (!n || !holdsCurrentGroup(n) || n.group_id !== req.group_id) return;
@@ -6199,40 +6743,122 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   }
 
   async #claim(req: MlsJoinRequest): Promise<MlsClaimedKeyPackage | null> {
+    const key = claimKey(req);
+    const early = this.#claimedEarly.get(key);
+    if (early !== undefined) {
+      this.#claimedEarly.delete(key);
+      return early;
+    }
+    const targets = [{ user_id: req.user_id, device_id: req.device_id }];
+    const got = this.#inProtectedServer(req.channel_id)
+      ? await this.#claimTargets(req.group_id, targets)
+      : await this.#postClaim(req.group_id, targets);
+    return got === "too_many" ? null : (got.get(key) ?? null);
+  }
+
+  /**
+   * The same for many devices of one group, in the shared pace. The server
+   * counts per device and per person, and refuses a whole request for one
+   * device over its count, with the keys of those before it used up: such a
+   * device is left out here, and after a refusal each is asked for alone.
+   */
+  async #claimTargets(
+    groupId: string,
+    targets: MlsMemberDevice[],
+  ): Promise<Map<string, MlsClaimedKeyPackage>> {
+    const out = new Map<string, MlsClaimedKeyPackage>();
+    const ask = async (some: MlsMemberDevice[]): Promise<boolean> => {
+      const now = this.#port.now();
+      const due = some.filter((t) => {
+        const held = this.#targetHold.get(
+          claimKey({ group_id: groupId, ...t }),
+        );
+        return (
+          !(held !== undefined && now < held) &&
+          this.#claimBudget.take(groupId, t, now)
+        );
+      });
+      if (due.length < some.length) {
+        this.#log("debug", "claims held back", {
+          groupId,
+          count: some.length - due.length,
+        });
+      }
+      if (due.length === 0) return true;
+      await this.#sleep(this.#claimPacer.take(now));
+      const got = await this.#postClaim(groupId, due, due.length === 1);
+      if (got === "too_many") return false;
+      for (const [key, claimed] of got) out.set(key, claimed);
+      return true;
+    };
+    if (targets.length > 0 && !(await ask(targets)) && targets.length > 1) {
+      for (const target of targets) await ask([target]);
+    }
+    return out;
+  }
+
+  /**
+   * `alone`, in a Protected server: whether `targets` is one device, for
+   * which "too many claims" then holds; for several it only says that.
+   */
+  async #postClaim(
+    groupId: string,
+    targets: MlsMemberDevice[],
+    alone?: boolean,
+  ): Promise<Map<string, MlsClaimedKeyPackage> | "too_many"> {
+    const out = new Map<string, MlsClaimedKeyPackage>();
     const r = await this.#api("POST", "/mls/key_packages/claim", {
       device_id: this.#port.selfDeviceId,
-      group_id: req.group_id,
-      targets: [{ user_id: req.user_id, device_id: req.device_id }],
+      group_id: groupId,
+      targets,
     });
     if (r !== null && r.status === 429) {
       // Inherited L1s: `InSlowmode` (or the limiter) on a claim: no claim
       // into this group before its `retry_after`; the joiner's intent is
       // admitted after it. Never a notice.
       const wait = retryAfterMs(r) ?? publishBackoffMs(0);
-      this.#claimHold.set(req.group_id, this.#port.now() + wait);
-      this.#log("info", "claim rate limited", { groupId: req.group_id });
-      return null;
+      const counted = isRecord(r.body) && r.body.type === "InSlowmode";
+      if (alone !== undefined && counted) {
+        if (alone) {
+          this.#targetHold.set(
+            claimKey({ group_id: groupId, ...targets[0] }),
+            this.#port.now() + wait,
+          );
+        }
+        this.#log("info", "claim over a device's limit", {
+          groupId,
+          count: targets.length,
+        });
+        return "too_many";
+      }
+      this.#claimHold.set(groupId, this.#port.now() + wait);
+      this.#log("info", "claim rate limited", { groupId });
+      return out;
     }
-    if (r === null || !is2xx(r.status) || !isRecord(r.body)) return null;
+    if (r === null || !is2xx(r.status) || !isRecord(r.body)) return out;
     const results = r.body.results;
-    const c = Array.isArray(results) ? results[0] : null;
-    if (
-      !isRecord(c) ||
-      c.status !== "Claimed" ||
-      c.user_id !== req.user_id ||
-      c.device_id !== req.device_id
-    ) {
-      return null;
-    }
-    return {
-      user_id: c.user_id as string,
-      device_id: c.device_id as string,
-      key_package_ref: c.key_package_ref as string,
-      key_package: c.key_package as string,
-      mls_signature_key: c.mls_signature_key as string,
-      binding_signature: c.binding_signature as string,
-      reused: c.reused === true,
-    };
+    // One entry per target, in their order; one that names another is none
+    targets.forEach((t, i) => {
+      const c = Array.isArray(results) ? results[i] : null;
+      if (
+        !isRecord(c) ||
+        c.status !== "Claimed" ||
+        c.user_id !== t.user_id ||
+        c.device_id !== t.device_id
+      ) {
+        return;
+      }
+      out.set(claimKey({ group_id: groupId, ...t }), {
+        user_id: c.user_id as string,
+        device_id: c.device_id as string,
+        key_package_ref: c.key_package_ref as string,
+        key_package: c.key_package as string,
+        mls_signature_key: c.mls_signature_key as string,
+        binding_signature: c.binding_signature as string,
+        reused: c.reused === true,
+      });
+    });
+    return out;
   }
 
   // -------------------------------------------------------------------------
@@ -6290,8 +6916,13 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
    * leaf (never this device or the held list's signer device).
    */
   async #commitPendingRemovals(rec: ChannelRec): Promise<void> {
-    if (rec.removalInFlight) return;
-    rec.removalInFlight = true;
+    rec.removalRun ??= this.#runPendingRemovals(rec).finally(() => {
+      rec.removalRun = null;
+    });
+    await rec.removalRun;
+  }
+
+  async #runPendingRemovals(rec: ChannelRec): Promise<void> {
     try {
       const self = this.#port.selfUserId;
       const dev = this.#port.selfDeviceId;
@@ -6334,8 +6965,6 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
           type: viewTagOf(err),
         });
       }
-    } finally {
-      rec.removalInFlight = false;
     }
   }
 
@@ -7171,6 +7800,10 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
             }
           });
           this.#log("warn", "group left", { ...ids, reason });
+          if (reason === "catch_up_failed") {
+            this.#noteForcedLeave(rec);
+            if (!this.#mayRejoin(rec)) return "left";
+          }
           this.#background(this.ensureJoined(rec.id));
           return "left";
         }
@@ -7730,8 +8363,290 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         type: viewTagOf(err),
       });
     }
-    this.#background(this.ensureJoined(rec.id));
+    this.#noteForcedLeave(rec);
+    if (this.#mayRejoin(rec)) this.#background(this.ensureJoined(rec.id));
     return false;
+  }
+
+  // -------------------------------------------------------------------------
+  // Leaves the server's data causes
+  // -------------------------------------------------------------------------
+
+  #forcedLeaveKey(channelId: string): string {
+    return `${PROTECTED_FORCED_LEAVE_KEY_PREFIX}${this.#port.selfUserId}:${channelId}`;
+  }
+
+  #keepForcedLeaves(rec: ChannelRec, next: ForcedLeaves | null): void {
+    if (next === null) return;
+    rec.forcedLeaves = next;
+    // A write that fails leaves the count to this session
+    this.#port.store.set(this.#forcedLeaveKey(rec.id), JSON.stringify(next));
+  }
+
+  /**
+   * What the server delivered made this device give up its place. It could
+   * do so again and again, and every round is a join for the other members
+   * and a gap in what is read here: each one waits longer, and after a few
+   * the channel says so and tries once an hour, or when the person asks.
+   */
+  #noteForcedLeave(rec: ChannelRec): void {
+    this.#keepForcedLeaves(
+      rec,
+      forcedLeave(rec.forcedLeaves, this.#port.now()),
+    );
+    if (rejoinStep(rec.forcedLeaves, this.#port.now()).kind === "stopped") {
+      this.#log("warn", "left too often: joining again in an hour", {
+        channelId: rec.id,
+        count: rec.forcedLeaves?.count ?? 0,
+      });
+    }
+  }
+
+  /** Whether a place may be asked for now; starts the timer of a wait. */
+  #mayRejoin(rec: ChannelRec): boolean {
+    if (this.#serverConflict(rec.id)) return false;
+    const step = rejoinStep(rec.forcedLeaves, this.#port.now());
+    if (step.kind === "join") return true;
+    if (!rec.rejoinTimer) {
+      rec.rejoinTimer = true;
+      this.#background(
+        this.#sleep(step.atMs - this.#port.now())
+          .finally(() => {
+            rec.rejoinTimer = false;
+          })
+          .then(() => this.refresh(rec.id, "commit")),
+      );
+    }
+    return false;
+  }
+
+  /** The person's "Retry"; whether there was a wait to end. */
+  #grantRejoin(rec: ChannelRec): boolean {
+    const now = this.#port.now();
+    if (rejoinStep(rec.forcedLeaves, now).kind === "join") return false;
+    this.#keepForcedLeaves(rec, forcedLeaveRetry(rec.forcedLeaves, now));
+    this.#emit(rec);
+    return true;
+  }
+
+  #rejoinView(rec: ChannelRec): Pick<ProtectedChannelView, "rejoin"> {
+    if (rec.native?.state === "active") return {};
+    const step = rejoinStep(rec.forcedLeaves, this.#port.now());
+    switch (step.kind) {
+      case "join":
+        return {};
+      case "wait":
+        return { rejoin: { state: "waiting", retryAtMs: step.atMs } };
+      case "stopped":
+        return { rejoin: { state: "stopped", retryAtMs: step.atMs } };
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Protected servers
+  // -------------------------------------------------------------------------
+
+  /** Since when the held list's owner device is not known here. */
+  #trackOwnerSigner(rec: ChannelRec, n: TextChannelState): void {
+    const unknown =
+      n.owner_signer === "unknown" ||
+      n.owner_signer === "removed" ||
+      (n.server_bound !== undefined &&
+        n.owner_pin?.pending_signer?.same_user === true);
+    if (unknown) this.#noteOwnerUnknown(rec);
+    else if (
+      rec.ownerUnknownSinceMs !== null &&
+      !rec.ownerUnknownStored &&
+      rec.seatListError !== "server_owner_mismatch"
+    ) {
+      rec.ownerUnknownSinceMs = null;
+      this.#port.store.delete(this.#ownerUnknownKey(rec.id));
+    }
+  }
+
+  #noteOwnerUnknown(rec: ChannelRec): void {
+    rec.ownerUnknownStored = false;
+    if (rec.ownerUnknownSinceMs !== null) return;
+    rec.ownerUnknownSinceMs = this.#port.now();
+    // A write that fails leaves the time to this session
+    this.#port.store.set(
+      this.#ownerUnknownKey(rec.id),
+      String(rec.ownerUnknownSinceMs),
+    );
+  }
+
+  #ownerUnknownKey(channelId: string): string {
+    return `${PROTECTED_OWNER_UNKNOWN_KEY_PREFIX}${this.#port.selfUserId}:${channelId}`;
+  }
+
+  #storedOwnerUnknown(channelId: string): number | null {
+    const raw = this.#port.store.get(this.#ownerUnknownKey(channelId));
+    if (raw === null || !/^\d{1,15}$/.test(raw)) return null;
+    // Ahead of a clock that was set back: it counts from now
+    return Math.min(Number(raw), this.#port.now());
+  }
+
+  /**
+   * A first list came while nobody could say which server it is for. Every
+   * reason for that ends by itself (`seatListServerFor`); the answer is this
+   * app's own, so asking it again costs nothing.
+   */
+  #awaitServer(channelId: string): void {
+    this.#serverWaiting.add(channelId);
+    if (this.#serverWaitRuns) return;
+    this.#serverWaitRuns = true;
+    this.#background(
+      (async () => {
+        try {
+          for (
+            let ms = SERVER_KNOWN_ASK_MS;
+            this.#serverWaiting.size > 0 && !this.#disposed;
+            ms = Math.min(ms * 2, SERVER_KNOWN_ASK_MAX_MS)
+          ) {
+            await this.#sleep(ms);
+            this.serverKnown();
+          }
+        } finally {
+          this.#serverWaitRuns = false;
+        }
+      })(),
+    );
+  }
+
+  /** Something `seatListServer` goes by has changed: who waits is read. */
+  serverKnown(): void {
+    if (this.#disposed) return;
+    const known = [...this.#serverWaiting].filter(
+      (id) => this.#port.seatListServer?.(id) !== "not_yet",
+    );
+    for (const id of known) this.#serverWaiting.delete(id);
+    const open = (id: string) =>
+      (this.#channels.get(id)?.openCtl ?? null) !== null;
+    this.#serverQueue.add([
+      ...known.filter(open),
+      ...known.filter((id) => !open(id)),
+    ]);
+  }
+
+  /** Whether nothing may be judged, joined or claimed for the channel. */
+  #serverConflict(channelId: string): boolean {
+    return this.#port.serverConflict?.(channelId) === true;
+  }
+
+  /** The server a held channel belongs to, as far as this device knows. */
+  #serverOf(rec: ChannelRec): string | null {
+    return (
+      rec.native?.server_bound ??
+      this.#port.channelInfo(rec.id)?.serverId ??
+      null
+    );
+  }
+
+  /**
+   * An answer of native named a server whose owner devices changed: every
+   * channel of it held here is read again, or one would stay green after
+   * news that came with another.
+   */
+  #noteServerChanged(answer: unknown): void {
+    if (!isRecord(answer) || !str(answer.server_changed)) return;
+    this.serverChanged(answer.server_changed);
+  }
+
+  /** The same for an answer that did not come through this manager. */
+  serverChanged(serverId: string): void {
+    if (this.#disposed || this.#serverRereads.has(serverId)) return;
+    this.#serverRereads.add(serverId);
+    this.#background(
+      this.#sleep(SERVER_REREAD_COALESCE_MS)
+        .finally(() => this.#serverRereads.delete(serverId))
+        .then(() => {
+          const ids = [...this.#channels.values()]
+            .filter((rec) => !rec.stripped && this.#serverOf(rec) === serverId)
+            .map((rec) => rec.id);
+          this.#serverQueue.add(ids);
+        }),
+    );
+  }
+
+  /**
+   * The work a snapshot of a Protected server shows: two channels at a time,
+   * the open ones first. Each is one ordinary refresh, which joins, lets
+   * others in and removes as it does for an open channel.
+   */
+  onServerSnapshot(snapshot: ServerSnapshot): void {
+    if (this.#disposed || !this.#started) return;
+    const before = this.#unreadable.get(snapshot.server_id);
+    this.#unreadable.set(
+      snapshot.server_id,
+      new Map(
+        [...snapshot.unreadable].map((id) => [
+          id,
+          before?.get(id) ?? this.#port.now(),
+        ]),
+      ),
+    );
+    for (const rec of this.#channels.values()) {
+      if (this.#serverOf(rec) !== snapshot.server_id) continue;
+      // Since when a channel is being re-secured is part of its view
+      const since = rec.resecuringSinceMs;
+      this.#trackResecuring(rec);
+      if (rec.resecuringSinceMs !== since) this.#emit(rec);
+    }
+    this.#serverQueue.add(
+      snapshotWork(snapshot, (channelId) => {
+        const rec = this.#channels.get(channelId);
+        return rec === undefined
+          ? null
+          : { native: rec.native, open: rec.openCtl !== null };
+      }),
+    );
+  }
+
+  async #serverPass(channelId: string): Promise<void> {
+    // Not one this app handles as protected (its row is not loaded, or it
+    // was only named by the server): nothing is done for it.
+    const info = this.#port.channelInfo(channelId);
+    const known =
+      info?.serverProtected === true || info?.locallyPinned === true;
+    if (!this.#channels.has(channelId) && !known) return;
+    await this.refresh(channelId, "background");
+    // What the refresh started (a join, an admission) gets a head start
+    // before the next channel's, so a hundred of them do not come at once.
+    await this.#sleep(SERVER_PASS_GAP_MS);
+  }
+
+  /**
+   * The port the owner's work on a whole server uses: this manager's own, so
+   * what native answers there is followed as for a single channel.
+   */
+  get serverPort(): ProtectedTextPort {
+    return this.#flowPort;
+  }
+
+  /** Reads channels again, in turn with what a snapshot gives to do. */
+  readInTurn(channelIds: readonly string[]): void {
+    if (!this.#disposed) this.#serverQueue.add(channelIds);
+  }
+
+  /** Channels of a server whose owner device this device does not know. */
+  unknownOwners(serverId: string): UnknownOwner[] {
+    const out: UnknownOwner[] = [];
+    for (const rec of this.#channels.values()) {
+      if (rec.ownerUnknownSinceMs === null || rec.ownerUnknownStored) continue;
+      if (this.#serverOf(rec) !== serverId) continue;
+      out.push({
+        channelId: rec.id,
+        sinceMs: rec.ownerUnknownSinceMs,
+        removed: rec.ownerRemoved || rec.native?.owner_signer === "removed",
+        held: (rec.native?.seat_list ?? null) !== null,
+      });
+    }
+    return out;
+  }
+
+  /** Since when each channel of a server can't be read there. */
+  unreadableSince(serverId: string): ReadonlyMap<string, number> {
+    return this.#unreadable.get(serverId) ?? new Map();
   }
 
   // -------------------------------------------------------------------------
@@ -7929,7 +8844,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         refreshes: 0,
         refreshAgain: false,
         refreshAgainReason: null,
-        removalInFlight: false,
+        removalRun: null,
         updating: null,
         successorInFlight: false,
         recreating: null,
@@ -7962,6 +8877,9 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         historyLineKept: null,
         historyUpdateTries: new Map(),
         stateReads: 0,
+        stateWait: null,
+        signerAsked: false,
+        lookFirst: new Set(),
         historyUpdateBusy: false,
         hiddenEpoch: null,
         oldestOkMs: null,
@@ -7982,6 +8900,15 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         recoveryStuck: null,
         groupReadPending: false,
         groupReadTries: 0,
+        admitWaiting: [],
+        admitCollecting: false,
+        forcedLeaves: parseForcedLeaves(
+          this.#port.store.get(this.#forcedLeaveKey(channelId)),
+        ),
+        rejoinTimer: false,
+        ownerUnknownSinceMs: this.#storedOwnerUnknown(channelId),
+        ownerUnknownStored: true,
+        ownerRemoved: false,
       };
       this.#channels.set(channelId, rec);
     }
@@ -8094,11 +9021,14 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       this.#report(rec.id, n.group_id, n.generation, "state");
       rec.native = n;
       rec.stateReads += 1;
+      if (!this.#signerUnknown(rec)) rec.signerAsked = false;
+      this.#endStateWait(rec);
       if (n.verdict === "roster_mismatch") {
         rec.rosterMismatchSinceMs ??= this.#port.now();
       } else {
         rec.rosterMismatchSinceMs = null;
       }
+      this.#trackOwnerSigner(rec, n);
       this.#dropOlderStageRetries(rec, n);
       this.#replayIfSettled(rec);
       // S4: only here, on a state native just answered; a failed read
@@ -8226,6 +9156,10 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       historyWalk: rec.historyWalk,
       ...(recovery === undefined ? {} : { recovery }),
       ...(this.#recoveryGuarded(rec) ? { recoveryOpen: true as const } : {}),
+      ...this.#rejoinView(rec),
+      ...(rec.native?.owner_signer === "removed"
+        ? { signerRemoved: true as const }
+        : {}),
     };
   }
 
@@ -8255,27 +9189,32 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
    * security input: it only times the amber escalation.
    */
   #trackResecuring(rec: ChannelRec): void {
-    let state: string | null = null;
+    const state = this.#shieldOf(rec);
+    if (state === "resecuring") {
+      rec.resecuringSinceMs ??= this.#port.now();
+    } else {
+      rec.resecuringSinceMs = null;
+    }
+  }
+
+  /** The channel's shield as the views have it; null when it can't be told. */
+  #shieldOf(rec: ChannelRec): string | null {
     try {
       const info = this.#port.channelInfo(rec.id);
-      state = computeShieldState(
+      return computeShieldState(
         shieldInputsFromView(
           this.#view(rec),
           {
             serverProtected: info ? info.serverProtected : !rec.stripped,
             locallyPinned: info ? info.locallyPinned : true,
             capable: true,
+            server: this.#port.shieldServer?.(rec.id),
           },
           this.#port.now(),
         ),
       );
     } catch {
-      state = null;
-    }
-    if (state === "resecuring") {
-      rec.resecuringSinceMs ??= this.#port.now();
-    } else {
-      rec.resecuringSinceMs = null;
+      return null;
     }
   }
 
@@ -9942,6 +10881,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       try {
         const out = await call();
         this.#protectorAnswer("ok", issued, cmd);
+        this.#noteServerChanged(out);
         return out;
       } catch (err) {
         if (!isProtectorError(err)) {

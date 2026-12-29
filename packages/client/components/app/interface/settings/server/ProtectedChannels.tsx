@@ -86,6 +86,9 @@ export function ProtectedChannels(props: { server: Server }) {
   const channels = () => {
     const c = client();
     if (!c) return [];
+    // In a Protected server no channel changes hands by itself: that server's
+    // own page has the owner's devices
+    if (props.server.protectedMode) return [];
     return props.server.channels.filter((ch) => c.isProtectedChannel(ch.id));
   };
 
@@ -261,7 +264,7 @@ export function ProtectedChannels(props: { server: Server }) {
       await api.recoverOwnership(channelId);
     } catch (err) {
       const answer = protectedNoticeForError(err, { op: "owner" });
-      const text = errorUiCopy(answer, { failure: err });
+      const text = errorUiCopy(answer, { signing: true, failure: err });
       if (text) {
         console.error("[protected] recover ownership failed", {
           channelId,
@@ -304,7 +307,7 @@ export function ProtectedChannels(props: { server: Server }) {
       setPicking(null);
     } catch (err) {
       const answer = protectedNoticeForError(err, { op: "owner" });
-      const text = errorUiCopy(answer, { failure: err });
+      const text = errorUiCopy(answer, { signing: true, failure: err });
       if (text) {
         console.error("[protected] move ownership key failed", {
           channelId,
@@ -333,7 +336,11 @@ export function ProtectedChannels(props: { server: Server }) {
                 {(line) => <Line>{line()}</Line>}
               </Show>
               <Show when={recoverOffered(channel.id)}>
-                <Line>{noticeCopy("owner_device_lost")}</Line>
+                <Line>
+                  {noticeCopy("owner_device_lost", null, null, null, {
+                    ownerUser: owner(),
+                  })}
+                </Line>
                 <div>
                   <Button
                     variant="filled"

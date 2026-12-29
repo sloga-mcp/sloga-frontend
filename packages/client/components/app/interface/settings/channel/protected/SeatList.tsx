@@ -6,6 +6,7 @@ import type { Channel } from "stoat.js";
 import { styled } from "styled-system/jsx";
 
 import { useClient } from "@revolt/client";
+import { shownLabels } from "@revolt/client/protectedAccountName";
 import { noticeCopy, settingsCopy } from "@revolt/client/protectedCopy";
 import {
   type SeatReleaseCause,
@@ -13,9 +14,13 @@ import {
   seatUntilText,
   seatUsedCount,
 } from "@revolt/client/protectedSeatUiPolicy";
+import { namedAccount } from "@revolt/client/protectedServerCopy";
+import { seatCopy } from "@revolt/client/protectedServerNoticeCopy";
 import type { ProtectedSeatsResponse } from "@revolt/client/protectedTextTypes";
 import { Avatar } from "@revolt/ui/components/design/Avatar";
 import { Button } from "@revolt/ui/components/design/Button";
+
+import { AccountLine } from "../../server/protected/Identity";
 
 export interface SeatListProps {
   channel: Channel;
@@ -64,8 +69,9 @@ export function SeatList(props: SeatListProps) {
   const client = useClient();
 
   /**
-   * Display name and avatar, as the member list shows them. `known` is
-   * null when this client can't name the user.
+   * Name and avatar, as the member list shows them, and the account's
+   * username. `known` is null when this client can't name the user, and
+   * `id` when the name says it already. `inText`: for a sentence.
    */
   function person(userId: string) {
     const c = client();
@@ -74,10 +80,14 @@ export function SeatList(props: SeatListProps) {
       user: userId,
     });
     const user = c.users.get(userId);
-    const known = member?.displayName ?? user?.displayName ?? null;
+    const labels = shownLabels(member?.displayName ?? user?.displayName, user);
+    const known = labels.name;
     return {
       known,
       name: known ?? userId,
+      username: labels.username,
+      id: known === null ? undefined : userId,
+      inText: namedAccount(labels) ?? userId,
       avatar: member?.animatedAvatarURL ?? user?.animatedAvatarURL,
     };
   }
@@ -130,7 +140,7 @@ export function SeatList(props: SeatListProps) {
   // ---- S2 D39 local msgids, the seat picker's texts (catalog owed, L9) ---
 
   /** A user this client can't name (never the id). */
-  const unknownMember = () => t`Unknown member`;
+  const unknownMember = () => t`Unknown user`;
   const releasedTitle = () => t`Released seats`;
   const untilLine = (until: string) =>
     t`Counts toward the seat limit until ${until}`;
@@ -162,6 +172,14 @@ export function SeatList(props: SeatListProps) {
   /** C16: local msgid, same text as the seat picker's (C12). */
   const unknownCapLine = (count: number) =>
     t`Seats used: ${count}. The seat limit isn't known yet.`;
+  /** In a Protected server the cap is the whole server's, not the channel's. */
+  const usedLine = () => {
+    if (props.channel.server?.protectedMode) return seatCopy.inChannel(used());
+    const cap = slotCap();
+    return cap === null
+      ? unknownCapLine(used())
+      : settingsCopy.seatsUsed(used(), cap);
+  };
 
   /** The row whose "Remove seat" awaits confirmation (W4c#4). */
   const [confirmId, setConfirmId] = createSignal<string | null>(null);
@@ -183,7 +201,7 @@ export function SeatList(props: SeatListProps) {
       target,
     );
     if (ids.length === 0) return null;
-    return leftOffLine(ids.map((id) => person(id).name).join(", "));
+    return leftOffLine(ids.map((id) => person(id).inText).join(", "));
   };
 
   return (
@@ -192,9 +210,7 @@ export function SeatList(props: SeatListProps) {
 
       <Facts aria-live="polite">
         <span data-seat-cap={slotCap() === null ? "unknown" : "known"}>
-          {slotCap() === null
-            ? unknownCapLine(used())
-            : settingsCopy.seatsUsed(used(), slotCap()!)}
+          {usedLine()}
         </span>
         <span data-device-cap={device().kind}>
           {(() => {
@@ -229,6 +245,7 @@ export function SeatList(props: SeatListProps) {
                 <Avatar src={who().avatar} fallback={who().name} size={32} />
                 <RowText>
                   <RowName>{who().name}</RowName>
+                  <AccountLine username={who().username} id={who().id} />
                   <Show when={row.withoutAccess}>
                     <RowAlert>
                       {/* C16: local msgid, same text as C12's */}
@@ -236,33 +253,35 @@ export function SeatList(props: SeatListProps) {
                     </RowAlert>
                   </Show>
                 </RowText>
-                {/* S2 D39: the seated user's devices in the group. */}
-                <Show when={devicesOf(row.userId)}>
-                  {(d) => (
-                    <RowDevices data-devices>
-                      {devicesLine(d().count)}
-                    </RowDevices>
-                  )}
-                </Show>
-                <Show when={row.owner}>
-                  <Badge>{settingsCopy.ownerBadge()}</Badge>
-                </Show>
-                <Show
-                  when={
-                    !row.owner &&
-                    !props.hideRemove &&
-                    confirmId() !== row.userId
-                  }
-                >
-                  <Button
-                    size="sm"
-                    variant={row.withoutAccess ? "_error" : "tonal"}
-                    isDisabled={props.disabled}
-                    onPress={() => setConfirmId(row.userId)}
+                <RowEnd>
+                  {/* S2 D39: the seated user's devices in the group. */}
+                  <Show when={devicesOf(row.userId)}>
+                    {(d) => (
+                      <RowDevices data-devices>
+                        {devicesLine(d().count)}
+                      </RowDevices>
+                    )}
+                  </Show>
+                  <Show when={row.owner}>
+                    <Badge>{settingsCopy.ownerBadge()}</Badge>
+                  </Show>
+                  <Show
+                    when={
+                      !row.owner &&
+                      !props.hideRemove &&
+                      confirmId() !== row.userId
+                    }
                   >
-                    {settingsCopy.removeSeat()}
-                  </Button>
-                </Show>
+                    <Button
+                      size="sm"
+                      variant={row.withoutAccess ? "_error" : "tonal"}
+                      isDisabled={props.disabled}
+                      onPress={() => setConfirmId(row.userId)}
+                    >
+                      {settingsCopy.removeSeat()}
+                    </Button>
+                  </Show>
+                </RowEnd>
               </Row>
             );
             // Unseating removes every device of the member and the seat
@@ -274,7 +293,7 @@ export function SeatList(props: SeatListProps) {
                 }
               >
                 <Confirm role="group" data-remove-confirm={row.userId}>
-                  <span>{removeConfirmLine(who().name)}</span>
+                  <span>{removeConfirmLine(who().inText)}</span>
                   <Show when={leftOff(row.userId)}>
                     {(line) => <span data-left-off>{line()}</span>}
                   </Show>
@@ -326,6 +345,7 @@ export function SeatList(props: SeatListProps) {
                   <Avatar src={who().avatar} fallback={who().name} size={32} />
                   <RowText>
                     <RowName>{who().name}</RowName>
+                    <AccountLine username={who().username} id={who().id} />
                   </RowText>
                 </Row>
               );
@@ -366,6 +386,7 @@ export function SeatList(props: SeatListProps) {
                   <Avatar src={who().avatar} fallback={name()} size={32} />
                   <RowText>
                     <RowName>{name()}</RowName>
+                    <AccountLine username={who().username} />
                     <Show when={causeLine(row.cause)}>
                       {(line) => <RowNote data-cause>{line()}</RowNote>}
                     </Show>
@@ -652,6 +673,7 @@ const Rows = styled("div", {
 const Row = styled("div", {
   base: {
     display: "flex",
+    flexWrap: "wrap",
     alignItems: "center",
     gap: "var(--gap-md)",
     padding: "8px 12px",
@@ -661,26 +683,32 @@ const Row = styled("div", {
     "&[data-without-access]": {
       background: "var(--md-sys-color-error-container)",
       color: "var(--md-sys-color-on-error-container)",
+      "& [data-account]": { color: "inherit" },
     },
   },
 });
 
+// With less room than this for the name, what follows it goes below
 const RowText = styled("div", {
   base: {
     display: "flex",
     flexDirection: "column",
-    flexGrow: 1,
+    flex: "1 1 140px",
     minWidth: 0,
   },
 });
 
-const RowName = styled("span", {
+const RowEnd = styled("div", {
   base: {
-    fontSize: "0.9rem",
-    whiteSpace: "nowrap",
-    overflow: "hidden",
-    textOverflow: "ellipsis",
+    display: "flex",
+    alignItems: "center",
+    gap: "var(--gap-md)",
+    marginInlineStart: "auto",
   },
+});
+
+const RowName = styled("span", {
+  base: { fontSize: "0.9rem", overflowWrap: "anywhere" },
 });
 
 const RowAlert = styled("span", {

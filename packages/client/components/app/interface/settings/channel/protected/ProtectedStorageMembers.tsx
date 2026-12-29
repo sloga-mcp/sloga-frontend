@@ -16,6 +16,7 @@ import type { Channel } from "stoat.js";
 import { styled } from "styled-system/jsx";
 
 import { useClient } from "@revolt/client";
+import { shownLabels } from "@revolt/client/protectedAccountName";
 import type { ProtectedShieldState } from "@revolt/client/protectedShield";
 import {
   StorageMemberLookups,
@@ -28,6 +29,8 @@ import { Button } from "@revolt/ui/components/design/Button";
 import { CircularProgress } from "@revolt/ui/components/design/LoadingProgress";
 import { humanFileSize } from "@revolt/ui/components/utils/files/humanFileSize";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
+
+import { AccountLine } from "../../server/protected/Identity";
 
 interface Props {
   channel: Channel;
@@ -111,8 +114,10 @@ export function ProtectedStorageMembers(props: Props) {
       user: userId,
     });
     const user = c.users.get(userId);
+    const labels = shownLabels(member?.displayName ?? user?.displayName, user);
     return {
-      name: member?.displayName ?? user?.displayName ?? t`Unknown member`,
+      name: labels.name ?? t`Unknown user`,
+      username: labels.username,
       avatar: member?.animatedAvatarURL ?? user?.animatedAvatarURL,
     };
   }
@@ -167,7 +172,10 @@ export function ProtectedStorageMembers(props: Props) {
                               fallback={who().name}
                               size={32}
                             />
-                            <Name>{who().name}</Name>
+                            <Who>
+                              <span>{who().name}</span>
+                              <AccountLine username={who().username} />
+                            </Who>
                             <Size>{humanFileSize(row.bytes)}</Size>
                           </Row>
                         );
@@ -228,13 +236,13 @@ const Row = styled("div", {
   },
 });
 
-const Name = styled("span", {
+const Who = styled("div", {
   base: {
+    display: "flex",
+    flexDirection: "column",
     flexGrow: 1,
     minWidth: 0,
-    overflow: "hidden",
-    textOverflow: "ellipsis",
-    whiteSpace: "nowrap",
+    overflowWrap: "anywhere",
   },
 });
 

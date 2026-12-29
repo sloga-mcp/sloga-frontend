@@ -247,7 +247,8 @@ EXPECTED=(
   # call upgrades to encrypted, and the detach before the capability reset.
   # 116 with G0b level 2: the call's mode and where it is set, the abandon,
   # every plaintext release asking it, the move carry and the refusal texts.
-  "components/rtc/stateWiring.test.ts 116 0"
+  # 116 -> 121: the Protected server wiring.
+  "components/rtc/stateWiring.test.ts 121 0"
   # The AFK channel and its merge with member moves (FE-2). Before it this
   # gate ran NO AFK spec, and none of the ladder that decides whether a
   # client follows a move. memberGate's opt-in skip is not in its row: see
@@ -264,7 +265,12 @@ EXPECTED=(
   # G0b level 2: the per-call mode from the join answer, what it forbids, and
   # the two Encrypted only refusals. First measured at 14; 15 with the refusal
   # read from the response text.
-  "components/rtc/voiceCallModePolicy.test.ts 15 0"
+  # 15 -> 27: Protected servers. A call there is Encrypted only, a join waits
+  # for this device's own list of them, and a pin that comes late ends it.
+  "components/rtc/voiceCallModePolicy.test.ts 27 0"
+  # What a call in a Protected server never starts or sends: captions,
+  # watch-together, drawing and remote control. First measured at 15.
+  "components/rtc/pinnedServerFeatures.test.ts 15 0"
   # An Open call never waits for encryption: the release of a refused
   # device's hold, its probe condition, and the chip's device term.
   "components/rtc/openCallSetupHold.test.ts 8 0"
@@ -635,6 +641,8 @@ SPECS=(components/rtc/mls*.test.ts components/rtc/rosterReconcile.test.ts
   components/rtc/joinRefusalPolicy.test.ts
   # G0b level 2: no `mls*` glob reaches it.
   components/rtc/voiceCallModePolicy.test.ts
+  # Protected servers' calls (no `mls*` glob reaches it).
+  components/rtc/pinnedServerFeatures.test.ts
   # An Open call never waits for encryption (no `mls*` glob reaches it).
   components/rtc/openCallSetupHold.test.ts
   components/rtc/ringDuration.test.ts
@@ -879,6 +887,7 @@ FILES=(components/rtc/mlsCallSession.ts components/rtc/mlsCallModePolicy.ts
   components/rtc/joinRefusalPolicy.test.ts
   components/rtc/voiceCallModePolicy.ts
   components/rtc/voiceCallModePolicy.test.ts
+  components/rtc/pinnedServerFeatures.test.ts
   components/rtc/mlsCallSession.forbidden.test.ts
   components/rtc/incomingCall.ts components/rtc/ringDuration.test.ts
   components/rtc/ringStyle.ts components/rtc/ringStyle.test.ts

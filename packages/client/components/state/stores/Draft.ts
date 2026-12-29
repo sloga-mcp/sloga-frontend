@@ -853,9 +853,9 @@ function reachesComposer(error: unknown): boolean {
 /**
  * `TextFlowFailure` client reasons the bridge only raises before the first
  * POST of a send (or after deleting the stored bytes of an attempt known to
- * have failed): with a fresh key, nothing was delivered. Anything not listed
- * (`maybe_unsent`, `unexpected_error`, a reason added later) counts as an
- * unknown outcome.
+ * have failed): with a fresh key, nothing was delivered. One raised later
+ * says so itself (`inDoubt`). Anything not listed (`maybe_unsent`,
+ * `unexpected_error`, a reason added later) counts as an unknown outcome.
  */
 const UNDELIVERED_CLIENT_REASONS = new Set([
   "files_not_uploaded",
@@ -881,6 +881,13 @@ const UNDELIVERED_CLIENT_REASONS = new Set([
   "catch_up_failed",
   "commit_restage_exhausted",
   "create_staged",
+  "create_predecessor_unknown",
+  "client_outdated",
+  "join_failed",
+  "publish_in_flight",
+  "rejoin_held",
+  "server_conflict",
+  "signer_removed",
 ]);
 
 /**
@@ -909,7 +916,8 @@ function protectedFailureOf(
  * Whether a rejected protected send under a FRESH key was certainly not
  * delivered. True only for causes the bridge raises before any POST, or
  * after a definitive refusal (it deletes the stored bytes then); transport
- * failures, `maybe_unsent` and anything unrecognised are unknown outcomes.
+ * failures, `maybe_unsent` and anything unrecognised are unknown outcomes,
+ * and so is every cause with `inDoubt`: an earlier try may have landed.
  * Not valid for a retried key: an earlier attempt under it may still be
  * pending in the bridge's store.
  * @param error Thrown value
@@ -919,7 +927,8 @@ function protectedSendUndelivered(error: unknown): boolean {
   const failure = protectedFailureOf(error);
   if (!failure) return false;
 
-  const { name, source, reason } = failure as Record<string, unknown>;
+  const { name, source, reason, inDoubt } = failure as Record<string, unknown>;
+  if (inDoubt === true) return false;
   if (
     name === "ProtectedChannelUnavailable" ||
     name === "ProtectedFieldRefusedClient"
@@ -2309,12 +2318,17 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
         // before any byte leaves, and fails the entry below. In a direct
         // message, while the encrypted marks have no answer yet or read
         // an `off` that is not fresh, the marks answer first (bounded); no
-        // other chat waits.
-        await settleDmMarksFor(client, channel, "upload");
-        client.plainWriteGuard?.(channel, "upload");
+        // other chat waits. Asked again before each file and each part of
+        // a large one: what is refused meanwhile stops the rest.
+        const mayUpload = async () => {
+          await settleDmMarksFor(client, channel, "upload");
+          client.plainWriteGuard?.(channel, "upload");
+        };
 
         // TODO: allow individual files to be cancelled
         for (const fileId of files) {
+          await mayUpload();
+
           // Prepare for upload
           const body = new FormData();
           const { file, autumnId, uploadProgress, uploadProcessing } =
@@ -2336,6 +2350,7 @@ export class Draft extends AbstractStore<"draft", TypeDraft> {
               file,
               (fraction) => uploadProgress[1](fraction),
               (processing) => uploadProcessing[1](processing),
+              mayUpload,
             );
             attachments.push(id);
             this.fileCache[fileId].autumnId = id;

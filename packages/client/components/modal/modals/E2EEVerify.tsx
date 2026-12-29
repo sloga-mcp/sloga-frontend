@@ -1,4 +1,12 @@
-import { For, Show, createMemo, createResource, createSignal } from "solid-js";
+import {
+  For,
+  Match,
+  Show,
+  Switch,
+  createMemo,
+  createResource,
+  createSignal,
+} from "solid-js";
 
 import { Trans, useLingui } from "@lingui-solid/solid/macro";
 import { styled } from "styled-system/jsx";
@@ -10,6 +18,7 @@ import { resolveDmConversation } from "@revolt/client/e2eeSelfDm";
 import { buildPlainWriteInput } from "@revolt/client/encryptedOnlyGuard";
 import { latchedForClient } from "@revolt/client/encryptedOnlyLatch";
 import { decidePlainWrite } from "@revolt/client/encryptedOnlyPolicy";
+import { peopleCopy } from "@revolt/client/protectedServerCopy";
 import { Column, Dialog, DialogProps, Text } from "@revolt/ui";
 
 import { useModals } from "..";
@@ -25,6 +34,7 @@ import {
   identityConfirmRefetches,
   offersMarkVerified,
 } from "./e2eeIdentityConfirm.copy";
+import { emptyVerifyText, isChatVerify } from "./e2eeVerifyEmpty";
 
 /**
  * Safety-number verification screen (implementation plan slice 5, design §3).
@@ -78,11 +88,14 @@ export function E2EEVerifyModal(
     return offersPlaintextExit(latchedForClient(client().user?.id), plain);
   });
 
+  /** Devices of theirs known here, a removed one not counted. */
+  const [devices, setDevices] = createSignal(0);
   const [state, { refetch }] = createResource(
     () => props.peerUserId,
     async (peerUserId) => {
       const conv = await e2ee?.conversationState(peerUserId);
       if (!conv) return [];
+      setDevices(conv.devices.filter((d) => d.status !== "revoked").length);
       // A safety number can be computed only for a device whose identity
       // binding is signature-proven (both key types pinned), and only an
       // Active pin can be marked verified: an identity-changed device is
@@ -102,6 +115,13 @@ export function E2EEVerifyModal(
       return out;
     },
   );
+
+  const empty = () =>
+    emptyVerifyText({
+      context: props.context,
+      loading: state.loading,
+      devices: devices(),
+    });
 
   function noticeText(shown: IdentityConfirmNotice): string {
     switch (shown) {
@@ -190,20 +210,23 @@ export function E2EEVerifyModal(
           when={state()?.length}
           fallback={
             <Text>
-              <Show
-                when={props.context === "call"}
-                fallback={
+              <Switch>
+                <Match when={empty() === "chat"}>
                   <Trans>
                     No verifiable devices yet — send or receive an encrypted
                     message first, then reopen this screen.
                   </Trans>
-                }
-              >
-                <Trans>
-                  This participant's device is not verified yet. Compare safety
-                  numbers in person to verify them.
-                </Trans>
-              </Show>
+                </Match>
+                <Match when={empty() === "call"}>
+                  <Trans>
+                    This participant's device is not verified yet. Compare
+                    safety codes in person to verify them.
+                  </Trans>
+                </Match>
+                <Match when={empty() === "no_device"}>
+                  {peopleCopy.noCode()}
+                </Match>
+              </Switch>
             </Text>
           }
         >
@@ -301,7 +324,7 @@ export function E2EEVerifyModal(
         {/* FE-10: the DM-only downgrade button is hidden in call context —
             it no-ops without a DM channel and is dangerously adjacent in
             meaning to the whole-call downgrade. */}
-        <Show when={props.context !== "call" && offerTurnOff()}>
+        <Show when={isChatVerify(props.context) && offerTurnOff()}>
           <button
             disabled={busy()}
             onClick={() => void turnOff()}

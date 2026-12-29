@@ -42,6 +42,7 @@ import {
   wiredAsserter,
   wiredAt,
 } from "./sourcePins.harness.ts";
+import { joinWaitsForServerList } from "./voiceCallModePolicy.ts";
 
 const STATE_SOURCE = readFileSync(
   new URL("./state.tsx", import.meta.url),
@@ -3263,41 +3264,43 @@ function e2eeBodyOf(head: string): string {
 }
 
 /**
- * The RAW text of the e2ee.ts member that starts with `head` (which must
+ * The RAW text of the member of `source` that starts with `head` (which must
  * occur once, character for character), through the `;` of a field or the
  * `}` that closes a method. Strings and comments are skipped while matching
  * braces.
  */
-function e2eeRawMember(head: string): string {
-  const found = E2EE_SOURCE.split(head).length - 1;
-  assert.equal(found, 1, `e2ee.ts must contain this exactly once: ${head}`);
-  const start = E2EE_SOURCE.indexOf(head);
+function rawMember(file: string, source: string, head: string): string {
+  const found = source.split(head).length - 1;
+  assert.equal(found, 1, `${file} must contain this exactly once: ${head}`);
+  const start = source.indexOf(head);
   if (!head.endsWith("{")) {
-    const end = E2EE_SOURCE.indexOf(";", start);
-    return E2EE_SOURCE.slice(start, end + 1);
+    const end = source.indexOf(";", start);
+    return source.slice(start, end + 1);
   }
   let depth = 0;
-  for (let i = start + head.length - 1; i < E2EE_SOURCE.length; i++) {
-    const c = E2EE_SOURCE[i];
-    const next = E2EE_SOURCE[i + 1];
+  for (let i = start + head.length - 1; i < source.length; i++) {
+    const c = source[i];
+    const next = source[i + 1];
     if (c === "/" && next === "/") {
-      i = E2EE_SOURCE.indexOf("\n", i);
+      i = source.indexOf("\n", i);
     } else if (c === "/" && next === "*") {
-      i = E2EE_SOURCE.indexOf("*/", i + 2) + 1;
+      i = source.indexOf("*/", i + 2) + 1;
     } else if (c === '"' || c === "'" || c === "`") {
       let j = i + 1;
-      while (j < E2EE_SOURCE.length && E2EE_SOURCE[j] !== c) {
-        if (E2EE_SOURCE[j] === "\\") j++;
+      while (j < source.length && source[j] !== c) {
+        if (source[j] === "\\") j++;
         j++;
       }
       i = j;
     } else if (c === "{") depth++;
     else if (c === "}" && --depth === 0) {
-      return E2EE_SOURCE.slice(start, i + 1);
+      return source.slice(start, i + 1);
     }
   }
-  assert.fail(`e2ee.ts: ${head} is never closed`);
+  assert.fail(`${file}: ${head} is never closed`);
 }
+
+const e2eeRawMember = (head: string) => rawMember("e2ee.ts", E2EE_SOURCE, head);
 
 /** What the stand-in class exposes to the behaviour tests below. */
 interface StartupShim {
@@ -3414,7 +3417,8 @@ test("source pin (ring, locked start): every e2ee.ts startup run goes through #r
   assert.equal(
     countWired(
       e2eeBodyOf(`client.on("ready", () => {`),
-      `void this.#runStartup();`,
+      // The Protected server list is read after it, never instead of it
+      `void this.#runStartup().finally(() => this.#protectedServersNow());`,
     ),
     1,
     "the socket's ready runs it",
@@ -5484,6 +5488,7 @@ test("source pin (G0b L2): the call's mode is set once per attempt, keyed on whe
     joined: !preMintedAuth,
     reply: auth,
     carried: opts?.carriedVoiceMode,
+    pinnedServer: channel.inPinnedServer,
   });`;
   assertWired("the resolution", resolve);
   assert.equal(countWired(attempt, resolve), 1, "in #connectAttempt");
@@ -5625,5 +5630,237 @@ test("source pin (G0b L2): the two Encrypted only refusals each have their own s
     "needs a device",
     `case "VoiceModeNeedsDevice":
       return t\`This channel only allows encrypted calls. To join, use an app with call encryption turned on.\`;`,
+  );
+});
+
+// --- Protected servers: the pin, the wait and the refused features ---------------
+// `voiceCallModePolicy.ts` and the feature stores hold the rules, with their own
+// specs (`pinnedServerFeatures.test.ts` for the stores). These pins hold
+// `state.tsx` and the screens to asking them.
+
+test("source pin (Protected servers): connect() waits before it touches the running call, and the attempt asks again before the mode", () => {
+  // Control: drop the wait in connect(), or the one in the attempt.
+  const connect = connectBody();
+  const wait = `if (this.joinWaitsForServers(channel)) {
+    const waiting = new Error(voiceCopy.joinWaits());
+    if (opts?.rejoinAttempt) throw waiting;
+    this.onErr(waiting);
+    return false;
+  }`;
+  assertWired("the wait", wait);
+  assert.equal(countWired(connect, wait), 1, "in connect()");
+  const at = (s: string) => firstAt("connect()", connect, s);
+  assert.ok(at(wait) < at(`this.disconnect(`), "before the teardown");
+  assert.equal(braceDepthAt(connect, at(wait)), 0, "on every path");
+  // The one other place that joins is the attempt, and it asks right before
+  // the mode, with nothing awaited in between.
+  assertWired(
+    "the attempt's own check",
+    `if (this.joinWaitsForServers(channel))
+      throw new Error(voiceCopy.joinWaits());
+    const voiceMode = callVoiceModeForConnection({`,
+  );
+  // What it asks, RUN with the real rule. Control: leave out the one server
+  // that is still being asked about, or ask about every server for each.
+  const asked = new Function(
+    "joinWaitsForServerList",
+    `return ${stripTypeScriptTypes(
+      `({ ${rawMember("state.tsx", STATE_SOURCE, "  joinWaitsForServers(channel: Channel): boolean {")} })`,
+    )}.joinWaitsForServers;`,
+  )(joinWaitsForServerList) as (channel: unknown) => boolean;
+  const waits = (
+    client: Record<string, unknown> | undefined,
+    channel: Record<string, unknown>,
+  ) => asked.call({ getClient: () => client }, { id: "C", ...channel });
+  const client = (gate: string, unasked?: string, seen = false) => ({
+    protectedServers: { gate, serverOf: () => undefined },
+    seenInServer: () => seen,
+    // By the channel, whatever server its object names
+    e2ee: unasked && {
+      protectedChannelUnasked: (id: string) => id === `in ${unasked}`,
+    },
+  });
+  const voice = (serverId: string) => ({
+    id: `in ${serverId}`,
+    type: "TextChannel",
+    serverId,
+  });
+  const listed = { ...voice("OLD"), id: "in NEW" };
+  assert.equal(waits(client("open", "NEW"), listed), true, "by a list alone");
+  assert.equal(waits(client("open", "NEW"), voice("NEW")), true);
+  assert.equal(waits(client("open", "NEW"), voice("OLD")), false);
+  assert.equal(waits(client("open"), voice("NEW")), false, "no bridge");
+  assert.equal(waits(client("checking", "NEW"), voice("OLD")), true);
+  for (const type of ["DirectMessage", "Group"]) {
+    assert.equal(waits(client("open", "NEW"), { type }), false);
+    assert.equal(waits(client("checking", "NEW"), { type }), false);
+    // One that is called a private chat now, but was seen in a server
+    assert.equal(waits(client("checking", "NEW", true), { type }), true);
+    const named = { id: "in NEW", type, serverId: "NEW" };
+    assert.equal(waits(client("open", "NEW"), named), true);
+  }
+  assert.equal(waits(undefined, voice("NEW")), true, "no client yet");
+});
+
+test("source pin (Protected servers): a move waits too, before its first dial, and leaves Rejoin on the card", () => {
+  const move = handleMove();
+  const wait = `if (this.joinWaitsForServers(destination)) {
+    this.disconnect();
+    batch(() => {
+      this.#setChannel(destination);
+      this.#setState("DISCONNECTED");
+    });
+    this.onErr(new Error(voiceCopy.joinWaits()));
+    return;
+  }`;
+  assert.equal(countWired(move, wait), 1);
+  const at = (s: string) => firstAt("#handleVoiceMove", move, s);
+  assert.ok(at(wait) < at(`this.connect(destination`), "before the dial");
+  assert.equal(braceDepthAt(move, at(wait)), 0, "on every path");
+});
+
+test("source pin (Protected servers): a pin that arrives during a call ends it, with Rejoin", () => {
+  // Control: drop the effect's call.
+  assertWired(
+    "the effect",
+    `createEffect(() => {
+      const channel = this.channel();
+      if (
+        channel &&
+        pinEndsCall({
+          resolved: this.callVoiceModeResolved(),
+          pinnedServer: channel.inPinnedServer,
+        })
+      )
+        untrack(() => this.#endCallForPin(channel));
+    });`,
+  );
+  const end = bodyOf(`#endCallForPin(channel: Channel): void {`);
+  // The rejoin loop is over, the call torn down, and only then is the channel
+  // put back: DISCONNECTED with a channel is the state the button shows in.
+  assert.ok(
+    end.startsWith(
+      codeOf(`const wasUp = this.state() !== "DISCONNECTED";
+      this.#rejoinSeq++;
+      this.#cancelRejoinWait?.();
+      this.disconnect();
+      batch(() => {
+        this.#setChannel(channel);
+        this.#setState("DISCONNECTED");
+      });`),
+    ),
+    end,
+  );
+  assert.equal(countWired(STATE_CODE, `this.#endCallForPin(`), 1);
+});
+
+test("source pin (Protected servers): the four features ask the call, and none is started for it", () => {
+  assert.equal(
+    bodyOf(`callInPinnedServer(): boolean {`),
+    codeOf(`return this.callVoiceModeResolved()?.source === "pinned" ||
+      this.channel()?.inPinnedServer === true`),
+  );
+  assertWired(
+    "captions",
+    `readonly captions = new LiveCaptions(
+      () => createCaptionEngine(() => !this.callInPinnedServer()),
+      () => this.callInPinnedServer(),
+    );`,
+  );
+  assertWired(
+    "drawing",
+    `readonly annotations = new LiveAnnotations(undefined, () =>
+      this.callInPinnedServer(),
+    );`,
+  );
+  assertWired(
+    "remote control",
+    `readonly remoteControl = new RemoteControl(() => this.callInPinnedServer());`,
+  );
+  assertWired("watch", `refused: () => this.callInPinnedServer(),`);
+  // Requests made here and not in a store
+  assertWired(
+    "the consent list",
+    `if (!this.callInPinnedServer())
+      void channel
+        .fetchAnnotationConsent()`,
+  );
+  assert.equal(countWired(STATE_CODE, `.fetchAnnotationConsent()`), 1);
+  assertWired(
+    "the capability claim",
+    `if (gen !== this.#connectGen || this.callInPinnedServer()) return;`,
+  );
+  assertWired(
+    "asking for a turn",
+    `if (!channel || this.callInPinnedServer()) return undefined;`,
+  );
+  assert.equal(
+    bodyOf(`async allowDrawing(userId: string): Promise<boolean> {`),
+    codeOf(`if (this.callInPinnedServer()) return false;
+      return (await this.channel()?.allowAnnotator(userId)) ?? false`),
+  );
+  // One engine factory, one of each store
+  for (const made of [
+    `createCaptionEngine(`,
+    `new LiveCaptions(`,
+    `new LiveAnnotations(`,
+    `new RemoteControl(`,
+  ])
+    assert.equal(countWired(STATE_CODE, made), 1, made);
+});
+
+test("source pin (Protected servers): the buttons that start them are hidden there, and the last strokes are dropped", () => {
+  const code = (path: string) =>
+    codeOf(readFileSync(new URL(path, import.meta.url), "utf8"));
+  const CARD = "../ui/components/features/voice/callCard/";
+  assert.equal(
+    countWired(
+      code(`${CARD}VoiceWatchButton.tsx`),
+      `enabled:
+        CONFIGURATION.ENABLE_WATCH_TOGETHER && !voice.callInPinnedServer(),`,
+    ),
+    1,
+  );
+  assert.equal(
+    countWired(
+      code(`${CARD}VoiceGiveControlButton.tsx`),
+      `supported() === true &&
+      !voice.callInPinnedServer() &&`,
+    ),
+    1,
+  );
+  // Read from its anchor on: the file's own text holds an apostrophe
+  const tile = readFileSync(
+    new URL(`${CARD}ParticipantTile.tsx`, import.meta.url),
+    "utf8",
+  );
+  assert.equal(
+    tile.split(
+      "    rcSupported() &&\n    !voice.callInPinnedServer() &&\n    !controlling();",
+    ).length,
+    2,
+  );
+  const menu = readFileSync(
+    new URL("../app/menus/UserContextMenu.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.equal(
+    menu.split(
+      "<Show when={voice.screenshare() && !voice.callInPinnedServer()}>",
+    ).length,
+    2,
+  );
+  assert.equal(menu.includes("allowAnnotator("), false);
+  assert.equal(
+    countWired(
+      code(`${CARD}AnnotationCapture.tsx`),
+      `if (voice.annotations.refused) {
+        pending = [];
+        props.onRefused();
+        return;
+      }
+      const batch =`,
+    ),
+    1,
   );
 });

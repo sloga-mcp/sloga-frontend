@@ -98,6 +98,9 @@ export function ForwardMessageModal(
             channel.type,
           ) &&
           channel.havePermission("SendMessage") &&
+          // A forward is readable by the server, so it can't go into any
+          // channel of a Protected server
+          !channel.server?.protectedMode &&
           !isEncryptedDestination(channel),
       )
       .filter((channel) => {

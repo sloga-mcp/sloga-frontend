@@ -24,8 +24,11 @@ export const SidebarBase = styled("div", {
       textDecoration: "none",
     },
 
+    // Beside the server list: a long name must not push the column wider
     _phone: {
       flexGrow: 1,
+      flexShrink: 1,
+      minWidth: 0,
     },
   },
 });

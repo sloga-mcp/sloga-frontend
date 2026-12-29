@@ -230,7 +230,7 @@ test("V4 no label reaches the screen as it was sent, and nobody unknown has a pi
   );
   assert.equal(count("avatarOf(person.userId)"), 1);
   // The signing device's name is a label as well.
-  assert.match(CODE, /const signerName = recoveryLabel\(/);
+  assert.match(CODE, /const signerName = recoveryDeviceLabel\(/);
 });
 
 test("V5 one answer, and only the confirm button answers with people", () => {
@@ -358,4 +358,15 @@ test("V10 a lower device limit is shown with what it is lower than, and nobody i
     CODE,
     /<Show when=\{lowerThan\}>\s*\{\(than\) => \(\s*<Text data-lower-limit>\s*\{recoveryReviewCopy\.lowerLimit\(review\.device_cap, than\(\)\)\}\s*<\/Text>\s*\)\}\s*<\/Show>/,
   );
+});
+
+test("an id is never cut, and leaves no single letter on a line of its own", () => {
+  // Control: drop `textWrap: "balance"`, or cut it with an ellipsis
+  const at = source.indexOf('const PersonId = styled("span", {');
+  assert.ok(at >= 0);
+  const style = source.slice(at, source.indexOf("});", at));
+  assert.match(style, /letterSpacing: "normal"/);
+  assert.match(style, /textWrap: "balance"/);
+  assert.match(style, /overflowWrap: "anywhere"/);
+  assert.doesNotMatch(style, /ellipsis|overflow: "hidden"|nowrap/);
 });

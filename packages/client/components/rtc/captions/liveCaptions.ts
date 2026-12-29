@@ -55,6 +55,7 @@ const MAX_CAPTION_CHARS = 240;
  * on an E2EE call: the caller gates `setLocalPublishing` on call mode.
  */
 export class LiveCaptions {
+  readonly #refused: () => boolean;
   /** identity -> latest caption; reactive so participant tiles re-render. */
   readonly entries = new ReactiveMap<string, CaptionEntry>();
 
@@ -71,9 +72,16 @@ export class LiveCaptions {
    * @param engineFactory Supplies the shell's speech recognizer. Injected
    * rather than imported so this module stays free of shell globals and
    * specs can drive it with a fake; called lazily on first use.
+   * @param refused Whether the call takes no captions at all (a Protected
+   * server): the recognizer is never started, nothing is relayed and no
+   * relayed text is shown. Asked every time, so it may change mid-call.
    */
-  constructor(engineFactory: () => CaptionEngine) {
+  constructor(
+    engineFactory: () => CaptionEngine,
+    refused: () => boolean = () => false,
+  ) {
     this.#engineFactory = engineFactory;
+    this.#refused = refused;
   }
 
   /** This device's LiveKit identity — lets the narrator skip my own captions. */
@@ -123,6 +131,10 @@ export class LiveCaptions {
   }
 
   #startLocal() {
+    if (this.#refused()) {
+      this.stopLocal();
+      return;
+    }
     const engine = (this.#engine ??= this.#engineFactory());
     if (!engine.supported) return;
     // start() re-targets the language if already running.
@@ -146,6 +158,10 @@ export class LiveCaptions {
     // `CaptionPublisher`. Checked before the local mirror too: `stopLocal`
     // just cleared my entry, and a late result would put it back.
     if (!this.#publishing) return;
+    if (this.#refused()) {
+      this.stopLocal();
+      return;
+    }
 
     const text = this.#clampText(result.text);
     // Mirror my own caption locally — including interims, which never leave
@@ -177,6 +193,8 @@ export class LiveCaptions {
     lang: string;
   }): void {
     if (!detail.identity || typeof detail.text !== "string") return;
+    // An empty line only clears an entry, so it still passes
+    if (detail.text !== "" && this.#refused()) return;
     // Never let a relayed caption overwrite my own tile: my recognizer output
     // is authoritative for me, and this is the one entry a sender does not
     // control server-side.

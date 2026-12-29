@@ -10,6 +10,7 @@ import {
 } from "solid-js";
 
 import { Trans, useLingui } from "@lingui-solid/solid/macro";
+import type { Server } from "stoat.js";
 
 import {
   browserShareDeps,
@@ -18,10 +19,22 @@ import {
   inviteOutcomeShown,
   shareInviteText,
 } from "@revolt/app/interface/channels/text/encryptedOnlyInvite";
+import { ProtectedServerStaffLine } from "@revolt/app/interface/settings/server/protected/ProtectedServerFacts";
 import type { BackupStatusView } from "@revolt/client";
 import { useClient, useE2EE } from "@revolt/client";
 import { latchedForClient } from "@revolt/client/encryptedOnlyLatch";
 import { backupNoteCopy, backupTextCopy } from "@revolt/client/protectedCopy";
+import { ownerStaffOf } from "@revolt/client/protectedServerCopy";
+import { seatNotice } from "@revolt/client/protectedServerNotice";
+import {
+  encryptionPageCopy,
+  listProblemCopy,
+  serverShieldLabel,
+  serverShieldWords,
+  tryAgainCopy,
+} from "@revolt/client/protectedServerNoticeCopy";
+import { serverSnapshotsOf } from "@revolt/client/protectedServerStore";
+import { useProtectedServer } from "@revolt/client/useProtectedChannel";
 import { useModals } from "@revolt/modal";
 import { useE2EESplit } from "@revolt/modal/modals/E2EEDeviceShared";
 import { E2EEOwnDeviceList } from "@revolt/modal/modals/E2EERemoveDevice";
@@ -74,6 +87,7 @@ export function EncryptionSettings() {
       <EncryptionCard />
       <EncryptedOnlyCard />
       <CallEncryptionCard />
+      <ProtectedServersCard />
       <RecoveryBackupCard />
       <OwnDevicesCard />
     </Column>
@@ -200,6 +214,104 @@ function OwnDevicesCard() {
     <Show when={enabled() && !e2ee.deviceRemoved.get("state")}>
       <E2EEOwnDeviceList title={<Trans>Your devices</Trans>} />
     </Show>
+  );
+}
+
+/**
+ * The Protected servers this device holds, each with its state in words; and
+ * why the list could not be read, since nothing plain is sent until it is.
+ * Not there at all for someone in no such server.
+ */
+function ProtectedServersCard() {
+  const client = useClient();
+  const view = useProtectedServer(() => undefined);
+
+  const servers = () =>
+    client().servers.filter((server) =>
+      client().protectedServers.has(server.id),
+    );
+  // Waiting for the servers after a start is none of the user's concern
+  const problem = () => {
+    const now = view.protectedServerCheck();
+    return now === "needs_servers" ? undefined : now;
+  };
+
+  function retry() {
+    view.retryProtectedServerList().catch(() => {
+      // The words above the button still say what is wrong
+      console.warn("[protected] server list not read");
+    });
+  }
+
+  return (
+    <Show when={problem() || servers().length > 0}>
+      <Column>
+        <Text class="title" size="small">
+          {encryptionPageCopy.title()}
+        </Text>
+        <Show when={servers().length > 0}>
+          <Text>{encryptionPageCopy.about()}</Text>
+        </Show>
+        <Show when={problem()}>
+          {(why) => (
+            <CategoryButton
+              icon={<MdWarning {...iconSize(24)} />}
+              description={listProblemCopy(why())}
+              onClick={retry}
+            >
+              {`${encryptionPageCopy.problemTitle()} · ${tryAgainCopy()}`}
+            </CategoryButton>
+          )}
+        </Show>
+        <For each={servers()}>
+          {(server) => <ProtectedServerRow server={server} />}
+        </For>
+      </Column>
+    </Show>
+  );
+}
+
+function ProtectedServerRow(props: { server: Server }) {
+  const client = useClient();
+  const view = useProtectedServer(() => props.server.id);
+  const snapshots = () => serverSnapshotsOf(client())?.reader;
+
+  const someSeats = () =>
+    seatNotice({
+      pinned: true,
+      ownerId: props.server.ownerId,
+      selfId: client().user?.id,
+      snapshot: snapshots()?.snapshotOf(props.server.id),
+      textChannelIds: props.server.channels
+        .filter((c) => c.type === "TextChannel" && !c.isVoice)
+        .map((c) => c.id),
+    }).kind === "some";
+
+  const label = () => serverShieldLabel(view.shield()?.state ?? "checking");
+  const words = () => {
+    const shield = view.shield();
+    return serverShieldWords(
+      shield === null ? "list_checking" : shield.reason,
+      {
+        listProblem: view.protectedServerCheck(),
+        snapshotProblem: snapshots()?.problemOf(props.server.id),
+        someSeats: someSeats(),
+        messages: snapshots()?.snapshotOf(props.server.id)?.messages,
+      },
+    );
+  };
+
+  return (
+    <Column gap="sm">
+      <Text class="label">{`${props.server.name} · ${label()}`}</Text>
+      <Text>{words().what}</Text>
+      <Show when={words().todo}>{(todo) => <Text>{todo()}</Text>}</Show>
+      <Show when={props.server.ownerId !== client().user?.id}>
+        <ProtectedServerStaffLine
+          ownerStaff={ownerStaffOf(snapshots(), props.server.id)}
+        />
+      </Show>
+    </Column>
   );
 }
 

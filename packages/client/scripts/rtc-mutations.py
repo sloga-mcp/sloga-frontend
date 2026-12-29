@@ -16104,7 +16104,7 @@ MUTATIONS += [
         id='e2ee-lockstart-ready-bypasses-run-record',
         what="the socket's ready runs #onReady directly, so a retry cannot see it in flight and runs a second startup beside it",
         file=E2EE_BRIDGE,
-        search="""      void this.#runStartup();""",
+        search="""      void this.#runStartup().finally(() => this.#protectedServersNow());""",
         replace="""      void this.#onReady();""",
         specs=[STATE_WIRING_SPEC],
     ),
@@ -17649,6 +17649,504 @@ MUTATIONS += [
         return t`This call is end-to-end encrypted, so guests can't join it.`;
       if (errType === "GuestNotAllowed" || errType === "GuestCallEncrypted")""",
         specs=[GUEST_REFUSAL_SPEC],
+    ),
+]
+
+
+# Protected servers: a call there is Encrypted only whatever the server says,
+# no join starts before this device's own list of them is read, a pin that
+# arrives during a call ends it, and the features that send readable data stay
+# off there.
+PINNED_FEATURES_SPEC = "components/rtc/pinnedServerFeatures.test.ts"
+LIVE_CAPTIONS = "captions/liveCaptions.ts"
+WEB_CAPTION_ENGINE = "captions/speechCaptionEngine.ts"
+PHONE_CAPTION_ENGINE = "captions/capacitorSpeechCaptionEngine.ts"
+LIVE_ANNOTATIONS = "annotations/liveAnnotations.ts"
+WATCH_TOGETHER = "watchTogether.ts"
+REMOTE_CONTROL = "remoteControl.ts"
+
+MUTATIONS += [
+    Mutation(
+        id="pinned-call-policy-ignores-pin",
+        what="a call in a Protected server takes its mode from the server's answer or the carried token",
+        file=VOICE_CALL_MODE,
+        search="""  if (input.pinnedServer !== undefined && input.pinnedServer !== false) {""",
+        replace="""  if (false as boolean) {""",
+        specs=[VOICE_CALL_MODE_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-policy-reads-odd-value-as-no",
+        what="a pin value that is neither true nor false reads as not pinned",
+        file=VOICE_CALL_MODE,
+        search="""  if (input.pinnedServer !== undefined && input.pinnedServer !== false) {""",
+        replace="""  if (input.pinnedServer === true) {""",
+        specs=[VOICE_CALL_MODE_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-join-starts-while-checking",
+        what="a join starts while the device's list of Protected servers isn't read",
+        file=VOICE_CALL_MODE,
+        search="""  if (input.gate === "open") return false;""",
+        replace="""  if (input.gate === "open" || input.gate === "checking") return false;""",
+        specs=[VOICE_CALL_MODE_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-private-waits",
+        what="a direct or group call waits for the list too",
+        file=VOICE_CALL_MODE,
+        search="""  return !privateCall;""",
+        replace="""  return true;""",
+        specs=[VOICE_CALL_MODE_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-remembered-server-ignored",
+        what="a channel the device remembers in a server starts at once when it is called a group",
+        file=VOICE_CALL_MODE,
+        search="""    !input.rememberedServerId;""",
+        replace="""    true;""",
+        specs=[VOICE_CALL_MODE_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-late-pin-keeps-call",
+        what="a pin that arrives during a call leaves the call running",
+        file=VOICE_CALL_MODE,
+        search="""    input.pinnedServer !== false
+  );""",
+        replace="""    false
+  );""",
+        specs=[VOICE_CALL_MODE_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-late-pin-ends-rejoined-call",
+        what="the call joined as Protected ends again and again",
+        file=VOICE_CALL_MODE,
+        search="""    input.resolved.source !== "pinned" &&
+""",
+        replace="",
+        specs=[VOICE_CALL_MODE_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-setup-hold-released",
+        what="a setup that never finishes releases the gate of a Protected server's call",
+        file=VOICE_CALL_MODE,
+        search="""    input.mode === "Open" &&""",
+        replace="""    true &&""",
+        specs=[VOICE_CALL_MODE_SPEC],
+    ),
+    Mutation(
+        id="state-pinned-call-not-passed",
+        what="the call's mode is resolved without the pin",
+        file=STATE,
+        search="""        pinnedServer: channel.inPinnedServer,
+      });
+""",
+        replace="""      });
+""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="state-pinned-call-connect-does-not-wait",
+        what="connect() goes on while the list isn't read",
+        file=STATE,
+        search="""    if (this.joinWaitsForServers(channel)) {""",
+        replace="""    if (false) {""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="state-pinned-call-attempt-does-not-wait",
+        what="an attempt resolves its mode while the list isn't read",
+        file=STATE,
+        search="""      if (this.joinWaitsForServers(channel))
+""",
+        replace="""      if (false)
+""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="state-pinned-call-move-does-not-wait",
+        what="a move dials while the list isn't read",
+        file=STATE,
+        search="""    if (this.joinWaitsForServers(destination)) {""",
+        replace="""    if (false) {""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="state-pinned-call-late-pin-not-watched",
+        what="nothing ends the call when its server turns out to be Protected",
+        file=STATE,
+        search="""        untrack(() => this.#endCallForPin(channel));""",
+        replace="""        void channel;""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="state-pinned-call-end-keeps-rejoining",
+        what="a pin that arrives during a rejoin attempt leaves the rejoin loop running",
+        file=STATE,
+        search="""    const wasUp = this.state() !== "DISCONNECTED";
+    this.#rejoinSeq++;
+""",
+        replace="""    const wasUp = this.state() !== "DISCONNECTED";
+""",
+        specs=[MOVE_POLICY_SPEC],
+    ),
+    Mutation(
+        id="state-pinned-call-end-without-rejoin",
+        what="the ended call leaves no channel on the card, so there is no Rejoin",
+        file=STATE,
+        search="""    const wasUp = this.state() !== "DISCONNECTED";
+    this.#rejoinSeq++;
+    this.#cancelRejoinWait?.();
+    this.disconnect();
+    batch(() => {
+      this.#setChannel(channel);""",
+        replace="""    const wasUp = this.state() !== "DISCONNECTED";
+    this.#rejoinSeq++;
+    this.#cancelRejoinWait?.();
+    this.disconnect();
+    batch(() => {""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="state-pinned-call-captions-not-told",
+        what="captions are built without the refusal",
+        file=STATE,
+        search="""    () => createCaptionEngine(() => !this.callInPinnedServer()),
+    () => this.callInPinnedServer(),""",
+        replace="""    () => createCaptionEngine(() => true),""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="state-pinned-call-drawing-not-told",
+        what="drawing is built without the refusal",
+        file=STATE,
+        search="""  readonly annotations = new LiveAnnotations(undefined, () =>
+    this.callInPinnedServer(),
+  );""",
+        replace="""  readonly annotations = new LiveAnnotations();""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="state-pinned-call-control-not-told",
+        what="remote control is built without the refusal",
+        file=STATE,
+        search="""  readonly remoteControl = new RemoteControl(() => this.callInPinnedServer());""",
+        replace="""  readonly remoteControl = new RemoteControl();""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="state-pinned-call-watch-not-told",
+        what="watch-together is wired without the refusal",
+        file=STATE,
+        search="""      refused: () => this.callInPinnedServer(),""",
+        replace="""      refused: () => false,""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="state-pinned-call-draw-consent-sent",
+        what="letting someone draw is sent to the server from a Protected server's call",
+        file=STATE,
+        search="""    if (this.callInPinnedServer()) return false;
+""",
+        replace="",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-captions-store-starts",
+        what="the caption store starts the recognizer",
+        file=LIVE_CAPTIONS,
+        search="""  #startLocal() {
+    if (this.#refused()) {""",
+        replace="""  #startLocal() {
+    if (false as boolean) {""",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-captions-line-sent",
+        what="a line heard after the refusal is relayed",
+        file=LIVE_CAPTIONS,
+        search="""    if (!this.#publishing) return;
+    if (this.#refused()) {""",
+        replace="""    if (!this.#publishing) return;
+    if (false as boolean) {""",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-captions-remote-shown",
+        what="a relayed line is shown",
+        file=LIVE_CAPTIONS,
+        search="""    if (detail.text !== "" && this.#refused()) return;
+""",
+        replace="",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-captions-engine-restarts",
+        what="the page's recognizer starts and restarts without asking",
+        file=WEB_CAPTION_ENGINE,
+        search="""    if (!this.#mayListen()) {""",
+        replace="""    if (false as boolean) {""",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-captions-phone-starts-late",
+        what="the phone's recognizer starts though the refusal came while it attached",
+        file=PHONE_CAPTION_ENGINE,
+        search="""      if (!this.#mayListen()) {
+        this.stop();""",
+        replace="""      if (false as boolean) {
+        this.stop();""",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-captions-phone-retargets",
+        what="a new language starts the phone's recognizer again",
+        file=PHONE_CAPTION_ENGINE,
+        search="""    if (!this.#mayListen()) {
+      this.stop();
+      return;
+    }
+    this.#lang""",
+        replace="""    this.#lang""",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-drawing-allowed",
+        what="people on the list may still draw",
+        file=LIVE_ANNOTATIONS,
+        search="""    if (this.#refused()) return false;
+""",
+        replace="",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-drawing-consent-taken",
+        what="a relayed grant is taken",
+        file=LIVE_ANNOTATIONS,
+        search="""    if (detail.allowed.length > 0 && this.#refused()) return;
+""",
+        replace="",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-drawing-seed-taken",
+        what="the server's consent list is taken",
+        file=LIVE_ANNOTATIONS,
+        search="""    if (this.#refused()) return;
+    for (""",
+        replace="""    for (""",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-watch-update-taken",
+        what="a session from the server is taken, and its player loaded",
+        file=WATCH_TOGETHER,
+        search="""    if (this.#refused()) return;
+    const s = detail.session;""",
+        replace="""    const s = detail.session;""",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-watch-fetched",
+        what="the session is fetched",
+        file=WATCH_TOGETHER,
+        search="""    if (!ch || this.#refused()) return;""",
+        replace="""    if (!ch) return;""",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-watch-started",
+        what="a session is started",
+        file=WATCH_TOGETHER,
+        search="""    if (this.#refused()) {
+      this.#setError("EncryptionRequired");
+      return false;
+    }
+    this.#setBusy(true);
+    this.#setError(undefined);
+    // Set BEFORE""",
+        replace="""    this.#setBusy(true);
+    this.#setError(undefined);
+    // Set BEFORE""",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-watch-handed-over",
+        what="a session is handed over",
+        file=WATCH_TOGETHER,
+        search="""    if (this.#refused()) {
+      this.#setError("EncryptionRequired");
+      return false;
+    }
+    this.#setBusy(true);
+    this.#setError(undefined);
+    try {
+      const r = await ch.watchHost(userId);""",
+        replace="""    this.#setBusy(true);
+    this.#setError(undefined);
+    try {
+      const r = await ch.watchHost(userId);""",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-watch-host-writes",
+        what="a host's writes and heartbeats go on",
+        file=WATCH_TOGETHER,
+        search="""    if (!ch || !s || !this.isHost() || this.#refused()) {""",
+        replace="""    if (!ch || !s || !this.isHost()) {""",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-control-offered",
+        what="control is offered",
+        file=REMOTE_CONTROL,
+        search="""    if (this.#refused()) {
+      this.#setError(voiceCopy.noRemoteControl());""",
+        replace="""    if (false as boolean) {
+      this.#setError(voiceCopy.noRemoteControl());""",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-control-offer-after-dialog",
+        what="an offer goes out though the refusal came while the dialog was open",
+        file=REMOTE_CONTROL,
+        search="""      if (this.#refused()) {
+        await invoke("e2ee_rc_cancel", { rcSessionId: minted.rcSessionId });""",
+        replace="""      if (false as boolean) {
+        await invoke("e2ee_rc_cancel", { rcSessionId: minted.rcSessionId });""",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-control-offer-shown",
+        what="an incoming offer is shown",
+        file=REMOTE_CONTROL,
+        search="""    if (this.#refused()) return;
+    if (this.#offerTimer)""",
+        replace="""    if (this.#offerTimer)""",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-control-answered",
+        what="an offer is answered",
+        file=REMOTE_CONTROL,
+        search="""    if (this.#refused()) return false;
+""",
+        replace="",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-control-armed",
+        what="an accepted offer is armed",
+        file=REMOTE_CONTROL,
+        search="""    if (this.#refused()) {
+      // The grant""",
+        replace="""    if (false as boolean) {
+      // The grant""",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-control-input-sent",
+        what="a running session goes on sending input",
+        file=REMOTE_CONTROL,
+        search="""    if (this.#refused()) {
+      this.#pendingReliable = [];""",
+        replace="""    if (false as boolean) {
+      this.#pendingReliable = [];""",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-control-input-applied",
+        what="input from the controller is applied",
+        file=REMOTE_CONTROL,
+        search="""    if (this.#refused()) return;
+    const invoke = tauriInvoke();""",
+        replace="""    const invoke = tauriInvoke();""",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-control-heartbeat",
+        what="the grant is kept alive",
+        file=REMOTE_CONTROL,
+        search="""        if (!this.sharing() || !ctx || this.#refused())""",
+        replace="""        if (!this.sharing() || !ctx)""",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-control-answer-after-dialog",
+        what="an answer goes out though the refusal came while the device was deriving the key",
+        file=REMOTE_CONTROL,
+        search="""      if (this.#refused()) {
+        await invoke("rc_end", {""",
+        replace="""      if (false as boolean) {
+        await invoke("rc_end", {""",
+        specs=[PINNED_FEATURES_SPEC],
+    ),
+    Mutation(
+        id="state-pinned-call-control-claimed",
+        what="the call card's capability claim is sent",
+        file=STATE,
+        search="""      if (gen !== this.#connectGen || this.callInPinnedServer()) return;""",
+        replace="""      if (gen !== this.#connectGen) return;""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="state-pinned-call-turn-asked",
+        what="a control turn is asked for",
+        file=STATE,
+        search="""    if (!channel || this.callInPinnedServer()) return undefined;""",
+        replace="""    if (!channel) return undefined;""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="state-pinned-call-consent-fetched",
+        what="the drawing consent list is fetched on connect",
+        file=STATE,
+        search="""      if (!this.callInPinnedServer())
+        void channel""",
+        replace="""      if (true)
+        void channel""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-watch-button-shown",
+        what="the watch-together button is offered",
+        file="../ui/components/features/voice/callCard/VoiceWatchButton.tsx",
+        search="""    enabled: CONFIGURATION.ENABLE_WATCH_TOGETHER && !voice.callInPinnedServer(),""",
+        replace="""    enabled: CONFIGURATION.ENABLE_WATCH_TOGETHER,""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-control-button-shown",
+        what="the give-control button is offered",
+        file="../ui/components/features/voice/callCard/VoiceGiveControlButton.tsx",
+        search="""    !voice.callInPinnedServer() &&
+""",
+        replace="",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-control-ask-shown",
+        what="asking for a turn is offered on a tile",
+        file="../ui/components/features/voice/callCard/ParticipantTile.tsx",
+        search="""    !voice.callInPinnedServer() &&
+""",
+        replace="",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-draw-menu-shown",
+        what="the menu offers to let someone draw",
+        file="../app/menus/UserContextMenu.tsx",
+        search="""        <Show when={voice.screenshare() && !voice.callInPinnedServer()}>""",
+        replace="""        <Show when={voice.screenshare()}>""",
+        specs=[STATE_WIRING_SPEC],
+    ),
+    Mutation(
+        id="pinned-call-draw-last-strokes-sent",
+        what="strokes still waiting are sent after the refusal",
+        file="../ui/components/features/voice/callCard/AnnotationCapture.tsx",
+        search="""    if (voice.annotations.refused) {""",
+        replace="""    if (false as boolean) {""",
+        specs=[STATE_WIRING_SPEC],
     ),
 ]
 

@@ -2529,8 +2529,15 @@ test("FXJ storedJoinRequests: the live request shape (S1 strings, OR-6 generatio
   assert.equal("created_at" in s1, false);
 });
 
-test("FXJ STORED_ADMIT_REASONS: open, the 60 s refresh, start, event and manual; never a commit refresh", () => {
-  for (const r of ["open", "interval", "start", "event", "manual"] as const) {
+test("FXJ STORED_ADMIT_REASONS: open, the 60 s refresh, start, event, manual and a server's background pass; never a commit refresh", () => {
+  for (const r of [
+    "open",
+    "interval",
+    "start",
+    "event",
+    "manual",
+    "background",
+  ] as const) {
     assert.ok(STORED_ADMIT_REASONS.includes(r), r);
   }
   for (const r of [

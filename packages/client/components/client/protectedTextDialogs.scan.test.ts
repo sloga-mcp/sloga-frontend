@@ -34,6 +34,11 @@
 //       its whole body is `runTextDialog` over the same refusal, then the
 //       engine. The switch is one top-level `const val` literal, still
 //       `false`, read in those places only.
+//   R1c. Protected servers: the commands `call()` takes are exactly the three
+//       of `ANDROID_SERVER_ARMS`, each once, each body exactly the pinned
+//       one. The two of `SERVER_DIALOGS` are dialog methods with the body R1
+//       wants of one, and `call()` names no other `e2ee_text_server_`
+//       command.
 //   R2. Every text arm's whole body is
 //       `resolveText(call) { engine.<camelCase command>(it) }`. `resolveText`
 //       and `runTextDialog` each OPEN with
@@ -95,12 +100,28 @@
 //        listener); never `= false`.
 //   R6g. inform passes single = true and confirm single = false; the
 //        `if (single)` branch sets exactly ONE button, not the positive one,
-//        labelled `confirmLabel` with a null listener; the other branch a
-//        positive (`confirmLabel`) and a negative (`cancelLabel`) button; no
+//        labelled `confirmLabel`, whose listener settles false; the other
+//        branch a positive (`confirmLabel`) and a negative (`cancelLabel`) button; no
 //        button is set anywhere else. A top-level `if` before runOnUiThread
 //        throws when any of title / message / confirmLabel / cancelLabel
 //        `.isBlank()`.
 //   R6h. No synthetic tap (`performClick` and kin) and no reflection.
+//   R6i. A row that the screen breaks is set in: the asker sets the message
+//        once, to `F(<payload>.message, N)`, where `F(m, n)` is that very
+//        text in a SpannableString under one LeadingMarginSpan.Standard(0, n)
+//        over its whole length. `N` is a positive `const val` times the
+//        screen's density, and the show runnable makes the message view read
+//        left to right and begin its rows there.
+//   R6j. Only a person's own no is `false`: the one cancel listener and the
+//        listeners of the negative buttons, each nothing but
+//        `settle(false)`. The one dismiss listener settles null, and nothing
+//        in the file calls `.cancel()`. Every question of a command goes
+//        through its one TextQuestions, which asks nothing more once a
+//        question threw. (Core takes a no to "compare safety codes first?"
+//        as "go on", so a dialog the app lock took down must not be one.)
+//   R6k. The focus goes to core's default button: to the confirm button, when
+//        its delay enables it, where `defaultButton` is "confirm"; to the
+//        cancel button everywhere else.
 //
 // Every rule is checked against literal mutations of the real files (the
 // `control ...` tests at the end), so a green rule is never a scanner that
@@ -110,6 +131,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
+import { TEXT_SERVER_COMMANDS } from "./protectedServerTypes.ts";
 import {
   TEXT_ATTACHMENT_COMMANDS,
   TEXT_COMMANDS,
@@ -146,9 +168,17 @@ const RECOVERY_DIALOGS = [
     method: "textSeatListRecoverCommit",
   },
 ] as const;
-const DIALOG_METHODS: readonly string[] = [...DIALOGS, ...RECOVERY_DIALOGS].map(
-  (x) => x.method,
-);
+
+/** The Protected server commands with a dialog (R1c). */
+const SERVER_DIALOGS = [
+  {
+    command: "e2ee_text_server_owner_confirm",
+    method: "textServerOwnerConfirm",
+  },
+  { command: "e2ee_text_server_seats_sign", method: "textServerSeatsSign" },
+] as const;
+const ALL_DIALOGS = [...DIALOGS, ...RECOVERY_DIALOGS, ...SERVER_DIALOGS];
+const DIALOG_METHODS: readonly string[] = ALL_DIALOGS.map((x) => x.method);
 
 const EMITS = ["emitKeysChanged", "emitFromOutcome"];
 const MIN_DELAY_MS = 700;
@@ -191,6 +221,20 @@ const RECOVERY_LITERAL =
   /"(e2ee_text_(?:seat_list_recover|recovery)_[^"\n]*)"/g;
 const isRecoveryArm = (a: Arm) =>
   a.labels.length === 1 && Object.hasOwn(ANDROID_RECOVERY_ARMS, a.labels[0]);
+
+/**
+ * The Protected server commands Android's `call()` takes, and each arm's
+ * whole body (whitespace removed).
+ */
+const ANDROID_SERVER_ARMS: Readonly<Record<string, string>> = {
+  e2ee_text_server_pin: "resolveText(call){engine.textServerPin(it)}",
+  e2ee_text_server_map: "resolveText(call){engine.textServerMap(it)}",
+  e2ee_text_server_capability:
+    "resolveText(call){engine.textServerCapability()}",
+};
+const SERVER_LITERAL = /"(e2ee_text_server_[^"\n]*)"/g;
+const isServerArm = (a: Arm) =>
+  a.labels.length === 1 && Object.hasOwn(ANDROID_SERVER_ARMS, a.labels[0]);
 const isFileArm = (a: Arm) =>
   a.labels.length === 1 && Object.hasOwn(ANDROID_FILE_ARMS, a.labels[0]);
 
@@ -699,7 +743,7 @@ interface CallShape {
   arms: Arm[];
   /** Arms with a text label, or whose body names `resolveText`. */
   text: Arm[];
-  /** The file and owner recovery arms (R1a, R1b), which are not text arms. */
+  /** The file, owner recovery and server arms (R1a to R1c), no text arms. */
   pinned: Arm[];
 }
 
@@ -711,7 +755,9 @@ function callShape(p: Kt, v: string[]): CallShape | null {
     v.push("call(): no `when` arms found");
     return null;
   }
-  const pinned = arms.filter((a) => isFileArm(a) || isRecoveryArm(a));
+  const pinned = arms.filter(
+    (a) => isFileArm(a) || isRecoveryArm(a) || isServerArm(a),
+  );
   const text = arms.filter(
     (a) =>
       !pinned.includes(a) &&
@@ -748,8 +794,8 @@ function checkR1(p: Kt): string[] {
       );
     }
   }
-  // The recovery commit's body is pinned by R1b.
-  for (const d of RECOVERY_DIALOGS) {
+  // Their bodies are pinned by R1b and R1c.
+  for (const d of [...RECOVERY_DIALOGS, ...SERVER_DIALOGS]) {
     const f = oneFun(p, d.method, v, { annotated: true });
     if (f) dialogFuns.push(f);
   }
@@ -793,7 +839,7 @@ function checkR1(p: Kt): string[] {
       );
     }
   }
-  for (const d of [...DIALOGS, ...RECOVERY_DIALOGS]) {
+  for (const d of ALL_DIALOGS) {
     for (const i of findAll(
       p.text,
       new RegExp(`"${d.command}"`, "g"),
@@ -804,7 +850,7 @@ function checkR1(p: Kt): string[] {
       );
     }
   }
-  // A file or recovery arm's whole body is pinned by R1a or R1b.
+  // A file, recovery or server arm's whole body is pinned by R1a to R1c.
   const textBodies = [...shape.text, ...shape.pinned].map((a) => a.body);
   const onlyInTextArms = [
     /(?<![\w$])resolveText\b/g,
@@ -931,6 +977,51 @@ function checkR1b(p: Kt): string[] {
     v.push(
       `${RECOVERY_SWITCH} is named ${uses} times, want 3 (declaration, capability arm, requireOwnerRecovery)`,
     );
+  }
+  return v;
+}
+
+/** Protected servers: the exact arms and the two dialog methods. */
+function checkR1c(p: Kt): string[] {
+  const v: string[] = [];
+  const shape = callShape(p, v);
+  if (!shape) return v;
+  for (const [label, want] of Object.entries(ANDROID_SERVER_ARMS)) {
+    const arms = shape.arms.filter((a) => a.labels.includes(label));
+    if (arms.length !== 1) {
+      v.push(`call(): "${label}" has ${arms.length} arms, want 1`);
+      continue;
+    }
+    const [arm] = arms;
+    if (arm.labels.length !== 1) {
+      v.push(`${armLine(p, arm)}: "${label}" shares its arm`);
+    }
+    const got = squash(p.text.slice(arm.body[0], arm.body[1] + 1));
+    if (got !== want) {
+      v.push(
+        `${armLine(p, arm)}: arm "${label}" is \`${got}\`, not \`${want}\``,
+      );
+    }
+  }
+  for (const i of findAll(p.text, SERVER_LITERAL, blockOf(shape.fun))) {
+    const label = /^"([^"\n]*)"/.exec(p.text.slice(i))![1];
+    if (!Object.hasOwn(ANDROID_SERVER_ARMS, label)) {
+      v.push(
+        `line ${lineOf(p.src, i)}: call() names server command "${label}"`,
+      );
+    }
+  }
+  for (const d of SERVER_DIALOGS) {
+    const f = oneFun(p, d.method, v, { annotated: true });
+    if (!f) continue;
+    const whole = new RegExp(
+      String.raw`^\{runTextDialog\(call\)\{(\w+),(\w+)->engine\(\)\.${d.method}\(\1,\2\)\}\}$`,
+    );
+    if (!whole.test(squash(p.code.slice(f.open, f.close + 1)))) {
+      v.push(
+        `${d.method}: body is not \`runTextDialog(call) { a, c -> engine().${d.method}(a, c) }\``,
+      );
+    }
   }
   return v;
 }
@@ -1124,7 +1215,8 @@ function checkR3(p: Kt, d: Kt): string[] {
   const shape = callShape(p, v);
   if (shape) {
     if (shape.text.length === 0) v.push("call(): no text arms found");
-    for (const a of [...shape.text, ...shape.pinned.filter(isRecoveryArm)]) {
+    const more = shape.pinned.filter((a) => !isFileArm(a));
+    for (const a of [...shape.text, ...more]) {
       roots.push({ name: `arm "${a.labels.join(",")}"`, span: a.body });
     }
   }
@@ -1469,12 +1561,17 @@ function checkR6a(_p: Kt, d: Kt): string[] {
   if (!s) return v;
   const { code } = d;
   const ask = s.asker.name;
+  // Through the command's TextQuestions, whose form is R6j's
+  const answered = invocations(code, "answered", blockOf(s.confirm)).flatMap(
+    (c) => c.lambdas,
+  );
   if (
-    !new RegExp(String.raw`\breturn\s+${ask}\s*\(`).test(
+    !/\breturn\s+\w+\s*\.\s*answered\s*\{/.test(
       code.slice(s.confirm.open, s.confirm.close),
-    )
+    ) ||
+    !answered.some((l) => invocations(code, ask, l).length === 1)
   ) {
-    v.push(`confirm does not return \`${ask}(...)\``);
+    v.push(`confirm does not return the answer of \`${ask}(...)\``);
   }
   if (invocations(code, ask, blockOf(s.inform)).length === 0) {
     v.push(`inform does not call \`${ask}(...)\``);
@@ -1920,11 +2017,11 @@ function checkR6g(_p: Kt, d: Kt): string[] {
     inThen.length !== 1 ||
     one.kind === "Positive" ||
     one.kind === "" ||
-    one.trailing ||
-    one.args.join(",") !== `${P}.confirmLabel,null`
+    !one.trailing ||
+    one.args.join(",") !== `${P}.confirmLabel`
   ) {
     v.push(
-      `the ${s.single} branch does not set exactly one non-positive button (${P}.confirmLabel, null)`,
+      `the ${s.single} branch does not set exactly one non-positive button (${P}.confirmLabel)`,
     );
   }
   const pos = inElse.filter((b) => b.kind === "Positive");
@@ -2072,6 +2169,176 @@ function checkR7(p: Kt, d: Kt): string[] {
   return v;
 }
 
+/** A row that a narrow screen breaks again is set in, and nothing is changed. */
+function checkR6i(_p: Kt, d: Kt): string[] {
+  const v: string[] = [];
+  const s = dialogShape(d, v);
+  if (!s) return v;
+  const code = squash(d.code);
+  const set = [
+    ...code.matchAll(/\.setMessage\(((?:[^()]|\([^()]*\))*)\)/g),
+  ].map((m) => m[1]);
+  const built = new RegExp(
+    String.raw`^(\w+)\(${s.payload}\.message,(\w+)\)$`,
+  ).exec(set[0] ?? "");
+  if (set.length !== 1 || code.split(".setMessage(").length !== 2 || !built) {
+    v.push(
+      `the message is set to ${JSON.stringify(set)}, want F(${s.payload}.message, N) once`,
+    );
+    return v;
+  }
+  const [, rows, indent] = built;
+  const fn = new RegExp(
+    String.raw`fun${rows}\((\w+):String,(\w+):Int\):CharSequence=SpannableString\(\1\)\.apply\{setSpan\(LeadingMarginSpan\.Standard\(0,\2\),0,length,Spanned\.SPAN_INCLUSIVE_INCLUSIVE\)\}`,
+    "g",
+  );
+  if ([...code.matchAll(fn)].length !== 1) {
+    v.push(`${rows}: not the same text under one hanging indent`);
+  }
+  const width = new RegExp(
+    String.raw`val${indent}=\((\w+)\*\w+\.resources\.displayMetrics\.density\)\.toInt\(\)`,
+    "g",
+  );
+  const widths = [...code.matchAll(width)].map((m) => m[1]);
+  const dp = widths.length === 1 ? widths[0] : "";
+  const value = new RegExp(
+    String.raw`^private const val ${dp} = (\d+)\s*$`,
+    "m",
+  ).exec(d.code)?.[1];
+  if (dp === "" || Number(value ?? 0) <= 0) {
+    v.push("the indent is not a positive const times the screen's density");
+  }
+  const shown = squash(d.code.slice(s.showAt, s.showRun[1]));
+  if (
+    !/findViewById<TextView>\(android\.R\.id\.message\)\?\.let\{(\w+)->(?:(?!\}).)*\1\.textDirection=View\.TEXT_DIRECTION_LTR/.test(
+      shown,
+    )
+  ) {
+    v.push("the message view is not made to read left to right after show()");
+  }
+  if (
+    !/findViewById<TextView>\(android\.R\.id\.message\)\?\.let\{(\w+)->(?:(?!\}).)*\1\.textAlignment=View\.TEXT_ALIGNMENT_TEXT_START/.test(
+      shown,
+    )
+  ) {
+    v.push("the rows are not made to begin where they are read from");
+  }
+  return v;
+}
+
+/** Only a person's own no is false; a dialog the app took down is no answer. */
+function checkR6j(_p: Kt, d: Kt): string[] {
+  const v: string[] = [];
+  const s = dialogShape(d, v);
+  if (!s?.settle) return [...v, "no settle function"];
+  const { code } = d;
+  const settle = s.settle.name;
+  const no = `${settle}(false)`;
+  const bodies = (name: string) =>
+    invocations(code, name, s.showRun).map((c) =>
+      c.lambdas.map(([a, b]) => squash(code.slice(a, b + 1))).join(""),
+    );
+  const cancel = bodies("setOnCancelListener");
+  if (cancel.join() !== `{${no}}`) {
+    v.push(`cancel listeners ${JSON.stringify(cancel)}, want one {${no}}`);
+  }
+  const negative = bodies("setNegativeButton");
+  if (negative.length !== 2 || negative.some((b) => b !== `{_,_->${no}}`)) {
+    v.push(
+      `negative listeners ${JSON.stringify(negative)}, want two { _, _ -> ${no} }`,
+    );
+  }
+  const dismiss = bodies("setOnDismissListener");
+  const bare = new RegExp(
+    String.raw`^\{${s.dialogs}\.remove\(\w+\)${settle}\(null\)\}$`,
+  );
+  if (dismiss.length !== 1 || !bare.test(dismiss[0])) {
+    v.push(
+      `dismiss listeners ${JSON.stringify(dismiss)}, want one that settles null`,
+    );
+  }
+  const noes = squash(code).split(no).length - 1;
+  if (noes !== 3) v.push(`${noes} ${no} calls, want 3`);
+  for (const i of findAll(code, /\.\s*cancel\s*\(/g, [-1, code.length])) {
+    v.push(`line ${lineOf(d.src, i)}: the app cancels, as if a person had`);
+  }
+
+  const all = squash(code);
+  const gate =
+    /classTextQuestions\{privateval(\w+)=AtomicBoolean\(false\)funanswered\((\w+):\(\)->Boolean\):Boolean\{if\(\1\.getAndSet\(true\)\)throwTextConfirmException\.Failed\(\)val(\w+)=\2\(\)\1\.set\(false\)return\3\}\}/;
+  if (!gate.test(all)) {
+    v.push("TextQuestions does not end after a question that threw");
+  }
+  const cls = code.slice(s.cls[0], s.cls[1] + 1);
+  const held = [
+    ...cls.matchAll(/\bprivate\s+val\s+(\w+)\s*=\s*TextQuestions\s*\(\s*\)/g),
+  ];
+  if (
+    held.length !== 1 ||
+    all.split("TextQuestions()").length !== 2 ||
+    enclosingBrace(code, s.cls[0] + held[0].index) !== s.cls[0]
+  ) {
+    v.push("a command's dialog does not hold exactly one TextQuestions");
+    return v;
+  }
+  const q = held[0][1];
+  const P = "payload";
+  for (const [f, want] of [
+    [
+      s.confirm,
+      `{return${q}.answered{if(${P}.single)throwTextConfirmException.Failed()${s.asker.name}(${P},${s.single}=false)}}`,
+    ],
+    [s.inform, `{${q}.answered{${s.asker.name}(${P},${s.single}=true)}}`],
+  ] as const) {
+    if (squash(code.slice(f.open, f.close + 1)) !== want) {
+      v.push(`${f.name} does not ask through ${q}, and only there`);
+    }
+  }
+  return v;
+}
+
+/** The focus goes to core's default button. */
+function checkR6k(_p: Kt, d: Kt): string[] {
+  const v: string[] = [];
+  const s = dialogShape(d, v);
+  if (!s) return v;
+  const shown = squash(d.text.slice(s.showAt, s.showRun[1]));
+  const flag = new RegExp(
+    String.raw`val(\w+)=!${s.single}&&${s.payload}\.defaultButton=="confirm"`,
+  ).exec(shown)?.[1];
+  if (!flag) {
+    v.push("nothing reads core's default button");
+    return v;
+  }
+  const yes = shownButtons(d, s, "POSITIVE").map((b) =>
+    squash(d.code.slice(b.block[0], b.block[1])).includes(
+      `${b.recv}.postDelayed({${b.recv}.isEnabled=trueif(${flag})${b.recv}.requestFocus()},`,
+    ),
+  );
+  if (yes.join() !== "true") {
+    v.push("the confirm button does not take the focus when it is enabled");
+  }
+  const first = shownButtons(d, s, "POSITIVE").map((b) =>
+    squash(d.code.slice(b.block[0], b.block[1])).includes(
+      `if(${flag}&&Build.VERSION.SDK_INT>=Build.VERSION_CODES.O){${b.recv}.isFocusedByDefault=true}`,
+    ),
+  );
+  if (first.join() !== "true") {
+    v.push("after a touch the first key press does not pick the confirm button");
+  }
+  const no = shownButtons(d, s, "NEGATIVE").map((b) =>
+    squash(d.code.slice(b.block[0], b.block[1])).includes(
+      `if(!${flag})${b.recv}.requestFocus()`,
+    ),
+  );
+  if (no.join() !== "true") {
+    v.push("the cancel button does not take the focus exactly elsewhere");
+  }
+  const asks = findAll(d.code, /\brequestFocus\w*\s*\(/g, [-1, d.code.length]);
+  if (asks.length !== 2) v.push(`${asks.length} focus requests, want 2`);
+  return v;
+}
+
 // ---- The rules ---------------------------------------------------------------
 
 type Check = (p: Kt, d: Kt) => string[];
@@ -2091,6 +2358,11 @@ const RULES: Record<string, { title: string; check: Check }> = {
     title:
       "owner recovery: four exact call() arms and one dialog method, preview and commit refused while the switch is off",
     check: (p) => checkR1b(p),
+  },
+  R1c: {
+    title:
+      "Protected servers: three exact call() arms and two dialog methods; no other server command is named in call()",
+    check: (p) => checkR1c(p),
   },
   R2: {
     title:
@@ -2152,6 +2424,20 @@ const RULES: Record<string, { title: string; check: Check }> = {
     title: "TextConfirmDialog: no performClick and kin, no reflection",
     check: checkR6h,
   },
+  R6i: {
+    title:
+      "TextConfirmDialog: the rest of a row the screen breaks is set in; the text is core's own",
+    check: checkR6i,
+  },
+  R6j: {
+    title:
+      "TextConfirmDialog: only a person's own no is false; a dialog nobody answered ends the command's questions",
+    check: checkR6j,
+  },
+  R6k: {
+    title: "TextConfirmDialog: the focus goes to core's default button",
+    check: checkR6k,
+  },
   R7: {
     title:
       "handleOnDestroy sets the text-dialog destroyed flag and dismisses them",
@@ -2176,6 +2462,14 @@ test(`sources: ${String(PLUGIN_FILE)} + ${String(DIALOG_FILE)}`, () => {
       ...RECOVERY_DIALOGS.map((d) => d.command),
     ].sort(),
     [...TEXT_RECOVERY_COMMANDS].sort(),
+  );
+  // The same of the server commands.
+  assert.deepEqual(
+    [
+      ...Object.keys(ANDROID_SERVER_ARMS),
+      ...SERVER_DIALOGS.map((d) => d.command),
+    ].sort(),
+    [...TEXT_SERVER_COMMANDS].sort(),
   );
 });
 
@@ -2407,6 +2701,265 @@ const CONTROLS: Control[] = [
           ARM("e2ee_text_join"),
           `                "e2ee_text_seat_list_recover_commit" -> resolveText(call) { engine.textJoin(it) }`,
         ),
+      ],
+    ],
+    expect: "fail",
+  },
+  // R1c
+  {
+    id: "server-map-arm-dropped",
+    rule: "R1c",
+    file: "plugin",
+    edits: [
+      [
+        `                ${ARM("e2ee_text_server_map")}\n`,
+        `                // ${ARM("e2ee_text_server_map")}\n`,
+      ],
+    ],
+    expect: "fail",
+  },
+  {
+    id: "server-pin-calls-the-map",
+    rule: "R1c",
+    file: "plugin",
+    edits: [["engine.textServerPin(it)", "engine.textServerMap(it)"]],
+    expect: "fail",
+  },
+  {
+    id: "server-capability-said-by-the-plugin",
+    rule: "R1c",
+    file: "plugin",
+    edits: [["engine.textServerCapability()", '"7"']],
+    expect: "fail",
+  },
+  {
+    id: "server-sign-literal-in-call",
+    rule: "R1c",
+    file: "plugin",
+    edits: [
+      [
+        ARM("e2ee_text_join"),
+        lines(
+          ARM("e2ee_text_join"),
+          `                "e2ee_text_server_seats_sign" -> resolveText(call) { engine.textJoin(it) }`,
+        ),
+      ],
+    ],
+    expect: "fail",
+  },
+  {
+    id: "server-sign-arm-in-call",
+    rule: "R1",
+    file: "plugin",
+    edits: [
+      [
+        ARM("e2ee_text_join"),
+        lines(
+          ARM("e2ee_text_join"),
+          `                "e2ee_text_server_seats_sign" -> resolveText(call) { engine.textJoin(it) }`,
+        ),
+      ],
+    ],
+    expect: "fail",
+  },
+  {
+    id: "server-dialogs-swapped",
+    rule: "R1c",
+    file: "plugin",
+    edits: [
+      [
+        "engine().textServerOwnerConfirm(args, confirm)",
+        "engine().textServerSeatsSign(args, confirm)",
+      ],
+    ],
+    expect: "fail",
+  },
+  {
+    id: "server-dialog-not-a-plugin-method",
+    rule: "R1c",
+    file: "plugin",
+    edits: [
+      [
+        "    @PluginMethod\n    fun textServerSeatsSign(",
+        "    fun textServerSeatsSign(",
+      ],
+    ],
+    expect: "fail",
+  },
+  {
+    id: "server-arm-emits",
+    rule: "R3",
+    file: "plugin",
+    edits: [
+      [
+        "resolveText(call) { engine.textServerPin(it) }",
+        "resolveText(call) { emitKeysChanged(it); engine.textServerPin(it) }",
+      ],
+    ],
+    expect: "fail",
+  },
+  // R6i
+  {
+    id: "rows-without-an-indent",
+    rule: "R6i",
+    file: "dialog",
+    edits: [["hangingRows(payload.message, indent)", "payload.message"]],
+    expect: "fail",
+  },
+  {
+    id: "indent-on-the-first-line",
+    rule: "R6i",
+    file: "dialog",
+    edits: [["Standard(0, indentPx)", "Standard(indentPx, 0)"]],
+    expect: "fail",
+  },
+  {
+    id: "indent-changes-the-text",
+    rule: "R6i",
+    file: "dialog",
+    edits: [["SpannableString(message)", "SpannableString(message.trim())"]],
+    expect: "fail",
+  },
+  {
+    id: "indent-of-nothing",
+    rule: "R6i",
+    file: "dialog",
+    edits: [["BROKEN_ROW_INDENT_DP = 24", "BROKEN_ROW_INDENT_DP = 0"]],
+    expect: "fail",
+  },
+  {
+    id: "indent-stops-early",
+    rule: "R6i",
+    file: "dialog",
+    edits: [["indentPx), 0, length,", "indentPx), 0, 1,"]],
+    expect: "fail",
+  },
+  {
+    id: "rows-follow-the-phones-direction",
+    rule: "R6i",
+    file: "dialog",
+    edits: [["View.TEXT_DIRECTION_LTR", "View.TEXT_DIRECTION_LOCALE"]],
+    expect: "fail",
+  },
+  {
+    id: "rows-aligned-as-the-phone-is",
+    rule: "R6i",
+    file: "dialog",
+    edits: [
+      ["View.TEXT_ALIGNMENT_TEXT_START", "View.TEXT_ALIGNMENT_VIEW_START"],
+    ],
+    expect: "fail",
+  },
+  // R6j
+  {
+    id: "bare-dismiss-is-a-no",
+    rule: "R6j",
+    file: "dialog",
+    edits: [
+      [
+        lines(
+          "                        settle(null)",
+          "                    }",
+          "                    dialogs.add(dialog)",
+        ),
+        lines(
+          "                        settle(false)",
+          "                    }",
+          "                    dialogs.add(dialog)",
+        ),
+      ],
+    ],
+    expect: "fail",
+  },
+  {
+    id: "back-is-no-answer",
+    rule: "R6j",
+    file: "dialog",
+    edits: [
+      [
+        "                    dialog.setOnCancelListener { settle(false) }\n",
+        "",
+      ],
+    ],
+    expect: "fail",
+  },
+  {
+    id: "cancel-button-without-a-listener",
+    rule: "R6j",
+    file: "dialog",
+    edits: [
+      [
+        ".setNegativeButton(payload.cancelLabel) { _, _ -> settle(false) }",
+        ".setNegativeButton(payload.cancelLabel, null)",
+      ],
+    ],
+    expect: "fail",
+  },
+  {
+    id: "teardown-cancels",
+    rule: "R6j",
+    file: "dialog",
+    edits: [
+      ["open.toList()) dialog.dismiss()", "open.toList()) dialog.cancel()"],
+    ],
+    expect: "fail",
+  },
+  {
+    id: "questions-go-on-after-a-throw",
+    rule: "R6j",
+    file: "dialog",
+    edits: [["if (ended.getAndSet(true)) throw", "if (ended.get()) throw"]],
+    expect: "fail",
+  },
+  {
+    id: "confirm-past-the-questions",
+    rule: "R6j",
+    file: "dialog",
+    edits: [
+      [
+        "        return questions.answered {",
+        "        return TextQuestions().answered {",
+      ],
+    ],
+    expect: "fail",
+  },
+  // R6k
+  {
+    id: "focus-always-on-cancel",
+    rule: "R6k",
+    file: "dialog",
+    edits: [
+      ["if (!confirmIsDefault) cancel.requestFocus()", "cancel.requestFocus()"],
+    ],
+    expect: "fail",
+  },
+  {
+    id: "focus-on-confirm-in-every-dialog",
+    rule: "R6k",
+    file: "dialog",
+    edits: [
+      [
+        "if (confirmIsDefault) confirm.requestFocus()",
+        "confirm.requestFocus()",
+      ],
+    ],
+    expect: "fail",
+  },
+  {
+    id: "first-key-after-a-touch-picks-any-button",
+    rule: "R6k",
+    file: "dialog",
+    edits: [["confirm.isFocusedByDefault = true", ""]],
+    expect: "fail",
+  },
+  {
+    id: "focus-by-the-wrong-default",
+    rule: "R6k",
+    file: "dialog",
+    edits: [
+      [
+        `payload.defaultButton == "confirm"`,
+        `payload.defaultButton == "cancel"`,
       ],
     ],
     expect: "fail",
@@ -2866,8 +3419,16 @@ const CONTROLS: Control[] = [
     file: "dialog",
     edits: [
       [
-        "                        settle(false)",
-        "                        settle(true)",
+        lines(
+          "                        settle(null)",
+          "                    }",
+          "                    dialogs.add(dialog)",
+        ),
+        lines(
+          "                        settle(true)",
+          "                    }",
+          "                    dialogs.add(dialog)",
+        ),
       ],
     ],
     expect: "fail",
@@ -2963,8 +3524,8 @@ const CONTROLS: Control[] = [
     file: "dialog",
     edits: [
       [
-        "builder.setNegativeButton(payload.confirmLabel, null)",
-        "builder.setPositiveButton(payload.confirmLabel, null).setNegativeButton(payload.cancelLabel, null)",
+        "builder.setNegativeButton(payload.confirmLabel) {",
+        "builder.setPositiveButton(payload.confirmLabel, null).setNegativeButton(payload.cancelLabel) {",
       ],
     ],
     expect: "fail",
@@ -2974,10 +3535,7 @@ const CONTROLS: Control[] = [
     rule: "R6g",
     file: "dialog",
     edits: [
-      [
-        "        ask(payload, single = true)",
-        "        ask(payload, single = false)",
-      ],
+      ["{ ask(payload, single = true) }", "{ ask(payload, single = false) }"],
     ],
     expect: "fail",
   },
@@ -3003,9 +3561,9 @@ const CONTROLS: Control[] = [
     file: "dialog",
     edits: [
       [
-        "                        cancel.requestFocus()",
+        "cancel.requestFocus()",
         lines(
-          "                        cancel.requestFocus()",
+          "cancel.requestFocus()",
           "                        cancel.performClick()",
         ),
       ],
@@ -3018,9 +3576,9 @@ const CONTROLS: Control[] = [
     file: "dialog",
     edits: [
       [
-        "                        cancel.requestFocus()",
+        "cancel.requestFocus()",
         lines(
-          "                        cancel.requestFocus()",
+          "cancel.requestFocus()",
           `                        cancel.javaClass.getDeclaredField("mListenerInfo").isAccessible = true`,
         ),
       ],
@@ -3033,8 +3591,8 @@ const CONTROLS: Control[] = [
     file: "dialog",
     edits: [
       [
-        "                        cancel.requestFocus()",
-        "                        cancel.requestFocus() // never performClick()",
+        "cancel.requestFocus()",
+        "cancel.requestFocus() // never performClick()",
       ],
     ],
     expect: "pass",
@@ -3099,6 +3657,34 @@ function mutate(src: string, edits: Control["edits"]): string {
   }
   return out;
 }
+
+/** What the app lock does to a dialog it had hidden and must not show again. */
+function lockTakesDown(java: string): string[] {
+  const code = java.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "");
+  const v: string[] = [];
+  if (
+    !/\bif\s*\(t\.hiddenLocked\)\s*\{\s*dialogs\.remove\(t\);\s*d\.dismiss\(\);/.test(
+      code,
+    )
+  ) {
+    v.push("a dialog whose lock ended without an unlock is not dismissed");
+  }
+  if (/\bd\s*\.\s*cancel\s*\(/.test(code)) {
+    v.push("the app lock cancels a dialog, as if a person had");
+  }
+  return v;
+}
+
+test("the app lock takes a dialog down with dismiss, which R6j tells from a person's no", () => {
+  const java = readFileSync(
+    new URL("../AppLockState.java", DEFAULT_PLUGIN),
+    "utf8",
+  );
+  assert.deepEqual(lockTakesDown(java), []);
+  const bad = java.replaceAll("d.dismiss();", "d.cancel();");
+  assert.notEqual(bad, java);
+  assert.equal(lockTakesDown(bad).length, 2);
+});
 
 const BASE_PLUGIN = readFileSync(DEFAULT_PLUGIN, "utf8");
 const BASE_DIALOG = readFileSync(DEFAULT_DIALOG, "utf8");

@@ -4,8 +4,13 @@ import type { Channel } from "stoat.js";
 import { styled } from "styled-system/jsx";
 
 import { useClient } from "@revolt/client";
+import {
+  ownerStaffLine,
+  ownerStaffOf,
+} from "@revolt/client/protectedServerCopy";
+import { serverSnapshotsOf } from "@revolt/client/protectedServerStore";
 import { staffCopy } from "@revolt/client/protectedStaffCopy";
-import { staffOwnerNoticeShown } from "@revolt/client/protectedStaffGrant";
+import { staffOwnerNotice } from "@revolt/client/protectedStaffGrant";
 import { Symbol as MaterialSymbol } from "@revolt/ui/components/utils/Symbol";
 
 /**
@@ -14,7 +19,9 @@ import { Symbol as MaterialSymbol } from "@revolt/ui/components/utils/Symbol";
  * of the message list. `privileged` is public user data: an owner not in
  * the cache (a large server, nobody loaded them yet) is fetched once, only
  * for a protected channel. Never shown to the owner itself (live test
- * 2026-12-21). When the S9 join notice lands it takes this line over.
+ * 2026-12-21). In a Protected server the server's own answer decides, and
+ * one that can't be had is said. When the S9 join notice lands it takes this
+ * line over.
  */
 export function ProtectedStaffOwnerNotice(props: {
   channel: Channel;
@@ -33,9 +40,10 @@ export function ProtectedStaffOwnerNotice(props: {
       // Not shown, as before; nothing to tell the member
     });
   });
-  const shown = () => {
+  const line = () => {
     const ownerId = props.channel.server?.ownerId;
-    return staffOwnerNoticeShown({
+    const pinnedServer = props.channel.inPinnedServer;
+    const said = staffOwnerNotice({
       protectedTranscript: props.protected,
       ownerId,
       selfId: client()?.user?.id,
@@ -43,15 +51,27 @@ export function ProtectedStaffOwnerNotice(props: {
         typeof ownerId === "string" && ownerId.length > 0
           ? client()?.users.get(ownerId)?.privileged
           : undefined,
+      pinnedServer,
+      ownerStaff: ownerStaffOf(
+        serverSnapshotsOf(client())?.reader,
+        props.channel.serverId,
+      ),
     });
+    if (said === null) return null;
+    // A Protected server says it everywhere in the same words
+    return pinnedServer
+      ? ownerStaffLine(said === "staff" ? true : said)
+      : staffCopy.ownerIsStaff();
   };
 
   return (
-    <Show when={shown()}>
-      <Notice role="note" data-protected-staff-owner>
-        <MaterialSymbol size={20}>info</MaterialSymbol>
-        <NoticeText>{staffCopy.ownerIsStaff()}</NoticeText>
-      </Notice>
+    <Show when={line()}>
+      {(text) => (
+        <Notice role="note" data-protected-staff-owner>
+          <MaterialSymbol size={20}>info</MaterialSymbol>
+          <NoticeText>{text()}</NoticeText>
+        </Notice>
+      )}
     </Show>
   );
 }

@@ -68,9 +68,19 @@ export class CapacitorSpeechCaptionEngine implements CaptionEngine {
   #lang = "en-US";
   #onResult: ((result: CaptionResult) => void) | undefined;
   #handles: PluginListenerHandle[] = [];
+  readonly #mayListen: () => boolean;
+
+  /** @param mayListen Asked before every start of the native recognizer. */
+  constructor(mayListen: () => boolean = () => true) {
+    this.#mayListen = mayListen;
+  }
 
   start(lang: string, onResult: (result: CaptionResult) => void) {
     if (!this.supported) return;
+    if (!this.#mayListen()) {
+      this.stop();
+      return;
+    }
     this.#lang = lang || "en-US";
     this.#onResult = onResult;
     if (this.#active) {
@@ -103,6 +113,10 @@ export class CapacitorSpeechCaptionEngine implements CaptionEngine {
         return;
       }
       this.#handles.push(partial, final, error);
+      if (!this.#mayListen()) {
+        this.stop();
+        return;
+      }
       await this.#plugin.start({ lang: this.#lang });
     } catch {
       // Bridge/registration failure — treat as unsupported for this session.
