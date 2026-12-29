@@ -4,8 +4,8 @@
  * The confirmation link in the email opens in the system browser, which the
  * shell cannot see. So while the "Check your mail" step is showing, the shell
  * retries the sign-in with the email and password the person just registered
- * with: the server answers `UnverifiedAccount` until the link is opened, and
- * a session after that.
+ * with: the server answers `UnverifiedAccount` until the email is confirmed on
+ * the page the link opens, and a session after that.
  *
  * Pure on purpose, so `node --test` can load it (`verifyWait.test.ts`);
  * `FlowCheck.tsx` supplies the sign-in call, the clock and the timers.

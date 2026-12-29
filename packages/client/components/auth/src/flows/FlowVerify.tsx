@@ -1,4 +1,4 @@
-import { Match, Show, Switch, createSignal, onMount } from "solid-js";
+import { Match, Show, Switch, createSignal } from "solid-js";
 
 import { Trans } from "@lingui-solid/solid/macro";
 
@@ -11,6 +11,9 @@ import { Button, CircularProgress, Text } from "@revolt/ui";
 import { FlowTitle } from "./Flow";
 
 type State =
+  | {
+      state: "idle";
+    }
   | {
       state: "verifying";
     }
@@ -25,6 +28,9 @@ type State =
 
 /**
  * Flow for confirming email
+ *
+ * Nothing is sent when the page loads, so an email link scanner that opens
+ * the link cannot confirm the address. Only pressing the button does.
  */
 export default function FlowVerify() {
   const api = useApi();
@@ -34,10 +40,16 @@ export default function FlowVerify() {
   const { login } = useClientLifecycle();
 
   const [state, setState] = createSignal<State>({
-    state: "verifying",
+    state: "idle",
   });
 
-  onMount(async () => {
+  /**
+   * Confirm the email (once; repeat presses are ignored)
+   */
+  async function verify() {
+    if (state().state !== "idle") return;
+    setState({ state: "verifying" });
+
     try {
       if (import.meta.env.DEV) {
         if (confirm("Mock verification?")) {
@@ -61,7 +73,7 @@ export default function FlowVerify() {
     } catch (err) {
       setState({ state: "error", error: err });
     }
-  });
+  }
 
   /**
    * MFA ticket returned by a signup verification, if any
@@ -90,6 +102,21 @@ export default function FlowVerify() {
 
   return (
     <Switch>
+      <Match when={state().state === "idle"}>
+        <FlowTitle
+          subtitle={
+            <Trans>
+              If you didn't sign up for Sloga or ask to change your email, close
+              this page.
+            </Trans>
+          }
+        >
+          <Trans>Confirm your email</Trans>
+        </FlowTitle>
+        <Button onPress={verify}>
+          <Trans>Confirm</Trans>
+        </Button>
+      </Match>
       <Match when={state().state === "verifying"}>
         <FlowTitle>
           <Trans>Verifying your account…</Trans>

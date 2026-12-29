@@ -106,8 +106,8 @@ export default function FlowCheck() {
       <Show when={waiting()}>
         <Text class="body" size="medium">
           <Trans>
-            Keep this app open. Once you open the link in the email, come back
-            here and you'll be signed in.
+            Keep this app open. Open the link in the email and confirm there,
+            then come back here and you'll be signed in.
           </Trans>
         </Text>
       </Show>
