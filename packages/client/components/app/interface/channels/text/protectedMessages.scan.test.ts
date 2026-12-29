@@ -1767,7 +1767,8 @@ describe("FXU rows of another channel", () => {
       assert.ok(check !== -1, `${header} has no pre-emption check`);
       assert.ok(filter !== -1, `${header} lists unfiltered rows`);
       assert.ok(check < filter, `${header} filters before the check`);
-      assert.equal(count(body, "if (preempted())"), 1);
+      // One before the filter; the catch and the scroll timers have their own
+      assert.equal(count(body.slice(0, filter), "if (preempted())"), 1);
       assert.equal(count(body, "ownRows("), 1);
     }
   });

@@ -136,12 +136,24 @@ export function UserMenu(props: Props) {
 
   // `presence` is widened past what `stoat-api` declares -- see the `Presence`
   // type next to UserStatus -- so the value is cast back at the edit call.
-  const setPresence = (presence: PresenceValue) =>
-    user()?.edit({
+  function setPresence(presence: PresenceValue) {
+    close();
+    return user()?.edit({
       status: {
         presence: presence as (API.DataEditUser["status"] & {})["presence"],
       },
     });
+  }
+
+  function editStatusText() {
+    close();
+    openModal({ type: "custom_status", client: client() });
+  }
+
+  function clearStatusText() {
+    close();
+    return user()?.edit({ remove: ["StatusText"] });
+  }
 
   function copyId() {
     navigator.clipboard.writeText(user()!.id);
@@ -237,9 +249,7 @@ export function UserMenu(props: Props) {
                   fallback={
                     <ContextMenuButton
                       icon={MdEditNote}
-                      onClick={() =>
-                        openModal({ type: "custom_status", client: client() })
-                      }
+                      onClick={editStatusText}
                     >
                       <Trans>Add status text</Trans>
                     </ContextMenuButton>
@@ -247,19 +257,14 @@ export function UserMenu(props: Props) {
                 >
                   <ContextMenuButton
                     icon={MdEditNote}
-                    onClick={() =>
-                      openModal({ type: "custom_status", client: client() })
-                    }
+                    onClick={editStatusText}
                     _titleCase={false}
                   >
                     <TruncatedStatusText>
                       {user()!.status!.text}
                     </TruncatedStatusText>
                   </ContextMenuButton>
-                  <ContextMenuButton
-                    icon={MdDelete}
-                    onClick={() => user()?.edit({ remove: ["StatusText"] })}
-                  >
+                  <ContextMenuButton icon={MdDelete} onClick={clearStatusText}>
                     <Trans>Clear status</Trans>
                   </ContextMenuButton>
                 </Show>
