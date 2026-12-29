@@ -2968,7 +2968,7 @@ export function MessageComposition(props: Props) {
 
   const searchSpace = createMemo(() => ({
     ...baseSearchSpace(),
-    ...(guest() ? { roles: [] } : {}),
+    ...(guest() ? { roles: [], everyone: false } : {}),
     commands: commandsHere(),
   }));
 

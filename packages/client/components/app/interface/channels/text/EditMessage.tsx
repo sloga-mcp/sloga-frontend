@@ -120,7 +120,9 @@ export function EditMessage(props: { message: Message }) {
     state.draft.replaceNode(channelId(), ["_focus"]); // focus message box
   });
 
-  const searchSpace = useSearchSpace(() => props.message, client);
+  const baseSearchSpace = useSearchSpace(() => props.message, client);
+  // An edit notifies nobody, so it does not offer to address everyone
+  const searchSpace = () => ({ ...baseSearchSpace(), everyone: false });
 
   return (
     <>

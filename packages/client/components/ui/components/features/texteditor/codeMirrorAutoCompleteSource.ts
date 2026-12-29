@@ -22,6 +22,7 @@ import {
   RE_emojiValidFor,
   emojiSuggestionsOpenFor,
 } from "./emojiSuggestionGate";
+import { everyoneSuggestions } from "./everyoneSuggestions";
 
 const EMOJI_KEYS = Object.keys(emojiMapping).sort();
 const MAPPED_EMOJI_KEYS = EMOJI_KEYS.map(
@@ -167,7 +168,10 @@ export function codeMirrorAutoCompleteSource(
       case "@":
         return {
           from: token.from,
-          options: users(),
+          options: [
+            ...users(),
+            ...everyoneSuggestions(searchSpace()?.everyone),
+          ],
           validFor: RE_mentionValidFor,
         } as CompletionResult;
       case "%":
