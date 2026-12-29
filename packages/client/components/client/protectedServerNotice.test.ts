@@ -22,6 +22,7 @@ import {
   channelCauseNote,
   channelCauseOffer,
   isCheckingCause,
+  messagesReadable,
   ownerConfirmHoldOf,
   ownerLineFits,
   plainBlock,
@@ -52,6 +53,19 @@ test("only a server Sloga closed can't be read anymore", () => {
   }
   assert.equal(readingEnded({ state: null }), false);
   assert.equal(readingEnded(undefined), false);
+});
+
+test("nobody is said to read on where the messages are closed or deleted", () => {
+  // Control: leave out either half of messagesReadable
+  for (const state of PROTECTED_SERVER_GRANT_STATES) {
+    const open = state !== "terminated";
+    assert.equal(messagesReadable({ state }), open, state);
+    // The deletion can still be days away
+    assert.equal(messagesReadable({ state, messages: "deleting" }), open);
+    assert.equal(messagesReadable({ state, messages: "deleted" }), false);
+  }
+  // Not told yet: no reason to say that they can't
+  assert.equal(messagesReadable(undefined), true);
 });
 
 const NOW = 1_800_000_000_000;

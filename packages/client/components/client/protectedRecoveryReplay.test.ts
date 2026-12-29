@@ -725,7 +725,7 @@ class Server {
             },
       as_of_epoch: open?.current_epoch ?? null,
       as_of_group_id: open?.id ?? null,
-      as_of_generation: open?.generation ?? null,
+      ...(open ? { as_of_generation: open.generation } : {}),
       entitlement_device_cap: CAP,
       slot_cap: 10,
       device_cap: list === null ? null : (parseList(list.body)?.deviceCap ?? 0),

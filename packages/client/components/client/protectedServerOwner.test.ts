@@ -7,6 +7,14 @@
 import assert from "node:assert/strict";
 import { beforeEach, test } from "node:test";
 
+import {
+  AT,
+  channelAnswer,
+  checkAnswer,
+  refusalAnswer,
+  seatsAnswer,
+  stateAnswer,
+} from "./protectedServerAnswers.testing.ts";
 import type { MemberList } from "./protectedServerMembers.ts";
 import {
   type ChannelLists,
@@ -70,6 +78,12 @@ const res = (status: number, body: unknown = null): TextApiResponse => ({
   resetAfterMs: null,
   body,
 });
+
+/** The server's own refusal. */
+const refused = (type: string, more?: Record<string, unknown>) => {
+  const { status, body } = refusalAnswer(type, more);
+  return res(status, body);
+};
 
 /** One app run; `store` and `channels` outlive it. */
 function world(ids: string[]) {
@@ -209,7 +223,15 @@ function start(w: World): ProtectedServerOwner {
       if (method === "GET") {
         const scripted = w.get?.() ?? null;
         if (scripted !== null) return scripted;
-        return res(200, {
+        const active = c.active.map((user_id) => ({ user_id, seated_at: AT }));
+        const cooling = c.seats
+          .filter((u) => !c.active.includes(u) && !w.forgotten.has(u))
+          .map((user_id) => ({
+            user_id,
+            released_at: AT,
+            cooldown_until: AT,
+          }));
+        const answer = seatsAnswer({
           list: {
             version: c.version,
             body: listBody(seats, c.version, c.seats),
@@ -224,16 +246,12 @@ function start(w: World): ProtectedServerOwner {
           entitlement_device_cap: 2,
           slot_cap: 25,
           device_cap: 2,
-          seats_used: c.active.length,
-          seats: c.active.map((user_id) => ({ user_id, seated_at: "" })),
-          cooling: c.seats
-            .filter((u) => !c.active.includes(u) && !w.forgotten.has(u))
-            .map((user_id) => ({
-              user_id,
-              released_at: "",
-              cooldown_until: "",
-            })),
+          seats_used: active.length + cooling.length,
+          seats: active,
+          cooling,
+          entitlement_source: "AdminGrant",
         });
+        return res(200, answer);
       }
       const data = body as Record<string, unknown>;
       const next = parseList(data.body as string);
@@ -247,10 +265,12 @@ function start(w: World): ProtectedServerOwner {
       if (scripted !== null) return scripted;
       const gone = c.active.filter((u) => !next.seats.includes(u));
       if (gone.length > 0 && !headers?.["X-Audit-Log-Reason"]) {
-        return res(400, { type: "RemovalReasonRequired" });
+        return refused("RemovalReasonRequired");
       }
       if (next.version !== c.version + 1) {
-        return res(409, { type: "SeatListConflict" });
+        return refused("FailedValidation", {
+          error: "seat list version must be stored version + 1",
+        });
       }
       c.version = next.version;
       c.seats = next.seats;
@@ -262,7 +282,9 @@ function start(w: World): ProtectedServerOwner {
       return res(200);
     }
     if (path === `/servers/${S}/protected_channels/reserve`) {
-      return res(200, { channel_id: "NEW", expires_at: "" });
+      const answer = { channel_id: "NEW", expires_at: AT };
+      checkAnswer("ResponseChannelReservation", answer);
+      return res(200, answer);
     }
     if (path === `/servers/${S}/protected_channels`) {
       w.puts.push({ path, headers: {}, body: body as Record<string, unknown> });
@@ -270,15 +292,26 @@ function start(w: World): ProtectedServerOwner {
       if (scripted === "transport") throw new Error("network");
       if (scripted !== null) return scripted;
       w.created.push("NEW");
-      return res(200, {});
+      // The channel, as every other creation answers it
+      return res(200, {
+        channel_type: "TextChannel",
+        _id: "NEW",
+        server: S,
+        name: (body as { name: string }).name,
+        protected: true,
+      });
     }
     if (path === `/servers/${S}/protected_state`) {
+      const there = [...w.channels.keys(), ...w.created];
       return (
         w.state?.() ??
-        res(200, {
-          channels: w.created.map((channel_id) => ({ channel_id })),
-          unreadable_channels: [],
-        })
+        res(
+          200,
+          stateAnswer(
+            S,
+            there.map((id) => channelAnswer(id)),
+          ),
+        )
       );
     }
     throw new Error(`unscripted ${method} ${path}`);
@@ -511,6 +544,52 @@ test("what one dialog can't show is asked in halves; a refused half keeps the fi
   assert.deepEqual(part.progress.done, ["C0", "C1"]);
   assert.equal(part.changed, "some");
   assert.equal(no.puts.length, 2);
+});
+
+// Control: end the batch where the engine says it is too much, and the first
+// part fails; ask for the second half after a no to the first, and the third.
+test("devices of the owner are asked in halves too; a no names the channels that are left", async () => {
+  const changes = (w: World) =>
+    w.dialogs.map((d) => (d.request as { changes: unknown[] }).changes.length);
+  const w = world(ids(8));
+  w.fits = 2;
+  const out = await start(w).setOwnerDevices(S, [DEV]);
+  assert.deepEqual(changes(w), [2, 2, 2, 2]);
+  for (const d of w.dialogs) {
+    assert.equal(d.request.kind, "authority");
+    assert.deepEqual((d.request as { owner_devices: string[] }).owner_devices, [
+      DEV,
+    ]);
+  }
+  assert.equal(out.stopped, null);
+  assert.deepEqual(out.progress.done.sort(), ids(8));
+
+  // What was signed goes out and stays, the rest is named and not asked for
+  const said = async (n: number) => {
+    _resetOwnerFlowsForTest();
+    const no = world(ids(8));
+    no.fits = 2;
+    no.dialog = () => (no.dialogs.length === n ? { type: "declined" } : null);
+    const o = start(no);
+    const part = await o.setOwnerDevices(S, [DEV]);
+    assert.deepEqual(part.stopped, { type: "declined" });
+    assert.equal(no.dialogs.length, n, "nothing is asked after a no");
+    assert.deepEqual(o.progress(S), part.progress, "kept for a restart");
+    assert.equal(no.puts.length, part.progress.done.length);
+    return part;
+  };
+  const left = (from: number) =>
+    ids(8)
+      .slice(from)
+      .map((channelId) => ({ channelId, why: "not_approved" }));
+  const third = await said(3);
+  assert.deepEqual(third.progress.done.sort(), ids(4));
+  assert.deepEqual(third.progress.leftOut, left(4));
+  assert.equal(third.changed, "some");
+  const first = await said(1);
+  assert.deepEqual(first.progress.done, []);
+  assert.deepEqual(first.progress.leftOut, left(0));
+  assert.equal(first.changed, "nothing");
 });
 
 // Control: go by `done` and `waiting` alone, and the second part fails; leave
@@ -1458,11 +1537,79 @@ test("a refused repeat waits for the first request to end before it says \"not c
   assert.deepEqual(once.slept, []);
 });
 
+// Control: take a missing `channels` for "not known", and this fails: the
+// creation is asked for on every connect, for good.
+test("the first channel, refused: settled at once, though the server names no channels", async () => {
+  const first = { ...newChannel, firstChannel: true };
+  // Too late for the reservation, or stopped; the switch is off; full
+  for (const [type, more] of [
+    ["InvalidOperation", {}],
+    ["FeatureDisabled", { feature: "protected_servers" }],
+    ["TooManyChannels", { max: 200 }],
+  ] as const) {
+    _resetOwnerFlowsForTest();
+    const w = caughtUpWorld(0);
+    w.post = () => refused(type, more);
+    const o = start(w);
+    await assert.rejects(o.createChannel(S, first), { type });
+    assert.equal(o.createWaiting(S), null, type);
+    assert.deepEqual(w.progress.at(-1)?.leftOut, [
+      { channelId: "NEW", why: "refused" },
+    ]);
+    await o.resume(S);
+    assert.equal(w.puts.length, 1, "not asked for again");
+    w.post = null;
+    assert.equal(await o.createChannel(S, first), "NEW");
+  }
+  // The answer got lost: the repeat is refused, and the first one lands
+  // while it is asked about, or never does
+  for (const lands of [true, false]) {
+    _resetOwnerFlowsForTest();
+    const w = caughtUpWorld(0);
+    w.post = () => "transport";
+    await assert.rejects(start(w).createChannel(S, first));
+    _resetOwnerFlowsForTest();
+    w.slept = [];
+    w.post = () => refused("InvalidOperation");
+    w.onSleep = () => void (lands && w.created.push("NEW"));
+    const again = start(w);
+    await again.resume(S);
+    assert.deepEqual(w.slept, [RECOVERY_END_DELAY_MS]);
+    assert.equal(again.createWaiting(S), null);
+    assert.deepEqual(w.progress.at(-1)?.done, lands ? ["NEW"] : []);
+  }
+});
+
+test("an answer that doesn't say whether the channel is there settles nothing", async () => {
+  const unseated = stateAnswer(S, []);
+  for (const odd of [
+    { ...unseated, mode: "ordinary" },
+    { ...unseated, mode: undefined },
+    { ...unseated, self_seated: true },
+    { ...unseated, self_seated: undefined },
+    { ...unseated, channels: null },
+    [],
+    null,
+  ]) {
+    _resetOwnerFlowsForTest();
+    const w = caughtUpWorld(0);
+    w.post = () => refused("InvalidOperation");
+    w.state = () => res(200, odd);
+    const o = start(w);
+    await assert.rejects(o.createChannel(S, newChannel), { status: 400 });
+    assert.equal(o.createWaiting(S), "NEW", JSON.stringify(odd));
+  }
+});
+
 test("a refused repeat: created after all, not created, or not known", async () => {
-  const refuse = () => res(400, { type: "InvalidOperation" });
+  const refuse = () => refused("InvalidOperation");
   const there = caughtUpWorld(1);
   there.post = refuse;
-  there.state = () => res(200, { channels: [], unreadable_channels: ["NEW"] });
+  there.state = () =>
+    res(
+      200,
+      stateAnswer(S, [channelAnswer("C0")], { unreadable_channels: ["NEW"] }),
+    );
   assert.equal(await start(there).createChannel(S, newChannel), "NEW");
 
   _resetOwnerFlowsForTest();
@@ -1507,7 +1654,8 @@ const snapshotOf = (w: World, behind: string[] = []): ServerSnapshot => ({
   slot_cap: 25,
   slots_used: 1,
   device_cap: 2,
-  self_seated: true,
+  // Before the first channel the owner has no seat either
+  self_seated: w.channels.size > 0,
   channels: new Map(
     [...w.channels].map(([id, c]) => [
       id,

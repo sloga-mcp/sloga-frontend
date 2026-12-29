@@ -5,6 +5,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import {
+  AT,
+  channelAnswer,
+  stateAnswer,
+} from "./protectedServerAnswers.testing.ts";
 import { parseSnapshot } from "./protectedServers.ts";
 import {
   type ServerSnapshot,
@@ -65,30 +70,25 @@ const view = (native: Over = {}, over: Over = {}): ProtectedChannelView =>
 function snap(channel: Over | null = {}, body: Over = {}): ServerSnapshot {
   const parsed = parseSnapshot(
     "S",
-    {
-      server_id: "S",
-      mode: "protected",
-      state: "active",
-      self_seated: true,
-      channels:
-        channel === null
-          ? []
-          : [
-              {
-                channel_id: "A",
-                group_id: "G",
-                generation: 0,
-                epoch: 7,
-                list_version: 3,
-                self_seated: true,
-                pending_removals: [],
-                pending_device_removals: [],
-                join_requests: [],
-                ...channel,
-              },
-            ],
-      ...body,
-    },
+    stateAnswer(
+      "S",
+      channel === null
+        ? []
+        : [channelAnswer("A", { group_id: "G", ...channel })],
+      { self_seated: true, ...body },
+    ),
+    NOW,
+  );
+  assert.ok(parsed);
+  return parsed;
+}
+
+/** An answer that leaves out more about channel A than the server does. */
+function without(key: string): ServerSnapshot {
+  const { [key]: _, ...a } = channelAnswer("A", { group_id: "G" });
+  const parsed = parseSnapshot(
+    "S",
+    { ...stateAnswer("S", [channelAnswer("A")]), channels: [a] },
     NOW,
   );
   assert.ok(parsed);
@@ -133,12 +133,13 @@ const lowered = (cause: ShieldServerCause, notice = "resecuring") => ({
   cause,
 });
 
-const DEVICE = [{ user_id: "U2", device_id: "D2", created_at: "t" }];
+const PERSON = [{ user_id: "U2", created_at: AT }];
+const DEVICE = [{ user_id: "U2", device_id: "D2", created_at: AT }];
 const LOST = {
   user_id: "U9",
   device_id: "D9",
   cause: "device_revoked",
-  at: "t",
+  at: AT,
 };
 
 test("a channel in order in a Protected server is green", () => {
@@ -152,7 +153,7 @@ test("a channel in order in a Protected server is green", () => {
 // Control: drop each rule of `serverCause` in turn; its row fails.
 test("what the server's answer takes away, each with its own cause", () => {
   const rows: [ShieldServerCause, Partial<ShieldServerFlags>][] = [
-    ["pending_removal", { snapshot: snap({ pending_removals: DEVICE }) }],
+    ["pending_removal", { snapshot: snap({ pending_removals: PERSON }) }],
     [
       "pending_device_removal",
       { snapshot: snap({ pending_device_removals: DEVICE }) },
@@ -163,7 +164,8 @@ test("what the server's answer takes away, each with its own cause", () => {
     ["behind", { snapshot: snap({ group_id: "G2" }) }],
     ["unreadable", { snapshot: snap(null, { unreadable_channels: ["A"] }) }],
     ["not_compared", { snapshot: snap(null) }],
-    ["not_compared", { snapshot: snap({ pending_removals: undefined }) }],
+    // Which the server always sends to someone seated there
+    ["not_compared", { snapshot: without("pending_removals") }],
     ["snapshot_stale", { snapshot: undefined }],
     ["snapshot_stale", { snapshot: { ...snap(), outdated: true } }],
     ["list_checking", { checking: true }],
@@ -471,9 +473,7 @@ test("the owner's device that signed the list: every answer, bound and not", () 
 // snapshot's age.
 test("an unknown signer hides nothing known, and is more than not known", () => {
   const unknown = view({ owner_signer: "unknown" });
-  const removal = snap({
-    pending_removals: [{ user_id: "U2", created_at: "t" }],
-  });
+  const removal = snap({ pending_removals: PERSON });
   assert.equal(
     shield(unknown, { snapshot: removal })?.cause,
     "pending_removal",

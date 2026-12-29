@@ -290,7 +290,7 @@ export const serverFactsCopy = {
     },
     {
       id: "call_switch",
-      text: t`If we ever have to switch call encryption off in an emergency, calls here stop. They are never sent unencrypted instead.`,
+      text: t`If we ever have to switch call encryption off in an emergency, nobody can join calls here until it's back on. Calls are never sent unencrypted instead.`,
     },
     { id: "file_size", text: t`Files can be up to 20 MB each.` },
     {
@@ -347,7 +347,7 @@ function closedServerCopy(
 ): string {
   switch (messages) {
     case undefined:
-      return t`Sloga closed this server for good. Its text channels and calls have stopped, and its files are being deleted. That can't be undone. Its messages can't be read anymore. You can leave the server, and its owner can delete it.`;
+      return t`Sloga closed this server for good. Its text channels and calls have stopped. That can't be undone. Its messages can't be read anymore. Its files are being deleted from our servers. In some cases the law makes us keep them longer. You can leave the server, and its owner can delete it.`;
     case "deleting":
       return t`Sloga closed this server for good. Its text channels and calls have stopped. That can't be undone. Its messages can't be read anymore. They and its files are being deleted from our servers, normally within about two days. In some cases the law makes us keep them longer. You can leave the server, and its owner can delete it.`;
     case "deleted":
@@ -487,11 +487,13 @@ function leftOutPeopleCopy(why: ServerLeftOutReason): string | null {
 
 /**
  * What stands under a channel that was left out: every line with the people it
- * is about, and why they are named.
+ * is about, and why they are named. `readable`: `messagesReadable` of the
+ * server; where nobody can read them, nobody is said to.
  */
 export function leftOutLines(
   left: ServerLeftOut,
   phone = false,
+  readable = true,
 ): { note: string; userIds: string[] }[] {
   const { userIds = [], stillReading = [] } = left;
   const reason = leftOutCopy(left.why, phone);
@@ -501,7 +503,7 @@ export function leftOutLines(
     userIds: stillReading,
   };
   const about = { note: named ?? reason, userIds };
-  return stillReading.length === 0 ? [about] : [about, still];
+  return stillReading.length === 0 || !readable ? [about] : [about, still];
 }
 
 export const batchCopy = {

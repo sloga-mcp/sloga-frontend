@@ -3787,6 +3787,9 @@ export class E2EEBridge implements E2EEAdapter {
       this.#resetStatusConnect();
       this.#ptServersKnown = true;
       this.#ptMembers.reconnected();
+      // Beside the start-up, which can take a while: sends into servers wait
+      // for this. Once more after it, when the store may know its account.
+      this.#protectedServersRead();
       void this.#runStartup().finally(() => this.#protectedServersNow());
     });
     serverSnapshotsOf(client)?.store.subscribe((serverId) =>
@@ -16435,7 +16438,7 @@ export class E2EEBridge implements E2EEAdapter {
   /**
    * Whether this server came after native was asked, and native names only
    * what it is asked about: it may be a Protected one, so nothing plain goes
-   * into it until the answer is there. Reactive.
+   * into it until the answer is there, or a few seconds have passed. Reactive.
    */
   protectedServerUnasked(serverId: string): boolean {
     this.#ptServerBits.get("reads"); // tracked
@@ -16453,6 +16456,15 @@ export class E2EEBridge implements E2EEAdapter {
       list?.partial === true &&
       channelTiedTo(this.#client, channelId, (id) => list.checking(id))
     );
+  }
+
+  /**
+   * Whether native's list of Protected servers could not be read yet, also
+   * when nothing waits for it any more. Reactive.
+   */
+  protectedServerListOwed(): boolean {
+    this.#ptServerBits.get("reads"); // tracked
+    return this.#ptServerParts?.list.known === false;
   }
 
   #protectedServers(): { list: NativeServerList; pinner: ServerPinner } {
@@ -16508,21 +16520,26 @@ export class E2EEBridge implements E2EEAdapter {
 
   /**
    * Native's list is read, then every Protected server told to native. Never
-   * throws and never rejects: it runs after work that has to end well. What
-   * fails here leaves the gate as it is, closed.
+   * throws and never rejects: it runs after work that has to end well.
    */
   #protectedServersNow(): void {
+    this.#protectedServersRead((joined) => {
+      this.#protectedServers().pinner.tellAll();
+      for (const id of joined) this.#protectedServerResume(id);
+    });
+  }
+
+  /** Reads native's list for the servers the account is in, then `after`. */
+  #protectedServersRead(after?: (joined: readonly string[]) => void): void {
     const userId = this.#client.user?.id;
     if (!userId || this.#ptSignedOut || this.#disposed) return;
     void (async () => {
       const joined = this.#ptServersKnown
         ? this.#client.servers.toList().map((server) => server.id)
         : undefined;
-      const { list, pinner } = this.#protectedServers();
-      await list.read(userId, joined);
+      await this.#protectedServers().list.read(userId, joined);
       if (this.#ptSignedOut || this.#disposed) return;
-      pinner.tellAll();
-      for (const id of joined ?? []) this.#protectedServerResume(id);
+      after?.(joined ?? []);
     })().catch((error: unknown) => {
       console.error("[protected] server list not started", errorName(error));
     });
@@ -16600,9 +16617,9 @@ export class E2EEBridge implements E2EEAdapter {
       serverId,
       pinned: serverId !== null && this.#client.protectedServers.has(serverId),
       gate:
-        serverId !== null && list?.checking(serverId)
-          ? "checking"
-          : this.#client.protectedServers.gate,
+        serverId !== null && list?.sure(serverId)
+          ? this.#client.protectedServers.gate
+          : "checking",
       rowLoaded:
         !!row && !!row.ownerId && !this.#client.servers.isPartial(row.id),
       wireProtected: row?.wireProtectedMode === true,

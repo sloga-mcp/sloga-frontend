@@ -37,6 +37,7 @@ import {
   waitsForRecovery,
 } from "./protectedSendError.ts";
 import { validReason } from "./protectedRemovalReasonPolicy.ts";
+import { AT, seatsAnswer } from "./protectedServerAnswers.testing.ts";
 import type {
   ServerSnapshot,
   SnapshotChannel,
@@ -213,7 +214,7 @@ function noGroup(ch: string, over: Partial<TextChannelState> = {}) {
 }
 
 function seatsBody(over: Record<string, unknown> = {}) {
-  return {
+  return seatsAnswer({
     list: {
       version: 1,
       body: "sloga-seat-list-v1\n...",
@@ -224,14 +225,15 @@ function seatsBody(over: Record<string, unknown> = {}) {
     },
     as_of_epoch: 3,
     as_of_group_id: G0,
+    as_of_generation: over.as_of_group_id === G1 ? 1 : 0,
     entitlement_device_cap: 5,
     slot_cap: 10,
     device_cap: 5,
     seats_used: 3,
-    seats: [OWNER, PEER, SELF].map((user_id) => ({ user_id, seated_at: "" })),
+    seats: [OWNER, PEER, SELF].map((user_id) => ({ user_id, seated_at: AT })),
     cooling: [],
     ...over,
-  };
+  });
 }
 
 function groupBody(over: Record<string, unknown> = {}) {
@@ -1205,7 +1207,7 @@ test("recovery: 404 on resubmit → mark_left(not_found) → rejoin", async () =
   env.routes.push((method, path) => {
     if (method === "POST" && path.endsWith("/commits")) {
       posts++;
-      return posts === 1 ? ok({ type: "DatabaseError" }, 503) : ok({}, 404);
+      return posts === 1 ? ok({ type: "DatabaseError" }, 500) : ok({}, 404);
     }
     return undefined; // refetch: absent → resubmit identical bytes
   });
@@ -1667,7 +1669,7 @@ test("join: member_added at/after our intent holds the intents while that Add's 
   // FX-J: the stored Welcome stays unavailable (5xx). FX-J2 NEW-1: that
   // Add's ONE fetch gives up; the Add is done and the joiner re-broadcasts
   // its intent on the backoff (it never waits on that Add alone).
-  env.routes.push(welcomeRoute(() => ok({ type: "InternalError" }, 503)));
+  env.routes.push(welcomeRoute(() => ok({ type: "InternalError" }, 500)));
   const m = make(env);
   const times = intentTimes(env);
   silence(m.ensureJoined(CH));
@@ -1798,7 +1800,7 @@ test("F1 join: a 429 PUT is waited out and re-PUT; 5xx/transport retry with a fr
   const env = joiningEnv();
   const answers: (TextApiResponse | "transport")[] = [
     { status: 429, resetAfterMs: 1_500, body: { type: "RateLimited" } },
-    ok({ type: "InternalError" }, 503),
+    ok({ type: "InternalError" }, 500),
     "transport",
   ];
   env.routes.push((method, path) =>
@@ -1858,7 +1860,7 @@ test("F1 join: a non-429 4xx PUT fails the attempt and never posts the intent", 
 
 test("F1 join: PUT 5xx and 429 retries are bounded; no intent is ever posted", async () => {
   for (const answer of [
-    ok({ type: "InternalError" }, 503),
+    ok({ type: "InternalError" }, 500),
     { status: 429, resetAfterMs: 1_500, body: { type: "RateLimited" } },
   ]) {
     const env = joiningEnv();
@@ -1974,7 +1976,7 @@ test("F1 commit_won: the stored-row read retries transport/429/5xx/missing and n
   const answers: (TextApiResponse | "transport")[] = [
     "transport",
     { status: 429, resetAfterMs: 2_000, body: { type: "RateLimited" } },
-    ok({ type: "InternalError" }, 503),
+    ok({ type: "InternalError" }, 500),
     ok({ commits: [], current_epoch: 4 }), // a missing row after a 2xx
   ];
   env.routes.push((method, path) =>
@@ -2017,7 +2019,7 @@ test("F1 commit_won: the stored-row read retries transport/429/5xx/missing and n
   let readable = false;
   env2.routes.push((method, path) =>
     method === "GET" && path.includes("from_epoch=4") && !readable
-      ? ok({ type: "InternalError" }, 503)
+      ? ok({ type: "InternalError" }, 500)
       : undefined,
   );
   const m2 = make(env2);
@@ -4002,7 +4004,7 @@ test("W4d X#3 (C-X3): no false loud seat_list_rollback from a stale snapshot; a 
       }
       const next = q.length > 1 ? q.shift() : q[0];
       return next === "fail"
-        ? ok({ type: "InternalError" }, 503)
+        ? ok({ type: "InternalError" }, 500)
         : ok(seatsBody({ as_of_epoch: next }));
     });
   };
@@ -5261,7 +5263,9 @@ test("S2 (b): verify gets the server's as_of_generation (null when absent); _rem
     env.calls("e2ee_text_seat_list_verify").at(-1)?.asOfGeneration,
     0,
   );
-  env.seats = seatsBody();
+  // A server of before
+  const { as_of_generation: _, ...before } = seatsBody();
+  env.seats = before;
   await m.refresh(CH, "interval");
   assert.equal(
     env.calls("e2ee_text_seat_list_verify").at(-1)?.asOfGeneration,
@@ -6654,7 +6658,7 @@ test("FXR recovery (manager): a failed recovery keeps the signed list; the next 
     }
     if (method === "PUT" && path === "/channels/" + CH + "/seats") {
       return failing-- > 0
-        ? ok({ type: "InternalError" }, 503)
+        ? ok({ type: "InternalError" }, 500)
         : ok(seatsBody());
     }
     return undefined;
@@ -6669,7 +6673,7 @@ test("FXR recovery (manager): a failed recovery keeps the signed list; the next 
   const first = settledOf(m.recoverOwnership(CH));
   await env.advance(3_600_000);
   assert.equal(first.done, true, "the first call ended");
-  assert.equal((first.err as { status?: number })?.status, 503);
+  assert.equal((first.err as { status?: number })?.status, 500);
   const puts1 = env.api$("PUT", /\/seats$/);
   assert.equal(puts1.length, RECOVERY_PUT_RETRY_BUDGET + 1);
   assert.equal(env.calls("e2ee_text_seat_list_sign").length, 1);
@@ -7608,7 +7612,8 @@ test("FXL F-L4b: the served authority reaches verify as its two string fields on
       authority,
     };
     if (authority === undefined) delete list.authority;
-    env.seats = seatsBody({ list });
+    // The server leaves it out; a null is not its own
+    env.seats = { ...seatsBody(), list };
     await m.refresh(CH, "interval");
     assert.equal("authority" in last().list, false, String(authority));
     assert.equal(env.views.get(CH)?.seatListError, null);
@@ -7655,8 +7660,8 @@ function recoveryEnv(active: string[], opts: { cooling?: string[] } = {}) {
     opts.cooling ?? [OWNER, PEER, SELF].filter((u) => !active.includes(u));
   const coolingRows = coolingIds.map((user_id) => ({
     user_id,
-    released_at: "",
-    cooldown_until: "",
+    released_at: AT,
+    cooldown_until: AT,
     cause: "access_lost",
   }));
   const lostList = {
@@ -7671,7 +7676,7 @@ function recoveryEnv(active: string[], opts: { cooling?: string[] } = {}) {
       signer_user_id: SELF,
       signer_device_id: FXL_LOST,
     },
-    seats: active.map((user_id) => ({ user_id, seated_at: "" })),
+    seats: active.map((user_id) => ({ user_id, seated_at: AT })),
     cooling: coolingRows,
   });
   env.group = groupBody({
@@ -8409,7 +8414,7 @@ test("FXT2 F-L13: an unread text_group right before the POST skips that intent (
     }
     if (failNext && method === "GET" && /text_group$/.test(path)) {
       failNext = false;
-      return ok({ type: "InternalError" }, 503);
+      return ok({ type: "InternalError" }, 500);
     }
     return undefined;
   });
@@ -10319,7 +10324,7 @@ class OwnerEnv extends Env {
         signer_device_id: signer,
         handovers: [],
       },
-      seats: [PEER, SELF].map((user_id) => ({ user_id, seated_at: "" })),
+      seats: [PEER, SELF].map((user_id) => ({ user_id, seated_at: AT })),
     });
     this.group =
       over.group === undefined
@@ -12830,7 +12835,7 @@ async function manyChannels(count: number, people: string[]) {
         seatsBody({
           as_of_group_id: groupOf(seats[1]),
           as_of_epoch: env.state(seats[1]).epoch,
-          seats: seated.map((user_id) => ({ user_id, seated_at: "" })),
+          seats: seated.map((user_id) => ({ user_id, seated_at: AT })),
         }),
       );
     }
@@ -13948,6 +13953,67 @@ test("the new list leaves someone out: a waiting message goes once that person i
     }
     m.dispose();
   }
+});
+
+// Control: ask about the servers only after a wait, or not before each POST,
+// and this fails.
+test("while two servers claim the channel a message is refused at once, by Retry too, and right before its POST", async () => {
+  const refusal = { source: "client", reason: "not_allowed" };
+  const env = Object.assign(new SignerEnv(), {
+    disputed: false,
+    serverConflict(this: { disputed: boolean }) {
+      return this.disputed;
+    },
+  });
+  const m = signerManager(env);
+  await m.refresh(CH, "open");
+  env.disputed = true;
+  // The same message, sent and sent again
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(m.send(CH, "x", [], false, "k"), refusal);
+  }
+  assert.equal(env.cids.length, 0, "nothing is encrypted");
+  assert.deepEqual(env.posts(), []);
+
+  // It begins between the encrypt and the POST
+  env.disputed = false;
+  env.onEncrypt = () => {
+    env.disputed = true;
+  };
+  await assert.rejects(m.send(CH, "x", [], false, "k2"), refusal);
+  assert.equal(env.cids.length, 1);
+  assert.deepEqual(env.posts(), []);
+
+  // While native is asked about the channel a last time
+  env.disputed = false;
+  const { states } = env;
+  env.onEncrypt = () => {
+    env.states = new Map(states);
+    env.states.get = (id) => {
+      env.disputed = true;
+      return states.get(id);
+    };
+  };
+  await assert.rejects(m.send(CH, "x", [], false, "k3"), refusal);
+  assert.equal(env.cids.length, 2);
+  assert.deepEqual(env.posts(), []);
+  env.states = states;
+
+  // Over: Retry sends it
+  env.onEncrypt = () => undefined;
+  env.disputed = false;
+  await m.send(CH, "x", [], false, "k2");
+  assert.equal(env.posts().length, 1);
+
+  // An older engine says nothing of the owner's device, and isn't asked again
+  env.states.set(CH, st({ server_bound: "SERVER" }));
+  await m.refresh(CH, "manual");
+  env.onEncrypt = () => {
+    env.disputed = true;
+  };
+  await assert.rejects(m.send(CH, "x", [], false, "k4"), refusal);
+  assert.equal(env.posts().length, 1);
+  m.dispose();
 });
 
 // Control: post after the wait whatever the shield says; or call one in doubt

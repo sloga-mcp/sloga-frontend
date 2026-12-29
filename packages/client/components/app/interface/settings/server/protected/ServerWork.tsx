@@ -5,6 +5,7 @@ import {
   leftOutLines,
   peopleCopy,
 } from "@revolt/client/protectedServerCopy";
+import { messagesReadable } from "@revolt/client/protectedServerNotice";
 import { Button } from "@revolt/ui/components/design/Button";
 
 import {
@@ -135,16 +136,18 @@ export function ServerWork(props: { page: ServerPage }) {
                 <Subheading>{batchCopy.leftOutTitle()}</Subheading>
                 <NameList
                   items={v().leftOut.flatMap((left) =>
-                    leftOutLines(left, page().phoneCantRestore()).map(
-                      (line) => ({
-                        name: page().channelName(left.channelId),
-                        note: line.note,
-                        more: line.userIds.map((id) => ({
-                          name: page().named(id),
-                          note: peopleCopy.id(id),
-                        })),
-                      }),
-                    ),
+                    leftOutLines(
+                      left,
+                      page().phoneCantRestore(),
+                      messagesReadable(page().snapshot()),
+                    ).map((line) => ({
+                      name: page().channelName(left.channelId),
+                      note: line.note,
+                      more: line.userIds.map((id) => ({
+                        name: page().named(id),
+                        note: peopleCopy.id(id),
+                      })),
+                    })),
                   )}
                 />
               </Show>

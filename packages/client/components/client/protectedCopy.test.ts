@@ -2097,6 +2097,7 @@ const FILE_NOTICES = {
   files_not_permitted:
     "You don't have permission to send files in this channel.",
   files_retry_later: "Too many requests. Try again later.",
+  downloads_used_up: "Today's download limit is used up. Try again later.",
   storage_full: "This channel's file storage is full.",
   storage_share_full: "You've used your share of this channel's file storage.",
   file_too_large: "This file is too large.",
@@ -2222,6 +2223,24 @@ test("S3 429: the wait is named, rounded up, and never without a number it has",
   }
   for (const bad of [null, 0, -1, 1.5, Number.NaN, Infinity]) {
     assert.equal(retryAfterCopy(bad), FILE_NOTICES.files_retry_later);
+    assert.equal(
+      noticeCopy("downloads_used_up", bad),
+      FILE_NOTICES.downloads_used_up,
+    );
+  }
+  // A day's limit says that it is one, and not whose
+  for (const [seconds, when] of [
+    [1, "in a minute"],
+    [60, "in a minute"],
+    [61, "in 2 minutes"],
+    [7140, "in 119 minutes"],
+    [7141, "in 2 hours"],
+    [86_400, "in 24 hours"],
+  ] as const) {
+    assert.equal(
+      noticeCopy("downloads_used_up", seconds),
+      `Today's download limit is used up. Try again ${when}.`,
+    );
   }
 });
 
@@ -2242,8 +2261,8 @@ test("S3 end to end: a server answer reads its line through errorUiCopy", () => 
     "These files couldn't be sent. Try again.",
   );
   assert.equal(
-    copy("InSlowmode", { retry_after: 30 }, "download"),
-    "Try again in 30 seconds.",
+    copy("InSlowmode", { retry_after: 30_000 }, "download"),
+    "Today's download limit is used up. Try again in 9 hours.",
   );
   assert.equal(
     copy("FileTooLarge", { max: 20_971_852 }, "upload"),

@@ -346,7 +346,7 @@ rule(
       m.serverStateCopy("terminated", messages)?.text ?? "";
     assert.match(
       closed(),
-      /for good.*files are being deleted.*messages can't be read anymore\. You can leave the server, and its owner can delete it\.$/,
+      /for good.*messages can't be read anymore\. Its files are being deleted from our servers\. In some cases the law makes us keep them longer\. You can leave the server, and its owner can delete it\.$/,
     );
     assert.doesNotMatch(closed(), /messages (and files )?(are|were)|\bThey\b/);
     assert.match(
@@ -398,18 +398,23 @@ rule(
     ],
     [
       "terminated reads like a pause",
-      "Sloga closed this server for good. Its text channels and calls have stopped, and",
-      "Sloga closed this server. Its text channels and calls have stopped, and",
+      "Sloga closed this server for good. Its text channels and calls have stopped. That can't be undone. Its messages can't be read anymore. Its files",
+      "Sloga closed this server. Its text channels and calls have stopped. That can't be undone. Its messages can't be read anymore. Its files",
     ],
     [
       "a closed server's messages are said to be deleted before anyone knows",
-      "Its messages can't be read anymore. You can leave",
-      "Its messages are deleted too. You can leave",
+      "Its messages can't be read anymore. Its files",
+      "Its messages are deleted. Its files",
     ],
     [
       "a closed server's messages seem to stay",
-      "and its files are being deleted. That can't be undone. Its messages can't be read anymore.",
-      "and its files are being deleted. That can't be undone. Its messages stay on our servers, encrypted.",
+      "Its messages can't be read anymore. Its files",
+      "Its messages stay on our servers, encrypted. Its files",
+    ],
+    [
+      "nothing says that the law can keep the files",
+      "Its files are being deleted from our servers. In some cases the law makes us keep them longer. You can leave",
+      "Its files are being deleted from our servers. You can leave",
     ],
     [
       "what the server said of the messages is left out",
@@ -601,9 +606,23 @@ rule(
       const [line] = m.leftOutLines({ ...at, why, userIds: ["cat"] });
       assert.doesNotMatch(line.note, /still read/);
       assert.deepEqual(line.userIds, ["cat"]);
+      // Where nobody can read it, nobody is said to
+      assert.deepEqual(
+        m.leftOutLines(
+          { ...at, why, userIds: ["cat"], stillReading: ["bob"] },
+          false,
+          false,
+        ),
+        [line],
+      );
     }
   },
   [
+    [
+      "people are said to read on in a closed server",
+      "stillReading.length === 0 || !readable",
+      "stillReading.length === 0",
+    ],
     [
       "bare names under the reason",
       "? [about] : [about, still];",
@@ -908,7 +927,7 @@ rule(
     assert.match(
       m.serverFailureCopy({
         source: "server",
-        status: 409,
+        status: 400,
         type: "SeatCapReached",
         body: { type: "SeatCapReached", max: 25 },
       }) ?? "",

@@ -14,7 +14,11 @@ export function serverPageShown(server: { protectedMode: unknown }): boolean {
 }
 
 export interface ServerPageParts {
-  /** Seats and devices; only the owner has them. */
+  /**
+   * Seats and devices, and what became of the last change; only the owner has
+   * them. Not in a server Sloga closed: nobody reads or calls there any more
+   * and nobody new gets in, so there is nothing left to manage.
+   */
   manage: boolean;
   /** The owner is here, and this device can't do their work. */
   cannotManage: boolean;
@@ -33,9 +37,10 @@ export function serverPageParts(i: {
     | undefined;
 }): ServerPageParts {
   const s = i.snapshot;
+  const manage = i.owner && s?.state !== "terminated";
   return {
-    manage: i.owner,
-    cannotManage: i.owner && !i.able,
+    manage,
+    cannotManage: manage && !i.able,
     chooseSize:
       i.owner &&
       s !== undefined &&

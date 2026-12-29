@@ -8,6 +8,10 @@ import { createEffect, createRoot } from "solid-js";
 import type { Client } from "stoat.js";
 
 import {
+  channelAnswer,
+  stateAnswer,
+} from "./protectedServerAnswers.testing.ts";
+import {
   channelTiedTo,
   installServerSnapshots,
   protectedShieldServer,
@@ -90,28 +94,15 @@ async function rig(
     asked.push(id);
     return {
       status: 200,
-      json: async () => ({
-        server_id: id,
-        mode: "protected",
-        state: "active",
-        slot_cap: 25,
-        slots_used: 1,
-        device_cap: 2,
-        self_seated: true,
-        channels: (lists[id] ?? []).map((channel_id) => ({
-          channel_id,
-          group_id: "G",
-          generation: 0,
-          epoch: 1,
-          list_version: 1,
-          self_seated: true,
-          pending_removals: [],
-          pending_device_removals: [],
-          signer_lost: null,
-          join_requests: [],
-        })),
-        unreadable_channels: [],
-      }),
+      json: async () =>
+        // Seated, also where the server names no channel this person can see
+        stateAnswer(
+          id,
+          (lists[id] ?? []).map((c) => channelAnswer(c)),
+          {
+            self_seated: true,
+          },
+        ),
     };
   }) as never);
   const end = installServerSnapshots(client);
@@ -219,6 +210,7 @@ test("the shield is told the owner this device holds for the server, and only th
       Object.assign(r.client, {
         e2ee: {
           protectedServerCanBind: () => true,
+          protectedServerListOwed: () => false,
           protectedServerBoundOwner: (id: string) =>
             id === "P" ? owner : undefined,
         },

@@ -3373,6 +3373,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         if (rec.stripped) throw clientFailure("flag_stripped");
         this.#refuseWhileRecovering(rec);
         this.#refuseSignerRemoved(rec);
+        this.#refuseServerConflict(rec);
         const waits = !stopped && (held || this.#signerUnknown(rec));
         if ((waits || waited) && this.#gone(rec)) {
           throw clientFailure("invalid_channel");
@@ -3858,16 +3859,27 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   }
 
   /**
+   * Two servers claim the channel, so whose people are in it isn't known.
+   * That closes the message box, and "Retry" on a failed message must not get
+   * round it.
+   */
+  #refuseServerConflict(rec: ChannelRec): void {
+    if (this.#serverConflict(rec.id)) throw this.#redRefusal(rec);
+  }
+
+  /**
    * What closes the message box refuses a message that waited, too: a list
-   * that failed its check or servers that disagree. A person left in the group
-   * is native's to refuse.
+   * that failed its check. A person left in the group is native's to refuse.
    */
   #refuseAfterWait(rec: ChannelRec): void {
     const shield = this.#shieldOf(rec);
     const red =
       shield === null ||
       (shield === "unverified" && rec.native?.verdict !== "roster_mismatch");
-    if (!red && !this.#serverConflict(rec.id)) return;
+    if (red) throw this.#redRefusal(rec);
+  }
+
+  #redRefusal(rec: ChannelRec): TextFlowFailure {
     const loud: readonly string[] = [
       ...SHIELD_LOUD_SEAT_LIST_ERRORS,
       ...SHIELD_LOUD_GROUP_ERRORS,
@@ -3875,7 +3887,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     const type = [rec.seatListError, this.#shownGroupError(rec)].find(
       (tag) => tag !== null && loud.includes(tag),
     );
-    throw type
+    return type
       ? toFailure({ type, channel_id: rec.id })
       : clientFailure("not_allowed");
   }
@@ -3954,12 +3966,14 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
    * repeated one and one stored before a reload alike. Native is asked anew:
    * a confirmation or a removal changes its answer at once, the state held
    * here only with the next read. Asked a few times; an answer that does not
-   * come refuses.
+   * come refuses. Servers that disagree about the channel refuse as well.
    */
   async postRefusal(channelId: string): Promise<TextFlowFailure | null> {
     const rec = this.#channels.get(channelId);
-    if (rec === undefined || !this.#hasOwnerSigner(rec)) return null;
+    if (rec === undefined) return null;
     try {
+      this.#refuseServerConflict(rec);
+      if (!this.#hasOwnerSigner(rec)) return null;
       const read = () =>
         this.#enqueue(rec.id, async () => {
           const before = rec.stateReads;
@@ -3971,6 +3985,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         await this.#sleep(publishBackoffMs(tries - 1));
       }
       this.#checkAlive();
+      this.#refuseServerConflict(rec);
       const unknown = this.#signerUnknown(rec);
       if (!unknown && rec.native?.owner_signer !== "removed") return null;
       this.#emit(rec);

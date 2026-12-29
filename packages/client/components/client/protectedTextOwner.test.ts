@@ -12,6 +12,7 @@ import { beforeEach, test } from "node:test";
 
 import { TEXT_PROTOCOL } from "./protectedPlatform.ts";
 import { reasonRefusal } from "./protectedRemovalReasonPolicy.ts";
+import { AT } from "./protectedServerAnswers.testing.ts";
 import { protectedNoticeForError } from "./protectedShield.ts";
 import { textGroupId } from "./protectedTextIds.ts";
 import {
@@ -107,6 +108,12 @@ const listOf = (s: SignedSeatList, handovers: unknown[] = []) => ({
   handovers,
 });
 
+/** The server's answer to a list that isn't the next one. */
+const STALE_LIST = res(400, {
+  type: "FailedValidation",
+  error: "seat list version must be stored version + 1",
+});
+
 const seatsBody = (
   list: unknown,
   asOfEpoch: number | null = null,
@@ -115,11 +122,12 @@ const seatsBody = (
   list,
   as_of_epoch: asOfEpoch,
   as_of_group_id: asOfGroupId,
+  ...(asOfEpoch === null ? {} : { as_of_generation: 0 }),
   entitlement_device_cap: 5,
   slot_cap: 10,
-  device_cap: 5,
+  device_cap: list === null ? null : 5,
   seats_used: 1,
-  seats: [],
+  seats: [{ user_id: ME, seated_at: AT }],
   cooling: [],
 });
 
@@ -3964,7 +3972,7 @@ test("S4 protect R-W4-42 unticked: once the read-back shows the genesis landed, 
   // PUT and holds no list: a failed protect.
   _resetOwnerFlowsForTest();
   const foreign = historyServer({
-    protectPuts: [res(409, { type: "AlreadyProtected" })],
+    protectPuts: [res(400, { type: "InvalidOperation" })],
   });
   const f = verifyFails(foreign);
   await assert.rejects(protect(f.ops, f.port, CH, [BOB], 5, KEPT), {
@@ -5446,7 +5454,7 @@ function world(over: Partial<World> = {}): World {
               (w.group?.current_epoch as number | undefined) ?? null,
               (w.group?.group_id as string | undefined) ?? null,
             ),
-            as_of_generation: w.group?.generation ?? null,
+            as_of_generation: w.group?.generation,
           }),
         ) as Reply,
       [`GET ${GROUP_URL}`]: () =>
@@ -7269,7 +7277,7 @@ test("recovery: overtaken after the review, the owner is told that another devic
       : { kind: "other_device", deviceIds: [] };
     // Refused by the server because the other list was there first.
     const refused = world({
-      put: [{ landed: false, reply: res(409, { type: "Conflict" }) }],
+      put: [{ landed: false, reply: STALE_LIST }],
       over: { [RECOVER.preview]: notNeeded },
     });
     refused.over["GET seats"] = () => {
@@ -7317,7 +7325,7 @@ test("recovery: overtaken after the review, the owner is told that another devic
     // Signed in an earlier run, and refused when this one sent it again.
     const resumed = world({
       createFails: [{ source: "transport" }],
-      put: [{ landed: false, reply: res(409, { type: "Conflict" }) }],
+      put: [{ landed: false, reply: STALE_LIST }],
     });
     assert.deepEqual(await resumed.run(), { kind: "pending", why: "network" });
     resumed.over["GET seats"] = () => {

@@ -49,6 +49,19 @@ rule(
       chooseSize: false,
       remove: true,
     });
+    // In a server Sloga closed nothing is left to manage, only to delete
+    for (const able of [true, false]) {
+      assert.deepEqual(of(true, able, { ...nothing, state: "terminated" }), {
+        manage: false,
+        cannotManage: false,
+        chooseSize: false,
+        remove: true,
+      });
+    }
+    // People can be taken off in every other one that stopped
+    for (const state of ["grace", "frozen", "expired", "ending"]) {
+      assert.equal(of(true, true, { ...nothing, state }).manage, true, state);
+    }
     assert.equal(of(true, true, nothing).chooseSize, true);
     // Not answered, and a state this app can't read, are not "no size yet"
     assert.equal(of(true, true).chooseSize, false);
@@ -58,7 +71,16 @@ rule(
     );
   },
   [
-    ["everybody gets the owner's part", "manage: i.owner,", "manage: true,"],
+    [
+      "everybody gets the owner's part",
+      "const manage = i.owner && ",
+      "const manage = ",
+    ],
+    [
+      "a closed server still has seats to give and take",
+      ' && s?.state !== "terminated";',
+      ";",
+    ],
     ["an unknown state offers a new size", "      !s.unknown_state &&\n", ""],
   ],
 );

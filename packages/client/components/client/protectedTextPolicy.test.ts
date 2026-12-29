@@ -1033,7 +1033,7 @@ test("S2 OR-5: a labels refetch never resubmits or drops the stage; a failed rea
   for (const r of [
     res(200, commits()),
     res(500),
-    res(503, { type: "DatabaseError" }),
+    res(500, { type: "DatabaseError" }),
     res(200, "<html>"),
     res(200, { commits: [{ epoch: 7 }] }),
   ]) {

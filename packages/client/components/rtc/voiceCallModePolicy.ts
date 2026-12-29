@@ -101,7 +101,8 @@ export function callVoiceModeForConnection(input: {
  * Whether a join has to wait because this device's own list of Protected
  * servers isn't read yet (`ProtectedServerPins.gate`). Until it is, no server
  * is known to be an ordinary one, and the join answer is only the server's
- * word. There is no time limit: a read that hangs keeps every server waiting.
+ * word. This rule has no time limit of its own: whoever reads the list opens
+ * the gate after a few seconds when it can't be read (`NativeServerList`).
  *
  * Direct messages and groups never wait, unless the device remembers a server
  * for the channel. A shell with no such list has its gate open from the start.

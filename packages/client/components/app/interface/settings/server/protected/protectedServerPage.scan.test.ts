@@ -353,7 +353,7 @@ rule(
     );
     for (const [name, use] of [
       [people, "leftOutCopy(why, props.page.phoneCantRestore())"],
-      [work, "leftOutLines(left, page().phoneCantRestore())"],
+      [work, "leftOutLines( left, page().phoneCantRestore(),"],
     ] as const) {
       assert.ok(code(name).includes(use), use);
     }
@@ -444,7 +444,7 @@ rule(
     assert.ok(text.includes("batchCopy.progress(v().done, v().total)"));
     assert.ok(
       text.includes(
-        "leftOutLines(left, page().phoneCantRestore()).map( (line) => ({ name: page().channelName(left.channelId), note: line.note, more: line.userIds.map((id) => ({ name: page().named(id), note: peopleCopy.id(id), })),",
+        "leftOutLines( left, page().phoneCantRestore(), messagesReadable(page().snapshot()), ).map((line) => ({ name: page().channelName(left.channelId), note: line.note, more: line.userIds.map((id) => ({ name: page().named(id), note: peopleCopy.id(id), })),",
       ),
     );
     assert.ok(
@@ -1123,9 +1123,7 @@ rule(
       text.includes("serverStateCopy(key, page.snapshot()?.messages);"),
     );
     assert.ok(
-      text.includes(
-        'const backups = () => stateKey() === "terminated" && page.snapshot()?.messages !== undefined;',
-      ),
+      text.includes('const backups = () => stateKey() === "terminated";'),
     );
     assert.ok(
       text.includes(

@@ -1275,11 +1275,20 @@ export class ProtectedServerOwner {
       );
       if (r.status !== 200 || !isRecord(r.body)) return null;
       const { channels, unreadable_channels: unreadable } = r.body;
-      if (!Array.isArray(channels)) return null;
-      return (
-        channels.some((c) => isRecord(c) && c.channel_id === channelId) ||
-        (Array.isArray(unreadable) && unreadable.includes(channelId))
-      );
+      if (Array.isArray(unreadable) && unreadable.includes(channelId)) {
+        return true;
+      }
+      if (Array.isArray(channels)) {
+        return channels.some((c) => isRecord(c) && c.channel_id === channelId);
+      }
+      // Left out for someone without any seat there, as an owner is before
+      // the first channel. Creating one seats them in the same step, so
+      // without a seat it isn't there. A seat that can't be read is an error.
+      const unseated =
+        channels === undefined &&
+        r.body.mode === "protected" &&
+        r.body.self_seated === false;
+      return unseated ? false : null;
     } catch {
       return null;
     }

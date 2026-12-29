@@ -55,6 +55,8 @@ export function protectedServerChecking(
   serverId: string,
 ): boolean {
   if (client.protectedServers.gate !== "open") return true;
+  // Open because the wait was too long, and still not read
+  if (bridgeOf(client)?.protectedServerListOwed()) return true;
   if (!canBind(client)) return false;
   const snapshots = serverSnapshotsOf(client);
   snapshots?.reader.now(); // tracked

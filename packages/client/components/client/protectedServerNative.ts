@@ -4,14 +4,19 @@
  * The desktop and Android stores remember which servers this device has seen
  * as Protected, so that clearing the browser part of the app loses nothing.
  * The list is read before the app connects. Until it was read once nothing
- * unencrypted is written into any server (`ProtectedServerPins.gate`), so
- * what counts as "there is no list" matters:
+ * unencrypted is written into any server (`ProtectedServerPins.gate`), and no
+ * call is joined there. That wait always ends:
  *
  * - a shell without the command, or whose capability bits lack it: an older
- *   app, there is none;
- * - a definite refusal: another account's store, no store, a locked store;
- * - everything else, an answer that never comes included, stays "checking",
- *   is reported and is asked again.
+ *   app, there is no list;
+ * - a definite refusal: another account's store, no store, a locked or a
+ *   damaged one. It is asked again now and then;
+ * - everything else, an answer that never comes included, is reported and
+ *   asked again, and holds servers back for `SERVER_LIST_WAIT_MS` at most.
+ *
+ * After that, ordinary servers work without the list. A server that the
+ * app's own list has, or that its own data calls protected, stays refused
+ * whatever native says, and the list counts from the moment it can be read.
  *
  * Pure: no Solid, SDK or bridge import, loadable by `node --test`.
  */
@@ -58,6 +63,9 @@ const DEFINITE_REFUSALS: readonly unknown[] = [
   "not_enabled",
   "protector",
   "protector_locked",
+  // Damaged, or written by a newer version of the app
+  "store_corrupt",
+  "restore_incomplete",
 ];
 
 export type NativeListFailure = "unavailable" | "missing" | "failed";
@@ -72,7 +80,7 @@ export const NATIVE_LIST_AGAIN_MS = 60_000;
 /**
  * Whether an error says that the shell does not have a server command. Only
  * a shell's own words for that count: any other failure says nothing, and
- * the gate stays closed.
+ * the list is asked for again.
  */
 export function serverCommandMissing(command: string, err: unknown): boolean {
   if (isUnknownCommand(command, err)) return true;
@@ -186,6 +194,13 @@ export function nativeListRetryMs(failures: number): number {
  */
 export const SHELL_ANSWER_MS = 30_000;
 
+/**
+ * How long servers are held back in all while the list can't be read, over
+ * every question and every retry. Long enough for a slow start and one more
+ * try after a first failure; the connect waits for three seconds of it.
+ */
+export const SERVER_LIST_WAIT_MS = 5_000;
+
 export interface NativeServerListDeps {
   target: NativeListTarget;
   capability(): Promise<number>;
@@ -210,6 +225,12 @@ export class NativeServerList {
    * when it is this account's, or there is none.
    */
   #asked: Set<string> | null = null;
+  /** The list was read, or the shell has none: not only waited for. */
+  #known = false;
+  /** Ends the wait for the list. */
+  #limit: unknown = null;
+  /** Ends the wait for one server; null once it has ended. */
+  readonly #waits = new Map<string, unknown>();
   #owners: ReadonlyMap<string, string> = new Map();
   #reads = 0;
   #failures = 0;
@@ -232,12 +253,43 @@ export class NativeServerList {
   }
 
   /**
-   * Whether native was not asked about this one server yet, while it names
-   * only what it is asked about. Until it was, the server may be a Protected
-   * one. Ends with the read `ask` starts, which is repeated until it has an
-   * answer.
+   * Whether what the list says of this server is certain: it was read, and
+   * native names the server or was asked about it. The gate alone does not
+   * say so, since it also opens when the wait was too long.
+   */
+  sure(serverId: string): boolean {
+    return this.#known && !this.#unasked(serverId);
+  }
+
+  /** Whether the list was read, or the shell is known to have none. */
+  get known(): boolean {
+    return this.#known;
+  }
+
+  /**
+   * Whether this one server waits, because native was not asked about it yet
+   * and names only what it is asked about. Until it was, the server may be a
+   * Protected one. Asks if nobody did, and ends with the answer or after
+   * `SERVER_LIST_WAIT_MS`.
    */
   checking(serverId: string): boolean {
+    if (!this.#unasked(serverId)) return false;
+    if (this.#waits.has(serverId)) return this.#waits.get(serverId) !== null;
+    if (this.#closed) return true;
+    this.#waits.set(
+      serverId,
+      this.#deps.setTimer(() => {
+        this.#waits.set(serverId, null);
+        // Whoever reads `checking` reads it again
+        this.#deps.report(this.#problem);
+      }, SERVER_LIST_WAIT_MS),
+    );
+    // Not in here: this may be read while a screen is drawn
+    void Promise.resolve().then(() => this.ask(serverId));
+    return true;
+  }
+
+  #unasked(serverId: string): boolean {
     return this.#asked !== null && !this.#asked.has(serverId);
   }
 
@@ -274,11 +326,15 @@ export class NativeServerList {
     if (userId !== this.#userId) {
       this.#serverIds = null;
       this.#asked = null;
+      this.#known = false;
       this.#owners = new Map();
+      this.#endLimit();
+      this.#endWaits();
     }
     this.#userId = userId;
     if (serverIds !== undefined) this.#serverIds = [...new Set(serverIds)];
     this.#clear();
+    this.#startLimit();
     // Each read runs by itself, so one that hangs does not hold up a later
     // one. Only the latest counts: it has asked about every server known.
     const read = ++this.#reads;
@@ -300,7 +356,9 @@ export class NativeServerList {
         return;
       }
       if (answer.account === "other" && asked === null) {
-        // Not a failure: `read` comes again with the servers
+        // Not a failure: the shell answers, and `read` comes again with the
+        // servers. Until the app has connected nothing can be sent anyway.
+        this.#endLimit();
         this.#note("needs_servers");
         return;
       }
@@ -329,7 +387,7 @@ export class NativeServerList {
         return;
       }
       if (missing) this.#bits = 0;
-      this.#settle(userId, why, null);
+      this.#settle(userId, why, null, new Map(), missing);
       // An older app stays one; a refusal by a store that is there may end
       if (pinBit) this.#later(read, NATIVE_LIST_AGAIN_MS);
     }
@@ -344,6 +402,31 @@ export class NativeServerList {
   close(): void {
     this.#closed = true;
     this.#clear();
+    this.#endLimit();
+    this.#endWaits();
+  }
+
+  /** From the first question on; a retry does not start it again. */
+  #startLimit(): void {
+    if (this.#limit !== null || this.#deps.target.gate === "open") return;
+    this.#limit = this.#deps.setTimer(() => {
+      this.#limit = null;
+      this.#deps.target.setNative("unavailable");
+      // The settings page says so, and offers to try again
+      this.#note(this.#problem ?? "failed");
+    }, SERVER_LIST_WAIT_MS);
+  }
+
+  #endLimit(): void {
+    if (this.#limit !== null) this.#deps.clearTimer(this.#limit);
+    this.#limit = null;
+  }
+
+  #endWaits(): void {
+    for (const timer of this.#waits.values()) {
+      if (timer !== null) this.#deps.clearTimer(timer);
+    }
+    this.#waits.clear();
   }
 
   async #capability(): Promise<number> {
@@ -371,18 +454,27 @@ export class NativeServerList {
     answer: Parameters<NativeListTarget["setNative"]>[0],
     asked: readonly string[] | null,
     owners: ReadonlyMap<string, string> = new Map(),
+    known = true,
   ): void {
     // A late answer about an account that is no longer the one signed in
     if (this.#closed || userId !== this.#userId) return;
     this.#failures = 0;
     this.#clear();
+    this.#endLimit();
+    // A list that was read stays read, also when the store is locked later
+    this.#known ||= known;
     this.#owners = owners;
     this.#asked =
       asked === null ? null : new Set([...(this.#asked ?? []), ...asked]);
+    for (const [id, timer] of [...this.#waits]) {
+      if (this.#unasked(id)) continue;
+      if (timer !== null) this.#deps.clearTimer(timer);
+      this.#waits.delete(id);
+    }
     this.#deps.target.setNative(answer);
     this.#note(null);
     // One that was first seen while this read was on its way
-    if ((this.#serverIds ?? []).some((id) => this.checking(id))) {
+    if ((this.#serverIds ?? []).some((id) => this.#unasked(id))) {
       void this.read(userId);
     }
   }
@@ -446,7 +538,7 @@ export function holdUnaskedWrites(
  * take it. "not_yet": nobody can say so far. Each of those ends:
  * - the bits: the list is read on every connect, and again after a wait
  *   until the shell answers;
- * - the gate, or the one server native was not asked about: the same reads;
+ * - the gate, or a list that is not certain of this server: the same reads;
  * - the server's own row: Ready, or the event that brings the server.
  */
 export function seatListServerFor(i: {
@@ -456,7 +548,7 @@ export function seatListServerFor(i: {
   serverId: string | null;
   /** Held as Protected on this device. */
   pinned: boolean;
-  /** Of the whole list, or of this server alone. */
+  /** "open" only where the list is certain (`NativeServerList.sure`). */
   gate: "checking" | "open";
   /** The server's own row is loaded, whole. */
   rowLoaded: boolean;

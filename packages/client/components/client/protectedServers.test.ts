@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { channelAnswer, checkState } from "./protectedServerAnswers.testing.ts";
 import { SNAPSHOT_STALE_MS, snapshotFresh } from "./protectedServerTypes.ts";
 import {
   KeyedQueue,
@@ -50,15 +51,7 @@ class Clock {
 }
 
 const channel = (id: string, over: Record<string, unknown> = {}) => ({
-  channel_id: id,
-  group_id: "G",
-  generation: 0,
-  epoch: 3,
-  list_version: 2,
-  self_seated: true,
-  pending_removals: [],
-  pending_device_removals: [],
-  join_requests: [],
+  ...channelAnswer(id, { group_id: "G", epoch: 3, list_version: 2 }),
   ...over,
 });
 
@@ -70,10 +63,12 @@ const body = (over: Record<string, unknown> = {}) => ({
   slots_used: 3,
   device_cap: 2,
   self_seated: true,
+  owner_staff: false,
   channels: [channel("C1")],
-  unreadable_channels: [],
   ...over,
 });
+// What the tests start from is what the server sends
+checkState(body());
 
 type Answer = { status: number; body: unknown };
 

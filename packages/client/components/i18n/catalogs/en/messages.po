@@ -4351,6 +4351,22 @@ msgid "Try again in {hours} hours."
 msgstr "Try again in {hours} hours."
 
 #: components/client/protectedCopy.ts
+msgid "Today's download limit is used up. Try again later."
+msgstr "Today's download limit is used up. Try again later."
+
+#: components/client/protectedCopy.ts
+msgid "Today's download limit is used up. Try again in a minute."
+msgstr "Today's download limit is used up. Try again in a minute."
+
+#: components/client/protectedCopy.ts
+msgid "Today's download limit is used up. Try again in {minutes} minutes."
+msgstr "Today's download limit is used up. Try again in {minutes} minutes."
+
+#: components/client/protectedCopy.ts
+msgid "Today's download limit is used up. Try again in {hours} hours."
+msgstr "Today's download limit is used up. Try again in {hours} hours."
+
+#: components/client/protectedCopy.ts
 msgid "Checking whether files are available on this device…"
 msgstr "Checking whether files are available on this device…"
 
@@ -9843,8 +9859,8 @@ msgid "Calls need the Windows, Linux, Android or iPhone app. A browser or the Ma
 msgstr "Calls need the Windows, Linux, Android or iPhone app. A browser or the Mac app can't join them yet."
 
 #: components/client/protectedServerCopy.ts
-msgid "If we ever have to switch call encryption off in an emergency, calls here stop. They are never sent unencrypted instead."
-msgstr "If we ever have to switch call encryption off in an emergency, calls here stop. They are never sent unencrypted instead."
+msgid "If we ever have to switch call encryption off in an emergency, nobody can join calls here until it's back on. Calls are never sent unencrypted instead."
+msgstr "If we ever have to switch call encryption off in an emergency, nobody can join calls here until it's back on. Calls are never sent unencrypted instead."
 
 #: components/client/protectedServerCopy.ts
 msgid "Files can be up to 20 MB each."
@@ -9879,8 +9895,8 @@ msgid "In a browser or on iPhone, clearing the app's data also clears its memory
 msgstr "In a browser or on iPhone, clearing the app's data also clears its memory that this server is protected, and a browser may clear its storage by itself. The Windows, Linux and Android apps remember once encryption is set up on them for your account, as long as that memory can be opened. Clearing all of an app's data, turning encryption off on it, or moving to a new device loses it too, unless you restore a backup."
 
 #: components/client/protectedServerCopy.ts
-msgid "Sloga closed this server for good. Its text channels and calls have stopped, and its files are being deleted. That can't be undone. Its messages can't be read anymore. You can leave the server, and its owner can delete it."
-msgstr "Sloga closed this server for good. Its text channels and calls have stopped, and its files are being deleted. That can't be undone. Its messages can't be read anymore. You can leave the server, and its owner can delete it."
+msgid "Sloga closed this server for good. Its text channels and calls have stopped. That can't be undone. Its messages can't be read anymore. Its files are being deleted from our servers. In some cases the law makes us keep them longer. You can leave the server, and its owner can delete it."
+msgstr "Sloga closed this server for good. Its text channels and calls have stopped. That can't be undone. Its messages can't be read anymore. Its files are being deleted from our servers. In some cases the law makes us keep them longer. You can leave the server, and its owner can delete it."
 
 #: components/client/protectedServerCopy.ts
 msgid "Sloga closed this server for good. Its text channels and calls have stopped. That can't be undone. Its messages can't be read anymore. They and its files are being deleted from our servers, normally within about two days. In some cases the law makes us keep them longer. You can leave the server, and its owner can delete it."
@@ -15595,8 +15611,8 @@ msgid "This call is end-to-end encrypted, so guests can't join it."
 msgstr "This call is end-to-end encrypted, so guests can't join it."
 
 #: components/rtc/state.tsx
-msgid "Calls here are paused right now, because encrypted calls are switched off."
-msgstr "Calls here are paused right now, because encrypted calls are switched off."
+msgid "Nobody can join calls here right now, because encrypted calls are switched off."
+msgstr "Nobody can join calls here right now, because encrypted calls are switched off."
 
 #: components/i18n/errors.ts
 msgid "This account is not activated! Please check your account's inbox and try again."

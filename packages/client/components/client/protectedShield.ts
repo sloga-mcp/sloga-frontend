@@ -1070,6 +1070,7 @@ export const PROTECTED_NOTICE_KINDS = [
   "files_too_many",
   "files_not_permitted",
   "files_retry_later",
+  "downloads_used_up",
   "storage_full",
   "storage_share_full",
   "file_too_large",
@@ -1115,7 +1116,8 @@ export interface ProtectedErrorContext {
 
 /**
  * - `notice`: show this notice (`max` fills `{max}`, null when absent; it is
- *   bytes on `file_too_large` and seconds on `files_retry_later`);
+ *   bytes on `file_too_large` and seconds on `files_retry_later` and
+ *   `downloads_used_up`);
  * - `marker`: render this marker instead of the message body. S4: `walk`
  *   is present (and true) only on an `unknown_epoch` row the history walk may
  *   still open; the marker is what the row shows until the walk imports its
@@ -1496,13 +1498,13 @@ export function protectedRetryAfterMs(err: unknown): number | null {
 }
 
 /** Whole seconds, rounded up: never sooner than the server said. */
-function retryNotice(err: unknown, tag: string): ProtectedErrorUi {
+function retryNotice(
+  err: unknown,
+  tag: string,
+  kind: "files_retry_later" | "downloads_used_up" = "files_retry_later",
+): ProtectedErrorUi {
   const ms = protectedRetryAfterMs(err);
-  return notice(
-    "files_retry_later",
-    tag,
-    ms === null ? null : Math.ceil(ms / 1000),
-  );
+  return notice(kind, tag, ms === null ? null : Math.ceil(ms / 1000));
 }
 
 const isFileOp = (c: ProtectedErrorContext): boolean =>
@@ -1565,7 +1567,12 @@ function serverFileRule(
   }
   switch (type) {
     case "InSlowmode":
-      return retryNotice(err, type);
+      // To a download only a day's limit answers this
+      return retryNotice(
+        err,
+        type,
+        down ? "downloads_used_up" : "files_retry_later",
+      );
     case "MissingPermission":
       return c.op === "upload" && f.permission === "SendMessage"
         ? notice("files_not_permitted", type)
@@ -1608,10 +1615,16 @@ const FILE_FAILURE_RULES: Record<
   share_full: ["storage_share_full", "file_load_failed"],
   frozen: ["uploads_frozen", "downloads_frozen"],
   not_found: ["files_send_failed", "file_unavailable"],
-  rate_limited: (f) => {
+  rate_limited: (f, c) => {
     const ms = f.retryAfterMs;
     const known = typeof ms === "number" && ms > 0 && ms <= RETRY_AFTER_MAX_MS;
-    return notice("files_retry_later", "", known ? Math.ceil(ms / 1000) : null);
+    return notice(
+      f.daily === true && c.op === "download"
+        ? "downloads_used_up"
+        : "files_retry_later",
+      "",
+      known ? Math.ceil(ms / 1000) : null,
+    );
   },
   feature_disabled: (f) =>
     notice(

@@ -37,6 +37,10 @@ import {
   TEXT_PROTOCOL,
   structuralState,
 } from "./protectedPlatform.ts";
+import {
+  channelAnswer,
+  stateAnswer,
+} from "./protectedServerAnswers.testing.ts";
 import { SNAPSHOT_STALE_MS } from "./protectedServerTypes.ts";
 import {
   explainShield,
@@ -781,29 +785,20 @@ const greenView = (id: string, native: Record<string, unknown> = {}) =>
     welcomeRetriesExhausted: false,
   }) as unknown as ProtectedChannelView;
 
-const answerFor = (ids: string[]) => ({
-  server_id: "S",
-  mode: "protected",
-  state: "active",
-  self_seated: true,
-  channels: ids.map((channel_id) => ({
-    channel_id,
-    group_id: "G",
-    generation: 0,
-    epoch: 7,
-    list_version: 3,
-    self_seated: true,
-    pending_removals: [],
-    pending_device_removals: [],
-    join_requests: [],
-  })),
-});
+const answerFor = (ids: string[], over = {}) =>
+  stateAnswer(
+    "S",
+    ids.map((id) => channelAnswer(id, { group_id: "G" })),
+    over,
+  );
 
 /**
  * Server S (Protected) with the channels A and B, server O (ordinary) with
  * the protected channel X. All of them in order.
  */
-function world(over: { bridge?: boolean; canBind?: boolean } = {}) {
+function world(
+  over: { bridge?: boolean; canBind?: boolean; listOwed?: boolean } = {},
+) {
   const listeners = new Map<string, (...a: unknown[]) => void>();
   const channel = (id: string, serverId: string) => ({
     id,
@@ -861,6 +856,7 @@ function world(over: { bridge?: boolean; canBind?: boolean } = {}) {
     protectedTimelineMarkers: new Map(),
     status: new Map(),
     protectedServerCanBind: () => over.canBind !== false,
+    protectedServerListOwed: () => over.listOwed === true,
     protectedServerBoundOwner: () => undefined,
     protectedServerCheck: new ReactiveMap<string, string>(),
     protectedServerBatches: new ReactiveMap<string, unknown>(),
@@ -941,7 +937,7 @@ async function inWorld(
     const { state } = w.native;
     return {
       status: 200,
-      json: async () => ({ ...answerFor(["A", "B"]), state }),
+      json: async () => answerFor(["A", "B"], { state }),
     };
   }) as unknown as typeof fetch;
   mock.timers.enable({ apis: ["setTimeout", "Date"], now: T0 });
@@ -1134,9 +1130,11 @@ describe("useProtectedServer", () => {
     const rows: [
       string,
       (w: ReturnType<typeof world>) => void,
-      { canBind?: boolean },
+      { canBind?: boolean; listOwed?: boolean },
     ][] = [
       ["list_checking", (w) => void (w.pins.gate = "checking"), {}],
+      // The wait was too long: nothing here turns green by that
+      ["list_checking", () => {}, { listOwed: true }],
       ["pin_not_stored", (w) => void (w.pins.storeFailed = true), {}],
       ["app_outdated", () => {}, { canBind: false }],
       ["channel_not_bound", (w) => unbind(w), {}],

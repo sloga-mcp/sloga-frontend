@@ -98,6 +98,17 @@ export function readingEnded(
   return snapshot?.state === "terminated";
 }
 
+/**
+ * Whether people with a seat can still read what was written. Not in a server
+ * Sloga closed, nor where the messages are deleted. Until the server's answer
+ * is there they are taken for readable: too much said is the safer mistake.
+ */
+export function messagesReadable(
+  snapshot: Pick<ServerSnapshot, "state" | "messages"> | undefined,
+): boolean {
+  return !readingEnded(snapshot) && snapshot?.messages !== "deleted";
+}
+
 /** The header icon. The same colour in every state: the label says it. */
 export type ServerShieldGlyph =
   | "verified_user"

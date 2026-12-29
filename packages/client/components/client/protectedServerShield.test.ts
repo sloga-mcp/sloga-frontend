@@ -7,6 +7,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
+import {
+  AT,
+  channelAnswer,
+  ordinaryAnswer,
+  stateAnswer,
+} from "./protectedServerAnswers.testing.ts";
 import { serverShieldOffer } from "./protectedServerNotice.ts";
 import { parseSnapshot } from "./protectedServers.ts";
 import {
@@ -134,33 +140,12 @@ const other = (id: string, over: Over): ServerShieldChannel => ({
 const VOICE = { isVoice: true, voiceE2eeMode: "EncryptedOnly", noText: true };
 
 /** A channel as the server answers it to someone seated there. */
-const wire = (id: string, over: Over = {}) => ({
-  channel_id: id,
-  group_id: `G-${id}`,
-  generation: 0,
-  epoch: 7,
-  list_version: 3,
-  self_seated: true,
-  pending_removals: [],
-  pending_device_removals: [],
-  join_requests: [],
-  ...over,
-});
+const wire = channelAnswer;
 
 function snap(body: Over = {}, extra: Partial<ServerSnapshot> = {}) {
   const parsed = parseSnapshot(
     S,
-    {
-      server_id: S,
-      mode: "protected",
-      state: "active",
-      slot_cap: 25,
-      slots_used: 3,
-      device_cap: 2,
-      self_seated: true,
-      channels: [wire("A"), wire("B")],
-      ...body,
-    },
+    stateAnswer(S, [wire("A"), wire("B")], body),
     NOW,
   );
   assert.ok(parsed, "the answer reads as a snapshot");
@@ -352,7 +337,9 @@ test("an unreadable channel is never green and never 'no seat'", () => {
   }
   // A device removal known from before still counts
   const pending = saysA({
-    pending_device_removals: [{ user_id: "U2", device_id: "D2" }],
+    pending_device_removals: [
+      { user_id: "U2", device_id: "D2", created_at: AT },
+    ],
   }).channels;
   expectServer(
     input({ snapshot: { ...first, channels: pending } }),
@@ -377,10 +364,18 @@ test("a channel or an owner this device holds otherwise is red", () => {
   );
 });
 
+/** The server says that this Protected server is none. */
+const saysOrdinary = (): ServerSnapshot => {
+  const answer = ordinaryAnswer(S, [wire("A"), wire("B")]);
+  const parsed = parseSnapshot(S, answer, NOW);
+  assert.ok(parsed);
+  return parsed;
+};
+
 // Control: drop the `server_says_ordinary` line.
 test("a server that calls itself ordinary is red, not unprotected", () => {
   expectServer(
-    input({ snapshot: snap({ mode: "ordinary", state: undefined }) }),
+    input({ snapshot: saysOrdinary() }),
     "unverified",
     "server_says_ordinary",
   );
@@ -452,10 +447,14 @@ test("only a list signed by a known owner device is green", () => {
 // Control: drop each rule of `serverCause` in turn.
 test("a removal, a device removal or a lost signer on the server's side is re-securing", () => {
   for (const [label, over] of [
-    ["person", { pending_removals: [{ user_id: "U2", created_at: "t" }] }],
+    ["person", { pending_removals: [{ user_id: "U2", created_at: AT }] }],
     [
       "device",
-      { pending_device_removals: [{ user_id: "U2", device_id: "D2" }] },
+      {
+        pending_device_removals: [
+          { user_id: "U2", device_id: "D2", created_at: AT },
+        ],
+      },
     ],
   ] as const) {
     const i = input({ snapshot: saysA(over) });
@@ -465,7 +464,12 @@ test("a removal, a device removal or a lost signer on the server's side is re-se
 });
 
 const LOST = {
-  signer_lost: { user_id: "U9", device_id: "D9", cause: "device_revoked" },
+  signer_lost: {
+    user_id: "U9",
+    device_id: "D9",
+    cause: "device_revoked",
+    at: AT,
+  },
 };
 
 // Control: give each of them back to `channel_resecuring`.
@@ -585,19 +589,27 @@ test("someone was removed while this device was offline: its own state alone is 
 test("a listed channel the answer leaves out, or says too little about, is not green", () => {
   const left = snap({ channels: [wire("B")] });
   expectServer(input({ snapshot: left }), "checking", "channel_not_compared");
+  // No group yet, and no list
+  const none = { group_id: undefined, generation: undefined, epoch: undefined };
+  for (const over of [none, { list_version: undefined }]) {
+    expectServer(
+      input({ snapshot: saysA(over) }),
+      "checking",
+      "channel_not_compared",
+    );
+  }
+  // More is left out than the server ever does
   for (const key of [
     "group_id",
     "epoch",
-    "list_version",
     "pending_removals",
     "pending_device_removals",
   ]) {
-    expectServer(
-      input({ snapshot: saysA({ [key]: undefined }) }),
-      "checking",
-      "channel_not_compared",
-      key,
-    );
+    const { [key]: _, ...a } = wire("A");
+    const body = { ...stateAnswer(S, [wire("B")]), channels: [a, wire("B")] };
+    const snapshot = parseSnapshot(S, body, NOW) ?? undefined;
+    assert.ok(snapshot);
+    expectServer(input({ snapshot }), "checking", "channel_not_compared", key);
   }
 });
 
@@ -813,7 +825,7 @@ const LOCAL: [string, Partial<ServerShieldInput>][] = [
 const ANSWERS: [string, ServerSnapshot | undefined][] = [
   ["none", undefined],
   ["outdated", snap({}, { outdated: true })],
-  ["ordinary", snap({ mode: "ordinary", state: undefined })],
+  ["ordinary", saysOrdinary()],
   ["frozen", snap({ state: "frozen" })],
   ["grace", snap({ state: "grace" })],
   ["unknown state", snap({ state: "later" })],

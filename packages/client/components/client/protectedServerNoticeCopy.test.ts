@@ -117,7 +117,8 @@ test("each state of the server has its own name and the words of its page", () =
     const page = serverStateCopy(state)!;
     assert.deepEqual(copy.serverShieldWords(reason as ServerShieldReason), {
       what: page.text,
-      todo: null,
+      // Its files are being deleted, and last longer in the backups
+      todo: state === "terminated" ? backupsLastCopy() : null,
     });
     const shown = REASONS.find((r) => r.reason === reason)!.state;
     assert.equal(copy.serverShieldLabel(shown as never), page.title, reason);
@@ -133,7 +134,11 @@ test("each state of the server has its own name and the words of its page", () =
   ] as const) {
     const page = serverStateCopy(state)!;
     assert.equal(copy.channelStateLabel("frozen", cause), page.title, cause);
-    assert.deepEqual(copy.channelCauseCopy(cause), [page.text], cause);
+    assert.deepEqual(
+      copy.channelCauseCopy(cause),
+      state === "terminated" ? [page.text, backupsLastCopy()] : [page.text],
+      cause,
+    );
   }
 });
 
@@ -149,12 +154,13 @@ test("a closed server says what became of its messages, and what of the backups"
   for (const messages of [undefined, "deleting", "deleted"] as const) {
     const { text } = serverStateCopy("terminated", messages)!;
     said.add(text);
-    const backups = messages === undefined ? null : backupsLastCopy();
+    // Its files are deleted in any case, so they are in the backups
+    const backups = backupsLastCopy();
     const words = copy.serverShieldWords("server_terminated", { messages });
     assert.deepEqual(words, { what: text, todo: backups });
     assert.deepEqual(
       copy.channelCauseCopy("server_terminated", null, false, messages),
-      backups === null ? [text] : [text, backups],
+      [text, backups],
     );
     assert.equal(
       copy.channelFailureCopy(null, frozen, true, "terminated", messages),
@@ -243,7 +249,8 @@ test("every reason says what to do, but the empty server", () => {
   const nothing = ["server_frozen", "server_grace", "channel_grace"];
   for (const { reason } of REASONS) {
     const { todo } = copy.serverShieldWords(reason);
-    if (reason === "no_text_channel" || reason in SERVER_STATES)
+    if (reason === "server_terminated") assert.equal(todo, backupsLastCopy());
+    else if (reason === "no_text_channel" || reason in SERVER_STATES)
       assert.equal(todo, null);
     else if (nothing.includes(reason)) assert.equal(todo, null, reason);
     else assert.ok(todo, reason);

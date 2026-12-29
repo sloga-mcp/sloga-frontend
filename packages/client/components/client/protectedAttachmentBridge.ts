@@ -88,8 +88,11 @@ export type ProtectedAttachmentFailure =
    * native or reported to it, nothing counted. Later is fine.
    */
   | { code: "not_ready" }
-  /** Never sent again before `retryAfterMs`, whatever asks for it. */
-  | { code: "rate_limited"; retryAfterMs: number }
+  /**
+   * Never sent again before `retryAfterMs`, whatever asks for it. `daily`: a
+   * day's download limit is used up, not the pace of the requests.
+   */
+  | { code: "rate_limited"; retryAfterMs: number; daily?: true }
   | { code: "feature_disabled"; feature: string | null }
   | { code: "missing_permission"; permission: string | null }
   | { code: "resecuring"; reason: string | null }
@@ -130,19 +133,36 @@ export type ProtectedAttachmentFailure =
 
 export type ProtectedAttachmentFailureCode = ProtectedAttachmentFailure["code"];
 
+/** What the file routes answer when a day's download limit is used up. */
+const DAILY_LIMIT = "InSlowmode";
+
+const isDaily = (body: unknown): boolean =>
+  isRecord(body) && body.type === DAILY_LIMIT;
+
 /** The failure as the notice rules read it, where no answer is at hand. */
 function flowOf(failure: ProtectedAttachmentFailure): TextFlowFailure {
   switch (failure.code) {
     case "network":
       return { source: "transport" };
     case "rate_limited":
-      // the rate limiter's own body: milliseconds, no type
-      return {
-        source: "server",
-        status: 429,
-        type: null,
-        body: { retry_after: failure.retryAfterMs },
-      };
+      // the server's own two bodies: a day's limit is typed and in seconds,
+      // the rate limiter's is neither
+      return failure.daily
+        ? {
+            source: "server",
+            status: 429,
+            type: DAILY_LIMIT,
+            body: {
+              type: DAILY_LIMIT,
+              retry_after: Math.ceil(failure.retryAfterMs / 1000),
+            },
+          }
+        : {
+            source: "server",
+            status: 429,
+            type: null,
+            body: { retry_after: failure.retryAfterMs },
+          };
     case "aborted":
       return { source: "client", reason: "upload_stopped" };
     default:
@@ -359,8 +379,17 @@ export function retryAfterMs(body: unknown): number {
   if (typeof n !== "number" || !Number.isFinite(n) || n < 0) {
     return PROTECTED_DEFAULT_RETRY_MS;
   }
-  return Math.ceil(body.type === "InSlowmode" ? n * 1000 : n);
+  return Math.ceil(isDaily(body) ? n * 1000 : n);
 }
+
+const rateLimited = (
+  retryAfterMs: number,
+  daily: boolean,
+): ProtectedAttachmentFailure => ({
+  code: "rate_limited",
+  retryAfterMs,
+  ...(daily ? { daily } : {}),
+});
 
 /** The refusals both routes share. Never called for a success. */
 export function classifyRefusal(a: BlobAnswer): ProtectedAttachmentFailure {
@@ -369,7 +398,7 @@ export function classifyRefusal(a: BlobAnswer): ProtectedAttachmentFailure {
   const type = str(body.type);
   if (status === 0) return { code: "network" };
   if (status === 429) {
-    return { code: "rate_limited", retryAfterMs: retryAfterMs(a.body) };
+    return rateLimited(retryAfterMs(a.body), isDaily(a.body));
   }
   switch (type) {
     case "ProtectedStorageFull":
@@ -425,7 +454,7 @@ function refusal(a: BlobAnswer): ProtectedAttachmentError {
 /**
  * Holds every later call back until a 429's `retry_after` is over, so no
  * button, retry or second file can send sooner. The request bucket is per
- * user and route; `InSlowmode` is this channel's daily budget.
+ * user and route; `InSlowmode` is a day's download limit, held per channel.
  */
 export class RetryAfterGate {
   readonly #until = new Map<string, number>();
@@ -438,21 +467,24 @@ export class RetryAfterGate {
   /** Throws `rate_limited` while `route` (or `channelId` on it) must wait. */
   check(route: "upload" | "fetch", channelId: string): void {
     const now = this.#now();
-    let left = 0;
-    for (const key of [route, `${route}:${channelId}`]) {
+    const left = (key: string) => {
       const until = this.#until.get(key);
-      if (until === undefined) continue;
+      if (until === undefined) return 0;
       if (until <= now) this.#until.delete(key);
-      else left = Math.max(left, until - now);
+      return Math.max(0, until - now);
+    };
+    // The longer of the two is what ends the wait, so it gives the reason
+    const bucket = left(route);
+    const day = left(`${route}:${channelId}`);
+    if (bucket > 0 || day > 0) {
+      throw fail(rateLimited(Math.max(bucket, day), day >= bucket));
     }
-    if (left > 0) throw fail({ code: "rate_limited", retryAfterMs: left });
   }
 
   /** Remember a 429; anything else changes nothing. */
   note(route: "upload" | "fetch", channelId: string, a: BlobAnswer): void {
     if (a.status !== 429) return;
-    const daily = isRecord(a.body) && a.body.type === "InSlowmode";
-    const key = daily ? `${route}:${channelId}` : route;
+    const key = isDaily(a.body) ? `${route}:${channelId}` : route;
     const until = this.#now() + retryAfterMs(a.body);
     this.#until.set(key, Math.max(until, this.#until.get(key) ?? 0));
   }

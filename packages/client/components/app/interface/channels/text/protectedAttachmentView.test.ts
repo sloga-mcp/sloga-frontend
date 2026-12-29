@@ -911,6 +911,12 @@ test("fetch refusals: the notice, whether to offer it again, and a 429's wait", 
   assert.equal(slow.max, 5);
   assert.equal(slow.retryAt, 6000);
   assert.equal(slow.retry, true);
+  const day = refusalOf(
+    err({ code: "rate_limited", retryAfterMs: 7_200_000, daily: true }),
+  );
+  assert.equal(day.notice, "downloads_used_up");
+  assert.equal(day.max, 7200);
+  assert.equal(day.retryAt, 7_201_000);
   assert.equal(fetchHeldMs(slow, 1000), 5000);
   assert.equal(fetchHeldMs(slow, 5999), 1);
   assert.equal(fetchHeldMs(slow, 6000), 0);
@@ -1019,6 +1025,7 @@ test("tone: grey for a file that is not here, a plain card for a failed one, no 
     "files_not_on_device",
     "downloads_frozen",
     "files_retry_later",
+    "downloads_used_up",
     "network_error",
   ] as const) {
     assert.equal(refusalTone(n), "quiet", n);

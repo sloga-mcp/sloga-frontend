@@ -322,7 +322,8 @@ function noGroupRefusedCopy(): string {
 /**
  * Notice text for a channel-level kind. `max` is `ProtectedErrorUi.max`
  * (seat or device cap, bytes on `file_too_large`, seconds on
- * `files_retry_later`); null or absent falls back to copy without a count.
+ * `files_retry_later` and `downloads_used_up`); null or absent falls back to
+ * copy without a count.
  * `_names` is ignored by every kind: the refusal that names users is
  * `errorUiCopy`'s, and the slot stays so positional callers keep
  * `channelName`. `channelName`: the channel's display name for
@@ -531,6 +532,8 @@ export function noticeCopy(
       return t`You don't have permission to send files in this channel.`;
     case "files_retry_later":
       return retryAfterCopy(max);
+    case "downloads_used_up":
+      return downloadsUsedUpCopy(max);
     case "storage_full":
       return storageFullCopy(ctx.sharedPool);
     case "storage_share_full":
@@ -1763,6 +1766,25 @@ export function retryAfterCopy(seconds: number | null): string {
   }
   const hours = Math.ceil(seconds / 3600);
   return t`Try again in ${hours} hours.`;
+}
+
+/**
+ * A day's download limit is used up. Whose limit it was isn't said, as the
+ * server doesn't tell it. `seconds` as in `retryAfterCopy`.
+ */
+export function downloadsUsedUpCopy(seconds: number | null): string {
+  if (seconds === null || !Number.isSafeInteger(seconds) || seconds <= 0) {
+    return t`Today's download limit is used up. Try again later.`;
+  }
+  if (seconds <= 60) {
+    return t`Today's download limit is used up. Try again in a minute.`;
+  }
+  if (seconds <= 7140) {
+    const minutes = Math.ceil(seconds / 60);
+    return t`Today's download limit is used up. Try again in ${minutes} minutes.`;
+  }
+  const hours = Math.ceil(seconds / 3600);
+  return t`Today's download limit is used up. Try again in ${hours} hours.`;
 }
 
 /**

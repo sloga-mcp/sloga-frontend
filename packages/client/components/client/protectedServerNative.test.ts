@@ -9,6 +9,7 @@ import {
   NATIVE_LIST_AGAIN_MS,
   NativeServerList,
   type PinOutcome,
+  SERVER_LIST_WAIT_MS,
   SHELL_ANSWER_MS,
   ServerPinner,
   holdUnaskedWrites,
@@ -33,9 +34,18 @@ const settle = async () => {
 const MISSING = { missing: true };
 
 function rig() {
-  const timers: { fn: () => void; ms: number }[] = [];
+  type Timer = { fn: () => void; ms: number };
+  const timers: Timer[] = [];
+  const limits: Timer[] = [];
   const env = {
     timers,
+    /** Those that end a wait, apart from the ones that ask again. */
+    limits,
+    /** `SERVER_LIST_WAIT_MS` have passed. */
+    limit: async () => {
+      for (const t of limits.splice(0)) t.fn();
+      await settle();
+    },
     gate: "checking" as "checking" | "open",
     set: [] as unknown[],
     asked: [] as { userId: string; serverIds: string[] }[],
@@ -72,12 +82,14 @@ function rig() {
       e === MISSING || serverCommandAbsent(command, e, () => env.probe()),
     setTimer: (fn, ms) => {
       const t = { fn, ms };
-      timers.push(t);
+      (ms === SERVER_LIST_WAIT_MS ? limits : timers).push(t);
       return t;
     },
     clearTimer: (t) => {
-      const i = timers.indexOf(t as { fn: () => void; ms: number });
-      if (i >= 0) timers.splice(i, 1);
+      for (const list of [timers, limits]) {
+        const i = list.indexOf(t as Timer);
+        if (i >= 0) list.splice(i, 1);
+      }
     },
     report: (p) => env.problems.push(p),
   });
@@ -143,7 +155,7 @@ test("whose a server is, as native holds it; nothing where it doesn't say", asyn
 
 // Control: take any failure of the first command for "no such command", or
 // leave out one shell's words for it, and this fails.
-test("a shell without the commands opens the gate, in each shell's own words; other failures do not", async () => {
+test("a shell without the commands opens the gate at once, in each shell's own words; other failures do not", async () => {
   const command = "e2ee_text_server_capability";
   for (const [shell, err] of [
     ["Windows, an older app", `Command ${command} not found`],
@@ -225,6 +237,125 @@ test("a refusal of the capability call itself is no answer about the store", asy
   assert.deepEqual(r.set, ["unavailable"]);
 });
 
+// Control: take one of the six out, or call the list read, and this fails.
+test("a store that says it can't be read opens the gate at once, and is asked again", async () => {
+  for (const type of [
+    "mls_store_owned_by_another_account",
+    "not_enabled",
+    "protector",
+    "protector_locked",
+    // Damaged, or written by a newer app
+    "store_corrupt",
+    "restore_incomplete",
+  ]) {
+    for (const err of [{ type }, { source: "native", error: { type } }]) {
+      const r = rig();
+      r.map = () => Promise.reject(err);
+      await r.list.read(ME);
+      assert.deepEqual(r.set, ["unavailable"], type);
+      assert.equal(r.limits.length, 0, type);
+      // Nothing is certain by that, and no server counts as ordinary for good
+      assert.equal(r.list.known, false, type);
+      assert.equal(r.list.sure(S), false, type);
+      r.map = async () => ({ account: "this", servers: [pinned(S)] });
+      assert.equal(await r.fire(), NATIVE_LIST_AGAIN_MS, type);
+      assert.deepEqual(r.set.at(-1), { serverIds: [S], channels: [] }, type);
+      assert.equal(r.list.sure(S), true, type);
+      // Locked later: what was read stays
+      r.map = () => Promise.reject(err);
+      await r.list.read(ME);
+      assert.equal(r.list.known, true, type);
+    }
+  }
+});
+
+// Control: leave the limit out, start it anew with each retry, or take the
+// opened gate for an answer, and this fails.
+test("every other failure ends the wait after one limit over all tries, and the list counts when it comes", async () => {
+  const command = "e2ee_text_server_capability";
+  const never = () => new Promise<never>(() => undefined);
+  type Rig = ReturnType<typeof rig>;
+  const failures: [string, (r: Rig) => void][] = [
+    [
+      "storage",
+      (r) => void (r.map = () => Promise.reject({ type: "storage" })),
+    ],
+    ["unknown", (r) => void (r.map = () => Promise.reject(new Error("x")))],
+    ["no list", (r) => void (r.map = async () => null as never)],
+    ["bridge", (r) => void (r.capability = () => Promise.reject("gone"))],
+    ["missing", (r) => void (r.map = () => Promise.reject(MISSING))],
+    ["prompt left open", (r) => void (r.map = never)],
+    ["capability hangs", (r) => void (r.capability = never)],
+    [
+      "probe hangs",
+      (r) => {
+        r.capability = () =>
+          Promise.reject(`${command} not allowed. Command not found`);
+        r.probe = never;
+      },
+    ],
+  ];
+  for (const [name, set] of failures) {
+    const r = rig();
+    const { capability } = r;
+    set(r);
+    void r.list.read(ME);
+    await settle();
+    assert.equal(r.gate, "checking", name);
+    // Tries again, and one with the servers: still the one limit
+    const first = r.limits[0];
+    if (r.timers[0]?.ms !== SHELL_ANSWER_MS) await r.fire();
+    void r.list.read(ME, [S]);
+    await settle();
+    assert.deepEqual([r.limits.length, r.limits[0]], [1, first], name);
+    assert.equal(first.ms, 5_000);
+    assert.deepEqual(r.set, [], name);
+
+    await r.limit();
+    assert.deepEqual(r.set, ["unavailable"], name);
+    assert.ok(r.list.problem, `${name}: said`);
+    assert.equal(r.list.known, false, name);
+    assert.equal(r.list.sure(S), false, name);
+    assert.ok(r.timers.length > 0, `${name}: asked again`);
+
+    r.capability = capability;
+    r.map = async () => ({ account: "this", servers: [pinned(S, "C1")] });
+    await r.list.retry();
+    assert.deepEqual(
+      r.set.at(-1),
+      { serverIds: [S], channels: [["C1", S]] },
+      name,
+    );
+    assert.deepEqual([r.list.problem, r.list.known], [null, true], name);
+    assert.equal(r.limits.length, 0, name);
+    // Only questions that hang are left, and their answers are not taken
+    assert.ok(
+      r.timers.every((t) => t.ms === SHELL_ANSWER_MS),
+      name,
+    );
+  }
+});
+
+// Control: keep the limit running while the app has no connection, and the
+// gate would open before native was asked about any server.
+test("a store of another account waits for the servers without a limit, and for its answer with one", async () => {
+  const r = rig();
+  r.map = async () => ({ account: "other", servers: [] });
+  await r.list.read(ME);
+  assert.deepEqual([r.list.problem, r.limits.length], ["needs_servers", 0]);
+  assert.equal(r.gate, "checking");
+  r.map = () => new Promise(() => undefined);
+  void r.list.read(ME, [S]);
+  await settle();
+  assert.equal(r.limits.length, 1);
+  await r.limit();
+  assert.equal(r.gate, "open");
+  // Signed out: nothing is left running
+  void r.list.read("SOMEONE_ELSE");
+  r.list.close();
+  assert.equal(r.limits.length, 0);
+});
+
 // Control: count a server that came after the answer as an ordinary one, and
 // this fails.
 test("while the store is not this account's, a server that comes later is asked about first", async () => {
@@ -243,14 +374,22 @@ test("while the store is not this account's, a server that comes later is asked 
   assert.equal(r.gate, "open");
   assert.equal(r.list.checking(S), false);
   assert.equal(r.list.checking(T), true);
+  assert.equal(r.list.sure(T), false);
   // No answer: that server alone waits, and it is asked again
   r.map = () => Promise.reject({ type: "busy" });
   r.list.ask(T);
   await settle();
   assert.equal(r.list.checking(T), true);
   assert.equal(r.list.checking(S), false);
+  // Not without end. Control: leave the limit of the one server out
+  const heard = r.problems.length;
+  await r.limit();
+  assert.equal(r.list.checking(T), false);
+  assert.equal(r.problems.length, heard + 1, "whoever waits is told");
+  assert.equal(r.list.sure(T), false, "but nothing is known of it");
   r.map = other;
   await r.fire();
+  assert.equal(r.list.sure(T), true);
   assert.equal(r.list.checking(T), false);
   assert.deepEqual(r.asked.at(-1)?.serverIds, [S, T]);
   assert.deepEqual(r.set.at(-1), { serverIds: [T], channels: [] });
@@ -258,6 +397,14 @@ test("while the store is not this account's, a server that comes later is asked 
   const calls = r.asked.length;
   r.list.ask(T);
   assert.equal(r.asked.length, calls);
+
+  // One that only a channel names, and nobody asked about. Control: wait
+  // for it without asking
+  assert.equal(r.list.checking("01NAMED"), true);
+  await settle();
+  assert.deepEqual(r.asked.at(-1)?.serverIds, [S, T, "01NAMED"]);
+  assert.equal(r.list.checking("01NAMED"), false);
+  assert.equal(r.limits.length, 0);
 
   // One that comes while the very first read is on its way: whose store it is
   // is not known yet, so it is asked about after that
@@ -330,7 +477,7 @@ test("an older app and an iPhone have no list: the gate opens", async () => {
 
 // Control: read a missing command as "an older app" whatever the bits say,
 // and this fails.
-test("the bit says yes and the command is not there: closed, reported, asked again", async () => {
+test("the bit says yes and the command is not there: reported and asked again", async () => {
   const r = rig();
   r.map = () => Promise.reject(MISSING);
   await r.list.read(ME);
@@ -349,7 +496,7 @@ test("the bit says yes and the command is not there: closed, reported, asked aga
 });
 
 // Control: count an error that says nothing as "no list", and this fails.
-test("an error or an answer that says nothing keeps the gate closed", async () => {
+test("an error or an answer that says nothing doesn't open the gate by itself", async () => {
   for (const map of [
     () => Promise.reject(new Error("x")),
     () => Promise.reject("x"),
@@ -380,7 +527,7 @@ test("an error or an answer that says nothing keeps the gate closed", async () =
   }
 });
 
-test("a read that never answers opens nothing, and a later one is not held up", async () => {
+test("a read that never answers does not hold up a later one", async () => {
   const r = rig();
   r.map = () => new Promise(() => undefined);
   void r.list.read(ME);

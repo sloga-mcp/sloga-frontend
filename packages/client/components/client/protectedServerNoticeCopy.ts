@@ -229,7 +229,7 @@ export function serverShieldWords(
       return {
         what: stateText("terminated", ctx.messages),
         // What is said to be deleted lasts longer in the backups
-        todo: ctx.messages === undefined ? null : backupsLastCopy(),
+        todo: backupsLastCopy(),
       };
     case "server_expired":
       return { what: stateText("expired"), todo: null };
@@ -509,10 +509,7 @@ export function channelCauseCopy(
 ): string[] | null {
   switch (note) {
     case "server_terminated":
-      return [
-        stateText("terminated", messages),
-        ...(messages === undefined ? [] : [backupsLastCopy()]),
-      ];
+      return [stateText("terminated", messages), backupsLastCopy()];
     case "server_expired":
     case "server_frozen":
     case "server_unknown":

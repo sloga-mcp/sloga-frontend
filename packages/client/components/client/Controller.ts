@@ -349,8 +349,8 @@ class Lifecycle {
    * Connects, once the Protected servers kept outside the page are read:
    * a page whose own storage was cleared must know them before the server
    * says anything. Waits a few seconds at most, and only the first time;
-   * writes into servers wait for as long as it takes. Where there is no such
-   * list, or it was read, this connects at once.
+   * writes into servers wait a little longer (`SERVER_LIST_WAIT_MS`). Where
+   * there is no such list, or it was read, this connects at once.
    */
   #connect(): void | Promise<void> {
     const { client } = this;

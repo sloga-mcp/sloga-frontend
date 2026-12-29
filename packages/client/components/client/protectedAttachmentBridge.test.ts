@@ -17,7 +17,10 @@ import {
   canAttach,
   PROTECTED_ATTACH_REFUSALS,
 } from "./protectedAttachmentPolicy.ts";
-import { PROTECTED_SHIELD_STATES } from "./protectedShield.ts";
+import {
+  PROTECTED_SHIELD_STATES,
+  protectedNoticeForError,
+} from "./protectedShield.ts";
 import type { FileMeta } from "./protectedTextTypes.ts";
 
 const MODULE_URL = process.env.PROTECTED_ATTACHMENT_BRIDGE
@@ -263,7 +266,7 @@ const REFUSALS: [string, BlobAnswer, Failure][] = [
   [
     "egress budget",
     { status: 429, body: { type: "InSlowmode", retry_after: 4200 } },
-    { code: "rate_limited", retryAfterMs: 4_200_000 },
+    { code: "rate_limited", retryAfterMs: 4_200_000, daily: true },
   ],
   [
     "flag off",
@@ -1339,6 +1342,7 @@ test("fetch: native's refusal comes through; a 429 closes the gate for the chann
   assert.deepEqual(await failureOf(limited.run), {
     code: "rate_limited",
     retryAfterMs: 2000,
+    daily: true,
   });
   now = 1999;
   const early = fetchRun(async () => response(200, body([10]).stream), {
@@ -1347,6 +1351,7 @@ test("fetch: native's refusal comes through; a 429 closes the gate for the chann
   assert.deepEqual(await failureOf(early.run), {
     code: "rate_limited",
     retryAfterMs: 1,
+    daily: true,
   });
   assert.deepEqual(early.calls, []);
   now = 2000;
@@ -1414,11 +1419,65 @@ test("Android: a native fetch answer is the file, or the typed refusal", async (
         file: null,
       }),
     ),
-    { code: "rate_limited", retryAfterMs: 3000 },
+    { code: "rate_limited", retryAfterMs: 3000, daily: true },
   );
   assert.throws(() => gate.check("fetch", CH));
   now = 3000;
   gate.check("fetch", CH);
+});
+
+// Control: leave `daily` out of the gate, and this fails.
+test("a day's download limit keeps its reason and its unit, also for what waits later", async () => {
+  let now = 0;
+  const gate = new RetryAfterGate(() => now);
+  const wait = async () => {
+    const error = await new Promise((resolve) => {
+      try {
+        gate.check("fetch", CH);
+        resolve(null);
+      } catch (err) {
+        resolve(err);
+      }
+    });
+    if (error === null) return null;
+    const { failure, flow } = error as InstanceType<
+      typeof ProtectedAttachmentError
+    >;
+    const down = protectedNoticeForError(error, { op: "download" });
+    // The answer it is told as reads the same to the general rules
+    const told = protectedNoticeForError(flow, { op: "download" });
+    assert.equal(down.kind, "notice");
+    assert.equal(told.kind, "notice");
+    if (down.kind !== "notice" || told.kind !== "notice") return null;
+    assert.deepEqual([told.notice, told.max], [down.notice, down.max]);
+    return [failure, down.notice, down.max];
+  };
+  // Milliseconds, then seconds
+  gate.note("fetch", CH, { status: 429, body: { retry_after: 9_000 } });
+  assert.deepEqual(await wait(), [
+    { code: "rate_limited", retryAfterMs: 9_000 },
+    "files_retry_later",
+    9,
+  ]);
+  gate.note("fetch", CH, {
+    status: 429,
+    body: { type: "InSlowmode", retry_after: 9_000 },
+  });
+  assert.deepEqual(await wait(), [
+    { code: "rate_limited", retryAfterMs: 9_000_000, daily: true },
+    "downloads_used_up",
+    9_000,
+  ]);
+  now = 8_999_500;
+  // The pace of the requests holds longer than what is left of the day
+  gate.note("fetch", CH, { status: 429, body: { retry_after: 2_000 } });
+  assert.deepEqual(await wait(), [
+    { code: "rate_limited", retryAfterMs: 2_000 },
+    "files_retry_later",
+    2,
+  ]);
+  now += 2_000;
+  assert.equal(await wait(), null);
 });
 
 // ---- limiter ----------------------------------------------------------------

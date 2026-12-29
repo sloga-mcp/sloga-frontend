@@ -14710,7 +14710,7 @@ class Voice {
         // Same words as the app-wide error text for this refusal (errors.ts).
         return t`Guest access is turned off right now.`;
       case "MediaE2EEDisabled":
-        return t`Calls here are paused right now, because encrypted calls are switched off.`;
+        return t`Nobody can join calls here right now, because encrypted calls are switched off.`;
       case "VoiceModeAppTooOld":
         return t`This channel only allows encrypted calls, and this version of the app is too old for it. Update the app to join.`;
       case "VoiceModeNeedsDevice":

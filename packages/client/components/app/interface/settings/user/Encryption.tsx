@@ -219,8 +219,8 @@ function OwnDevicesCard() {
 
 /**
  * The Protected servers this device holds, each with its state in words; and
- * why the list could not be read, since nothing plain is sent until it is.
- * Not there at all for someone in no such server.
+ * why the list could not be read. Not there at all for someone in no such
+ * server whose list was read.
  */
 function ProtectedServersCard() {
   const client = useClient();

@@ -83,12 +83,13 @@ import {
   toProtectedSendError,
   waitsForRecovery,
 } from "./protectedSendError.ts";
+import { seatListServerFor } from "./protectedServerNative.ts";
+import { TEXT_SERVER_COMMANDS } from "./protectedServerTypes.ts";
 import {
   type ShieldServerFlags,
   computeShieldState,
   shieldInputsFromView,
 } from "./protectedShield.ts";
-import { TEXT_SERVER_COMMANDS } from "./protectedServerTypes.ts";
 import {
   TEXT_ATTACHMENT_COMMANDS,
   TEXT_CHUNKED_COMMANDS,
@@ -4118,6 +4119,7 @@ function serverSeam() {
   };
   const members = [
     /\n {2}#protectedServersNow\(\): void /,
+    /\n {2}#protectedServersRead\(/,
     /\n {2}async protectedServersBeforeConnect\(/,
     /\n {2}#protectedServerRead\(/,
     /\n {2}#protectedPinAllowed\(\): boolean /,
@@ -4170,6 +4172,7 @@ function serverSeam() {
   known() { this.#ptServersKnown = true; }
   signOut() { this.#ptSignedOut = true; }
   now() { this.#protectedServersNow(); }
+  readAlone() { this.#protectedServersRead(); }
   snapshot() { this.#protectedServerRead("S"); }
   pinInput() { return this.#protectedPinInput("S"); }
   pinAllowed() { return this.#protectedPinAllowed(); }
@@ -4197,6 +4200,7 @@ function serverSeam() {
     known(): void;
     signOut(): void;
     now(): void;
+    readAlone(): void;
     snapshot(): void;
     pinInput(): unknown;
     pinAllowed(): boolean;
@@ -4362,6 +4366,47 @@ test("S21: after this device's keys were published native's list is read again a
   assert.deepEqual(env.calls, ["read S", "pin all", "resume S"]);
 });
 
+// Control: read it only after the start-up, or only before it, and this
+// fails. Sends into every server wait for the first one.
+test("S21a: at ready native's list is read beside the start-up, and once more after it", async () => {
+  const at = SRC.indexOf('\n    client.on("ready", () => {');
+  assert.ok(at > 0);
+  const handler = stripComments(SRC.slice(at, SRC.indexOf("\n    });", at)));
+  const last = handler.slice(handler.indexOf("this.#ptMembers.reconnected()"));
+  const { env, bridge } = serverSeam();
+  bridge.known();
+  let end = () => {};
+  const order: string[] = [];
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  new Function(
+    "h",
+    `${last
+      .replaceAll("this.#ptMembers.reconnected();", "")
+      .replaceAll("this.#", "h.")}`,
+  )({
+    protectedServersRead: () => {
+      order.push("read");
+      bridge.readAlone();
+    },
+    runStartup: () => {
+      order.push("start-up");
+      return new Promise<void>((resolve) => (end = resolve));
+    },
+    protectedServersNow: () => {
+      order.push("now");
+      bridge.now();
+    },
+  });
+  await settle();
+  // The start-up may take as long as it likes
+  assert.deepEqual(order, ["read", "start-up"]);
+  assert.deepEqual(env.calls, ["read S"], "nothing is told to native yet");
+  end();
+  await settle();
+  assert.deepEqual(order, ["read", "start-up", "now"]);
+  assert.deepEqual(env.calls, ["read S", "read S", "pin all", "resume S"]);
+});
+
 // Control: drop the pin or the resume from `#protectedServerRead`, and this
 // fails.
 test("S22: every new snapshot of a Protected server is acted on, told to native, and resumes the owner's work", () => {
@@ -4413,6 +4458,41 @@ test("S24: a Protected server's channel is judged by that server's owner, whatev
   assert.deepEqual([p.serverId, p.serverOwnerId], ["P", "owner of P"]);
   const o = of("R", []);
   assert.deepEqual([o.serverId, o.serverOwnerId], ["O", "o"], "as before");
+});
+
+// Control: go by the gate alone, and this fails: it also opens when the list
+// could not be read in time, and native marks an ordinary channel for good.
+test("S26: a seat list is verified for an ordinary server only where native's list is certain", () => {
+  const seat = memberDecl(SRC, /\n {2}#protectedSeatServer\(/);
+  const of = (sure: boolean | null, gate = "open") =>
+    new Function(
+      "seatListServerFor",
+      "client",
+      "list",
+      `${stripTypeScriptTypes(`class H {
+        #client = client;
+        #ptServerParts = list && { list };
+        #protectedServerOfChannel() { return "S"; }
+        seat() { return this.#protectedSeatServer("C"); }
+        ${seat}
+      }`)}\nreturn new H().seat();`,
+    )(
+      seatListServerFor,
+      {
+        servers: {
+          get: () => ({ id: "S", ownerId: "O", wireProtectedMode: false }),
+          isPartial: () => false,
+        },
+        protectedServers: { has: () => false, gate },
+      },
+      sure === null
+        ? null
+        : { answered: true, bits: 7, sure: (id: string) => sure && id === "S" },
+    ) as unknown;
+  assert.deepEqual(of(true), { ordinary: true });
+  assert.equal(of(true, "checking"), "not_yet");
+  assert.equal(of(false), "not_yet", "the wait ended without the list");
+  assert.equal(of(null), "not_yet");
 });
 
 // Control: leave `holdUnaskedWrites` out of `Controller`, or put it before

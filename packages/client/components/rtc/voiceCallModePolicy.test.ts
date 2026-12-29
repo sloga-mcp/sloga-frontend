@@ -437,7 +437,7 @@ const PRIVATE = [
   { id: GROUP, type: "Group" },
 ];
 
-test("🔴 until the device's own list is read, no join starts in any server, and a hung read never ends the wait", async (t) => {
+test("🔴 while the gate says checking, no join starts in any server, and time alone changes nothing here", async (t) => {
   // Control: let a join start while the gate is "checking".
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
   const pins = new ProtectedServerPins({

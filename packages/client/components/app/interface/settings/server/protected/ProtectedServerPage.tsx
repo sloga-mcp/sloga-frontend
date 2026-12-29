@@ -72,8 +72,7 @@ function Content(props: { server: Server }) {
       : serverStateCopy(key, page.snapshot()?.messages);
   });
   /** What was said to be deleted lasts longer in the backups. */
-  const backups = () =>
-    stateKey() === "terminated" && page.snapshot()?.messages !== undefined;
+  const backups = () => stateKey() === "terminated";
   const parts = createMemo(() =>
     serverPageParts({
       owner: page.isOwner(),

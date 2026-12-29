@@ -18,6 +18,7 @@ import { test } from "node:test";
 import type { MlsMemberDevice } from "./e2ee";
 import type { OwnListingRequest } from "./protectedOwnListing.ts";
 import { ulidTimeMs } from "./protectedRowPolicy.ts";
+import { AT, seatsAnswer } from "./protectedServerAnswers.testing.ts";
 import { historyFloorNotice } from "./protectedShield.ts";
 import {
   type ProtectedTextHistoryDeps,
@@ -126,7 +127,7 @@ function st(over: Partial<TextChannelState> = {}): TextChannelState {
 }
 
 function seatsBody(over: Record<string, unknown> = {}) {
-  return {
+  return seatsAnswer({
     list: {
       version: 1,
       body: "sloga-seat-list-v1\n...",
@@ -137,14 +138,15 @@ function seatsBody(over: Record<string, unknown> = {}) {
     },
     as_of_epoch: 3,
     as_of_group_id: G0,
+    as_of_generation: over.as_of_group_id === G1 ? 1 : 0,
     entitlement_device_cap: 5,
     slot_cap: 10,
     device_cap: 5,
     seats_used: 3,
-    seats: [OWNER, PEER, SELF].map((user_id) => ({ user_id, seated_at: "" })),
+    seats: [OWNER, PEER, SELF].map((user_id) => ({ user_id, seated_at: AT })),
     cooling: [],
     ...over,
-  };
+  });
 }
 
 function groupBody(over: Record<string, unknown> = {}) {
@@ -1046,7 +1048,7 @@ test("committer: the commit path does not wait for the PUT and is unchanged when
 
 test("link PUT: a 503 is retried with identical bytes after 2 s and 4 s", async () => {
   const env = new Env();
-  env.putAnswers = [ok({ type: "InternalError" }, 503), ok(null, 503)];
+  env.putAnswers = [ok({ type: "InternalError" }, 500), ok(null, 503)];
   const m = await ready(env);
   await commit(m);
   await env.advance(0);
@@ -1112,11 +1114,11 @@ async function stopsLinks(answer: TextApiResponse) {
 
 test("link PUT: disabled stops every link write of the session", () =>
   stopsLinks(
-    ok({ type: "FeatureDisabled", feature: "protected_history" }, 403),
+    ok({ type: "FeatureDisabled", feature: "protected_history" }, 400),
   ));
 
 test("link PUT: outdated stops every link write of the session", () =>
-  stopsLinks(ok({ type: "ProtectedClientOutdated" }, 426)));
+  stopsLinks(ok({ type: "ProtectedClientOutdated", min: 2 }, 400)));
 
 // ---------------------------------------------------------------------------
 // Links out: the member duty (R-W4-8) and the build answer (L1k)
