@@ -1,10 +1,12 @@
 import { Trans } from "@lingui-solid/solid/macro";
 import { distributionChannel, useClientLifecycle } from "@revolt/client";
+import { useLocation } from "@revolt/routing";
 import { useState } from "@revolt/state";
 import { Button, Text } from "@revolt/ui";
 import { Show, createSignal } from "solid-js";
 import { styled } from "styled-system/jsx";
 import AndroidPromo from "../scripts/assets_fallback/inapp-promotion/web/android-phone.png";
+import { isEmailLinkPage } from "./emailLinkPage";
 
 /**
  * Section ID used to persist permanent dismissal of the nag screen
@@ -49,6 +51,7 @@ const isEligibleOrigin = () => {
 export function AndroidNag() {
   const state = useState();
   const { lifecycle } = useClientLifecycle();
+  const location = useLocation();
 
   const [dismissedThisSession, setDismissedThisSession] = createSignal(false);
 
@@ -63,6 +66,9 @@ export function AndroidNag() {
     // A guest account only works in the browser, so a signed-in guest is
     // never asked to install the app.
     !lifecycle.isGuestSession() &&
+    // Someone who opens a link from an email has one thing to do there, and
+    // must not be sent to the app before it is done.
+    !isEmailLinkPage(location.pathname) &&
     isAndroid() &&
     isEligibleOrigin() &&
     !dismissedThisSession() &&
