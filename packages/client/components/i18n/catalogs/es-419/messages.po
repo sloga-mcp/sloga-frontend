@@ -3542,6 +3542,19 @@ msgstr "No se pudo procesar la imagen que proporcionaste."
 msgid "Failed to send"
 msgstr "No se pudo enviar"
 
+#: components/auth/src/flows/FlowCheck.tsx
+msgid "Keep this app open. Open the link in the email and confirm there, then come back here and you'll be signed in."
+msgstr "Mantén esta aplicación abierta. Abre el enlace del correo y confirma allí; después vuelve aquí y se iniciará tu sesión."
+
+#: components/auth/src/flows/FlowCreatePasskey.tsx
+#: components/auth/src/flows/FlowVerify.tsx
+msgid "Confirm your email"
+msgstr "Confirma tu correo electrónico"
+
+#: components/auth/src/flows/FlowVerify.tsx
+msgid "If you didn't sign up for Sloga or ask to change your email, close this page."
+msgstr "Si no te has registrado en Sloga ni has pedido cambiar tu correo electrónico, cierra esta página."
+
 #: components/auth/src/flows/FlowVerify.tsx
 msgid "Failed to verify!"
 msgstr "¡Error al verificar!"

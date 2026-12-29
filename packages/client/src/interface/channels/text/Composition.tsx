@@ -1534,7 +1534,7 @@ export function MessageComposition(props: Props) {
   ] as const);
 
   const [nodeReplacement, setNodeReplacement] =
-    createSignal<readonly [string | "_focus"]>();
+    createSignal<readonly [string | "_focus", "unfocused"?]>();
 
   /**
    * Empty markers rendered either side of the message box. MessageBox takes
@@ -3082,7 +3082,7 @@ export function MessageComposition(props: Props) {
 
   const searchSpace = createMemo(() => ({
     ...baseSearchSpace(),
-    ...(guest() ? { roles: [] } : {}),
+    ...(guest() ? { roles: [], everyone: false } : {}),
     commands: commandsHere(),
   }));
 
@@ -3586,7 +3586,11 @@ export function MessageComposition(props: Props) {
             <MessageBox.ActionContainer>
               <CompositionMediaPicker
                 onMessage={sendReporting}
-                onTextReplacement={(text) => setNodeReplacement([text])}
+                onTextReplacement={(text, screenKeyboard) =>
+                  setNodeReplacement(
+                    screenKeyboard ? [text, "unfocused"] : [text],
+                  )
+                }
                 // Protected: the picker offers emoji only, no GIF or
                 // sticker tab (plan D11)
                 emojiOnly={protectedHides("gif") || protectedHides("stickers")}

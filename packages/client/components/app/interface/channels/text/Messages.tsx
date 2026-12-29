@@ -1033,6 +1033,9 @@ export function Messages(props: Props) {
       setFetching();
       setFailure(false);
       preemptFetch?.();
+      // Emptied here and not by the load that was taken over: by the time
+      // its answer arrives the buffer is the next load's
+      collectedMessages = undefined;
     });
   }
 
@@ -1048,6 +1051,9 @@ export function Messages(props: Props) {
 
     return () => preempted;
   }
+
+  // Leaving the chat ends its load too, the scroll timers after it included
+  onCleanup(() => preemptFetch?.());
 
   /**
    * Safely update messages by applying consistency checks
@@ -1144,10 +1150,7 @@ export function Messages(props: Props) {
       }
 
       // Cancel if we've been pre-empted
-      if (preempted()) {
-        collectedMessages = undefined;
-        return;
-      }
+      if (preempted()) return;
 
       // Rows of another channel are never listed
       messages = ownRows(messages);
@@ -1241,6 +1244,12 @@ export function Messages(props: Props) {
         );
       }
     } catch {
+      // Not if taken over: that state is the next load's
+      if (preempted()) return;
+
+      // Nothing takes the buffer over now: new messages go to the list
+      collectedMessages = undefined;
+
       // Keep track of any failures (and allow retry / other actions)
       setFailure(true);
       setFetching();
@@ -1331,6 +1340,9 @@ export function Messages(props: Props) {
         setFetching();
       }
     } catch {
+      // Not if taken over: that state is the next load's
+      if (preempted()) return;
+
       // Keep track of any failures (and allow retry / other actions)
       setFailure(true);
       setFetching();
@@ -1416,6 +1428,9 @@ export function Messages(props: Props) {
         setFetching();
       }
     } catch {
+      // Not if taken over: that state is the next load's
+      if (preempted()) return;
+
       // Keep track of any failures (and allow retry / other actions)
       setFailure(true);
       setFetching();
@@ -1471,10 +1486,7 @@ export function Messages(props: Props) {
         });
 
         // Cancel if we've been pre-empted
-        if (preempted()) {
-          collectedMessages = undefined;
-          return;
-        }
+        if (preempted()) return;
 
         // Rows of another channel are never listed
         const messages = ownRows(fetched.messages);
@@ -1519,6 +1531,10 @@ export function Messages(props: Props) {
 
         // Animate scroll to bottom
         listWindow().setTimeout(() => {
+          // The rows are gone if the channel changed meanwhile, and the
+          // fetching state is then the next channel's
+          if (preempted()) return;
+
           const containerChild = findScrollContainer(listRef!)!.children[0];
 
           containerChild!.scrollIntoView({
@@ -1527,6 +1543,8 @@ export function Messages(props: Props) {
           });
 
           listWindow().setTimeout(() => {
+            if (preempted()) return;
+
             containerChild!.scrollIntoView({
               behavior: "smooth",
               block: "end",
@@ -1537,6 +1555,12 @@ export function Messages(props: Props) {
           });
         });
       } catch {
+        // Not if taken over: that state is the next load's
+        if (preempted()) return;
+
+        // Nothing takes the buffer over now: new messages go to the list
+        collectedMessages = undefined;
+
         // Keep track of any failures (and allow retry / other actions)
         setFailure(true);
         setFetching();
@@ -1558,9 +1582,10 @@ export function Messages(props: Props) {
         (entry) => entry.t === 0 && entry.message.id === messageId,
       ); // use localeCompare
 
-      // A message that is gone has no row to go to
-      const row = index + (atStart() ? 1 : 0);
-      listRef!.children.item(row)?.scrollIntoView({
+      // No row for it (deleted meanwhile): stay, and let the load finish
+      if (index === -1) return;
+
+      listRef?.children[index + (atStart() ? 1 : 0)]?.scrollIntoView({
         behavior,
         block: "center",
       });
@@ -1604,6 +1629,10 @@ export function Messages(props: Props) {
       // A one-shot read, as with the global setTimeout the rule allows
       // eslint-disable-next-line solid/reactivity
       listWindow().setTimeout(() => {
+        // The rows are gone if the channel changed meanwhile, and the
+        // fetching state is then the next channel's
+        if (preempted()) return;
+
         // Go to the message at once. The rows are all new, so there is
         // nothing to glide through, and a glide still running when fetching
         // is allowed again below is cut short by the next page of older
@@ -1612,10 +1641,13 @@ export function Messages(props: Props) {
 
         // Mark as fetching has ended
         listWindow().setTimeout(() => {
-          setFetching();
+          if (!preempted()) setFetching();
         }, 300 /* probably long enough for scroll to finish */);
       });
     } catch {
+      // Not if taken over: that state is the next load's
+      if (preempted()) return;
+
       // Keep track of any failures (and allow retry / other actions)
       setFailure(true);
       setFetching();

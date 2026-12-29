@@ -1435,6 +1435,7 @@ function ServerInfo(
 ) {
   const navigate = useNavigate();
   const client = useClient();
+  const state = useState();
   const [createAnchor, setCreateAnchor] = createSignal<HTMLDivElement>();
   return (
     <Row align grow minWidth={0}>
@@ -1467,7 +1468,11 @@ function ServerInfo(
           size="xs"
           width="narrow"
           variant={props.server.banner ? "_header" : "standard"}
-          onPress={() => navigate(`/server/${props.server.id}/events`)}
+          onPress={() => {
+            navigate(`/server/${props.server.id}/events`);
+            // On a phone the page opens behind this list, so slide to it
+            state.appDrawer()?.setShown(true);
+          }}
           use:floating={{
             tooltip: { placement: "bottom", content: "Server Events" },
           }}

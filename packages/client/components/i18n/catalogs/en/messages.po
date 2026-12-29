@@ -2561,8 +2561,8 @@ msgid "Check your mail!"
 msgstr "Check your mail!"
 
 #: components/auth/src/flows/FlowCheck.tsx
-msgid "Keep this app open. Once you open the link in the email, come back here and you'll be signed in."
-msgstr "Keep this app open. Once you open the link in the email, come back here and you'll be signed in."
+msgid "Keep this app open. Open the link in the email and confirm there, then come back here and you'll be signed in."
+msgstr "Keep this app open. Open the link in the email and confirm there, then come back here and you'll be signed in."
 
 #: components/app/interface/settings/user/Keybinds.tsx
 msgid "Checking whether this device can register system-wide keys…"
@@ -3050,6 +3050,7 @@ msgid "Use a password instead"
 msgstr "Use a password instead"
 
 #: components/auth/src/flows/FlowCreatePasskey.tsx
+#: components/auth/src/flows/FlowVerify.tsx
 msgid "Confirm your email"
 msgstr "Confirm your email"
 
@@ -4917,6 +4918,7 @@ msgid "Discover Sloga"
 msgstr "Discover Sloga"
 
 #: components/ui/components/features/voice/callCard/VoicePassControlPanel.tsx
+#: components/ui/components/features/voice/callCard/CameraStoppedNotice.tsx
 #: components/ui/components/features/voice/callCard/CameraEffectNotice.tsx
 #: components/app/interface/channels/text/Message.tsx
 msgid "Dismiss"
@@ -5736,6 +5738,10 @@ msgstr "Failed to process the image you provided."
 #: components/app/interface/channels/text/DraftMessage.tsx
 msgid "Failed to send"
 msgstr "Failed to send"
+
+#: components/auth/src/flows/FlowVerify.tsx
+msgid "If you didn't sign up for Sloga or ask to change your email, close this page."
+msgstr "If you didn't sign up for Sloga or ask to change your email, close this page."
 
 #: components/auth/src/flows/FlowVerify.tsx
 msgid "Failed to verify!"
@@ -7997,12 +8003,20 @@ msgid "Flip camera"
 msgstr "Flip camera"
 
 #: components/ui/components/features/voice/callCard/CameraEffectNotice.tsx
-msgid "Background effect could not start. Your camera was turned off."
-msgstr "Background effect could not start. Your camera was turned off."
+msgid "Your background effect is not working. Your camera was turned off."
+msgstr "Your background effect is not working. Your camera was turned off."
 
 #: components/ui/components/features/voice/callCard/CameraEffectNotice.tsx
 msgid "Turn off background"
 msgstr "Turn off background"
+
+#: components/ui/components/features/voice/callCard/CameraStoppedNotice.tsx
+msgid "Your camera stopped. Trying to turn it back on."
+msgstr "Your camera stopped. Trying to turn it back on."
+
+#: components/ui/components/features/voice/callCard/CameraStoppedNotice.tsx
+msgid "Your camera stopped and is now off."
+msgstr "Your camera stopped and is now off."
 
 #: components/ui/components/features/voice/callCard/CameraEffectNotice.tsx
 #: components/app/interface/settings/user/voice/CameraPreview.tsx
@@ -13310,6 +13324,7 @@ msgid "Start and control synced video playback in a voice call"
 msgstr "Start and control synced video playback in a voice call"
 
 #: components/ui/components/features/voice/callCard/VoiceCallCardActions.tsx
+#: components/ui/components/features/voice/callCard/CameraStoppedNotice.tsx
 msgid "Start camera"
 msgstr "Start camera"
 
@@ -13419,6 +13434,7 @@ msgid "Stop being an Announcement Channel"
 msgstr "Stop being an Announcement Channel"
 
 #: components/ui/components/features/voice/callCard/VoiceCallCardActions.tsx
+#: components/ui/components/features/voice/callCard/CameraStoppedNotice.tsx
 msgid "Stop camera"
 msgstr "Stop camera"
 

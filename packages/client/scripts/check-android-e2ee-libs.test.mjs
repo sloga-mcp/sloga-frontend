@@ -81,8 +81,24 @@ const S3_METHODS = [
   "text_attachment_meta",
   "text_attachment_open_for_render",
 ];
+// The owner recovery methods, by hand for the same reason, and the last regen
+// before them: its .kt has everything else. A literal commit, never HEAD (the
+// recovery regen changes HEAD's .kt).
+const RECOVERY_METHODS = [
+  "text_seat_list_recover_preview",
+  "text_seat_list_recover_commit",
+  "text_seat_list_recover_abandon",
+  "text_seat_list_recover_cancel",
+  "text_recovery_capability",
+];
+const PRE_RECOVERY_COMMIT = "ed91ca7d";
 // Methods one commit's bindings lack, in TEXT_METHODS order.
-const S4_AND_S3 = [...S4_METHODS, ...S3_METHODS].join(" ");
+const S3_ON = [...S3_METHODS, ...RECOVERY_METHODS].join(" ");
+const S4_ON = [...S4_METHODS, S3_ON].join(" ");
+const RECOVERY_STALE = new RegExp(
+  `lacks 5 of 41 protected-text methods .*: ${RECOVERY_METHODS.join(" ")}$`,
+  "m",
+);
 // The frontend base of Slice 1 (474800c1), carrying the last regen before the
 // six timed/delete methods: its .kt has the whole text plane and none of
 // them. A literal commit, never HEAD (the Slice 1 regen changes HEAD's .kt).
@@ -639,7 +655,7 @@ describe("negative controls (each must fail)", () => {
     const root = makeTree({ kt: goodKt({ methods: [] }) });
     assertFails(
       check(root),
-      /FAIL: .*acutest_e2ee\.kt lacks 36 of 36 protected-text methods \(stale bindings\?\)/,
+      /FAIL: .*acutest_e2ee\.kt lacks 41 of 41 protected-text methods \(stale bindings\?\)/,
     );
   });
 
@@ -661,7 +677,7 @@ describe("negative controls (each must fail)", () => {
     const result = check(root);
     assertFails(
       result,
-      /acutest_e2ee\.kt lacks 36 of 36 protected-text methods/,
+      /acutest_e2ee\.kt lacks 41 of 41 protected-text methods/,
       3,
     );
     assert.match(result.stderr, EPH_STALE);
@@ -690,7 +706,7 @@ describe("negative controls (each must fail)", () => {
     assertFails(
       result,
       new RegExp(
-        `lacks 15 of 36 protected-text methods .*: text_authority_sign ${S4_AND_S3}$`,
+        `lacks 20 of 41 protected-text methods .*: text_authority_sign ${S4_ON}$`,
         "m",
       ),
       3,
@@ -720,10 +736,7 @@ describe("negative controls (each must fail)", () => {
     const result = check(root);
     assertFails(
       result,
-      new RegExp(
-        `lacks 14 of 36 protected-text methods .*: ${S4_AND_S3}$`,
-        "m",
-      ),
+      new RegExp(`lacks 19 of 41 protected-text methods .*: ${S4_ON}$`, "m"),
       3,
     );
     assert.match(result.stderr, EPH_STALE);
@@ -751,10 +764,7 @@ describe("negative controls (each must fail)", () => {
     const result = check(root);
     assertFails(
       result,
-      new RegExp(
-        `lacks 12 of 36 protected-text methods .*: ${S3_METHODS.join(" ")}$`,
-        "m",
-      ),
+      new RegExp(`lacks 17 of 41 protected-text methods .*: ${S3_ON}$`, "m"),
       3,
     );
     assert.match(result.stderr, EPH_STALE);
@@ -782,10 +792,7 @@ describe("negative controls (each must fail)", () => {
     const result = check(root);
     assertFails(
       result,
-      new RegExp(
-        `lacks 12 of 36 protected-text methods .*: ${S3_METHODS.join(" ")}$`,
-        "m",
-      ),
+      new RegExp(`lacks 17 of 41 protected-text methods .*: ${S3_ON}$`, "m"),
       3,
     );
     assert.match(result.stderr, EPH_STALE);
@@ -869,10 +876,25 @@ describe("negative controls (each must fail)", () => {
       ),
       "it carries Slice 1's methods",
     );
-    // The text plane and Slice 1's six are complete, so only Slice 3's two
-    // can fail it.
+    // Slice 1's six are complete, so only Slice 3's two and the recovery
+    // methods can fail it, each its own check.
     const root = makeTree({ kt });
-    assertFails(check(root), RECEIPT_STALE);
+    const result = check(root);
+    assertFails(result, RECEIPT_STALE, 2);
+    assert.match(result.stderr, RECOVERY_STALE);
+  });
+
+  test(`stale .kt: the real pre-recovery bindings at ${PRE_RECOVERY_COMMIT} (no recovery methods)`, () => {
+    const show = spawnSync(
+      "git",
+      ["-C", REPO, "show", `${PRE_RECOVERY_COMMIT}:packages/client/${KT_REL}`],
+      { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+    );
+    assert.equal(show.status, 0, `git show failed: ${show.stderr}`);
+    const kt = show.stdout;
+    assert.ok(kt.includes("package uniffi.acutest_e2ee"), "a uniffi .kt");
+    // Everything else is there, so only the recovery methods can fail it.
+    assertFails(check(makeTree({ kt })), RECOVERY_STALE);
   });
 
   test("stale .kt: synthetic bindings without the message status methods", () => {
@@ -965,19 +987,23 @@ describe("negative controls (each must fail)", () => {
     });
     assertFails(
       check(root),
-      /lacks 1 of 36 protected-text methods .*: text_capability$/m,
+      /lacks 1 of 41 protected-text methods .*: text_capability$/m,
     );
   });
 
-  test("TEXT_METHODS is 36 names and ends with S4's and S3's methods", () => {
-    assert.equal(TEXT_METHODS.length, 36);
-    assert.equal(new Set(TEXT_METHODS).size, 36);
+  // Each slice's own methods, in TEXT_METHODS order
+  const added = [...S4_METHODS, ...S3_METHODS, ...RECOVERY_METHODS];
+
+  test("TEXT_METHODS is 41 names and ends with S4's, S3's and recovery's", () => {
+    assert.equal(TEXT_METHODS.length, 41);
+    assert.equal(new Set(TEXT_METHODS).size, 41);
     assert.equal(S3_METHODS.length, 12);
-    assert.deepEqual(TEXT_METHODS.slice(-14), [...S4_METHODS, ...S3_METHODS]);
+    assert.equal(RECOVERY_METHODS.length, 5);
+    assert.deepEqual(TEXT_METHODS.slice(-19), added);
   });
 
-  for (const m of [...S4_METHODS, ...S3_METHODS]) {
-    const all = [...new Set([...TEXT_METHODS, ...S4_METHODS, ...S3_METHODS])];
+  for (const m of added) {
+    const all = [...new Set([...TEXT_METHODS, ...added])];
 
     test(`stale .kt: ${m} missing`, () => {
       const root = makeTree({
@@ -985,7 +1011,7 @@ describe("negative controls (each must fail)", () => {
       });
       assertFails(
         check(root),
-        new RegExp(`lacks 1 of 36 protected-text methods .*: ${m}$`, "m"),
+        new RegExp(`lacks 1 of 41 protected-text methods .*: ${m}$`, "m"),
       );
     });
 

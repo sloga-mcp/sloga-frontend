@@ -853,6 +853,7 @@ const STRUCT_FIELDS = [
   "attachments: bool",
   "attachment_max_size: Option<u64>",
   "attachments_per_message: Option<usize>",
+  "owner_recovery: bool",
 ];
 
 /** `pub name: type,` of every struct field, generics included. */
