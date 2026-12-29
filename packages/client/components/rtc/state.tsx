@@ -44,6 +44,7 @@ import {
 // NO CDN (§4.1). External worker origins are blocked by the desktop shell CSP
 // (slice 6.2b) and violate the no-CDN policy everywhere else.
 import { Capacitor, registerPlugin } from "@capacitor/core";
+import { isMobileBrowser } from "@livekit/components-core";
 import E2EEWorker from "livekit-client/e2ee-worker?worker";
 import { type Events, type VoiceMoveRequest, Channel, Message } from "stoat.js";
 
@@ -298,7 +299,10 @@ import {
 } from "./joinRefusalPolicy";
 import { decideKeybindDispatch } from "./keybindDispatchPolicy";
 import { watchLocalUserId } from "./localUserIdentity";
-import { isPermissionDeniedError } from "./mediaAccessPolicy";
+import {
+  cameraAccessGranted,
+  isPermissionDeniedError,
+} from "./mediaAccessPolicy";
 import { type MicMode, micModeOf, micModeSwitchPlan } from "./micModePolicy";
 import { anyPeerCouldEncrypt } from "./mlsRosterPolicy";
 import {
@@ -437,6 +441,12 @@ import {
   type PrebuiltBackground,
   CameraEffectsController,
 } from "./cameraEffects";
+import {
+  type CameraAttemptResult,
+  type CameraHealth,
+  type CameraLoss,
+  CameraRecovery,
+} from "./cameraRecovery";
 import { createCaptionEngine } from "./captions/captionEngine";
 import { LiveCaptions } from "./captions/liveCaptions";
 import {
@@ -1024,6 +1034,44 @@ class Voice {
    * user has dismissed) until those settings change. Cleared on leave.
    */
   #cameraEffectFailedWith = new Map<"face" | "brightness", string>();
+  /**
+   * Notices a camera that went off without anyone turning it off, and turns
+   * it back on where that can work (`cameraRecovery.ts` has every rule; only
+   * the wiring to livekit lives here).
+   */
+  #cameraRecovery = new CameraRecovery({
+    now: () => Date.now(),
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (handle) =>
+      clearTimeout(handle as ReturnType<typeof setTimeout>),
+    // A phone takes the camera away whenever the app is in the background;
+    // reopening it is left to the user there.
+    mayRetry: () => !Capacitor.isNativePlatform() && !isMobileBrowser(),
+    attempt: () => this.#attemptCameraRecovery(),
+    turnOff: (down) => this.#endLostCamera(down),
+    health: () => this.#cameraHealth(),
+    syncEffects: () => void this.#applyCameraEffects(),
+    onChange: (loss, on) => this.#noteCameraLoss(loss, on),
+  });
+  /**
+   * The camera track whose capture ended and was not restarted since
+   * (`TrackEvent.Ended` / `Restarted`): what tells a mute that follows a
+   * lost device from one the server issued.
+   */
+  #cameraCaptureEnded: LocalTrack | undefined;
+  /**
+   * The camera track this call last published. Kept while livekit takes it
+   * off the call and puts it back (a full reconnect, an encryption change):
+   * it has no publication then, and may still be opening the device.
+   */
+  #cameraTrack: LocalVideoTrack | undefined;
+  /**
+   * Camera tracks this app has given up on (`#abandonCamera`) while livekit
+   * may still have been opening or publishing them. Whenever one of these
+   * opens the device it is closed again, and whenever one lands on the call
+   * it is taken off.
+   */
+  #cameraAbandoned = new WeakSet<object>();
 
   /** Runtime-only: whether the active camera exposes a hardware brightness control. */
   cameraHwBrightness: Accessor<boolean>;
@@ -1065,6 +1113,15 @@ class Voice {
    */
   cameraEffectNotice: Accessor<CameraEffectNotice | undefined>;
   #setCameraEffectNotice: Setter<CameraEffectNotice | undefined>;
+
+  /**
+   * Runtime-only: the camera went off and nobody turned it off.
+   * `recovering` while it is being retried (the camera button still reads as
+   * on: a press then means "off"), `lost` once it stays off. The call
+   * surfaces draw it inline, for the reason given above.
+   */
+  cameraLoss: Accessor<CameraLoss | undefined>;
+  #setCameraLoss: Setter<CameraLoss | undefined>;
 
   /**
    * Runtime-only: a camera toggle is in flight. True from the press until
@@ -2967,6 +3024,10 @@ class Voice {
     >();
     this.cameraEffectNotice = effectNotice;
     this.#setCameraEffectNotice = setEffectNotice;
+
+    const [cameraLoss, setCameraLoss] = createSignal<CameraLoss | undefined>();
+    this.cameraLoss = cameraLoss;
+    this.#setCameraLoss = setCameraLoss;
 
     const [cameraPending, setCameraPending] = createSignal(false);
     this.cameraPending = cameraPending;
@@ -5579,6 +5640,7 @@ class Voice {
     room.addListener("localTrackUnpublished", (pub) => {
       if (pub.source !== Track.Source.Camera || !pub.track) return;
       if (pub.track === this.#cameraOwnUnpublish) return;
+      if (this.#cameraAbandoned.has(pub.track)) return;
       this.#cameraRepublishSince = Date.now();
     });
     room.addListener("localTrackPublished", (pub) => {
@@ -5586,6 +5648,36 @@ class Voice {
       this.#cameraRepublishSince = undefined;
       pub.track.off(TrackEvent.UpstreamResumed, this.#cameraUpstreamResumed);
       pub.track.on(TrackEvent.UpstreamResumed, this.#cameraUpstreamResumed);
+    });
+
+    // A camera that stops by itself. `Ended` is the device going away (a
+    // `stop()` never fires it); livekit then restarts the capture once and
+    // mutes the camera when that fails. `off` before `on`, as above.
+    room.addListener("localTrackPublished", (pub) => {
+      if (pub.source !== Track.Source.Camera || !pub.track) return;
+      if (this.#cameraAbandoned.has(pub.track)) {
+        void this.#unpublishAbandonedCamera(room, pub.track);
+        return;
+      }
+      // Another camera takes over: nothing may leave the old one open.
+      if (this.#cameraTrack !== pub.track) this.#abandonCamera();
+      this.#cameraTrack = pub.track as LocalVideoTrack;
+      pub.track.off(TrackEvent.Ended, this.#cameraEnded);
+      pub.track.on(TrackEvent.Ended, this.#cameraEnded);
+      pub.track.off(TrackEvent.Restarted, this.#cameraRestarted);
+      pub.track.on(TrackEvent.Restarted, this.#cameraRestarted);
+      if (!pub.isMuted) this.#cameraRecovery.turnedOn();
+    });
+    room.addListener("trackUnmuted", (pub, participant) => {
+      if (participant !== room.localParticipant) return;
+      if (pub.source === Track.Source.Camera) this.#cameraRecovery.turnedOn();
+    });
+    room.addListener("trackMuted", (pub, participant) => {
+      if (participant !== room.localParticipant) return;
+      if (pub.source !== Track.Source.Camera) return;
+      this.#cameraRecovery.muted(
+        !!pub.track && pub.track === this.#cameraCaptureEnded,
+      );
     });
 
     // Between `emit(LocalSenderCreated)` and the `LocalTrackPublished` that
@@ -6836,6 +6928,9 @@ class Voice {
       // Room disconnect stops tracks (destroying attached processors); drop the
       // controller's references and release any virtual-background image URL.
       this.#micPipeline = undefined;
+      this.#cameraRecovery.turnedOff();
+      this.#cameraCaptureEnded = undefined;
+      this.#abandonCamera();
       this.#cameraEffects.reset();
       this.#setCameraBackgroundStatus("idle");
       this.#setCameraFaceFilterStatus("idle");
@@ -9266,7 +9361,7 @@ class Voice {
     if (this.#cameraToggle) return this.#cameraToggle;
     // `#toggleCameraOnce` reports its own failures; the catch is so that a
     // throw from that reporting can never leave the lock taken.
-    const toggling = this.#toggleCameraOnce().catch(() => false);
+    const toggling = this.#pressCamera().catch(() => false);
     const lock = toggling.then(() => undefined);
     this.#cameraToggle = lock;
     this.#setCameraPending(true);
@@ -9282,6 +9377,209 @@ class Voice {
     // restart left the background live.
     if (syncAfter) await this.#applyCameraEffects();
   }
+
+  /**
+   * One press of the camera button. While a lost camera is being recovered
+   * the button reads as on, so the press means "off": the recovery ends and
+   * the camera stays off. So does a press while livekit has a camera that is
+   * on off the call to put it back (a full reconnect, an encryption change):
+   * a toggle would read it as off, and livekit would bring it back. Every
+   * other press is a toggle, and either way the recovery stands down first,
+   * so nothing of it can act after a press.
+   */
+  async #pressCamera(): Promise<boolean> {
+    const recovering = this.#cameraRecovery.loss === "recovering";
+    const attempting = this.#cameraRecovery.attempting;
+    const away = this.#cameraRecovery.wanted && !this.#publishedCameraTrack();
+    this.#cameraRecovery.turnedOff();
+    if (!recovering && !away) return this.#toggleCameraOnce();
+    if (attempting || away) await this.#endLostCamera(true);
+    return false;
+  }
+
+  /**
+   * One attempt to turn a lost camera back on (`CameraRecoveryDeps.attempt`):
+   * an unmute of the publication livekit muted, and nothing else. It never
+   * publishes, so no new track, sender or processor is made without a press.
+   * The checks are the ones a press makes, the last of them with nothing
+   * awaited before the unmute: the publish gate, a republish in flight, and
+   * a wanted background still attached and not failed. The unmute restarts
+   * the capture through that background, and the sync that follows takes the
+   * camera down if it did not come back live.
+   */
+  async #attemptCameraRecovery(): Promise<CameraAttemptResult> {
+    const room = this.room();
+    if (!room) return "stop";
+    // Where access has to be asked for again, only a press may ask.
+    if (!(await cameraAccessGranted())) return "stop";
+    if (this.room() !== room || !this.#cameraRecovery.attempting) return "stop";
+    if (!this.videoPermission) return "refused";
+    if (this.#cameraToggle || this.#cameraRepublishInFlight()) return "wait";
+    const track = this.#publishedCameraTrack();
+    if (!track) return "stop";
+    // The mute this recovery started from has not landed yet.
+    if (!track.isMuted) return "wait";
+    if (
+      this.#cameraEffects.wantsBackground(this.#cameraEffectSettings()) &&
+      !(
+        this.#cameraBackgroundHealthy(track) &&
+        this.#cameraEffects.canRestartBackground(track)
+      )
+    )
+      return "stop";
+    if (!this.#cameraOnPlanHolds(room, { kind: "unmute", track }))
+      return "wait";
+    try {
+      await track.unmute();
+    } catch (error) {
+      console.warn("[rtc] the camera could not be reopened", error);
+      return isPermissionDeniedError(error) ? "stop" : "failed";
+    } finally {
+      // Turned off, timed out or left while the camera was opening: it is
+      // not on the call any more, and must not stay open either.
+      if (this.#cameraAbandoned.has(track) || this.room() !== room)
+        track.stop();
+      // livekit resumed the camera whatever had paused it; see
+      // `#toggleCameraOnce`.
+      if (this.room() === room) this.#reassertPublishGate();
+    }
+    if (this.room() !== room || this.#cameraAbandoned.has(track)) return "stop";
+    if (!this.videoPermission) {
+      await room.localParticipant
+        .setCameraEnabled(false)
+        .catch(() => undefined);
+      return "refused";
+    }
+    void this.#applyCameraEffects();
+    return "on";
+  }
+
+  /**
+   * End a lost camera (`CameraRecoveryDeps.turnOff`). `down` false: mute it,
+   * which also stops a capture that delivers nothing. `down` true: livekit may
+   * still be opening or publishing it, and holds that track's locks until
+   * that settles, so the camera is given up on instead.
+   */
+  async #endLostCamera(down: boolean): Promise<void> {
+    const room = this.room();
+    if (!room) return;
+    if (!down) {
+      await room.localParticipant.setCameraEnabled(false).catch((error) => {
+        console.error("[rtc] a lost camera could not be turned off", error);
+      });
+      return;
+    }
+    this.#noteCameraOff();
+    this.#setVideo(false);
+    const track = this.#abandonCamera();
+    // Nothing of it is on its way back any more, so the next press must not
+    // be refused for the rest of the mark's time.
+    if (!this.#livekitRepublishing(room))
+      this.#cameraRepublishSince = undefined;
+    if (track) await this.#unpublishAbandonedCamera(room, track);
+  }
+
+  /**
+   * Give up on the camera: close its device, and have `#cameraAbandoned` do
+   * so again if livekit opens or publishes it later. Only the device's own
+   * track is stopped. `LocalTrack.stop()` would take the processor away under
+   * a restart in flight, which then throws with the new capture left open.
+   */
+  #abandonCamera(): LocalVideoTrack | undefined {
+    const track = this.#cameraTrack;
+    this.#cameraTrack = undefined;
+    if (!track) return undefined;
+    this.#cameraAbandoned.add(track);
+    this.#cameraEffects.captureTrack(track).stop();
+    return track;
+  }
+
+  /** livekit waits for a publish of it in flight, if there is one. */
+  async #unpublishAbandonedCamera(room: Room, track: LocalTrack) {
+    try {
+      await room.localParticipant.unpublishTrack(track, false);
+    } catch (error) {
+      console.error("[rtc] a lost camera could not be taken down", error);
+    }
+  }
+
+  /** Read the camera that is supposed to be on (`CameraRecoveryDeps.health`). */
+  #cameraHealth(): CameraHealth {
+    const room = this.room();
+    // While the call reconnects livekit is still deciding what comes back.
+    if (room?.state !== ConnectionState.Connected) return "ok";
+    const track = this.#publishedCameraTrack();
+    if (!track) {
+      if (this.#livekitRepublishing(room)) return "ok";
+      return this.videoPermission ? "gone" : "refused";
+    }
+    if (track.isMuted) return "ok";
+    const capture = this.#cameraEffects.captureTrack(track);
+    if (capture.readyState === "ended") return "ended";
+    if (capture.muted) return "stalled";
+    if (
+      this.#cameraEffects.occupant === "background" &&
+      !this.#cameraEffects.isActive(track)
+    )
+      return "effect-dead";
+    return "ok";
+  }
+
+  /** livekit's `republishAllTracks` is running (2.15.13, private there). */
+  #livekitRepublishing(room: Room): boolean {
+    return !!(
+      room.localParticipant as unknown as { republishPromise?: unknown }
+    ).republishPromise;
+  }
+
+  /** The camera stopped, came back or was given up on: show it. */
+  #noteCameraLoss(loss: CameraLoss | undefined, on: boolean): void {
+    if (loss) {
+      console.warn(`[rtc] the camera stopped by itself (${loss})`);
+      this.#noteCameraOff();
+    }
+    batch(() => {
+      this.#setVideo(on);
+      this.#setCameraLoss(loss);
+    });
+  }
+
+  /** The effects of a camera that is off: kept for its return, not running. */
+  #noteCameraOff(): void {
+    this.#cameraEffects.onTrackMuted();
+    this.#setCameraBackgroundStatus("idle");
+    this.#setCameraFaceFilterStatus("idle");
+  }
+
+  /** The user has read that the camera is off. */
+  dismissCameraLoss(): void {
+    this.#cameraRecovery.dismiss();
+  }
+
+  /** The camera's device went away (one stable reference, see `off`/`on`). */
+  #cameraEnded = (track: LocalTrack): void => {
+    this.#cameraCaptureEnded = track;
+  };
+
+  /**
+   * The camera's capture was restarted. After a device loss that is livekit's
+   * own one restart, which nothing else announces: the effects are decided
+   * again on the new source (a background that did not survive it fails
+   * closed). If the camera was turned off while that restart ran, livekit
+   * leaves the new capture open behind a muted camera, so it is stopped here,
+   * as is any capture of a camera that was given up on.
+   */
+  #cameraRestarted = (track: LocalTrack): void => {
+    const lost = track === this.#cameraCaptureEnded;
+    if (lost) this.#cameraCaptureEnded = undefined;
+    if (this.#cameraAbandoned.has(track)) return track.stop();
+    if (!lost || track !== this.#publishedCameraTrack()) return;
+    if (!track.isMuted) {
+      void this.#applyCameraEffects();
+    } else if (!this.#cameraToggle && !this.#cameraRecovery.attempting) {
+      this.#cameraEffects.captureTrack(track as LocalVideoTrack).stop();
+    }
+  };
 
   /**
    * One camera toggle.
@@ -9552,6 +9850,11 @@ class Voice {
     // (livekit's reconnect has no bound of its own). Whatever the timer
     // says, no camera-on while the room is anything but connected.
     if (this.room()?.state !== ConnectionState.Connected) return true;
+    // A camera that was given up on is still being taken off the call.
+    const camera = this.room()?.localParticipant.getTrackPublication(
+      Track.Source.Camera,
+    )?.track;
+    if (camera && this.#cameraAbandoned.has(camera)) return true;
     const since = this.#cameraRepublishSince;
     if (since === undefined) return false;
     if (Date.now() - since <= CAMERA_REPUBLISH_WAIT_MS) return true;
@@ -9605,7 +9908,9 @@ class Voice {
     const track = this.room()?.localParticipant.getTrackPublication(
       Track.Source.Camera,
     )?.videoTrack;
-    return track instanceof LocalVideoTrack ? track : undefined;
+    return track instanceof LocalVideoTrack && !this.#cameraAbandoned.has(track)
+      ? track
+      : undefined;
   }
 
   /**
@@ -9770,6 +10075,7 @@ class Voice {
   async #muteCameraForEffects(): Promise<void> {
     const room = this.room();
     if (!room) return;
+    this.#cameraRecovery.failedClosed();
     await room.localParticipant.setCameraEnabled(false);
     this.#cameraEffects.onTrackMuted();
     if (this.room() === room)

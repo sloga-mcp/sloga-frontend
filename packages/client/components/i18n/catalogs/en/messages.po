@@ -4793,6 +4793,7 @@ msgid "Discover Sloga"
 msgstr "Discover Sloga"
 
 #: components/ui/components/features/voice/callCard/VoicePassControlPanel.tsx
+#: components/ui/components/features/voice/callCard/CameraStoppedNotice.tsx
 #: components/ui/components/features/voice/callCard/CameraEffectNotice.tsx
 #: components/app/interface/channels/text/Message.tsx
 msgid "Dismiss"
@@ -7680,12 +7681,20 @@ msgid "Flip camera"
 msgstr "Flip camera"
 
 #: components/ui/components/features/voice/callCard/CameraEffectNotice.tsx
-msgid "Background effect could not start. Your camera was turned off."
-msgstr "Background effect could not start. Your camera was turned off."
+msgid "Your background effect is not working. Your camera was turned off."
+msgstr "Your background effect is not working. Your camera was turned off."
 
 #: components/ui/components/features/voice/callCard/CameraEffectNotice.tsx
 msgid "Turn off background"
 msgstr "Turn off background"
+
+#: components/ui/components/features/voice/callCard/CameraStoppedNotice.tsx
+msgid "Your camera stopped. Trying to turn it back on."
+msgstr "Your camera stopped. Trying to turn it back on."
+
+#: components/ui/components/features/voice/callCard/CameraStoppedNotice.tsx
+msgid "Your camera stopped and is now off."
+msgstr "Your camera stopped and is now off."
 
 #: components/ui/components/features/voice/callCard/CameraEffectNotice.tsx
 #: components/app/interface/settings/user/voice/CameraPreview.tsx
@@ -11735,6 +11744,7 @@ msgid "Start and control synced video playback in a voice call"
 msgstr "Start and control synced video playback in a voice call"
 
 #: components/ui/components/features/voice/callCard/VoiceCallCardActions.tsx
+#: components/ui/components/features/voice/callCard/CameraStoppedNotice.tsx
 msgid "Start camera"
 msgstr "Start camera"
 
@@ -11844,6 +11854,7 @@ msgid "Stop being an Announcement Channel"
 msgstr "Stop being an Announcement Channel"
 
 #: components/ui/components/features/voice/callCard/VoiceCallCardActions.tsx
+#: components/ui/components/features/voice/callCard/CameraStoppedNotice.tsx
 msgid "Stop camera"
 msgstr "Stop camera"
 

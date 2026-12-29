@@ -46,6 +46,7 @@ import {
   computeFaceFrame,
   placeLayer,
 } from "./faceFilterCatalog";
+import { playCapture } from "./playCapture";
 
 /**
  * Base URL for the self-hosted MediaPipe assets. Mirrors SEGMENTATION_BASE in
@@ -217,7 +218,7 @@ export class FaceFilterProcessor {
     }
     this.source = opts.track;
     this.#video.srcObject = new MediaStream([opts.track]);
-    await this.#video.play();
+    await playCapture(this.#video, opts.track);
     this.#lastLandmarks = undefined;
     this.#detectFails = 0;
     this.#scheduleFrame();

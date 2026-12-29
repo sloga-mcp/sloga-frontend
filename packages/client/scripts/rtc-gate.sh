@@ -247,7 +247,7 @@ EXPECTED=(
   # call upgrades to encrypted, and the detach before the capability reset.
   # 116 with G0b level 2: the call's mode and where it is set, the abandon,
   # every plaintext release asking it, the move carry and the refusal texts.
-  "components/rtc/stateWiring.test.ts 116 0"
+  "components/rtc/stateWiring.test.ts 117 0"
   # The AFK channel and its merge with member moves (FE-2). Before it this
   # gate ran NO AFK spec, and none of the ladder that decides whether a
   # client follows a move. memberGate's opt-in skip is not in its row: see
@@ -284,6 +284,12 @@ EXPECTED=(
   "components/rtc/cameraAttachPolicy.test.ts 47 0"
   "components/rtc/cameraProcessorGuard.test.ts 18 0"
   "components/rtc/faceFilterPolicy.test.ts 16 0"
+  # A camera that stops by itself: when it is retried, when that ends and what
+  # is shown. First measured at 19. The media-access spec it leans on ran in
+  # no gate before; first measured here at 7.
+  "components/rtc/cameraRecovery.test.ts 20 0"
+  "components/rtc/playCapture.test.ts 3 0"
+  "components/rtc/mediaAccessPolicy.test.ts 7 0"
   # The server's ring length, read from the root fetch.
   "components/rtc/serverRingLength.test.ts 17 0"
   "components/ui/components/features/voice/slimCall/slimCallPolicy.test.ts 27 0"
@@ -647,6 +653,9 @@ SPECS=(components/rtc/mls*.test.ts components/rtc/rosterReconcile.test.ts
   components/rtc/cameraAttachPolicy.test.ts
   components/rtc/cameraProcessorGuard.test.ts
   components/rtc/faceFilterPolicy.test.ts
+  components/rtc/cameraRecovery.test.ts
+  components/rtc/playCapture.test.ts
+  components/rtc/mediaAccessPolicy.test.ts
   components/rtc/serverRingLength.test.ts
   components/ui/components/features/voice/slimCall/slimCallPolicy.test.ts
   components/client/pushPolicy.test.ts
@@ -897,12 +906,17 @@ FILES=(components/rtc/mlsCallSession.ts components/rtc/mlsCallModePolicy.ts
   components/rtc/cameraProcessorGuard.ts
   components/rtc/cameraProcessorGuard.test.ts
   components/rtc/cameraEffects.ts
+  components/rtc/cameraRecovery.ts components/rtc/cameraRecovery.test.ts
+  components/rtc/playCapture.ts components/rtc/playCapture.test.ts
+  components/rtc/mediaAccessPolicy.ts
+  components/rtc/mediaAccessPolicy.test.ts
   # The surfaces the same work adds or edits: the failed-effect notice, the
   # settings preview and the call card's buttons. Enrolled on the same
   # measurement, taken after the state.tsx wiring landed.
   # VoiceCallCardActiveRoom.tsx and VoiceCallCardPiP.tsx, which it also
   # edits, were already enrolled above.
   components/ui/components/features/voice/callCard/CameraEffectNotice.tsx
+  components/ui/components/features/voice/callCard/CameraStoppedNotice.tsx
   components/ui/components/features/voice/callCard/VoiceCallCardActions.tsx
   components/app/interface/settings/user/voice/CameraPreview.tsx
   components/ui/components/features/voice/slimCall/SlimCallScreen.tsx

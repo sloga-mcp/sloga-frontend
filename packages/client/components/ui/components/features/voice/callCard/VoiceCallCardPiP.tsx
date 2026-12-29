@@ -27,6 +27,7 @@ import {
 } from "../participantIdentity";
 
 import { CameraEffectNotice } from "./CameraEffectNotice";
+import { CameraStoppedNotice } from "./CameraStoppedNotice";
 import { VoiceCallCardActions } from "./VoiceCallCardActions";
 import { VoiceCallCardStatus } from "./VoiceCallCardStatus";
 
@@ -104,6 +105,7 @@ export function VoiceCallCardPiP() {
           why the camera just went off, so it is shown here too. */}
       <NoticeOverlay>
         <CameraEffectNotice />
+        <CameraStoppedNotice />
       </NoticeOverlay>
       <Show when={!hasFocusVideo()} fallback={<MiniVideoTile />}>
         <Roster>

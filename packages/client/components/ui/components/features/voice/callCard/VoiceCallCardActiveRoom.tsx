@@ -29,6 +29,7 @@ import {
   selectCallTiles,
 } from "./callTileSelection";
 import { CameraEffectNotice } from "./CameraEffectNotice";
+import { CameraStoppedNotice } from "./CameraStoppedNotice";
 import { ParticipantTile, tile } from "./ParticipantTile";
 import { VoiceCallAudioBlockedBanner } from "./VoiceCallAudioBlockedBanner";
 import { VoiceCallCardActions } from "./VoiceCallCardActions";
@@ -74,6 +75,7 @@ export function VoiceCallCardActiveRoom() {
             floating layer) is not. Last: it is the one notice here that can
             be dismissed, so the others keep their places when it goes. */}
         <CameraEffectNotice />
+        <CameraStoppedNotice />
       </TopBanners>
       <VoiceCallRosterPanel />
       {/* The transcript panel is NOT here — it lives in

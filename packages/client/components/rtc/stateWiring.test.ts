@@ -4270,7 +4270,7 @@ test("source pin (camera fx): one camera toggle at a time, and the sync runs aft
   assert.equal(
     toggle,
     codeOf(`if (this.#cameraToggle) return this.#cameraToggle;
-      const toggling = this.#toggleCameraOnce().catch(() => false);
+      const toggling = this.#pressCamera().catch(() => false);
       const lock = toggling.then(() => undefined);
       this.#cameraToggle = lock;
       this.#setCameraPending(true);
@@ -4301,6 +4301,7 @@ test("source pin (camera fx): one camera toggle at a time, and the sync runs aft
   // The lock is dropped in two places only: its own toggle, and the leave.
   assert.equal(countWired(STATE_CODE, `this.#cameraToggle = undefined;`), 2);
   assert.equal(countWired(STATE_CODE, `this.#toggleCameraOnce()`), 1);
+  assert.equal(countWired(STATE_CODE, `this.#pressCamera()`), 1);
 });
 
 test("source pin (camera fx): a camera-on is refused, unmuted or published in a fixed order, and never unmutes a camera with no live background", () => {
@@ -4421,7 +4422,8 @@ test("source pin (camera fx): the camera-on plan is checked again, with nothing 
     ),
     "the enabling branch, up to livekit's answer",
   );
-  assert.equal(countWired(STATE_CODE, `this.#cameraOnPlanHolds(`), 1);
+  // A press, and a recovery attempt (which only ever plans an unmute).
+  assert.equal(countWired(STATE_CODE, `this.#cameraOnPlanHolds(`), 2);
   assert.equal(countWired(STATE_CODE, `.setCameraEnabled(true`), 1);
 });
 
@@ -4528,6 +4530,10 @@ test("source pin (camera fx): no camera-on while livekit republishes the camera 
   assert.equal(
     bodyOf(`#cameraRepublishInFlight(): boolean {`),
     codeOf(`if (this.room()?.state !== ConnectionState.Connected) return true;
+      const camera = this.room()?.localParticipant.getTrackPublication(
+        Track.Source.Camera,
+      )?.track;
+      if (camera && this.#cameraAbandoned.has(camera)) return true;
       const since = this.#cameraRepublishSince;
       if (since === undefined) return false;
       if (Date.now() - since <= CAMERA_REPUBLISH_WAIT_MS) return true;
@@ -4543,6 +4549,7 @@ test("source pin (camera fx): no camera-on while livekit republishes the camera 
     `room.addListener("localTrackUnpublished", (pub) => {
         if (pub.source !== Track.Source.Camera || !pub.track) return;
         if (pub.track === this.#cameraOwnUnpublish) return;
+        if (this.#cameraAbandoned.has(pub.track)) return;
         this.#cameraRepublishSince = Date.now();
       });
       room.addListener("localTrackPublished", (pub) => {
@@ -4552,8 +4559,8 @@ test("source pin (camera fx): no camera-on while livekit republishes the camera 
         pub.track.on(TrackEvent.UpstreamResumed, this.#cameraUpstreamResumed);
       });`,
   );
-  assert.equal(countWired(STATE_CODE, `this.#cameraRepublishSince = `), 4);
-  assert.equal(countWired(STATE_CODE, `this.#cameraRepublishInFlight()`), 3);
+  assert.equal(countWired(STATE_CODE, `this.#cameraRepublishSince = `), 5);
+  assert.equal(countWired(STATE_CODE, `this.#cameraRepublishInFlight()`), 4);
 });
 
 test("source pin (camera fx): the privacy hold is marked before it pauses, is checked on the wire, and is released only over an empty gate", () => {
@@ -4769,6 +4776,144 @@ test("source pin (camera fx): the sync is fired at the gate's 1->0 edge and at t
   );
 });
 
+test("source pin (camera fx): a camera that stopped by itself is only ever unmuted, after the checks of a press, and a press or a leave ends that first", () => {
+  assert.equal(
+    bodyOf(`async #pressCamera(): Promise<boolean> {`),
+    codeOf(`const recovering = this.#cameraRecovery.loss === "recovering";
+      const attempting = this.#cameraRecovery.attempting;
+      const away = this.#cameraRecovery.wanted && !this.#publishedCameraTrack();
+      this.#cameraRecovery.turnedOff();
+      if (!recovering && !away) return this.#toggleCameraOnce();
+      if (attempting || away) await this.#endLostCamera(true);
+      return false`),
+    "#pressCamera",
+  );
+  const attempt = bodyOf(
+    `async #attemptCameraRecovery(): Promise<CameraAttemptResult> {`,
+  );
+  // From the last await before it to the unmute: every check, in order.
+  assert.ok(
+    attempt.startsWith(
+      codeOf(`const room = this.room();
+        if (!room) return "stop";
+        if (!(await cameraAccessGranted())) return "stop";
+        if (this.room() !== room || !this.#cameraRecovery.attempting)
+          return "stop";
+        if (!this.videoPermission) return "refused";
+        if (this.#cameraToggle || this.#cameraRepublishInFlight())
+          return "wait";
+        const track = this.#publishedCameraTrack();
+        if (!track) return "stop";
+        if (!track.isMuted) return "wait";
+        if (
+          this.#cameraEffects.wantsBackground(this.#cameraEffectSettings()) &&
+          !(
+            this.#cameraBackgroundHealthy(track) &&
+            this.#cameraEffects.canRestartBackground(track)
+          )
+        )
+          return "stop";
+        if (!this.#cameraOnPlanHolds(room, { kind: "unmute", track }))
+          return "wait";
+        try {
+          await track.unmute();
+        }`),
+    ),
+    "the attempt, up to livekit",
+  );
+  for (const publishes of [
+    `setCameraEnabled(true`,
+    `publishTrack(`,
+    `createLocalVideoTrack(`,
+    `#toggleCameraOnce(`,
+  ])
+    assert.equal(countWired(attempt, publishes), 0, publishes);
+  // Whatever became of the camera meanwhile, a capture nobody wants is closed
+  // and the gate is swept again, on the way out of every unmute.
+  assert.equal(
+    countWired(
+      attempt,
+      `} finally {
+        if (this.#cameraAbandoned.has(track) || this.room() !== room)
+          track.stop();
+        if (this.room() === room) this.#reassertPublishGate();
+      }
+      if (this.room() !== room || this.#cameraAbandoned.has(track))
+        return "stop";`,
+    ),
+    1,
+    "the way out",
+  );
+  assert.ok(
+    attempt.endsWith(codeOf(`void this.#applyCameraEffects(); return "on"`)),
+    "the effects are decided again on the new capture",
+  );
+  assertWired(
+    "the loss listeners",
+    `room.addListener("localTrackPublished", (pub) => {
+        if (pub.source !== Track.Source.Camera || !pub.track) return;
+        if (this.#cameraAbandoned.has(pub.track)) {
+          void this.#unpublishAbandonedCamera(room, pub.track);
+          return;
+        }
+        if (this.#cameraTrack !== pub.track) this.#abandonCamera();
+        this.#cameraTrack = pub.track as LocalVideoTrack;
+        pub.track.off(TrackEvent.Ended, this.#cameraEnded);
+        pub.track.on(TrackEvent.Ended, this.#cameraEnded);
+        pub.track.off(TrackEvent.Restarted, this.#cameraRestarted);
+        pub.track.on(TrackEvent.Restarted, this.#cameraRestarted);
+        if (!pub.isMuted) this.#cameraRecovery.turnedOn();
+      });
+      room.addListener("trackUnmuted", (pub, participant) => {
+        if (participant !== room.localParticipant) return;
+        if (pub.source === Track.Source.Camera) this.#cameraRecovery.turnedOn();
+      });
+      room.addListener("trackMuted", (pub, participant) => {
+        if (participant !== room.localParticipant) return;
+        if (pub.source !== Track.Source.Camera) return;
+        this.#cameraRecovery.muted(
+          !!pub.track && pub.track === this.#cameraCaptureEnded,
+        );
+      });`,
+  );
+  // Given up on: the device is closed whether or not the camera is published
+  // right now, and closed or taken off again whenever livekit brings it back.
+  assert.equal(
+    bodyOf(`#abandonCamera(): LocalVideoTrack | undefined {`),
+    codeOf(`const track = this.#cameraTrack;
+      this.#cameraTrack = undefined;
+      if (!track) return undefined;
+      this.#cameraAbandoned.add(track);
+      this.#cameraEffects.captureTrack(track).stop();
+      return track`),
+    "#abandonCamera",
+  );
+  assert.ok(
+    bodyOf(`async #endLostCamera(down: boolean): Promise<void> {`).endsWith(
+      codeOf(`const track = this.#abandonCamera();
+        if (!this.#livekitRepublishing(room))
+          this.#cameraRepublishSince = undefined;
+        if (track) await this.#unpublishAbandonedCamera(room, track)`),
+    ),
+    "#endLostCamera",
+  );
+  assert.ok(
+    bodyOf(`#cameraRestarted = (track: LocalTrack): void => {`).startsWith(
+      codeOf(`const lost = track === this.#cameraCaptureEnded;
+        if (lost) this.#cameraCaptureEnded = undefined;
+        if (this.#cameraAbandoned.has(track)) return track.stop();`),
+    ),
+    "#cameraRestarted",
+  );
+  assertWired(
+    "an abandoned camera is not the call's camera",
+    `return track instanceof LocalVideoTrack &&
+      !this.#cameraAbandoned.has(track)
+      ? track
+      : undefined;`,
+  );
+});
+
 test("source pin (camera fx): a failed background takes the camera down by unpublishing it, camera off only mutes, and a leave starts the next call clean", () => {
   assert.equal(
     bodyOf(
@@ -4789,6 +4934,7 @@ test("source pin (camera fx): a failed background takes the camera down by unpub
     bodyOf(`async #muteCameraForEffects(): Promise<void> {`),
     codeOf(`const room = this.room();
       if (!room) return;
+      this.#cameraRecovery.failedClosed();
       await room.localParticipant.setCameraEnabled(false);
       this.#cameraEffects.onTrackMuted();
       if (this.room() === room)
@@ -4808,7 +4954,8 @@ test("source pin (camera fx): a failed background takes the camera down by unpub
     ),
     1,
   );
-  assert.equal(countWired(STATE_CODE, `#cameraEffects.onTrackMuted();`), 2);
+  // Those two, and a camera that stopped by itself.
+  assert.equal(countWired(STATE_CODE, `#cameraEffects.onTrackMuted();`), 3);
   // `reset()` is for a camera that is gone: the leave, the two first-publish
   // routes of `#planCameraOn`, and the unpublish above.
   assert.equal(countWired(STATE_CODE, `#cameraEffects.reset();`), 4);
@@ -4816,7 +4963,10 @@ test("source pin (camera fx): a failed background takes the camera down by unpub
   // the old one), no toggle lock, no republish mark, no remembered failure.
   assertWired(
     "the leave",
-    `this.#cameraEffects.reset();
+    `this.#cameraRecovery.turnedOff();
+      this.#cameraCaptureEnded = undefined;
+      this.#abandonCamera();
+      this.#cameraEffects.reset();
       this.#setCameraBackgroundStatus("idle");
       this.#setCameraFaceFilterStatus("idle");
       this.#setCameraFaceFilterDegraded(0);
@@ -5184,13 +5334,14 @@ test("source pin (camera ctl): the brightness pass asks the guard before each of
   );
 });
 
-test("source pin (camera ctl): an occupant is active only while attached, not failed and, unless the camera is muted, producing frames", () => {
+test("source pin (camera ctl): an occupant is active only while attached, not failed, able to draw and, unless the camera is muted, producing frames", () => {
   assert.equal(
     ctlBodyIn(CTL_CODE, `isActive(track: LocalVideoTrack): boolean {`),
     codeOf(`const proc = this.#slotProcessor(track);
       if (!proc) return false;
       if ((track.getProcessor() as unknown) !== proc) return false;
       if (proc instanceof CameraProcessorGuard && proc.failed) return false;
+      if (proc === this.#bg && this.#contextLost(this.#bg)) return false;
       if (track.isMuted) return true;
       return proc.processedTrack?.readyState === "live"`),
     "isActive",

@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  cameraAccessGranted,
   deviceListVerdict,
   isPermissionDeniedError,
   permissionNameFor,
@@ -71,6 +72,31 @@ test("output devices are gated by the microphone permission", () => {
   assert.equal(permissionNameFor("audioinput"), "microphone");
   assert.equal(permissionNameFor("audiooutput"), "microphone");
   assert.equal(permissionNameFor("videoinput"), "camera");
+});
+
+test("the camera may be opened unasked only where the browser says granted", async () => {
+  const answering = (query: () => Promise<{ state: PermissionState }>) =>
+    ({ query }) as unknown as Permissions;
+  const asked: unknown[] = [];
+  const granted = {
+    query: async (what: unknown) => (asked.push(what), { state: "granted" }),
+  } as unknown as Permissions;
+  assert.equal(await cameraAccessGranted(granted), true);
+  assert.deepEqual(asked, [{ name: "camera" }]);
+  for (const state of ["prompt", "denied"] as const)
+    assert.equal(
+      await cameraAccessGranted(answering(async () => ({ state }))),
+      false,
+      state,
+    );
+  // Firefox before 141 throws on the name; older engines have no query.
+  assert.equal(
+    await cameraAccessGranted(
+      answering(() => Promise.reject(new TypeError("camera"))),
+    ),
+    false,
+  );
+  assert.equal(await cameraAccessGranted({} as Permissions), false);
 });
 
 test("blocked-access errors are recognised by name, nothing else is", () => {

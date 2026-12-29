@@ -78,6 +78,7 @@ import {
   type FaceFilterStatusReport,
   FaceFilterProcessor,
 } from "./faceFilterProcessor";
+import { playCapture } from "./playCapture";
 
 /**
  * Canvas brightness fallback for cameras without a hardware brightness control
@@ -151,7 +152,7 @@ export class BrightnessVideoProcessor {
     }
     this.source = opts.track;
     this.#video.srcObject = new MediaStream([opts.track]);
-    await this.#video.play();
+    await playCapture(this.#video, opts.track);
   }
 
   async destroy() {
@@ -458,6 +459,10 @@ export class CameraEffectsController {
    * is live. A background whose segmenter failed is never active, even though
    * its black track is live.
    *
+   * Neither is a background whose WebGL context was lost (a GPU reset, a
+   * driver crash): its output track stays live and shows nothing from then on,
+   * and the library reports nothing.
+   *
    * On a MUTED track liveness is not required. Camera off stops the capture,
    * which ends a stream-based processor's output track, and nothing is sent
    * while muted anyway. What matters there is that the processor is still
@@ -468,6 +473,7 @@ export class CameraEffectsController {
     if (!proc) return false;
     if ((track.getProcessor() as unknown) !== proc) return false;
     if (proc instanceof CameraProcessorGuard && proc.failed) return false;
+    if (proc === this.#bg && this.#contextLost(this.#bg)) return false;
     if (track.isMuted) return true;
     return proc.processedTrack?.readyState === "live";
   }
@@ -754,6 +760,35 @@ export class CameraEffectsController {
 
   #snapshot(track: LocalVideoTrack): CameraApplyResult {
     return { ok: true, occupant: this.occupant, active: this.isActive(track) };
+  }
+
+  /** `getContext` hands back the context the processor already draws with. */
+  #contextLost(guard: BackgroundGuard): boolean {
+    const canvas = guard.inner?.canvas as OffscreenCanvas | undefined;
+    return !!canvas?.getContext("webgl2")?.isContextLost();
+  }
+
+  /**
+   * Whether the background on `track` may be restarted without a press: it is
+   * active, and its pipeline ended only because the camera did. One that was
+   * torn down by an error of its own is not brought back unasked.
+   */
+  canRestartBackground(track: LocalVideoTrack): boolean {
+    if (this.occupant !== "background" || !this.isActive(track)) return false;
+    // Private in track-processors 0.7.2, and the only thing that tells.
+    const inner = this.#bg?.inner as unknown as { lifecycleState?: string };
+    return ["running", "media-exhausted"].includes(inner?.lifecycleState ?? "");
+  }
+
+  /**
+   * The device's own track behind `track`. Read from the track's processor,
+   * not from this controller, which may already belong to a newer camera.
+   */
+  captureTrack(track: LocalVideoTrack): MediaStreamTrack {
+    const processor = track.getProcessor() as
+      | { source?: MediaStreamTrack }
+      | undefined;
+    return processor?.source ?? track.mediaStreamTrack;
   }
 
   /** The raw camera track, whichever occupant (if any) holds the slot —

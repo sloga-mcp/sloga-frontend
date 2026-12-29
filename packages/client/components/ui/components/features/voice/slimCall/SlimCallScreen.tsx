@@ -29,6 +29,7 @@ import { Button, IconButton } from "@revolt/ui/components/design";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
 import { CameraEffectNotice } from "../callCard/CameraEffectNotice";
+import { CameraStoppedNotice } from "../callCard/CameraStoppedNotice";
 import { ParticipantTile } from "../callCard/ParticipantTile";
 import { VoiceCallAudioBlockedBanner } from "../callCard/VoiceCallAudioBlockedBanner";
 import {
@@ -177,6 +178,7 @@ function CallScreen() {
               goes. Here and not in a snackbar: this is the one place a call
               on this screen is sure to show it. */}
           <CameraEffectNotice />
+          <CameraStoppedNotice />
         </Notices>
       </Top>
       <Stage video={video()}>
