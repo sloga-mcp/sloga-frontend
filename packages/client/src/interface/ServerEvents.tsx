@@ -43,6 +43,7 @@ import { isGuestUser } from "@revolt/client/guestPolicy";
 import { voiceCopy } from "@revolt/client/protectedServerNoticeCopy";
 import { useDevice } from "@revolt/common";
 import { Keybind, KeybindAction } from "@revolt/keybinds";
+import { TextWithLinks } from "@revolt/markdown";
 import { useModals } from "@revolt/modal";
 import { useVoice } from "@revolt/rtc";
 import { useLocation, useNavigate, useParams } from "@revolt/routing";
@@ -912,7 +913,12 @@ function EventCard(props: { occurrence: Occurrence; onOpen: () => void }) {
   const { t } = useLingui();
   const event = () => props.occurrence.event;
   return (
-    <EventCardBase onClick={props.onOpen}>
+    <EventCardBase
+      onClick={(e) => {
+        // A link in the card opens the link, not the event
+        if (!(e.target as Element).closest("a")) props.onOpen();
+      }}
+    >
       <EventCardAccent style={{ background: event().color ?? "#FF8A00" }} />
       <EventCardContent>
         <Row gap="sm" align>
@@ -947,12 +953,13 @@ function EventCard(props: { occurrence: Occurrence; onOpen: () => void }) {
             size="small"
             style={{ color: "var(--md-sys-color-on-surface-variant)" }}
           >
-            <Symbol size={12}>location_on</Symbol> {event().location}
+            <Symbol size={12}>location_on</Symbol>{" "}
+            <TextWithLinks content={event().location!} />
           </Text>
         </Show>
         <Show when={event().description}>
           <Text class="body" size="medium">
-            {event().description}
+            <TextWithLinks content={event().description!} />
           </Text>
         </Show>
       </EventCardContent>
@@ -1330,7 +1337,8 @@ function EventDetail(props: {
       </Text>
       <Show when={props.event.location}>
         <Text class="body" size="small">
-          <Symbol size={14}>location_on</Symbol> {props.event.location}
+          <Symbol size={14}>location_on</Symbol>{" "}
+          <TextWithLinks content={props.event.location!} />
         </Text>
       </Show>
       <Show when={linkedChannel()}>
@@ -1347,7 +1355,7 @@ function EventDetail(props: {
       </Show>
       <Show when={props.event.description}>
         <Text class="body" size="medium">
-          {props.event.description}
+          <TextWithLinks content={props.event.description!} />
         </Text>
       </Show>
 

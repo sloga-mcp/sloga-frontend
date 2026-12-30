@@ -306,6 +306,7 @@ export interface MarkdownProps {
   disallowBigEmoji?: boolean;
 }
 
+export { TextWithLinks } from "./TextWithLinks";
 export { Emoji } from "./emoji/Emoji";
 export { TextWithEmoji } from "./emoji/TextWithEmoji";
 
