@@ -26,7 +26,7 @@ import {
 
 import MdArrowBack from "@material-design-icons/svg/filled/arrow_back.svg?component-solid";
 
-import { CONFIGURATION, isNativeShell } from "@revolt/common";
+import { CONFIGURATION } from "@revolt/common";
 import {
   PasskeyError,
   cancelPasskeyCeremony,
@@ -383,7 +383,7 @@ async function fetchPasskeySignIn(): Promise<PasskeySignIn> {
  * use passkeys yet
  */
 function isDesktopShell(): boolean {
-  return isNativeShell() && !Capacitor.isNativePlatform();
+  return isAppShell() && !Capacitor.isNativePlatform();
 }
 
 /**
