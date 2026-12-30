@@ -9,6 +9,37 @@ import type { ChangelogResponse } from "./Changelog";
  */
 export const CHANGELOGS: ChangelogResponse[] = [
   // ==========================================================================
+  // v0.81.1 (written 2026-12-31 by the merge steward, /home/mcp/sweep0811/
+  // notes0811.md). Same copy constraints as below. Protected servers and
+  // device lists are off, so they are not announced.
+  {
+    id: "sloga-2026-12-31",
+    title: "Patch Notes",
+    published_at: "2026-12-31T12:00:00.000Z",
+    web_version: "0.81.1",
+    markdown_content: `## v0.81.1: Emoji Window, Events and Slow Mode Fixes
+
+### 💬 Chat
+- **When slow mode is turned off or made shorter,** people who are already waiting get the change too. Before, they had to wait out the old time.
+- **If you're about to send a file over 20 MB,** Sloga now tells you when it will be deleted. You see this before you send it.
+
+### 🎧 Calls
+- **The emoji, GIF and sticker window now opens in front of the call window.** Before, it opened behind it.
+
+### 📅 Events
+- **You can now click links** in an event's description and location.
+
+### 🔑 Login
+- The Linux app no longer shows a Google button that couldn't sign you in there. If you signed up with Google, the desktop and Android apps now tell you how to add a password and sign in with your email.
+
+### 🔔 Notifications
+- Notifications for encrypted private messages now say "Sloga" at the top. Before, they said "Acutest".
+
+### 🔐 Encryption
+- **Encrypted message backups with thousands of small messages save again.** Before, a backup could end up slightly too big, and saving it failed.
+`,
+  },
+  // ==========================================================================
   // v0.81.0 (written 2026-12-29 by the merge steward, /home/mcp/sweep0810/
   // notes0810.md). Same copy constraints as below. Protected channels are
   // staff only, so their changes in this release are not announced.
