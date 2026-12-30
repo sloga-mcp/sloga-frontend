@@ -156,7 +156,6 @@ import { ProtectedShieldIcon } from "@revolt/ui/components/features/protected/Pr
 import { expandTrailingEmoticon } from "@revolt/ui/components/features/texteditor/emoticonExpansion";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 import { useSearchSpace } from "@revolt/ui/components/utils/autoComplete";
-import { UserSlowmodes } from "stoat.js/lib/events/v1";
 
 import { createTimedOutUntil } from "../../../lib/timedOut";
 
@@ -188,6 +187,7 @@ import {
   runGameLookup,
 } from "./gameLookup";
 import { commandsUnanswered, createSlashHold } from "./slashHold";
+import { slowmodeEndsAt } from "./slowmodeWait";
 
 /** Longest wait for the slash commands of a channel before a `/word` send */
 const COMMANDS_WAIT_MS = 5_000;
@@ -474,9 +474,25 @@ export function MessageComposition(props: Props) {
   // createMemo evaluates eagerly and reads `currentSlowmode()`, so declaring
   // it afterwards is a temporal-dead-zone ReferenceError that crashes
   // MessageComposition and blanks every channel pane.
-  const currentSlowmode = (): UserSlowmodes | undefined => {
-    return client().userSlowmodes.get(props.channel.id);
-  };
+  // It is the end of the running wait in epoch ms, worked out from the
+  // channel's slowmode as it is now, and undefined while sending is open.
+  const [slowmodeTick, setSlowmodeTick] = createSignal(0);
+  const currentSlowmode = createMemo((): number | undefined => {
+    slowmodeTick();
+    const now = Date.now();
+    const end = slowmodeEndsAt(
+      client().userSlowmodes.get(props.channel.id),
+      props.channel.slowmode,
+      props.channel.havePermission("BypassSlowmode"),
+      now,
+    );
+    if (end === undefined) return undefined;
+
+    // A shortened wait ends before the server's own entry is dropped
+    const timer = setTimeout(() => setSlowmodeTick((n) => n + 1), end - now);
+    onCleanup(() => clearTimeout(timer));
+    return end;
+  });
 
   /**
    * Protected channel (plan D9c, D11): the server reports it protected or
@@ -930,12 +946,10 @@ export function MessageComposition(props: Props) {
   );
 
   const countdownForEntry = createMemo(() => {
-    const entry = currentSlowmode();
-    if (!entry) return;
-    const receivedAt = entry.receivedAt ?? Date.now();
+    const end = currentSlowmode();
+    if (!end) return;
     // Add 100 ms here so the countdown has a bit to render
-    const targetTs = receivedAt + 100 + entry.retry_after * 1000;
-    return createCountdownFromNow(targetTs);
+    return createCountdownFromNow(end + 100);
   });
 
   const isSlowmodeExempt = (): boolean => {
