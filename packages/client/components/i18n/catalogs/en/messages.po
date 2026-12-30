@@ -18830,3 +18830,11 @@ msgstr "Waiting to save…"
 #: components/client/protectedCopy.ts
 msgid "Your session has ended. Sign in again to download this file."
 msgstr "Your session has ended. Sign in again to download this file."
+
+#: src/interface/channels/text/Composition.tsx
+msgid "If a file is still over 20 MB after upload, it is deleted 24 hours after you send it."
+msgstr "If a file is still over 20 MB after upload, it is deleted 24 hours after you send it."
+
+#: src/interface/channels/text/Composition.tsx
+msgid "If a file is still over 20 MB after upload, it is deleted 7 days after you send it."
+msgstr "If a file is still over 20 MB after upload, it is deleted 7 days after you send it."

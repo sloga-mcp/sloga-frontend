@@ -120,6 +120,7 @@ import {
 } from "@revolt/client/useProtectedChannel";
 import { MAIN_CTX, useWindowCtx } from "@revolt/client/windowCtx";
 import { CONFIGURATION, debounce, useDevice } from "@revolt/common";
+import { largeFilesKeptFor } from "@revolt/common/lib/attachmentRetention";
 import {
   encryptedLimit,
   refreshSendLimitIfStale,
@@ -2684,6 +2685,37 @@ export function MessageComposition(props: Props) {
   }
 
   /**
+   * Whether files sent now go out without end-to-end encryption for certain
+   */
+  function filesGoPlain() {
+    if (protectedChannel() || !encryptedOnlyAllows("upload")) return false;
+    const mode = e2eeMode();
+    return (
+      mode === "unencrypted" || (mode === undefined && !e2eeModeUnloaded())
+    );
+  }
+
+  /**
+   * Said before a large file is sent, as the server deletes it after a
+   * while. "Still": the server makes some photos and videos smaller first,
+   * and goes by the size it stores.
+   */
+  function largeFileNotice() {
+    if (!filesGoPlain()) return undefined;
+    const sizes = (draft().files ?? []).map(
+      (id) => state.draft.getFile(id).file.size,
+    );
+    switch (largeFilesKeptFor(sizes, client().user, props.channel.serverId)) {
+      case 1:
+        return t`If a file is still over 20 MB after upload, it is deleted 24 hours after you send it.`;
+      case 7:
+        return t`If a file is still over 20 MB after upload, it is deleted 7 days after you send it.`;
+      default:
+        return undefined;
+    }
+  }
+
+  /**
    * Handle files being added to the draft.
    * @param files List of files
    * @param target Captured at the gesture for a drop, paste or folder pick:
@@ -3440,6 +3472,7 @@ export function MessageComposition(props: Props) {
         addFile={addFile}
         addFolder={folderPickable ? addFolder : undefined}
         zipping={zipJobs(zipOwnerFor(props.channel.id))}
+        notice={largeFileNotice()}
         removeFile={removeFile}
         editFile={editFile}
       />

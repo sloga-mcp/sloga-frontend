@@ -10546,3 +10546,11 @@ msgstr "Prévia do emblema Cipher animado"
 #: components/auth/src/CipherPromo.tsx
 msgid "Every Cipher gets a numbered badge, and the top tier's badge decrypts like this."
 msgstr "Todo Cipher ganha um emblema numerado, e o do nível mais alto se decifra assim."
+
+#: src/interface/channels/text/Composition.tsx
+msgid "If a file is still over 20 MB after upload, it is deleted 24 hours after you send it."
+msgstr "Se um arquivo ainda tiver mais de 20 MB após o upload, ele é excluído 24 horas depois do envio."
+
+#: src/interface/channels/text/Composition.tsx
+msgid "If a file is still over 20 MB after upload, it is deleted 7 days after you send it."
+msgstr "Se um arquivo ainda tiver mais de 20 MB após o upload, ele é excluído 7 dias depois do envio."
