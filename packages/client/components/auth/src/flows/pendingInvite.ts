@@ -21,7 +21,7 @@ export function pendingInviteCode(
  * from embedded webviews (disallowed_useragent), so no native shell (Tauri,
  * Electron or the phone apps) shows it, and the server must have Google
  * sign-in turned on.
- * @param nativeShell Whether this is a native shell (`isNativeShell()`)
+ * @param nativeShell Whether this is one of the apps (`isAppShell()`)
  * @param config Root API response, if it loaded
  * @returns Whether to show the button
  */
