@@ -1118,6 +1118,16 @@ internal open class UniffiVTableCallbackInterfaceTextConfirm(
 
 
 
+
+
+
+
+
+
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -1442,6 +1452,16 @@ fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_seat_list_recover_previe
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_seat_list_sign(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_seat_list_verify(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_server_capability(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_server_map(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_server_owner_confirm(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_server_pin(
+): Short
+fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_server_seats_sign(
 ): Short
 fun uniffi_acutest_e2ee_checksum_method_e2eeengine_text_state(
 ): Short
@@ -1830,6 +1850,16 @@ fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_seat_list_recover_preview(`ptr
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_seat_list_sign(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,`confirm`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_seat_list_verify(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_server_capability(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_server_map(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_server_owner_confirm(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,`confirm`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_server_pin(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_server_seats_sign(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,`confirm`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 fun uniffi_acutest_e2ee_fn_method_e2eeengine_text_state(`ptr`: Pointer,`argsJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -2444,10 +2474,25 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_seat_list_recover_preview() != 24281.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_seat_list_sign() != 27493.toShort()) {
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_seat_list_sign() != 33070.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_seat_list_verify() != 48248.toShort()) {
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_seat_list_verify() != 22722.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_server_capability() != 53700.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_server_map() != 28814.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_server_owner_confirm() != 24119.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_server_pin() != 52774.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_server_seats_sign() != 4887.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_acutest_e2ee_checksum_method_e2eeengine_text_state() != 9077.toShort()) {
@@ -4641,16 +4686,61 @@ public interface E2eeEngineInterface {
      * S4 inputs (absent: `None`): a list that wipes earlier history needs
      * `confirm` too (core's wipe dialog, through the same `TextConfirm`,
      * after the growth one when both apply), and `wipeCount` only labels
-     * that dialog. No input skips a dialog. Persists nothing.
+     * that dialog. No input skips a dialog. A list that adds more people
+     * than one dialog holds asks `confirm` once per page: a decline on any
+     * page signs nothing, and a page confirmed too fast is asked again.
+     * Persists nothing.
      */
     fun `textSeatListSign`(`argsJson`: kotlin.String, `confirm`: TextConfirm): kotlin.String
     
     /**
      * `e2ee_text_seat_list_verify`: JSON `SeatListVerdict`.
      * `asOfGeneration` is the generation of `asOfGroupId` (absent when not
-     * sent). Never provisions.
+     * sent). `serverId` and `ordinary` say what kind of server the channel
+     * is in; core checks them. Never provisions.
      */
     fun `textSeatListVerify`(`argsJson`: kotlin.String): kotlin.String
+    
+    /**
+     * `e2ee_text_server_capability`: core's [`TEXT_SERVER_CAPABILITY`] as a
+     * JSON number, the bits `ShellEngine` answers. Touches no engine and no
+     * file.
+     */
+    fun `textServerCapability`(): kotlin.String
+    
+    /**
+     * `e2ee_text_server_map`: JSON `ServerMapAnswer`. Reads only, no
+     * dialog. Never provisions: with no store it answers account `none` and
+     * no servers, as `ShellEngine::text_server_map`.
+     */
+    fun `textServerMap`(`argsJson`: kotlin.String): kotlin.String
+    
+    /**
+     * `e2ee_text_server_owner_confirm`: JSON `ServerOwnerAnswer`. Accepts
+     * the server owner's new device in every channel that waits for it.
+     * ALWAYS asks `confirm`, once per page. Where it applies, core first
+     * asks whether to compare safety codes: `true` there ends the command
+     * with `compare_first` and accepts nothing, a decline or an `Err` goes
+     * on to the pages, and only their last one accepts. A decline on any
+     * page accepts nothing. The names only label the dialogs.
+     */
+    fun `textServerOwnerConfirm`(`argsJson`: kotlin.String, `confirm`: TextConfirm): kotlin.String
+    
+    /**
+     * `e2ee_text_server_pin`: JSON `ServerPinned`. Remembers a Protected
+     * server, its owner and its channels, for ever. No dialog. Never
+     * provisions.
+     */
+    fun `textServerPin`(`argsJson`: kotlin.String): kotlin.String
+    
+    /**
+     * `e2ee_text_server_seats_sign`: JSON `ServerSigned[]`. Signs the lists
+     * of many channels of a Protected server, all or none. ALWAYS asks
+     * `confirm`, once per page, whatever `request` changes; a decline on
+     * any page signs nothing. The names only label the pages. The lists are
+     * returned, not kept.
+     */
+    fun `textServerSeatsSign`(`argsJson`: kotlin.String, `confirm`: TextConfirm): kotlin.String
     
     /**
      * `e2ee_text_state`: JSON `TextChannelState`. Never provisions.
@@ -7775,7 +7865,10 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
      * S4 inputs (absent: `None`): a list that wipes earlier history needs
      * `confirm` too (core's wipe dialog, through the same `TextConfirm`,
      * after the growth one when both apply), and `wipeCount` only labels
-     * that dialog. No input skips a dialog. Persists nothing.
+     * that dialog. No input skips a dialog. A list that adds more people
+     * than one dialog holds asks `confirm` once per page: a decline on any
+     * page signs nothing, and a page confirmed too fast is asked again.
+     * Persists nothing.
      */
     @Throws(E2eeException::class)override fun `textSeatListSign`(`argsJson`: kotlin.String, `confirm`: TextConfirm): kotlin.String {
             return FfiConverterString.lift(
@@ -7793,7 +7886,8 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
     /**
      * `e2ee_text_seat_list_verify`: JSON `SeatListVerdict`.
      * `asOfGeneration` is the generation of `asOfGroupId` (absent when not
-     * sent). Never provisions.
+     * sent). `serverId` and `ordinary` say what kind of server the channel
+     * is in; core checks them. Never provisions.
      */
     @Throws(E2eeException::class)override fun `textSeatListVerify`(`argsJson`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
@@ -7801,6 +7895,101 @@ open class E2eeEngine: Disposable, AutoCloseable, E2eeEngineInterface
     uniffiRustCallWithError(E2eeException) { _status ->
     UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_seat_list_verify(
         it, FfiConverterString.lower(`argsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * `e2ee_text_server_capability`: core's [`TEXT_SERVER_CAPABILITY`] as a
+     * JSON number, the bits `ShellEngine` answers. Touches no engine and no
+     * file.
+     */override fun `textServerCapability`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_server_capability(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * `e2ee_text_server_map`: JSON `ServerMapAnswer`. Reads only, no
+     * dialog. Never provisions: with no store it answers account `none` and
+     * no servers, as `ShellEngine::text_server_map`.
+     */
+    @Throws(E2eeException::class)override fun `textServerMap`(`argsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_server_map(
+        it, FfiConverterString.lower(`argsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * `e2ee_text_server_owner_confirm`: JSON `ServerOwnerAnswer`. Accepts
+     * the server owner's new device in every channel that waits for it.
+     * ALWAYS asks `confirm`, once per page. Where it applies, core first
+     * asks whether to compare safety codes: `true` there ends the command
+     * with `compare_first` and accepts nothing, a decline or an `Err` goes
+     * on to the pages, and only their last one accepts. A decline on any
+     * page accepts nothing. The names only label the dialogs.
+     */
+    @Throws(E2eeException::class)override fun `textServerOwnerConfirm`(`argsJson`: kotlin.String, `confirm`: TextConfirm): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_server_owner_confirm(
+        it, FfiConverterString.lower(`argsJson`),FfiConverterTypeTextConfirm.lower(`confirm`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * `e2ee_text_server_pin`: JSON `ServerPinned`. Remembers a Protected
+     * server, its owner and its channels, for ever. No dialog. Never
+     * provisions.
+     */
+    @Throws(E2eeException::class)override fun `textServerPin`(`argsJson`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_server_pin(
+        it, FfiConverterString.lower(`argsJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * `e2ee_text_server_seats_sign`: JSON `ServerSigned[]`. Signs the lists
+     * of many channels of a Protected server, all or none. ALWAYS asks
+     * `confirm`, once per page, whatever `request` changes; a decline on
+     * any page signs nothing. The names only label the pages. The lists are
+     * returned, not kept.
+     */
+    @Throws(E2eeException::class)override fun `textServerSeatsSign`(`argsJson`: kotlin.String, `confirm`: TextConfirm): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(E2eeException) { _status ->
+    UniffiLib.INSTANCE.uniffi_acutest_e2ee_fn_method_e2eeengine_text_server_seats_sign(
+        it, FfiConverterString.lower(`argsJson`),FfiConverterTypeTextConfirm.lower(`confirm`),_status)
 }
     }
     )
@@ -8331,17 +8520,19 @@ public object FfiConverterTypeKeyProtector: FfiConverter<KeyProtector, Pointer> 
 
 
 /**
- * Kotlin-implemented native dialog for the five protected-text dialog
- * commands. The owner recovery commit calls `confirm` once per page, and
- * again for a page confirmed too fast.
+ * Kotlin-implemented native dialog for the seven protected-text dialog
+ * commands. The owner recovery commit, the two Protected server ones and a
+ * seat list with too many people for one dialog call `confirm` once per
+ * page, and again for a page confirmed too fast.
  *
  * BLOCKING: each method returns only once the user has answered, or the
- * dialog could not be shown or was torn down (which must answer
- * `Ok(false)` or an `Err`). uniffi runs it on the thread that called the
- * engine method, so the plugin calls the dialog commands from a worker
- * thread and NEVER from the main thread (the dialog is posted to the UI
- * thread while the worker waits). No Rust lock is held while either
- * method runs.
+ * dialog could not be shown or was taken down unanswered (which must answer
+ * an `Err`, as must every later call of the same command: a no to the
+ * question before a server owner's new device goes on). uniffi runs it on
+ * the thread that called the engine method, so the plugin calls the dialog
+ * commands from a worker thread and NEVER from the main thread (the dialog
+ * is posted to the UI thread while the worker waits). No Rust lock is held
+ * while either method runs.
  *
  * Only `Ok(true)` from `confirm` is consent. `Ok(false)` and any `Err` are
  * a decline, which starts the decline lockout. `inform`'s result is
@@ -8357,17 +8548,19 @@ public interface TextConfirm {
 }
 
 /**
- * Kotlin-implemented native dialog for the five protected-text dialog
- * commands. The owner recovery commit calls `confirm` once per page, and
- * again for a page confirmed too fast.
+ * Kotlin-implemented native dialog for the seven protected-text dialog
+ * commands. The owner recovery commit, the two Protected server ones and a
+ * seat list with too many people for one dialog call `confirm` once per
+ * page, and again for a page confirmed too fast.
  *
  * BLOCKING: each method returns only once the user has answered, or the
- * dialog could not be shown or was torn down (which must answer
- * `Ok(false)` or an `Err`). uniffi runs it on the thread that called the
- * engine method, so the plugin calls the dialog commands from a worker
- * thread and NEVER from the main thread (the dialog is posted to the UI
- * thread while the worker waits). No Rust lock is held while either
- * method runs.
+ * dialog could not be shown or was taken down unanswered (which must answer
+ * an `Err`, as must every later call of the same command: a no to the
+ * question before a server owner's new device goes on). uniffi runs it on
+ * the thread that called the engine method, so the plugin calls the dialog
+ * commands from a worker thread and NEVER from the main thread (the dialog
+ * is posted to the UI thread while the worker waits). No Rust lock is held
+ * while either method runs.
  *
  * Only `Ok(true)` from `confirm` is consent. `Ok(false)` and any `Err` are
  * a decline, which starts the decline lockout. `inform`'s result is
