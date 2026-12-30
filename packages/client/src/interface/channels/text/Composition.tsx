@@ -488,8 +488,13 @@ export function MessageComposition(props: Props) {
     );
     if (end === undefined) return undefined;
 
-    // A shortened wait ends before the server's own entry is dropped
-    const timer = setTimeout(() => setSlowmodeTick((n) => n + 1), end - now);
+    // Looked at every second rather than once at the end: timers stand still
+    // while a device sleeps, and one long timer would keep sending blocked for
+    // the time slept
+    const timer = setTimeout(
+      () => setSlowmodeTick((n) => n + 1),
+      Math.min(end - now, 1000),
+    );
     onCleanup(() => clearTimeout(timer));
     return end;
   });
