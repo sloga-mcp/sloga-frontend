@@ -202,6 +202,7 @@
     "recovery_superseded",
     "recovery_refused_bounds"
   ],
+  "server_appended": ["server_owner_mismatch", "server_binding_conflict"],
   "transfer": {
     "_about": "Phase 4 chunked transfers: the three Error variants that close the enum at source_commit, and the TransferPause / TransferFail enums, snake_case, in enum order. Read with git show in source_repo; protectedTextTypes.test.ts fails (never skips) when it cannot read them.",
     "source_file": "acutest-desktop/src-tauri/e2ee-core/src/error.rs",

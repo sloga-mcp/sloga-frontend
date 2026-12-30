@@ -463,9 +463,15 @@ test("D10 no id is ever rendered", () => {
 });
 
 test("D11 raise: owner only, disabled without a plan, errors mapped", () => {
+  // Never in a Protected server: neither the button, nor its line, nor a plan
   assert.match(
     BODY,
-    /<Show when=\{viewerIsOwner\(\)\}>\s*<OwnerLine>\s*<Button\s+size="sm"\s+variant="tonal"\s+isDisabled=\{busy\(\) \|\| raisePlan\(\) === null\}\s+onPress=\{\(\) => void raise\(\)\}\s*>\s*\{t`Raise the device limit`\}/,
+    /const raiseOffered = \(\) =>\s*viewerIsOwner\(\) && !props\.channel\.server\?\.protectedMode;/,
+  );
+  assert.equal(BODY.split("viewerIsOwner()").length, 2);
+  assert.match(
+    BODY,
+    /<Show when=\{raiseOffered\(\)\}>\s*<OwnerLine>\s*<Button\s+size="sm"\s+variant="tonal"\s+isDisabled=\{busy\(\) \|\| raisePlan\(\) === null\}\s+onPress=\{\(\) => void raise\(\)\}\s*>\s*\{t`Raise the device limit`\}/,
   );
   const plan = BODY.slice(BODY.indexOf("const raisePlan = createMemo("));
   for (const line of [
@@ -477,7 +483,7 @@ test("D11 raise: owner only, disabled without a plan, errors mapped", () => {
   ]) {
     assert.match(plan, line);
   }
-  assert.match(plan, /if \(!viewerIsOwner\(\) \|\| api === null/);
+  assert.match(plan, /if \(!raiseOffered\(\) \|\| api === null/);
   const raise = fn("async function raise() {");
   assert.match(
     raise,
@@ -489,7 +495,7 @@ test("D11 raise: owner only, disabled without a plan, errors mapped", () => {
   );
   assert.match(
     raise,
-    /errorUiCopy\(answer, \{ removedUserNames: displayNames, failure: err \}\)/,
+    /errorUiCopy\(answer, \{\s*removedUserNames: displayNames,\s*signing: true,\s*failure: err,\s*\}\)/,
   );
   assert.match(
     BODY,
@@ -524,7 +530,7 @@ test("D13 wiring: Raise is disabled off the signing device, and a line says wher
   );
   assert.match(plan, /^\s*if \(!onSigningDevice\(\)\) return null;$/m);
   // Right after the owner line, closing the owner-only block (D11 pins its
-  // opening `<Show when={viewerIsOwner()}>`): a member never sees it.
+  // opening `<Show when={raiseOffered()}>`): a member never sees it.
   assert.match(
     BODY,
     /<\/OwnerLine>\s*<Show when=\{!onSigningDevice\(\)\}>\s*<Description>\s*\{t`Raise the limit from the device that signs this channel's member list\.`\}\s*<\/Description>\s*<\/Show>\s*<\/Show>/,

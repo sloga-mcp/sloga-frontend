@@ -680,7 +680,8 @@ test("Composition: the block disables the editor and names the reason", () => {
   assert.ok(input.includes("buildPlainWriteInput(client(), props.channel)"));
   assert.ok(
     code(COMPOSITION).includes(
-      "blockedAction={protectedBlockedAction() ?? encryptedOnlyBlockedAction()}",
+      // between them: the "Try again" of a server list that wasn't read
+      "blockedAction={ protectedBlockedAction() ?? plainBlockedAction() ?? encryptedOnlyBlockedAction() }",
     ),
   );
   // The guard writes signals: never from the composer's computations

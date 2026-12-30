@@ -7,7 +7,8 @@
 // removes the types, the `"."` import is replaced by a stub, and every other
 // import is pointed at the real module (A2's shield, A3's policy,
 // `windowCtx.ts`, Solid). The pure functions under test are therefore the
-// real source, evaluated against the real A2 shield.
+// real source, evaluated against the real A2 shield. The snapshot store of
+// the servers is loaded the same way, so the hooks at the end run with it.
 //
 // S7 D9 (FE-F9): the notice split is the bridge's `structuralShell()`, so
 // it is checked per transport against C4's real `structuralState`, through
@@ -16,22 +17,36 @@
 // sites.
 //
 // Point `PROTECTED_HOOK_FILE` (or `PROTECTED_SETTINGS_FILE`, the settings
-// page) at another copy (a known-bad control) to load that instead; it
+// page; `PROTECTED_STORE_FILE`, `PROTECTED_SNAPSHOTS_FILE`, the snapshot
+// store; `PROTECTED_SERVER_SHIELD_FILE`) at another copy (a known-bad control) to load that instead; it
 // must fail.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+import { ReactiveMap } from "@solid-primitives/map";
+import { createEffect, createRoot } from "solid-js";
+import { Client } from "stoat.js";
 
 import {
   type StructuralInput,
   TEXT_PROTOCOL,
   structuralState,
 } from "./protectedPlatform.ts";
-import { explainShield, shieldInputsFromView } from "./protectedShield.ts";
+import {
+  channelAnswer,
+  stateAnswer,
+} from "./protectedServerAnswers.testing.ts";
+import { SNAPSHOT_STALE_MS } from "./protectedServerTypes.ts";
+import {
+  explainShield,
+  shieldInputsFromView,
+  shieldPresentation,
+} from "./protectedShield.ts";
 import type { ProtectedChannelView } from "./protectedTextTypes";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -51,34 +66,58 @@ function code(s: string): string {
   return s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
 }
 
-function loadCopy(): Promise<Record<string, unknown>> {
+/** The client `useClient` answers with. */
+const held = globalThis as { protectedSpecClient?: unknown };
+
+async function loadCopy(): Promise<Record<string, unknown>[]> {
   const dir = mkdtempSync(join(tmpdir(), "w4b-B6-"));
   const stub = join(dir, "client-stub.mjs");
   writeFileSync(
     stub,
-    "export const useClient = () => () => undefined;\n" +
+    "export const useClient = () => () => globalThis.protectedSpecClient;\n" +
       "export const useE2EE = () => undefined;\n",
   );
   const map: Record<string, string> = {
     ".": pathToFileURL(stub).href,
     "solid-js": import.meta.resolve("solid-js"),
   };
-  let js = stripTypeScriptTypes(source, { mode: "strip" });
-  js = js.replace(
-    /(from\s+)(["'])([^"']+)\2/g,
-    (_m, kw: string, q: string, spec: string) => {
-      const target =
-        map[spec] ??
-        (spec.startsWith("./") ? pathToFileURL(join(here, spec)).href : spec);
-      return `${kw}${q}${target}${q}`;
-    },
+  const copy = (text: string, name: string): string => {
+    const js = stripTypeScriptTypes(text, { mode: "strip" }).replace(
+      /(from\s+)(["'])([^"']+)\2/g,
+      (_m, kw: string, q: string, spec: string) => {
+        const file = spec.endsWith(".ts") ? spec : `${spec}.ts`;
+        const target =
+          map[spec] ??
+          (spec.startsWith("./") ? pathToFileURL(join(here, file)).href : spec);
+        return `${kw}${q}${target}${q}`;
+      },
+    );
+    const out = join(dir, name);
+    writeFileSync(out, js);
+    return pathToFileURL(out).href;
+  };
+  const read = (env: string | undefined, name: string) =>
+    readFileSync(env ?? join(here, name), "utf8");
+  if (process.env.PROTECTED_SERVER_SHIELD_FILE) {
+    map["./protectedServerShield.ts"] = copy(
+      read(process.env.PROTECTED_SERVER_SHIELD_FILE, ""),
+      "protectedServerShield.mjs",
+    );
+  }
+  map["./protectedServers.ts"] = copy(
+    read(process.env.PROTECTED_SNAPSHOTS_FILE, "protectedServers.ts"),
+    "protectedServers.mjs",
   );
-  const out = join(dir, "useProtectedChannel.mjs");
-  writeFileSync(out, js);
-  return import(pathToFileURL(out).href);
+  const store = copy(
+    read(process.env.PROTECTED_STORE_FILE, "protectedServerStore.ts"),
+    "protectedServerStore.mjs",
+  );
+  map["./protectedServerStore.ts"] = store;
+  const hooks = copy(source, "useProtectedChannel.mjs");
+  return [await import(hooks), await import(store)];
 }
 
-const mod = await loadCopy();
+const [mod, storeMod] = await loadCopy();
 const fn = <T>(name: string) => {
   assert.equal(typeof mod[name], "function", `export ${name} missing`);
   return mod[name] as T;
@@ -695,5 +734,985 @@ describe("S7 D9 notice split wiring (scan)", () => {
     ]) {
       assert.ok(PAGE.includes(site), `settings: ${site}`);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Protected servers: the hooks run, with the real snapshot store
+// ---------------------------------------------------------------------------
+
+type ShieldRead = Record<string, unknown> & { state: string; cause?: string };
+type HookView = {
+  shield: () => { state: string; reason: string; channelIds: string[] } | null;
+  protectedServerCheck: () => unknown;
+  protectedServerBatch: () => unknown;
+  retryNow(id: string): void;
+  retryProtectedServerList(): Promise<void>;
+};
+const useProtectedShield =
+  fn<(id: string) => () => ShieldRead | null>("useProtectedShield");
+const useProtectedServer = fn<(id: string) => HookView>("useProtectedServer");
+type StoreModule = typeof import("./protectedServerStore");
+const { installServerSnapshots, protectedShieldServer, serverSnapshotsOf } =
+  storeMod as unknown as StoreModule;
+
+const T0 = 1_700_000_000_000;
+const TICK_MS = 30_000;
+
+const greenView = (id: string, native: Record<string, unknown> = {}) =>
+  ({
+    channelId: id,
+    seatListError: null,
+    groupError: null,
+    native: {
+      channel_id: id,
+      group_id: "G",
+      epoch: 7,
+      state: "active",
+      members: [{ on_signed_list: true, removed_locally: false }],
+      seat_list: { version: 3 },
+      owner_pin: { status: "pinned" },
+      self_seated: true,
+      roster_matches_list: true,
+      verdict: "ok",
+      server_bound: "S",
+      owner_signer: "known",
+      ...native,
+    },
+    serverGroup: null,
+    rosterMismatchSinceMs: null,
+    signerLeafMissingRetries: 0,
+    welcomeRetriesExhausted: false,
+  }) as unknown as ProtectedChannelView;
+
+const answerFor = (ids: string[], over = {}) =>
+  stateAnswer(
+    "S",
+    ids.map((id) => channelAnswer(id, { group_id: "G" })),
+    over,
+  );
+
+/**
+ * Server S (Protected) with the channels A and B, server O (ordinary) with
+ * the protected channel X. All of them in order.
+ */
+function world(
+  over: { bridge?: boolean; canBind?: boolean; listOwed?: boolean } = {},
+) {
+  const listeners = new Map<string, (...a: unknown[]) => void>();
+  const channel = (id: string, serverId: string) => ({
+    id,
+    serverId,
+    type: "TextChannel",
+    isVoice: false,
+    isAnnouncement: false,
+    noText: false,
+    isProtected: true,
+  });
+  const channels = new Map(
+    [channel("A", "S"), channel("B", "S"), channel("X", "O")].map((c) => [
+      c.id,
+      c,
+    ]),
+  );
+  const servers = new Map(
+    ["S", "O"].map((id) => [
+      id,
+      {
+        id,
+        channels: [...channels.values()].filter((c) => c.serverId === id),
+        mislabelledChannels: [],
+        unlistedChannels: [],
+      },
+    ]),
+  );
+  const pins = { gate: "open", storeFailed: false };
+  const calls: string[] = [];
+  /** This device's store: whether it is usable, and answers the pin call. */
+  const native = { capable: true, answers: true, told: 0, state: "active" };
+  /** The stored batch of S, as the owner's part of the bridge has it. */
+  const stored: { batch: unknown } = { batch: null };
+  const bridge = {
+    protectedServerOwner: () => ({
+      progress: () => stored.batch,
+      dismiss: (id: string) => {
+        calls.push(`dismiss ${id}`);
+        stored.batch = null;
+        return true;
+      },
+    }),
+    protectedTextCapable: () => native.capable,
+    protectedOpen: () => assert.fail("opened"),
+    protectedClose: () => assert.fail("closed"),
+    structuralShell: () => true,
+    protectedChannels: new ReactiveMap(
+      ["A", "B", "X"].map((id) => [
+        id,
+        // X belongs to no Protected server, so it is tied to none
+        greenView(id, id === "X" ? { server_bound: undefined } : {}),
+      ]),
+    ),
+    protectedViews: new Map(),
+    protectedTimelineMarkers: new Map(),
+    status: new Map(),
+    protectedServerCanBind: () => over.canBind !== false,
+    protectedServerListOwed: () => over.listOwed === true,
+    protectedServerBoundOwner: () => undefined,
+    protectedServerCheck: new ReactiveMap<string, string>(),
+    protectedServerBatches: new ReactiveMap<string, unknown>(),
+    retryNow: (id: string) => void calls.push(`now ${id}`),
+    retryProtectedServerList: async () => void calls.push("list"),
+  };
+  const client = {
+    e2ee: over.bridge === false ? undefined : bridge,
+    protectedServers: {
+      has: (id: string) => id === "S",
+      serverOf: () => undefined,
+      get gate() {
+        return pins.gate;
+      },
+      get storeFailed() {
+        return pins.storeFailed;
+      },
+    },
+    protectedPins: new Set(["A", "B", "X"]),
+    protTanks: new Map(),
+    channels: {
+      get: (id: string) => channels.get(id),
+      toList: () => [...channels.values()],
+    },
+    servers: {
+      get: (id: string) => servers.get(id),
+      has: (id: string) => servers.has(id),
+      toList: () => [...servers.values()],
+    },
+    isProtectedFlagStripped: () => false,
+    isProtectedChannel: () => true,
+    authenticationHeader: ["X-Session-Token", "t"],
+    options: { baseURL: "http://api" },
+    on: (event: string, f: () => void) => listeners.set(event, f),
+    events: { on: () => {} },
+  };
+  return {
+    client,
+    bridge,
+    pins,
+    calls,
+    native,
+    stored,
+    ready: () => listeners.get("ready")!(),
+  };
+}
+type World = Pick<
+  ReturnType<typeof world>,
+  "bridge" | "calls" | "native" | "stored" | "ready"
+> & { client: unknown };
+
+/** Runs `f` with the hooks alive, a clock that stands still and no network. */
+async function inWorld(
+  w: World,
+  f: (at: {
+    settle(): Promise<void>;
+    /** Time goes by, in the steps of the snapshot store's own clock. */
+    pass(ms: number): Promise<void>;
+    fail(): void;
+    connect(): Promise<void>;
+    /** The bridge tells this device's store about S. */
+    tell(): void;
+    /** How often the server was asked about S. */
+    asked(): number;
+    run<T>(hook: () => T): T;
+  }) => Promise<void>,
+): Promise<void> {
+  const realFetch = globalThis.fetch;
+  let failing = false;
+  let asked = 0;
+  globalThis.fetch = (async (url: string) => {
+    // O is asked about as well: it has a protected channel
+    if (url !== "http://api/servers/S/protected_state") {
+      return { status: 404, json: async () => null };
+    }
+    asked += 1;
+    if (failing) throw new Error("offline");
+    const { state } = w.native;
+    return {
+      status: 200,
+      json: async () => answerFor(["A", "B"], { state }),
+    };
+  }) as unknown as typeof fetch;
+  mock.timers.enable({ apis: ["setTimeout", "Date"], now: T0 });
+  const warn = mock.method(console, "warn", () => {});
+  held.protectedSpecClient = w.client;
+  const c = w.client as never;
+  const end = installServerSnapshots(c);
+  const { store } = serverSnapshotsOf(c)!;
+  const tell = () => {
+    if (!w.native.capable) return;
+    w.native.told += 1;
+    if (!w.native.answers) return;
+    store.setPinFacts("S", { conflicts: new Map(), ownerConflict: false });
+  };
+  // As the bridge does it: once with every new snapshot
+  let seen: number | undefined;
+  store.subscribe((id) => {
+    const at = store.snapshotOf("S")?.fetchedAt;
+    if (id !== "S" || at === undefined || at === seen) return;
+    seen = at;
+    tell();
+  });
+  const roots: (() => void)[] = [];
+  const settle = async () => {
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  };
+  const pass = async (ms: number) => {
+    for (let left = ms; left > 0; left -= TICK_MS) {
+      mock.timers.tick(Math.min(left, TICK_MS));
+      await settle();
+    }
+  };
+  try {
+    await f({
+      settle,
+      pass,
+      fail: () => void (failing = true),
+      connect: async () => {
+        store.opened("S");
+        w.ready();
+        await pass(1);
+      },
+      tell,
+      asked: () => asked,
+      run: (hook) =>
+        createRoot((dispose) => {
+          roots.push(dispose);
+          return hook();
+        }),
+    });
+  } finally {
+    for (const dispose of roots) dispose();
+    end();
+    warn.mock.restore();
+    mock.timers.reset();
+    globalThis.fetch = realFetch;
+    held.protectedSpecClient = undefined;
+  }
+}
+
+const composerOf = (s: ShieldRead | null) =>
+  shieldPresentation(s!.state as never).composer;
+
+describe("useProtectedShield in a Protected server", () => {
+  // Control: hand no `server` to the shield, or don't read the clock anew.
+  it("the box closes when the snapshot is 12 minutes old, with no event", async () => {
+    const w = world();
+    await inWorld(w, async (t) => {
+      const shield = t.run(() => useProtectedShield("A"));
+      assert.equal(shield()?.cause, "snapshot_stale");
+      await t.connect();
+      assert.equal(shield()?.state, "protected");
+      assert.equal(composerOf(shield()), "enabled");
+      t.fail();
+      await t.pass(SNAPSHOT_STALE_MS - TICK_MS);
+      assert.equal(shield()?.state, "protected");
+      await t.pass(2 * TICK_MS);
+      assert.equal(shield()?.cause, "snapshot_stale");
+      assert.equal(composerOf(shield()), "disabled");
+    });
+  });
+
+  // Control: give every channel a `server`.
+  it("a channel of any other server gets what it always got", async () => {
+    const w = world();
+    await inWorld(w, async (t) => {
+      const shield = t.run(() => useProtectedShield("X"));
+      const before = shield();
+      assert.deepEqual(before, {
+        state: "protected",
+        step: "8",
+        notice: null,
+        view: w.bridge.protectedChannels.get("X"),
+        serverProtected: true,
+        locallyPinned: true,
+        capable: true,
+      });
+      await t.connect();
+      await t.pass(2 * SNAPSHOT_STALE_MS);
+      assert.equal(shield(), before, "not even computed again");
+    });
+  });
+
+  // Control: drop the rule for a bound channel without a server in step 8.
+  it("a channel this device ties to a server the list doesn't have is not green", async () => {
+    const w = world();
+    w.bridge.protectedChannels.set("X", greenView("X", { server_bound: "Z" }));
+    await inWorld(w, async (t) => {
+      const shield = t.run(() => useProtectedShield("X"));
+      await t.connect();
+      assert.deepEqual(
+        [shield()?.state, shield()?.cause],
+        ["resecuring", "not_compared"],
+      );
+      assert.equal(composerOf(shield()), "disabled");
+    });
+  });
+
+  // Control: drop `canBind` in `protectedShieldServer`.
+  it("a channel not tied to the server yet is not green, where the app can tell", async () => {
+    for (const [canBind, state] of [
+      [true, "resecuring"],
+      [false, "protected"],
+    ] as const) {
+      const w = world({ canBind });
+      w.bridge.protectedChannels.set(
+        "A",
+        greenView("A", { server_bound: undefined }),
+      );
+      await inWorld(w, async (t) => {
+        const shield = t.run(() => useProtectedShield("A"));
+        await t.connect();
+        assert.equal(shield()?.state, state, String(canBind));
+      });
+    }
+  });
+
+  // Control: drop the `owner_conflict` line of `serverConflict`.
+  it("another owner than the one held here: every channel is red", async () => {
+    const w = world();
+    await inWorld(w, async (t) => {
+      const all = ["A", "B"].map((id) => t.run(() => useProtectedShield(id)));
+      const x = t.run(() => useProtectedShield("X"));
+      await t.connect();
+      assert.deepEqual(
+        all.map((s) => s()?.state),
+        ["protected", "protected"],
+      );
+      serverSnapshotsOf(w.client as never)!.store.setPinFacts("S", {
+        conflicts: new Map(),
+        ownerConflict: true,
+      });
+      for (const s of all) {
+        assert.deepEqual([s()?.state, s()?.cause], ["unverified", "conflict"]);
+      }
+      assert.equal(x()?.state, "protected");
+    });
+  });
+});
+
+describe("useProtectedServer", () => {
+  const read = (v: HookView) => [v.shield()?.state, v.shield()?.reason];
+
+  // Control: feed a fixed clock, or leave the snapshot out.
+  it("follows the snapshot, and ends green by time alone", async () => {
+    await inWorld(world(), async (t) => {
+      const v = t.run(() => useProtectedServer("S"));
+      assert.deepEqual(read(v), ["checking", "list_checking"]);
+      await t.connect();
+      assert.deepEqual(read(v), ["protected", null]);
+      t.fail();
+      await t.pass(SNAPSHOT_STALE_MS - TICK_MS);
+      assert.deepEqual(read(v), ["protected", null]);
+      await t.pass(2 * TICK_MS);
+      assert.deepEqual(read(v), ["checking", "snapshot_stale"]);
+    });
+  });
+
+  // Control: answer for a server that is not held as Protected.
+  it("has no shield for any other server", async () => {
+    await inWorld(world(), async (t) => {
+      await t.connect();
+      assert.equal(t.run(() => useProtectedServer("O")).shield(), null);
+      assert.equal(t.run(() => useProtectedServer("")).shield(), null);
+    });
+  });
+
+  // Control: fix each of the four inputs at its good value.
+  it("passes on what the pins, the shell and the store say", async () => {
+    const rows: [
+      string,
+      (w: ReturnType<typeof world>) => void,
+      { canBind?: boolean; listOwed?: boolean },
+    ][] = [
+      ["list_checking", (w) => void (w.pins.gate = "checking"), {}],
+      // The wait was too long: nothing here turns green by that
+      ["list_checking", () => {}, { listOwed: true }],
+      ["pin_not_stored", (w) => void (w.pins.storeFailed = true), {}],
+      ["app_outdated", () => {}, { canBind: false }],
+      ["channel_not_bound", (w) => unbind(w), {}],
+    ];
+    const unbind = (w: ReturnType<typeof world>) =>
+      w.bridge.protectedChannels.set(
+        "B",
+        greenView("B", { server_bound: undefined }),
+      );
+    for (const [reason, change, over] of rows) {
+      const w = world(over);
+      change(w);
+      await inWorld(w, async (t) => {
+        const v = t.run(() => useProtectedServer("S"));
+        await t.connect();
+        assert.equal(v.shield()?.reason, reason);
+        assert.notEqual(v.shield()?.state, "protected");
+      });
+    }
+  });
+
+  // Control: drop the timer effect.
+  it("a wrong member list turns the server red after its minute", async () => {
+    const w = world();
+    await inWorld(w, async (t) => {
+      const v = t.run(() => useProtectedServer("S"));
+      await t.connect();
+      // Between two ticks of the store, so only the hook's own timer is left
+      await t.pass(10_000);
+      w.bridge.protectedChannels.set("B", {
+        ...greenView("B", { verdict: "roster_mismatch" }),
+        rosterMismatchSinceMs: Date.now(),
+      } as ProtectedChannelView);
+      assert.deepEqual(read(v), ["resecuring", "channel_resecuring"]);
+      serverSnapshotsOf(w.client as never)!.store.dispose();
+      mock.timers.tick(60_002);
+      await t.settle();
+      assert.deepEqual(read(v), ["unverified", "channel_unverified"]);
+      assert.deepEqual(v.shield()?.channelIds, ["B"]);
+    });
+  });
+
+  // Control: read another key, or call nothing.
+  it("hands on what the screens need of the bridge", async () => {
+    const w = world();
+    await inWorld(w, async (t) => {
+      const v = t.run(() => useProtectedServer("S"));
+      assert.equal(v.protectedServerCheck(), undefined);
+      assert.equal(v.protectedServerBatch(), undefined);
+      w.bridge.protectedServerCheck.set("state", "failed");
+      const batch = {
+        serverId: "S",
+        done: ["A"],
+        waiting: ["B"],
+        leftOut: [],
+        total: 2,
+      };
+      w.bridge.protectedServerBatches.set("S", batch);
+      w.bridge.protectedServerBatches.set("O", { serverId: "O", total: 1 });
+      assert.equal(v.protectedServerCheck(), "failed");
+      assert.equal(v.protectedServerBatch(), batch);
+      assert.deepEqual(w.calls, [], "nothing by itself");
+      v.retryNow("A");
+      await v.retryProtectedServerList();
+      assert.deepEqual(w.calls, ["now A", "list"]);
+    });
+  });
+
+  // Control: read the bridge without asking whether there is one.
+  it("without a bridge: never green, and every call is harmless", async () => {
+    await inWorld(world({ bridge: false }), async (t) => {
+      const v = t.run(() => useProtectedServer("S"));
+      await t.connect();
+      assert.equal(v.shield()?.state, "not_available");
+      assert.equal(v.protectedServerCheck(), undefined);
+      assert.equal(v.protectedServerBatch(), undefined);
+      v.retryNow("A");
+      await v.retryProtectedServerList();
+    });
+  });
+});
+
+describe("until this device's store has answered for the server", () => {
+  const both = (t: { run<T>(hook: () => T): T }) => {
+    const shield = t.run(() => useProtectedShield("A"));
+    const { shield: server } = t.run(() => useProtectedServer("S"));
+    return () => [shield()?.cause ?? shield()?.state, server()?.reason ?? null];
+  };
+  const CHECKING = ["list_checking", "list_checking"];
+  const GREEN = ["protected", null];
+
+  // Control: let `pinAnswered` be true from the start.
+  it("nothing is green, also after a failed answer, and the box is closed", async () => {
+    const w = world();
+    w.native.answers = false;
+    await inWorld(w, async (t) => {
+      const read = both(t);
+      await t.connect();
+      assert.equal(w.native.told, 1);
+      assert.deepEqual(read(), CHECKING);
+      await t.pass(5 * TICK_MS);
+      assert.deepEqual(read(), CHECKING);
+      // Its account is known since the first key packages: told right then
+      w.native.answers = true;
+      t.tell();
+      assert.deepEqual(read(), GREEN);
+    });
+  });
+
+  // Control: don't read again on the tick, or read although it answered.
+  it("a call that failed is made again within the minute, and only then", async () => {
+    const w = world();
+    w.native.answers = false;
+    await inWorld(w, async (t) => {
+      const read = both(t);
+      await t.connect();
+      await t.pass(2 * TICK_MS);
+      assert.ok(w.native.told >= 2, `told ${w.native.told} times`);
+      w.native.answers = true;
+      await t.pass(2 * TICK_MS);
+      assert.deepEqual(read(), GREEN);
+      const asked = t.asked();
+      await t.pass(6 * TICK_MS);
+      assert.equal(t.asked(), asked);
+    });
+  });
+
+  // Control: don't ask whether the last reading failed.
+  it("a server that doesn't answer is not asked more often for it", async () => {
+    const w = world();
+    w.native.answers = false;
+    await inWorld(w, async (t) => {
+      await t.connect();
+      t.fail();
+      const asked = t.asked();
+      await t.pass(10 * TICK_MS);
+      assert.ok(t.asked() - asked <= 5, `${t.asked() - asked} more`);
+    });
+  });
+
+  // Control: wait for an answer in every app.
+  it("an older app and a browser never wait for one", async () => {
+    for (const over of [{ canBind: false }, { bridge: false }]) {
+      const w = world(over);
+      w.native.answers = false;
+      await inWorld(w, async (t) => {
+        const shield = t.run(() => useProtectedShield("A"));
+        const v = t.run(() => useProtectedServer("S"));
+        await t.connect();
+        const asked = t.asked();
+        await t.pass(4 * TICK_MS);
+        assert.equal(t.asked(), asked);
+        assert.equal(
+          shield()?.state,
+          (over.bridge ?? true) ? "protected" : "not_available",
+        );
+        assert.notEqual(v.shield()?.reason, "list_checking");
+      });
+    }
+  });
+
+  // Control: ask although the store can't be used.
+  it("a locked store or another account's: 'not available', then green soon after", async () => {
+    const w = world();
+    w.native.capable = false;
+    await inWorld(w, async (t) => {
+      const shield = t.run(() => useProtectedShield("A"));
+      await t.connect();
+      const asked = t.asked();
+      await t.pass(4 * TICK_MS);
+      assert.equal(shield()?.state, "not_available");
+      assert.equal(t.asked(), asked, "nothing to ask for meanwhile");
+      w.native.capable = true;
+      await t.pass(2 * TICK_MS);
+      assert.equal(shield()?.state, "protected");
+    });
+  });
+
+  // Control: keep the answers when the client ends, or take a late one.
+  it("a sign-out ends it: a late answer and the next client start anew", async () => {
+    const w = world();
+    let old: ReturnType<typeof serverSnapshotsOf>;
+    await inWorld(w, async (t) => {
+      const read = both(t);
+      await t.connect();
+      assert.deepEqual(read(), GREEN);
+      old = serverSnapshotsOf(w.client as never);
+      assert.equal(old!.store.pinAnswered("S"), true);
+    });
+    assert.equal(old!.store.pinAnswered("S"), false);
+    old!.store.setPinFacts("S", { conflicts: new Map(), ownerConflict: false });
+    assert.equal(old!.store.pinAnswered("S"), false);
+    const next = world();
+    next.native.answers = false;
+    await inWorld(next, async (t) => {
+      const read = both(t);
+      await t.connect();
+      assert.deepEqual(read(), CHECKING);
+    });
+  });
+
+  // Control: leave the snapshot out of the "Retry".
+  it("'Retry' asks the store again at once", async () => {
+    const w = world();
+    w.native.answers = false;
+    await inWorld(w, async (t) => {
+      const v = t.run(() => useProtectedServer("S"));
+      await t.connect();
+      w.native.answers = true;
+      await v.retryProtectedServerList();
+      await t.pass(1);
+      assert.deepEqual(v.shield()?.state, "protected");
+    });
+  });
+
+  // Control: any difference between the helper and the hook.
+  it("the send check is told what the box is told", async () => {
+    const w = world();
+    await inWorld(w, async (t) => {
+      const shield = t.run(() => useProtectedShield("A"));
+      await t.connect();
+      const sent = (id: string) =>
+        explainShield(
+          shieldInputsFromView(
+            w.bridge.protectedChannels.get(id),
+            {
+              serverProtected: true,
+              locallyPinned: true,
+              capable: true,
+              server: protectedShieldServer(w.client as never, id),
+            },
+            Date.now(),
+          ),
+        );
+      assert.equal(protectedShieldServer(w.client as never, "X"), undefined);
+      assert.equal(sent("A")?.state, "protected");
+      w.bridge.protectedChannels.set(
+        "A",
+        greenView("A", { server_bound: undefined }),
+      );
+      assert.equal(sent("A")?.cause, "not_compared");
+      assert.equal(shield()?.cause, "not_compared");
+    });
+  });
+});
+
+describe("a finished batch", () => {
+  const MINUTE = 60_000;
+  const batch = (over: Record<string, unknown> = {}) => ({
+    serverId: "S",
+    kind: "seats",
+    done: ["A", "B"],
+    waiting: [],
+    leftOut: [],
+    total: 2,
+    ...over,
+  });
+
+  // Control: never end it, or don't take it out of the storage.
+  it("goes a minute after it was first shown, for good", async () => {
+    const w = world();
+    await inWorld(w, async (t) => {
+      const p = batch();
+      w.stored.batch = p;
+      w.bridge.protectedServerBatches.set("S", p);
+      const v = t.run(() => useProtectedServer("S"));
+      await t.pass(MINUTE - 1);
+      assert.equal(v.protectedServerBatch(), p);
+      await t.pass(1);
+      assert.equal(v.protectedServerBatch(), undefined);
+      assert.deepEqual(w.calls, ["dismiss S"]);
+    });
+  });
+
+  // Control: count only the waiting ones, or only those left out.
+  it("one that is not finished stays", async () => {
+    const leftOut = [{ channelId: "B", why: "refused" }];
+    for (const over of [{ leftOut }, { waiting: ["B"] }, { done: [] }]) {
+      const w = world();
+      await inWorld(w, async (t) => {
+        const p = batch(over);
+        w.bridge.protectedServerBatches.set("S", p);
+        const v = t.run(() => useProtectedServer("S"));
+        await t.pass(5 * MINUTE);
+        assert.equal(v.protectedServerBatch(), p);
+        assert.deepEqual(w.calls, []);
+      });
+    }
+  });
+
+  // Control: end whatever is shown by then, or don't look at the stored one.
+  it("never takes another batch with it", async () => {
+    const w = world();
+    await inWorld(w, async (t) => {
+      const v = t.run(() => useProtectedServer("S"));
+      w.bridge.protectedServerBatches.set("S", batch());
+      await t.pass(MINUTE / 2);
+      const next = batch({ waiting: ["B"] });
+      w.bridge.protectedServerBatches.set("S", next);
+      await t.pass(MINUTE);
+      assert.equal(v.protectedServerBatch(), next);
+
+      // A new channel's result, in front of a batch with one left out
+      const failed = batch({ leftOut: [{ channelId: "B", why: "refused" }] });
+      w.stored.batch = failed;
+      w.bridge.protectedServerBatches.set("S", batch({ kind: "genesis" }));
+      await t.pass(MINUTE);
+      assert.equal(v.protectedServerBatch(), failed);
+      assert.deepEqual(w.calls, []);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The same with the real SDK client, which is told of channels by events
+// ---------------------------------------------------------------------------
+
+type Row = Record<string, unknown> & { _id: string };
+
+const row = (id: string, over: Record<string, unknown> = {}): Row => ({
+  _id: id,
+  channel_type: "TextChannel",
+  server: "S",
+  name: id,
+  ...over,
+});
+const TEXT = { protected: true };
+const VOICE = { voice: { e2ee_mode: "EncryptedOnly" }, no_text: true };
+
+/** A in S is encrypted, V a voice channel in order; `more` comes on top. */
+function sdkWorld(more: Row[] = [], listed: string[] = ["A", "V"]) {
+  const held = new Map<string, string>();
+  (globalThis as { localStorage?: unknown }).localStorage = {
+    get length() {
+      return held.size;
+    },
+    key: (i: number) => [...held.keys()][i] ?? null,
+    getItem: (k: string) => held.get(k) ?? null,
+    setItem: (k: string, v: string) => void held.set(k, v),
+  };
+  const client = new Client(
+    { autoReconnect: false, baseURL: "http://api" } as never,
+    { features: { autumn: {}, january: {} } } as never,
+  );
+  const fire = (event: Record<string, unknown>) =>
+    void client.events.emit("event", event as never);
+  const server = (id: string, channels: string[], over = {}) => ({
+    _id: id,
+    owner: "U",
+    name: id,
+    channels,
+    default_permissions: 0,
+    ...over,
+  });
+  fire({
+    type: "Ready",
+    users: [
+      {
+        _id: "ME",
+        username: "me",
+        discriminator: "0001",
+        relationship: "User",
+        online: true,
+      },
+    ],
+    servers: [server("S", listed, { protected_mode: true }), server("O", [])],
+    channels: [row("A", TEXT), row("V", VOICE), ...more],
+    members: [],
+    emojis: [],
+  });
+  const { bridge, calls, native, stored } = world();
+  client.e2ee = bridge as never;
+  const list = (channels: string[]) =>
+    fire({ type: "ServerUpdate", id: "S", data: { channels } });
+  return {
+    client,
+    bridge,
+    calls,
+    native,
+    stored,
+    fire,
+    list,
+    ready: () => void client.emit("ready"),
+  };
+}
+
+/** The server's shield, once its answer is there. */
+async function sdkShield(
+  w: ReturnType<typeof sdkWorld>,
+  act: () => void = () => {},
+) {
+  let got: ReturnType<HookView["shield"]> = null;
+  await inWorld(w, async (t) => {
+    const v = t.run(() => useProtectedServer("S"));
+    await t.connect();
+    act();
+    got = v.shield();
+  });
+  return got as ReturnType<HookView["shield"]>;
+}
+
+describe("useProtectedServer with the real channels of the client", () => {
+  const GREEN = { state: "protected", reason: null, channelIds: [] };
+  const red = (reason: string, id: string) => ({
+    state: "unverified",
+    reason,
+    channelIds: [id],
+  });
+
+  it("a server in order is green", async () => {
+    assert.deepEqual(await sdkShield(sdkWorld()), GREEN);
+  });
+
+  // Control: leave out `mislabelledChannels`, or the look at `serverId`.
+  it("a listed channel that names another server, or none, is red and named", async () => {
+    for (const channel of [
+      row("X", { ...VOICE, server: "O" }),
+      row("X", { ...TEXT, server: "O" }),
+      row("X", { ...VOICE, server: undefined }),
+      row("X", { channel_type: "Group", server: undefined, recipients: [] }),
+    ]) {
+      const listed = ["A", "V", "X"];
+      assert.deepEqual(
+        await sdkShield(sdkWorld([channel], listed)),
+        red("channel_conflict", "X"),
+        JSON.stringify(channel),
+      );
+      // Taken off the list again, or remembered by this device alone
+      const w = sdkWorld([channel], listed);
+      assert.deepEqual(
+        await sdkShield(w, () => w.list(["A", "V"])),
+        red("channel_conflict", "X"),
+      );
+      const known = sdkWorld([channel]);
+      known.client.protectedServers.setNative({
+        serverIds: ["S"],
+        channels: [["X", "S"]],
+      });
+      assert.deepEqual(await sdkShield(known), red("channel_conflict", "X"));
+    }
+    // Another server's channel is its own business
+    const other = row("X", { server: "O" });
+    assert.deepEqual(await sdkShield(sdkWorld([other])), GREEN);
+  });
+
+  // Control: leave out the channels the snapshot names.
+  it("the same when only the server's snapshot names it", async () => {
+    const w = sdkWorld([row("B", { ...TEXT, server: "O" })]);
+    assert.deepEqual(await sdkShield(w), red("channel_conflict", "B"));
+  });
+
+  // Control: leave out `unlistedChannels`.
+  it("a thread, a forum post, a forum or an announcement is red, listed or not", async () => {
+    const thread = { channel_type: "Thread", creator: "U" };
+    for (const channel of [
+      row("T", { ...thread, parent_channel: "A" }),
+      row("T", { ...thread, parent_channel: "F" }),
+      row("T", { channel_type: "Forum" }),
+      row("T", { ...TEXT, announcement: true }),
+      row("T"),
+    ]) {
+      assert.deepEqual(
+        await sdkShield(sdkWorld([channel])),
+        red("channel_not_protected", "T"),
+        JSON.stringify(channel),
+      );
+    }
+    const voice = row("T", { ...VOICE, voice: { e2ee_mode: "Open" } });
+    assert.deepEqual(
+      await sdkShield(sdkWorld([voice])),
+      red("voice_not_protected", "T"),
+    );
+  });
+
+  // Control: count every text channel, listed or not.
+  it("an unlisted channel in order changes nothing and is not enough", async () => {
+    const more = [row("B", TEXT), row("W", VOICE)];
+    assert.deepEqual(await sdkShield(sdkWorld(more)), GREEN);
+    const got = await sdkShield(sdkWorld([], ["V"]));
+    assert.deepEqual(
+      [got?.state, got?.reason],
+      ["checking", "no_text_channel"],
+    );
+  });
+
+  // Control: call every id that has no object yet a conflict.
+  it("a channel made or deleted never flashes red, in either order", async () => {
+    const all = ["A", "V", "N"];
+    const without = ["A", "V"];
+    for (const over of [TEXT, VOICE]) {
+      const w = sdkWorld();
+      const create = () => w.fire({ type: "ChannelCreate", ...row("N", over) });
+      const remove = () => w.fire({ type: "ChannelDelete", id: "N" });
+      const orders = [
+        [() => w.list(all), create, remove, () => w.list(without)],
+        [create, () => w.list(all), () => w.list(without), remove],
+      ];
+      await inWorld(w, async (t) => {
+        const v = t.run(() => useProtectedServer("S"));
+        await t.connect();
+        const seen: unknown[] = [];
+        t.run(() => createEffect(() => void seen.push(v.shield()?.state)));
+        for (const step of orders.flat()) {
+          step();
+          await t.settle();
+        }
+        assert.deepEqual(v.shield(), GREEN);
+        assert.ok(!seen.includes("unverified"), seen.join());
+        assert.ok(over === VOICE || seen.includes("checking"), seen.join());
+      });
+    }
+  });
+
+  // Control: call it a conflict.
+  it("a channel of which only the id is held is not known yet, not red", async () => {
+    const w = sdkWorld([], ["A", "V", "N"]);
+    w.client.options.partials = true;
+    assert.ok(w.client.channels.getOrPartial("N"));
+    assert.deepEqual(await sdkShield(w), {
+      state: "checking",
+      reason: "channel_loading",
+      channelIds: ["N"],
+    });
+  });
+});
+
+// Last: a refusal is remembered by the channel's id for five minutes
+describe("the state of a Protected server in its channels", () => {
+  const note = fn<(c: unknown, id: string, error: unknown) => boolean>(
+    "noteProtTankRefusal",
+  );
+  const REFUSED = { source: "server", type: "ProtTankFrozen" };
+
+  // Control: leave the server's state out of `explainShield`.
+  it("the box is closed and the channel is not green where nothing is taken", async () => {
+    for (const [state, box, cause] of [
+      ["grace", "enabled", "server_grace"],
+      ["ending", "enabled", "server_ending"],
+      ["frozen", "hidden", "server_frozen"],
+      ["expired", "hidden", "server_expired"],
+      ["terminated", "hidden", "server_terminated"],
+      ["later", "hidden", "server_unknown"],
+    ]) {
+      const w = world();
+      w.native.state = state;
+      await inWorld(w, async (t) => {
+        const a = t.run(() => useProtectedShield("A"));
+        const x = t.run(() => useProtectedShield("X"));
+        await t.connect();
+        assert.equal(a()?.cause, cause, state);
+        assert.equal(composerOf(a()), box, state);
+        assert.notEqual(a()?.state, "protected", state);
+        // Another server's channel is as it was
+        assert.equal(x()?.state, "protected", state);
+      });
+    }
+  });
+
+  // Control: don't ask for the server's state after a refusal.
+  it("a refused message closes the box, and the server is asked why", async () => {
+    const w = world();
+    await inWorld(w, async (t) => {
+      const a = t.run(() => useProtectedShield("A"));
+      await t.connect();
+      const before = t.asked();
+      w.native.state = "terminated";
+      assert.equal(note(w.client, "A", { type: "NotFound" }), false);
+      assert.equal(composerOf(a()), "enabled");
+      assert.equal(note(w.client, "A", REFUSED), true);
+      assert.equal(a()?.cause, "server_stopped");
+      assert.equal(composerOf(a()), "hidden");
+      await t.pass(TICK_MS);
+      assert.equal(a()?.cause, "server_terminated");
+      assert.equal(t.asked(), before + 1);
+      // A channel elsewhere: as before, and nobody is asked
+      assert.equal(note(w.client, "X", REFUSED), true);
+      await t.pass(TICK_MS);
+      assert.equal(t.asked(), before + 1);
+    });
   });
 });

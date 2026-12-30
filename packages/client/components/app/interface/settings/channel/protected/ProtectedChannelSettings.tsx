@@ -19,6 +19,7 @@ import { styled } from "styled-system/jsx";
 
 import { useClient } from "@revolt/client";
 import type { E2EEBridge } from "@revolt/client/e2ee";
+import { shownLabels } from "@revolt/client/protectedAccountName";
 import {
   errorUiCopy,
   noticeCopy,
@@ -43,6 +44,7 @@ import {
   seatReasonRequired,
   seatRemovalsWaiting,
 } from "@revolt/client/protectedSeatUiPolicy";
+import { namedAccount } from "@revolt/client/protectedServerCopy";
 import {
   type ProtectedErrorUi,
   protectedNoticeForError,
@@ -366,7 +368,7 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
     return s === null ? [] : editableSeatIds(s, removedIds());
   };
 
-  /** Display names for the refusal copy; null when not known here. */
+  /** Name and @username for a sentence; null when not known here. */
   function displayNames(userIds: readonly string[]): (string | null)[] {
     const c = client();
     return userIds.map((id) => {
@@ -374,7 +376,10 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
         server: props.channel.serverId,
         user: id,
       });
-      return member?.displayName ?? c.users.get(id)?.displayName ?? null;
+      const user = c.users.get(id);
+      return namedAccount(
+        shownLabels(member?.displayName ?? user?.displayName, user),
+      );
     });
   }
 
@@ -440,8 +445,11 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
     return protectedNoticeForError(err, { op: "owner" });
   }
 
-  /** Text for a failure; null for a native `Declined` (silent). */
-  function errorText(err: unknown): string | null {
+  /**
+   * Text for a failure; null for a native `Declined` (silent). `signing`: the
+   * step signs a list after a native dialog.
+   */
+  function errorText(err: unknown, signing = true): string | null {
     // The bridge's own refusal while a publish runs: say what it is.
     if (isClientReason(err, "publish_in_flight")) {
       return settingsCopy.publishInFlight();
@@ -469,7 +477,12 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
     // S2 D40: the reason section says it (with its input) while the stored
     // change waits for a reason; otherwise the notice says it here.
     if (seatReasonRequired(ui) && askReason()) return null;
-    return errorUiCopy(ui, { removedUserNames: displayNames, failure: err });
+    return errorUiCopy(ui, {
+      removedUserNames: displayNames,
+      signing,
+      failure: err,
+      sharedPool: props.channel.server?.protectedMode === true,
+    });
   }
 
   /**
@@ -621,7 +634,7 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
         channelId,
       );
     } catch (err) {
-      setError(errorText(err));
+      setError(errorText(err, false));
       return;
     } finally {
       setPending(null);
@@ -833,7 +846,7 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
       if (requested.has(id) || c.users.get(id)) continue;
       requested.add(id);
       c.users.fetch(id).catch(() => {
-        // the line reads "Unknown member"; nothing else depends on it
+        // the line reads "Unknown user"; nothing else depends on it
       });
     }
   });
@@ -900,7 +913,7 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
       );
       setNote(discardLine(outcome));
     } catch (err) {
-      setError(errorText(err));
+      setError(errorText(err, false));
     } finally {
       setPending(null);
     }
@@ -1118,7 +1131,7 @@ export function ProtectedChannelSettings(props: { channel: Channel }) {
 
   // ---- S2 local msgids, the seat picker's texts (catalog owed, L9) -------
 
-  const unknownMember = () => t`Unknown member`;
+  const unknownMember = () => t`Unknown user`;
   const waitingTitle = () => t`Removal waiting`;
   const finishLabel = () => t`Finish now`;
   const finishLine = () => t`Trying the removal again…`;

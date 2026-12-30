@@ -74,6 +74,8 @@ function protTankTabShown(
   client: Client | undefined,
 ): boolean {
   if (!client) return false;
+  // A Protected server is funded as a whole, never one channel of it
+  if (channel.server?.protectedMode) return false;
   // The upstream stoat-api config type has no `prot`
   const advert = (
     client.configuration?.features as { prot?: unknown } | undefined
@@ -120,6 +122,7 @@ const Config: SettingsConfiguration<Channel> = {
     const client = useClient();
 
     if (id?.startsWith("webhooks/")) {
+      if (channel.server?.protectedMode) return null;
       const webhook = client().channelWebhooks.get(id.substring(9));
       return <ViewWebhook webhook={webhook!} />;
     }
@@ -157,7 +160,9 @@ const Config: SettingsConfiguration<Channel> = {
             return null;
         }
       case "webhooks":
-        // The server refuses webhooks on protected channels (C13 note).
+        // The server refuses webhooks on protected channels (C13 note), and
+        // on every channel of a Protected server, voice channels too.
+        if (channel.server?.protectedMode) return null;
         return client().isProtectedChannel(channel.id) ? null : (
           <WebhooksList channel={channel} />
         );
@@ -225,6 +230,8 @@ const Config: SettingsConfiguration<Channel> = {
                 channel.type === "Forum" ||
                 // the server refuses webhooks on protected channels
                 client().isProtectedChannel(channel.id) ||
+                // and on every channel of a Protected server
+                channel.server?.protectedMode ||
                 (!channel.havePermission("ManageWebhooks") &&
                   import.meta.env.DEV),
               id: "webhooks",

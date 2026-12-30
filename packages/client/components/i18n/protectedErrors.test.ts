@@ -130,8 +130,9 @@ const {
 const translate = useError();
 
 const RESECURING = "Re-securing this channel…";
+/** One text for whoever reads it: the owner isn't told to wait for the owner. */
 const OWNER_DEVICE_LOST =
-  "The owner's signing device was signed out. Messages are paused until the owner signs in on another device.";
+  "Messages are paused until the owner restores this channel.";
 const REASON_REQUIRED =
   "This member is protected from removal without a reason. Add a reason to continue.";
 const OUTDATED = "Update Sloga to use this protected channel.";
@@ -252,10 +253,6 @@ test("E5 DeviceCapReached keeps the seat copy, never the capacity screen's", () 
 
 test("E6 the same text (msgid) as protectedCopy gives the protected UI", () => {
   const pairs: [unknown, string][] = [
-    [
-      { type: "ProtectedChannelResecuring", reason: "owner_device_lost" },
-      noticeCopy("owner_device_lost"),
-    ],
     [{ type: "ProtectedChannelResecuring" }, noticeCopy("resecuring")],
     [{ type: "RemovalReasonRequired" }, noticeCopy("removal_reason_required")],
     [
@@ -471,11 +468,13 @@ test("E12 S3 channel files: the protected UI's msgids, and nothing else moves", 
     [{ type: "ProtectedBlobInvalid" }, noticeCopy("files_send_failed")],
     [
       { type: "ProtectedStorageFull", used: 1, allowance: 2 },
-      noticeCopy("storage_full"),
+      // Without the channel at hand: true of a channel's own storage and of
+      // the one the channels of a Protected server share
+      "The file storage here is full.",
     ],
     [
       { type: "ProtectedStorageShareFull", used: 1, max_share: 2 },
-      noticeCopy("storage_share_full"),
+      "You've used your share of the file storage here.",
     ],
     [
       { type: "FeatureDisabled", feature: "protected_attachments" },

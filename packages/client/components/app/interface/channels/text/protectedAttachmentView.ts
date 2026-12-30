@@ -124,19 +124,26 @@ export function protectedFetchAllowed(
 }
 
 /** Why no file of the channel may be downloaded now. */
-export type FileHold = "not_ready" | "downloads_frozen" | "deleted";
+export type FileHold =
+  | "not_ready"
+  | "downloads_frozen"
+  | "deleted"
+  | "deleting";
 
 /**
  * Why files are not downloaded in a channel now, or null. A stopped tank has
  * its own lines (design 7.7.8); every other state is one calm line, whatever
- * it is: the channel's own banner says what is wrong.
+ * it is: the channel's own banner says what is wrong. In a Protected server
+ * (only there the shield has a cause) the state comes before the files go.
  */
 export function fileHold(i: {
   allowed: boolean;
-  shield: Pick<ShieldExplanation, "state" | "notice"> | null;
+  shield: Pick<ShieldExplanation, "state" | "notice" | "cause"> | null;
 }): FileHold | null {
   if (i.shield?.state === "frozen") {
-    return i.shield.notice === "tank_deleted" ? "deleted" : "downloads_frozen";
+    if (i.shield.cause === "server_terminated") return "deleting";
+    if (i.shield.notice !== "tank_deleted") return "downloads_frozen";
+    return i.shield.cause === undefined ? "deleted" : "deleting";
   }
   return i.allowed === true ? null : "not_ready";
 }
@@ -225,6 +232,10 @@ export function afterFetchError(error: unknown, now: number): FileWork {
   );
 }
 
+/** The server's own answer to a fetch: it has no such file. */
+const serverLacks = (work: FileWork): boolean =>
+  work.kind === "refused" && work.notice === "file_unavailable";
+
 /** Whether the row moved under the call, so its state is worth a re-check. */
 export function recheckAfter(error: unknown): boolean {
   const { code } = failureOf(error);
@@ -300,6 +311,8 @@ export function shownState(i: {
   if (state !== "pending" && state !== "unavailable") return state;
   if (attempt.work.kind === "busy") return "downloading";
   if (hold === "deleted") return hold;
+  // The server has already said that it lacks this very file
+  if (hold === "deleting") return serverLacks(attempt.work) ? "deleted" : hold;
   if (attempt.limited && !laterDay(attempt, i.now)) return "limited";
   if (state === "unavailable" && !attempt.limited) return state;
   if (hold !== null) return hold;
@@ -641,6 +654,7 @@ export function fileTone(state: ProtectedFileState): FileTone {
     case "not_ready":
     case "downloads_frozen":
     case "deleted":
+    case "deleting":
       return "quiet";
     case "malformed":
     case "conflict":

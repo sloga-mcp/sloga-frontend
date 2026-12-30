@@ -31,6 +31,7 @@ import {
   type TextEnvelopeVerdict,
   ADMIT_REFUSED_CAP,
   admitRefusalKey,
+  admitHasRoom,
   admitRefusedByNative,
   classifySendAnswer,
   classifySubmit,
@@ -1032,7 +1033,7 @@ test("S2 OR-5: a labels refetch never resubmits or drops the stage; a failed rea
   for (const r of [
     res(200, commits()),
     res(500),
-    res(503, { type: "DatabaseError" }),
+    res(500, { type: "DatabaseError" }),
     res(200, "<html>"),
     res(200, { commits: [{ epoch: 7 }] }),
   ]) {
@@ -2170,6 +2171,18 @@ test("S2 joinRefusal: DeviceCapReached 400 is device_cap; MlsCallFull 409 is gro
   assert.deepEqual(COMMIT_CAP_REFUSALS, ["DeviceCapReached", "MlsCallFull"]);
 });
 
+// Controls: `>` for `>=`; the cap counted over all users; 0 read as a cap.
+test("admitHasRoom: 100 leaves are full, a user's own cap counts only their leaves, 0 is unlimited", () => {
+  const of = (user_id: string, n: number) =>
+    Array.from({ length: n }, () => ({ user_id }));
+  assert.equal(admitHasRoom(of("a", 99), "b", 4), true);
+  assert.equal(admitHasRoom(of("a", 100), "b", 4), false);
+  assert.equal(admitHasRoom(of("a", 100), "b", 0), false);
+  assert.equal(admitHasRoom([...of("a", 9), ...of("b", 3)], "b", 4), true);
+  assert.equal(admitHasRoom([...of("a", 9), ...of("b", 4)], "b", 4), false);
+  assert.equal(admitHasRoom(of("b", 40), "b", 0), true);
+});
+
 test("S2 joinRefusal: native text_group_full is device_cap below the 100-leaf ceiling, else group_full", () => {
   assert.equal(MAX_TEXT_LEAVES, 100);
   const cases: [unknown, "device_cap" | "group_full"][] = [
@@ -2516,8 +2529,15 @@ test("FXJ storedJoinRequests: the live request shape (S1 strings, OR-6 generatio
   assert.equal("created_at" in s1, false);
 });
 
-test("FXJ STORED_ADMIT_REASONS: open, the 60 s refresh, start, event and manual; never a commit refresh", () => {
-  for (const r of ["open", "interval", "start", "event", "manual"] as const) {
+test("FXJ STORED_ADMIT_REASONS: open, the 60 s refresh, start, event, manual and a server's background pass; never a commit refresh", () => {
+  for (const r of [
+    "open",
+    "interval",
+    "start",
+    "event",
+    "manual",
+    "background",
+  ] as const) {
     assert.ok(STORED_ADMIT_REASONS.includes(r), r);
   }
   for (const r of [

@@ -12,6 +12,7 @@ import { beforeEach, test } from "node:test";
 
 import { TEXT_PROTOCOL } from "./protectedPlatform.ts";
 import { reasonRefusal } from "./protectedRemovalReasonPolicy.ts";
+import { AT } from "./protectedServerAnswers.testing.ts";
 import { protectedNoticeForError } from "./protectedShield.ts";
 import { textGroupId } from "./protectedTextIds.ts";
 import {
@@ -36,6 +37,7 @@ import {
   recoveryRunning,
   setHistory,
   setSeats,
+  withBatchChannels,
   settleRecovery,
   settleStoredChange,
   signOwnerDevices,
@@ -106,6 +108,12 @@ const listOf = (s: SignedSeatList, handovers: unknown[] = []) => ({
   handovers,
 });
 
+/** The server's answer to a list that isn't the next one. */
+const STALE_LIST = res(400, {
+  type: "FailedValidation",
+  error: "seat list version must be stored version + 1",
+});
+
 const seatsBody = (
   list: unknown,
   asOfEpoch: number | null = null,
@@ -114,11 +122,12 @@ const seatsBody = (
   list,
   as_of_epoch: asOfEpoch,
   as_of_group_id: asOfGroupId,
+  ...(asOfEpoch === null ? {} : { as_of_generation: 0 }),
   entitlement_device_cap: 5,
   slot_cap: 10,
-  device_cap: 5,
+  device_cap: list === null ? null : 5,
   seats_used: 1,
-  seats: [],
+  seats: [{ user_id: ME, seated_at: AT }],
   cooling: [],
 });
 
@@ -3963,7 +3972,7 @@ test("S4 protect R-W4-42 unticked: once the read-back shows the genesis landed, 
   // PUT and holds no list: a failed protect.
   _resetOwnerFlowsForTest();
   const foreign = historyServer({
-    protectPuts: [res(409, { type: "AlreadyProtected" })],
+    protectPuts: [res(400, { type: "InvalidOperation" })],
   });
   const f = verifyFails(foreign);
   await assert.rejects(protect(f.ops, f.port, CH, [BOB], 5, KEPT), {
@@ -5445,7 +5454,7 @@ function world(over: Partial<World> = {}): World {
               (w.group?.current_epoch as number | undefined) ?? null,
               (w.group?.group_id as string | undefined) ?? null,
             ),
-            as_of_generation: w.group?.generation ?? null,
+            as_of_generation: w.group?.generation,
           }),
         ) as Reply,
       [`GET ${GROUP_URL}`]: () =>
@@ -7268,7 +7277,7 @@ test("recovery: overtaken after the review, the owner is told that another devic
       : { kind: "other_device", deviceIds: [] };
     // Refused by the server because the other list was there first.
     const refused = world({
-      put: [{ landed: false, reply: res(409, { type: "Conflict" }) }],
+      put: [{ landed: false, reply: STALE_LIST }],
       over: { [RECOVER.preview]: notNeeded },
     });
     refused.over["GET seats"] = () => {
@@ -7316,7 +7325,7 @@ test("recovery: overtaken after the review, the owner is told that another devic
     // Signed in an earlier run, and refused when this one sent it again.
     const resumed = world({
       createFails: [{ source: "transport" }],
-      put: [{ landed: false, reply: res(409, { type: "Conflict" }) }],
+      put: [{ landed: false, reply: STALE_LIST }],
     });
     assert.deepEqual(await resumed.run(), { kind: "pending", why: "network" });
     resumed.over["GET seats"] = () => {
@@ -7718,4 +7727,159 @@ test("a stored change that can't be checked now stays stored, and the click ends
   });
   assert.equal(seats.calls.length, 0);
   assert.equal(seats.store.size, 1);
+});
+
+// ---- Whose list it is, before an owner's action verifies one ----
+
+type AskedPort = ProtectedTextPort & {
+  seatListServer?: NonNullable<ProtectedTextPort["seatListServer"]>;
+};
+
+/** `setSeats` over a held v1, with what the port says of its server. */
+function askingHarness(
+  server: AskedPort["seatListServer"],
+  over: Partial<Parameters<typeof harness>[0]> = {},
+) {
+  const h = harness({
+    routes: listRoutes(heldV1, nextV2, [res(200)]),
+    invoke: seatNative(nextV2),
+    ...over,
+  });
+  (h.port as AskedPort).seatListServer = server;
+  return h;
+}
+const verified = (h: Harness) =>
+  cmds(h, "e2ee_text_seat_list_verify").map((c) => {
+    const { serverId, ordinary } = c.args as Record<string, unknown>;
+    return { serverId, ordinary };
+  });
+
+// Control: verify at once with neither key, or never end the wait, and this
+// fails.
+test("an owner's action verifies a first list once its server is known, and fails if that never comes", async () => {
+  let asked = 0;
+  const h = askingHarness(() => (++asked <= 3 ? "not_yet" : { serverId: "P" }));
+  await setSeats(h.ops, h.port, CH, [ME, BOB], 5);
+  assert.deepEqual(h.sleeps, [500, 500, 500]);
+  assert.ok(verified(h).length > 0);
+  for (const v of verified(h)) {
+    assert.deepEqual(v, { serverId: "P", ordinary: undefined });
+  }
+  assert.equal(puts(h).length, 1);
+
+  _resetOwnerFlowsForTest();
+  // The harness ends a wait without a limit
+  const never = askingHarness(() => "not_yet", { sleepRejectsAfter: 50 });
+  await assert.rejects(setSeats(never.ops, never.port, CH, [ME, BOB], 5), {
+    source: "client",
+    reason: "server_not_known",
+  });
+  assert.equal(never.sleeps.length, 20);
+  assert.deepEqual(verified(never), []);
+  assert.equal(signArgs(never).length, 0);
+  assert.equal(puts(never).length, 0);
+});
+
+// Control: wait for the server of a list that is held already, and this
+// fails.
+test("a list already held is verified without waiting, for no server by name", async () => {
+  const h = askingHarness(() => "not_yet", {
+    state: {
+      native: {
+        ...nativeState([{ user_id: ME, device_id: MY_DEV }]),
+        seat_list: { version: 1 },
+      } as unknown as ManagerState["native"],
+    },
+  });
+  await setSeats(h.ops, h.port, CH, [ME, BOB], 5);
+  assert.deepEqual(h.sleeps, []);
+  assert.deepEqual(verified(h)[0], { serverId: undefined, ordinary: undefined });
+  assert.equal(puts(h).length, 1);
+});
+
+// Control: drop the conflict check of `listServer`, or ask it only once
+// before the wait, and this fails.
+test("while servers disagree about a channel an owner's action verifies and signs nothing", async () => {
+  for (const after of [0, 2]) {
+    _resetOwnerFlowsForTest();
+    let asked = 0;
+    const h = askingHarness(() => "not_yet");
+    h.port.serverConflict = () => asked++ >= after;
+    await assert.rejects(setSeats(h.ops, h.port, CH, [ME, BOB], 5), {
+      source: "client",
+      reason: "server_conflict",
+    });
+    assert.equal(h.sleeps.length, after);
+    assert.deepEqual(verified(h), []);
+    assert.equal(signArgs(h).length, 0);
+    assert.equal(puts(h).length, 0);
+  }
+});
+
+// ---- A reason for a stored list the server wants one for ----
+
+// Control: pass no reason, or leave the lists of owner devices out, and this
+// fails.
+test("a batch's reason goes with a stored list that needs one, by either call, and stays with it", async () => {
+  const server = { reason: null };
+  for (const [label, entry, want] of [
+    ["seats of a batch", { server }, "why"],
+    ["owner devices of a batch", { server, ownerDevices: true }, "why"],
+    ["a reason that was refused", { server: { reason: "too long" } }, "why"],
+    ["one channel's seats", {}, "why"],
+    // Never another flow's reason
+    ["one channel's owner devices", { ownerDevices: true }, undefined],
+  ] as const) {
+    for (const call of ["base", "sendStored"] as const) {
+      _resetOwnerFlowsForTest();
+      const h = harness({
+        routes: listRoutes(heldV1, nextV2, [res(200)]),
+        invoke: seatNative(nextV2),
+      });
+      const key = publishStoreKey(ME, CH);
+      h.store.set(
+        key,
+        JSON.stringify({
+          v: 1,
+          op: "seats",
+          signed: nextV2,
+          answer: "refused",
+          reasonRequired: true,
+          ...entry,
+        }),
+      );
+      await withBatchChannels(h.ops, h.port, [CH], async ([c]) => {
+        await c[call]("why");
+      });
+      const where = `${label}, ${call}`;
+      assert.equal(puts(h).length, 1, where);
+      const { headers } = puts(h)[0] as { headers?: Record<string, string> };
+      assert.equal(headers?.["X-Audit-Log-Reason"], want, where);
+      if ("server" in entry) {
+        const kept = JSON.parse(h.storeAtPut[0] ?? "null");
+        assert.equal(kept.server.reason, "why", where);
+      }
+    }
+  }
+  // One that was not refused for its reason keeps its own
+  _resetOwnerFlowsForTest();
+  const h = harness({
+    routes: listRoutes(heldV1, nextV2, [res(200)]),
+    invoke: seatNative(nextV2),
+  });
+  h.store.set(
+    publishStoreKey(ME, CH),
+    JSON.stringify({
+      v: 1,
+      op: "seats",
+      signed: nextV2,
+      answer: "sent",
+      server: { reason: "first" },
+    }),
+  );
+  await withBatchChannels(h.ops, h.port, [CH], async ([c]) => {
+    await c.base("why");
+  });
+  const [put] = puts(h) as { headers?: Record<string, string> }[];
+  assert.equal(put.headers?.["X-Audit-Log-Reason"], "first");
 });

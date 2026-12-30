@@ -33,6 +33,8 @@ import { AuditLogPage } from "./server/auditLog/AuditLogPage";
 import { ListServerBans } from "./server/bans/ListBans";
 import { EmojiList } from "./server/emojis/EmojiList";
 import { ListServerInvites } from "./server/invites/ListServerInvites";
+import { ProtectedServerPage } from "./server/protected/ProtectedServerPage";
+import { serverPageShown } from "./server/protected/protectedServerView";
 import { ServerRoleEditor } from "./server/roles/ServerRoleEditor";
 import { ServerRoleOverview } from "./server/roles/ServerRoleOverview";
 import { SoundboardList } from "./server/soundboard/SoundboardList";
@@ -91,7 +93,8 @@ const Config: SettingsConfiguration<Server> = {
       case "soundboard":
         return <SoundboardList server={server} />;
       case "apps":
-        return <AppsList server={server} />;
+        // A Protected server takes no bots
+        return serverPageShown(server) ? null : <AppsList server={server} />;
       case "roles":
         return <ServerRoleOverview context={server} />;
       case "invites":
@@ -103,6 +106,9 @@ const Config: SettingsConfiguration<Server> = {
       case "protected_channels":
         // S2-D42: the page re-checks the owner itself.
         return <ProtectedChannels server={server} />;
+      case "protected_server":
+        // The page checks the server and the owner itself.
+        return <ProtectedServerPage server={server} />;
 
       default:
         return null;
@@ -155,8 +161,10 @@ const Config: SettingsConfiguration<Server> = {
           ],
         },
         {
-          // Matches the backend gate on POST /bots/<id>/invite.
-          hidden: !server.havePermission("ManageServer"),
+          // Matches the backend gate on POST /bots/<id>/invite, which refuses
+          // every bot in a Protected server.
+          hidden:
+            !server.havePermission("ManageServer") || serverPageShown(server),
           title: <Trans>Apps</Trans>,
           entries: [
             {
@@ -208,26 +216,39 @@ const Config: SettingsConfiguration<Server> = {
             },
           ],
         },
-        {
-          // S2-D42: the server owner only, once a channel is protected.
-          hidden: !protectedChannelsEntryShown({
-            ownerId: server.ownerId,
-            selfId: user()?.id,
-            protectedCount: server.channels.filter((channel) =>
-              client().isProtectedChannel(channel.id),
-            ).length,
-          }),
-          title: <Trans>Protected channels</Trans>,
-          entries: [
-            {
-              id: "protected_channels",
-              icon: <BiSolidLock size={20} />,
+        // A Protected server has a page of its own instead
+        serverPageShown(server)
+          ? {
+              title: <Trans>Protected server</Trans>,
+              entries: [
+                {
+                  id: "protected_server",
+                  icon: <BiSolidLock size={20} />,
+                  title: <Trans>Protected server</Trans>,
+                },
+              ],
+            }
+          : {
+              // S2-D42: the server owner only, once a channel is protected.
+              hidden: !protectedChannelsEntryShown({
+                ownerId: server.ownerId,
+                selfId: user()?.id,
+                protectedCount: server.channels.filter((channel) =>
+                  client().isProtectedChannel(channel.id),
+                ).length,
+              }),
               title: <Trans>Protected channels</Trans>,
+              entries: [
+                {
+                  id: "protected_channels",
+                  icon: <BiSolidLock size={20} />,
+                  title: <Trans>Protected channels</Trans>,
+                },
+              ],
             },
-          ],
-        },
         {
-          hidden: !(server.ownerId === user()?.id),
+          // The page of a Protected server has its own, with what goes
+          hidden: !(server.ownerId === user()?.id) || serverPageShown(server),
           entries: [
             {
               icon: (

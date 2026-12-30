@@ -99,6 +99,11 @@ export function DraftMessage(props: Props) {
   const client = useClient();
   const errorWords = useError();
   const userInfo = () => userInformation(user(), props.channel.server?.member);
+  /** The channel is this account's own: the owner's words. */
+  const ownerUser = () => {
+    const self = client()?.user?.id;
+    return self !== undefined && props.channel.server?.ownerId === self;
+  };
 
   /**
    * Why the last send failed, in words. Markers are swapped for translated
@@ -531,7 +536,16 @@ export function DraftMessage(props: Props) {
           <SendError>
             {props.draft.filesLost && kind() !== "maybe_unsent"
               ? t`This message can't be sent. Its files are no longer on this device.`
-              : noticeCopy(kind(), props.draft.protectedNoticeMax ?? null)}
+              : noticeCopy(
+                  kind(),
+                  props.draft.protectedNoticeMax ?? null,
+                  null,
+                  null,
+                  {
+                    sharedPool: props.channel.inPinnedServer,
+                    ownerUser: ownerUser(),
+                  },
+                )}
           </SendError>
         )}
       </Show>

@@ -44,7 +44,9 @@ export const ENCRYPTED_ONLY_BLOCKED_ERROR_NAME = "EncryptedOnlyBlockedError";
  * `sender`, `recipient`, `group`, `member` or `dm` as `side`; the app's
  * guard gives `sender`, `recipient`, `group`, `setup`, `open-app` or `dm` as
  * `reason`. `dm`: the direct message is marked encrypted and the write did
- * not come from a device where encryption is set up.
+ * not come from a device where encryption is set up. `protected-server`: the
+ * channel is in a server this device holds as Protected. `server-checking`:
+ * which servers those are is not read yet.
  */
 export type EncryptionRequiredSide =
   | "sender"
@@ -53,7 +55,9 @@ export type EncryptionRequiredSide =
   | "member"
   | "setup"
   | "open-app"
-  | "dm";
+  | "dm"
+  | "protected-server"
+  | "server-checking";
 
 export const ENCRYPTION_REQUIRED_SIDES: readonly EncryptionRequiredSide[] = [
   "sender",
@@ -63,6 +67,8 @@ export const ENCRYPTION_REQUIRED_SIDES: readonly EncryptionRequiredSide[] = [
   "setup",
   "open-app",
   "dm",
+  "protected-server",
+  "server-checking",
 ];
 
 /**

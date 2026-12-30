@@ -49,6 +49,7 @@ import { test } from "node:test";
 import type { Message } from "stoat.js";
 import type { EncryptedPayload as SdkEncryptedPayload } from "stoat.js/lib/lib/protected";
 
+import { PROTECTED_SERVER_HEADERS } from "../../../stoat.js/src/lib/protectedServer.ts";
 import type { BackupBundle, RestoreReport } from "./e2ee.ts";
 import {
   type ChannelPrepared,
@@ -171,6 +172,7 @@ const COMMANDS = fixture<{
   s4_input_default: Record<string, string[]>;
   recovery_commands: string[];
   recovery_state_fields: string[];
+  server_fields: Record<string, string[]>;
 }>("native-text-commands.json");
 
 const ERRORS = fixture<{
@@ -181,6 +183,7 @@ const ERRORS = fixture<{
   s4_appended: string[];
   s3_appended: string[];
   recovery_appended: string[];
+  server_appended: string[];
   s3_source: Required<Source>;
   design_8_4_rows: string[];
   design_8_4_existing: string[];
@@ -610,16 +613,32 @@ test("S3: the file command keys equal the native parameters; no key, ref or dige
 test("NATIVE_ERROR_TAGS equals the native Error enum, in order", () => {
   assert.ok(ERRORS.error_enum.length >= 60);
   assert.equal(new Set(ERRORS.error_enum).size, ERRORS.error_enum.length);
-  // The pinned enum, then what S3 and then owner recovery appended to it (the
-  // transfer and send tags between those two are tables of their own).
+  // The pinned enum, then what S3, owner recovery and then the Protected
+  // servers appended to it (the transfer and send tags are tables of their
+  // own).
   assert.deepEqual(
     [...NATIVE_ERROR_TAGS],
     [
       ...ERRORS.error_enum,
       ...ERRORS.s3_appended,
       ...ERRORS.recovery_appended,
+      ...ERRORS.server_appended,
     ],
   );
+});
+
+// Control: name either tag in TEXT_NATIVE_ERROR_TAGS and this fails.
+test("Protected servers: two appended tags, neither a text-plane tag", () => {
+  assert.deepEqual(ERRORS.server_appended, [
+    "server_owner_mismatch",
+    "server_binding_conflict",
+  ]);
+  // No list outside a Protected server raises them, so every mapping keeps
+  // its closed default for them.
+  for (const t of ERRORS.server_appended) {
+    assert.ok(has(NATIVE_ERROR_TAGS, t), t);
+    assert.equal(has(TEXT_NATIVE_ERROR_TAGS, t), false, t);
+  }
 });
 
 test("owner recovery: nine appended tags, each a text-plane tag; five commands in the shells' order", () => {
@@ -1200,9 +1219,13 @@ test("S2 + S4: the three appended tags close the pinned enum, in native order", 
   assert.deepEqual(ERRORS.s4_appended, ["history_link_invalid"]);
   const appended = [...ERRORS.s2_appended, ...ERRORS.s4_appended];
   assert.deepEqual(ERRORS.error_enum.slice(-3), appended);
-  // S3's four follow them, then owner recovery's nine.
+  // S3's four follow them, then owner recovery's nine and the Protected
+  // servers' two.
   assert.equal(ERRORS.s3_appended.length, 4);
-  const after = ERRORS.s3_appended.length + ERRORS.recovery_appended.length;
+  const after =
+    ERRORS.s3_appended.length +
+    ERRORS.recovery_appended.length +
+    ERRORS.server_appended.length;
   assert.deepEqual(NATIVE_ERROR_TAGS.slice(-3 - after, -after), appended);
   assert.equal(
     NATIVE_ERROR_TAGS[NATIVE_ERROR_TAGS.length - 4 - after],
@@ -1391,8 +1414,9 @@ const S4_STRUCTS: {
       seat_list_adopted: true,
       owner_notice: true,
       history_link: true,
+      server_changed: true,
     },
-    { owner_notice: true, history_link: true },
+    { owner_notice: true, history_link: true, server_changed: true },
   ],
   TextDecrypted: [
     {
@@ -1437,6 +1461,9 @@ const S4_STRUCTS: {
       recovery_pending: true,
       boundary_unchecked: true,
       staged_groups: true,
+      server_bound: true,
+      server_ordinary: true,
+      owner_signer: true,
     },
     {
       owner_alert: true,
@@ -1448,6 +1475,9 @@ const S4_STRUCTS: {
       recovery_pending: true,
       boundary_unchecked: true,
       staged_groups: true,
+      server_bound: true,
+      server_ordinary: true,
+      owner_signer: true,
     },
   ],
   HistoryFloor: [{ group_id: true, epoch: true, stopped: true }, {}],
@@ -1538,9 +1568,14 @@ const S4_STRUCTS: {
   ],
 };
 
-/** The optional fields owner recovery appended to the pinned channel state. */
-const addedByRecovery = (name: string): string[] =>
-  name === "TextChannelState" ? COMMANDS.recovery_state_fields : [];
+/**
+ * The optional fields appended to the pinned shapes since: owner recovery's to
+ * the channel state, the Protected servers' to it and to the outcome.
+ */
+const addedByRecovery = (name: string): string[] => [
+  ...(name === "TextChannelState" ? COMMANDS.recovery_state_fields : []),
+  ...(COMMANDS.server_fields[name] ?? []),
+];
 
 /** The argument structs: a caller may leave out what native defaults. */
 const S4_INPUT_STRUCTS = ["HistoryProbe", "HistoryImportStep"];
@@ -1835,8 +1870,9 @@ function liftTextApi(status = 200, text = "{}") {
   const bridge = new Function(
     "client",
     "fetch",
+    "PROTECTED_SERVER_HEADERS",
     `${stripTypeScriptTypes(ts)}\nreturn new Bridge(client);`,
-  )(client, fakeFetch) as { textApi: TextApi };
+  )(client, fakeFetch, PROTECTED_SERVER_HEADERS) as { textApi: TextApi };
   return { textApi: bridge.textApi.bind(bridge), calls };
 }
 
@@ -1917,6 +1953,18 @@ test("textApi: only the audit-log header is added; the request is otherwise unch
     status: 409,
     resetAfterMs: null,
     body: { type: "Conflict" },
+  });
+
+  // A list for a channel of a Protected server says so
+  const server = liftTextApi();
+  await server.textApi("PUT", "/channels/C1/seats", { x: 1 }, undefined, {
+    [REASON]: "",
+    "X-Protected-Server": "1",
+  });
+  assert.deepEqual(server.calls[0].init.headers, {
+    [AUTH[0]]: AUTH[1],
+    "Content-Type": "application/json",
+    "X-Protected-Server": "1",
   });
 
   // Without headers: exactly the S1 request.

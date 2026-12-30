@@ -145,6 +145,14 @@
 // 1 chunkedFetchCancel + 1 chunkedSave + 1 networkMetered + 11 largeSend +
 // 2 engineUpload + 1 engineUploadCancel + 3 uploadUpkeep + 54 out.
 //
+// Protected servers add five names (`TEXT_SERVER_COMMANDS` in
+// protectedServerTypes.ts), all `.out`: iOS has no encrypted text channels.
+// The page does ask for the capability and the map here, and reads the
+// rejection as "an older app", which has no list of such servers.
+// 161 = 47 generic + 2 native + 22 call + 8 dedicated + 3 chunkedFetch +
+// 1 chunkedFetchCancel + 1 chunkedSave + 1 networkMetered + 11 largeSend +
+// 2 engineUpload + 1 engineUploadCancel + 3 uploadUpkeep + 59 out.
+//
 // e2ee_recovery_* (context/create/rotate/restore/finish) are NOT here: no FE
 // file sends them (only the desktop recovery window does). They are unknown
 // names, so `route(for:)` answers `.out` for them anyway.
@@ -346,7 +354,7 @@ enum E2eeCommands {
         ("e2ee_attachment_upload_limits", .uploadUpkeep),
         ("e2ee_attachment_owed_flush", .uploadUpkeep),
 
-        // Out (54): desktop-only. `call` rejects invalid_argument{field:"name"}.
+        // Out (59): desktop-only. `call` rejects invalid_argument{field:"name"}.
         // Desktop binary attachment path (iOS moves ciphertext natively)
         ("e2ee_attachment_ciphertext", .out),
         ("e2ee_attachment_store", .out),
@@ -410,6 +418,12 @@ enum E2eeCommands {
         ("e2ee_text_seat_list_recover_abandon", .out),
         ("e2ee_text_seat_list_recover_cancel", .out),
         ("e2ee_text_recovery_capability", .out),
+        // Protected servers: desktop and Android only
+        ("e2ee_text_server_capability", .out),
+        ("e2ee_text_server_pin", .out),
+        ("e2ee_text_server_map", .out),
+        ("e2ee_text_server_seats_sign", .out),
+        ("e2ee_text_server_owner_confirm", .out),
     ]
 
     /// The dedicated plugin methods (D5), in this order, `call` excluded.
@@ -444,7 +458,7 @@ enum E2eeCommands {
     static let engineUploadCancelCount = 1
     static let uploadUpkeepCount = 3
     /// Desktop-only FE names in the table; tests pin it with the others.
-    static let outCount = 54
+    static let outCount = 59
 
     // Built once. A duplicate name keeps its FIRST entry rather than
     // trapping: a crash here would be reachable from any webview message,

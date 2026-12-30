@@ -4136,7 +4136,11 @@ test("S3 429: seconds in InSlowmode, milliseconds in the rate limiter's body", (
   for (const op of ["upload", "download", "send"] as const) {
     assert.deepEqual(
       retry(server("InSlowmode", { retry_after: 32_155 }, 429), op),
-      ["files_retry_later", 32_155, "InSlowmode"],
+      [
+        op === "download" ? "downloads_used_up" : "files_retry_later",
+        32_155,
+        "InSlowmode",
+      ],
       op,
     );
     // rounded up, so never sooner than the server said
@@ -4263,6 +4267,9 @@ test("S3 the bridge's ProtectedAttachmentError: every code, per direction, by na
     max({ code: "rate_limited", retryAfterMs }, "download");
   assert.deepEqual(wait(32_155_000), ["files_retry_later", 32_155]);
   assert.deepEqual(wait(1_001), ["files_retry_later", 2]);
+  const daily = { code: "rate_limited", retryAfterMs: 1_001, daily: true };
+  assert.deepEqual(max(daily, "download"), ["downloads_used_up", 2]);
+  assert.deepEqual(max(daily, "upload"), ["files_retry_later", 2]);
   for (const bad of [0, -1, Number.NaN, Infinity, "5", undefined, 1e15]) {
     assert.deepEqual(wait(bad), ["files_retry_later", null], String(bad));
   }

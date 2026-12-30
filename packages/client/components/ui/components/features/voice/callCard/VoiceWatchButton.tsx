@@ -35,7 +35,7 @@ export function VoiceWatchButton(props: { size: "xs" | "sm" }) {
     return ch.havePermission("UseWatchTogether");
   };
   const inputs = () => ({
-    enabled: CONFIGURATION.ENABLE_WATCH_TOGETHER,
+    enabled: CONFIGURATION.ENABLE_WATCH_TOGETHER && !voice.callInPinnedServer(),
     connected: voice.state() === "CONNECTED",
     hasPermission: hasPermission(),
     hasSession: !!watch.session(),

@@ -138,13 +138,15 @@ export function HappeningNow() {
   /**
    * Whether Join may connect straight away. A DM or group call opens the
    * conversation instead, and so does a channel behind a gate, one the
-   * viewer may not join, or one whose last join was refused.
+   * viewer may not join, one whose last join was refused, or any while this
+   * device doesn't know yet which servers are protected.
    */
   const canJoin = (channel: Channel) =>
     !!channel.serverId &&
     !!channel.havePermission("Connect") &&
     !gated(channel) &&
-    !voice?.joinBlocked(channel);
+    !voice?.joinBlocked(channel) &&
+    !voice?.joinWaitsForServers(channel);
 
   return (
     <Panel aria-labelledby="home-happening-title">

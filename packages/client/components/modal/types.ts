@@ -351,9 +351,11 @@ export type Modals =
        * call roster panel: use call-context fallback copy and HIDE the
        * DM-only "turn off encryption for this conversation" button (which
        * no-ops without a DM channel and is dangerously adjacent to the call
-       * downgrade). Default (undefined) = the DM verification entry point.
+       * downgrade). `"server"` = a Protected server's pages: no such button
+       * either, and words for someone no device is known of yet. Default
+       * (undefined) = the DM verification entry point.
        */
-      context?: "call";
+      context?: "call" | "server";
     }
   | {
       type: "e2ee_enable_group";

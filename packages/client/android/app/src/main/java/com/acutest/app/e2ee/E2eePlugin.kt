@@ -896,9 +896,10 @@ internal fun keyguardBlocks(locked: Boolean?): Boolean = locked != false
  *    `acceptIdentityChange`, the recovery-code flows `backupCreate` /
  *    `backupRotate` / `backupRestore`, and `splitBegin` (make this install
  *    a separate device; `call()` refuses `e2ee_split_begin` by name).
- *  - The five protected-text dialog commands `textSeatListSign` /
+ *  - The seven protected-text dialog commands `textSeatListSign` /
  *    `textOwnerConfirmChange` / `textOwnerHandoverSign` /
- *    `textAuthoritySign` (S2) / `textSeatListRecoverCommit`, whose gate is
+ *    `textAuthoritySign` (S2) / `textSeatListRecoverCommit` /
+ *    `textServerOwnerConfirm` / `textServerSeatsSign`, whose gate is
  *    in Rust: the native method runs the whole flow and asks
  *    [TextConfirmDialog] only when the user must answer.
  *  - `textCapability`, the webview's probe of the protected-text plane.
@@ -1641,6 +1642,11 @@ class E2eePlugin : Plugin() {
                     resolveText(call) { engine.textSeatListRecoverAbandon(it) }
                 "e2ee_text_seat_list_recover_cancel" ->
                     resolveText(call) { engine.textSeatListRecoverCancel() }
+                // Protected servers: the three commands that ask nothing. The
+                // capability takes no argument and opens no store.
+                "e2ee_text_server_pin" -> resolveText(call) { engine.textServerPin(it) }
+                "e2ee_text_server_map" -> resolveText(call) { engine.textServerMap(it) }
+                "e2ee_text_server_capability" -> resolveText(call) { engine.textServerCapability() }
                 // NOT here by design:
                 // the other eight file commands of protected channels: the
                 // bytes, the blob ids and the fetch state stay native (the
@@ -1648,12 +1654,15 @@ class E2eePlugin : Plugin() {
                 // below), render is the WebView interceptor's, and Android has
                 // no export;
                 // e2ee_text_seat_list_sign, e2ee_text_owner_confirm_change,
-                // e2ee_text_owner_handover_sign, e2ee_text_authority_sign and
-                // e2ee_text_seat_list_recover_commit
+                // e2ee_text_owner_handover_sign, e2ee_text_authority_sign,
+                // e2ee_text_seat_list_recover_commit,
+                // e2ee_text_server_owner_confirm and
+                // e2ee_text_server_seats_sign
                 // (each may need a native dialog the Rust flow asks for, and
-                // the last two always do: the dedicated textSeatListSign /
+                // the last four always do: the dedicated textSeatListSign /
                 // textOwnerConfirmChange / textOwnerHandoverSign /
-                // textAuthoritySign / textSeatListRecoverCommit methods
+                // textAuthoritySign / textSeatListRecoverCommit /
+                // textServerOwnerConfirm / textServerSeatsSign methods
                 // below); e2ee_mark_verified +
                 // e2ee_accept_identity_change (they raise how far this device
                 // trusts a peer's keys: "verified by you", or a new key that
@@ -3055,7 +3064,7 @@ class E2eePlugin : Plugin() {
         splitDialog = null
         // Protected-text dialogs: the flag first, so a dialog runnable still
         // queued behind this one finds it and never shows; then every open
-        // one, whose dismiss answers Declined to the worker waiting on it.
+        // one, whose dismiss lets go of the worker waiting on it, unanswered.
         textDialogs.destroyed = true
         textDialogs.dismissAll()
         // A running download or save goes on; its events go to the next
@@ -3068,8 +3077,9 @@ class E2eePlugin : Plugin() {
     // Protected channels: the text plane's dialog commands (S7 D2/D3)
     //
     // `e2ee_text_seat_list_sign`, `e2ee_text_owner_confirm_change`,
-    // `e2ee_text_owner_handover_sign`, (S2) `e2ee_text_authority_sign` and
-    // `e2ee_text_seat_list_recover_commit` (which asks once per page, one
+    // `e2ee_text_owner_handover_sign`, (S2) `e2ee_text_authority_sign`,
+    // `e2ee_text_seat_list_recover_commit`, `e2ee_text_server_owner_confirm`
+    // and `e2ee_text_server_seats_sign` (the last three ask once per page, one
     // dialog after another, under one hold of the slot)
     // are gated in RUST: each native method runs the whole flow (preview,
     // decline lockout, the core's copy, the
@@ -3184,6 +3194,30 @@ class E2eePlugin : Plugin() {
             requireOwnerRecovery()
             engine().textSeatListRecoverCommit(args, confirm)
         }
+    }
+
+    /**
+     * Accept a new device of a Protected server's owner:
+     * `e2ee_text_server_owner_confirm`. Always asks, once per page, and only
+     * the last page accepts; a decline on any page accepts nothing. Core may
+     * ask first whether to compare safety codes: yes there resolves with
+     * `compare_first` and accepts nothing, and closing that question goes on
+     * to the pages. Resolves `{json}` (`ServerOwnerAnswer`).
+     */
+    @PluginMethod
+    fun textServerOwnerConfirm(call: PluginCall) {
+        runTextDialog(call) { args, confirm -> engine().textServerOwnerConfirm(args, confirm) }
+    }
+
+    /**
+     * Sign the lists of many channels of a Protected server, all or none:
+     * `e2ee_text_server_seats_sign`. Always asks, once per page, and only the
+     * last page signs; a decline on any page signs nothing. Resolves
+     * `{json}` (`ServerSigned[]`).
+     */
+    @PluginMethod
+    fun textServerSeatsSign(call: PluginCall) {
+        runTextDialog(call) { args, confirm -> engine().textServerSeatsSign(args, confirm) }
     }
 
     /**

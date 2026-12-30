@@ -42,6 +42,8 @@ export function AddBotModal(props: DialogProps & Modals & { type: "add_bot" }) {
     return [
       ...instance.servers
         .filter((server) => server.havePermission("ManageServer"))
+        // A Protected server takes no bots
+        .filter((server) => !server.protectedMode)
         // this won't always work, but we might as well try:
         .filter((server) => !server.getMember(props.invite.id)),
       ...instance.channels

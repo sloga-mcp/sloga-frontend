@@ -15,14 +15,16 @@
 //  S2  the row reads the shield through `useProtectedShield` only: no
 //      `useProtectedChannelOpen` and no other protected request here;
 //  S3  the shield is the FIRST match of the row's glyph `<Switch>` (so it
-//      takes the `edit` glyph's place), with `shieldLabel` as its title;
+//      takes the `edit` glyph's place), with `channelStateLabel` as its title,
+//      the name the channel's own label has ("Checking" where nothing is
+//      known to be wrong; it said "Re-securing" there before);
 //  S4  the tint is fed the row's own `attentionState()` and lands as an
 //      inline colour on the name only (no `--color` write in the row);
 //  S5  the custom icon and the password lock are unchanged;
 //  S6  blank-page traps: no `styled(<Component>` and the shield icon is
 //      imported by file path;
 //  S7  every shield state has a row decision here (a new state without one
-//      is red), and the row reads only `state` from the shield and never
+//      is red), and the row reads only `state` and `cause` and never
 //      names or compares a state: every arm lives in the exhaustive
 //      `shieldPresentation` / `shieldLabel` / `ProtectedShieldIcon` (S2);
 //  S8  capacity (S2 D35) shows the neutral shield and never tints the name.
@@ -210,7 +212,10 @@ describe("ServerSidebar Protected channel row (lane C2)", () => {
     assert.match(first, /^<Match when=\{protectedState\(\)\}>/);
     assert.match(first, /<ProtectedShieldIcon\b/);
     assert.match(first, /state=\{state\(\)\}/);
-    assert.match(first, /title=\{shieldLabel\(state\(\)\)\}/);
+    assert.match(
+      first,
+      /title=\{channelStateLabel\(state\(\), protectedCause\(\)\)\}/,
+    );
     assert.match(
       ENTRY,
       /const protectedState = \(\) => protectedShield\(\)\?\.state;/,
@@ -288,12 +293,16 @@ describe("ServerSidebar Protected channel row (lane C2)", () => {
       "the row compares a shield state",
     );
     assert.doesNotMatch(CODE, /\bswitch\s*\(\s*(?:protectedState|state)\b/);
-    // The shield is read once, for its state only: no notice, explanation
-    // or id reaches the row.
+    // The shield is read for its state and its cause only: no notice,
+    // explanation or id reaches the row.
     assert.equal(
       (CODE.match(/\bprotectedShield\(\)/g) ?? []).length,
-      1,
-      "the row reads the shield more than once",
+      2,
+      "the row reads the shield for something else",
+    );
+    assert.match(
+      ENTRY,
+      /const protectedCause = \(\) => protectedShield\(\)\?\.cause;/,
     );
     assert.match(
       ENTRY,

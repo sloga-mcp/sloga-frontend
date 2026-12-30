@@ -2,9 +2,12 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  For,
+  Match,
   on,
   onCleanup,
   Show,
+  Switch,
 } from "solid-js";
 
 import { useLingui } from "@lingui-solid/solid/macro";
@@ -20,13 +23,31 @@ import {
   noticeCopy,
   ownerNoticeCopy,
   panelCopy,
-  shieldLabel,
 } from "@revolt/client/protectedCopy";
 import {
   type ResecureEscalation,
   recoveryCovers,
   resecureCause,
 } from "@revolt/client/protectedResecurePolicy";
+import {
+  type SignerWatch,
+  causeWithHold,
+  channelCauseNote,
+  channelCauseOffer,
+  ownerConfirmHoldOf,
+  ownerLineFits,
+  watchSigner,
+} from "@revolt/client/protectedServerNotice";
+import {
+  channelCauseCopy,
+  channelFailureCopy,
+  channelStateLabel,
+  ownerConfirmCopy,
+  ownerConfirmHoldCopy,
+  seatCopy,
+  tryAgainCopy,
+} from "@revolt/client/protectedServerNoticeCopy";
+import { serverSnapshotsOf } from "@revolt/client/protectedServerStore";
 import {
   type ProtectedShieldState,
   protectedNoticeForError,
@@ -43,9 +64,11 @@ import type {
 import {
   protectedUiOf,
   shouldRunOpenLifecycle,
+  useProtectedServer,
   useProtectedShield,
 } from "@revolt/client/useProtectedChannel";
 import { useWindowCtx } from "@revolt/client/windowCtx";
+import { useTime } from "@revolt/i18n";
 import { useModals } from "@revolt/modal";
 import {
   ProtectedRecoveryCard,
@@ -77,6 +100,12 @@ import { ProtectedStorageMeter } from "@revolt/ui/components/features/protected/
  * recovery card, or "Recover ownership on this device" on an app or a server
  * without that flow); a long re-securing (D36) gets amber wording and at most one
  * action, never a state change.
+ *
+ * Protected servers: a channel of one says why it isn't shown as checked
+ * (`channelCauseNote`) with at most one button. For an owner device this
+ * device doesn't know, a member gets two: compare the owner's safety code,
+ * and accept the device. The bridge alone decides whether it may be accepted
+ * now; its refusal is shown in words and nothing was asked then.
  *
  * S3: seated members get the channel's storage meter (`storageMeterShown`);
  * this panel is the one place every member can open.
@@ -222,6 +251,15 @@ export function pillShowsDetails(state: ProtectedShieldState): boolean {
       return false;
     }
   }
+}
+
+/**
+ * Whether the panel says that messages are encrypted: only where this device
+ * checked it, never beside a failed or unfinished check.
+ * @param state The shield state
+ */
+export function pillSaysEncrypted(state: ProtectedShieldState): boolean {
+  return state === "protected";
 }
 
 /**
@@ -423,7 +461,7 @@ export function protectedHeaderNameStyle(
 
 // --- pure: end
 
-type PillOp = "recreate" | "recover";
+type PillOp = "recreate" | "recover" | "confirm_owner";
 
 interface Props {
   channel: Channel;
@@ -447,10 +485,19 @@ export function ProtectedChannelPill(props: Props) {
     text: string;
   } | null>(null);
 
+  /** What came of accepting the owner's new device, when it went on. */
+  const [confirmed, setConfirmed] = createSignal<{
+    channelId: string;
+    text: string;
+  } | null>(null);
+
   createEffect(
     on(
       () => props.channel.id,
-      () => setFailure(null),
+      () => {
+        setFailure(null);
+        setConfirmed(null);
+      },
     ),
   );
 
@@ -484,6 +531,74 @@ export function ProtectedChannelPill(props: Props) {
   /** And only in a state with details (not the client-outdated refusal). */
   const details = () => full() && pillShowsDetails(stateNow());
 
+  const dayjs = useTime();
+  /** All channels of a Protected server share one storage. */
+  const sharedPool = () => props.channel.inPinnedServer;
+
+  /** Why a channel of a Protected server isn't shown as checked. */
+  const server = useProtectedServer(() => props.channel.serverId);
+  const shieldCause = () => {
+    const s = shield();
+    return s
+      ? channelCauseNote({
+          state: s.state,
+          cause: s.cause,
+          seatListError: s.view?.seatListError,
+          signerRemoved: s.view?.signerRemoved,
+        })
+      : null;
+  };
+  /**
+   * What the logic says about accepting the owner's new device now, asked
+   * only where it is the question; null: it can't be here. It ends by time
+   * too, so it is asked again with the store's clock.
+   */
+  const ownerConfirm = createMemo(() => {
+    const serverId = props.channel.serverId;
+    if (shieldCause() !== "owner_unknown" || !serverId) return null;
+    serverSnapshotsOf(client())?.reader.now();
+    const bridge = client()?.e2ee as E2EEBridge | undefined;
+    return bridge?.protectedServerOwnerConfirm(serverId) ?? null;
+  });
+  const cause = () => causeWithHold(shieldCause(), ownerConfirm()?.hold);
+  /** Channels nothing was compared with, by name. Null without any. */
+  const uncheckedNames = () => {
+    const ids = ownerConfirm()?.unchecked ?? [];
+    if (ids.length === 0) return null;
+    return ids.map(
+      (id) => client().channels.get(id)?.name || seatCopy.unnamedChannel(),
+    );
+  };
+  const signerWatch = createMemo<SignerWatch | null>(
+    (last) =>
+      watchSigner(last, {
+        channelId: props.channel.id,
+        note: cause(),
+        seatListError: shield()?.view?.seatListError,
+        seats: shield()?.view?.seats ?? null,
+        native: shield()?.view?.native ?? null,
+      }),
+    null,
+  );
+  const causeLines = () => {
+    const note = cause();
+    if (note === null) return null;
+    const at = shield()?.view?.rejoin?.retryAtMs;
+    return channelCauseCopy(
+      note,
+      at === undefined ? null : dayjs(at).format("lll"),
+      signerWatch()?.stays === true && !ownerUser(),
+      serverSnapshotsOf(client())?.reader.snapshotOf(
+        props.channel.serverId ?? "",
+      )?.messages,
+    );
+  };
+  const causeOffer = () =>
+    channelCauseOffer(cause(), { isOwner: ownerUser(), capable: full() });
+
+  /** The state's name; one that is only not known yet reads "Checking". */
+  const stateLabel = () => channelStateLabel(stateNow(), cause());
+
   /** The channel's display name for the copy; never its id. */
   const channelName = () => props.channel.name ?? null;
 
@@ -495,7 +610,10 @@ export function ProtectedChannelPill(props: Props) {
   });
   const reviewable = () =>
     full() && pillReviewOffered(view(), shield()?.reviewOffered);
-  const ownerPin = () => pillOwnerPin(view(), shield()?.reviewOffered);
+  const ownerPin = () =>
+    ownerLineFits(cause())
+      ? pillOwnerPin(view(), shield()?.reviewOffered)
+      : null;
   const seats = () => {
     const api = ui();
     if (!api || typeof api.seatsSnapshot !== "function") return null;
@@ -546,6 +664,9 @@ export function ProtectedChannelPill(props: Props) {
   /** Left out where the recovery card says what applies on this device. */
   const signerLost = () =>
     recoveryCovers(recovery()).signerLine ? null : pillSignerLost(view());
+  /** The panel's first line already says exactly this. */
+  const signerLostSaid = () =>
+    causeLines() === null && notice() === signerLost();
   const ownerUser = () => {
     const self = client()?.user?.id;
     return self !== undefined && props.channel.server?.ownerId === self;
@@ -699,13 +820,80 @@ export function ProtectedChannelPill(props: Props) {
     const f = failure();
     return f && f.channelId === props.channel.id ? f.text : null;
   };
+  const confirmedText = () => {
+    const c = confirmed();
+    return c && c.channelId === props.channel.id ? c.text : null;
+  };
+
+  /** The safety code page of the server's owner. */
+  function openOwnerCode(userId?: string) {
+    const peerUserId = userId ?? props.channel.server?.ownerId;
+    if (peerUserId) {
+      openModal({ type: "e2ee_verify", peerUserId, context: "server" });
+    }
+  }
+
+  /**
+   * "Accept the owner's new device", from its button only. The bridge refuses
+   * it while it may not be asked, before any system dialog; the dialog asks
+   * the person, and may send them to the safety code first.
+   */
+  async function confirmOwner() {
+    const serverId = props.channel.serverId;
+    if (busy() || !serverId) return;
+    const channelId = props.channel.id;
+    const bridge = client()?.e2ee as E2EEBridge | undefined;
+    setFailure(null);
+    setConfirmed(null);
+    if (!bridge || typeof bridge.confirmProtectedServerOwner !== "function") {
+      setFailure({ channelId, text: noticeCopy("not_available") });
+      return;
+    }
+    setBusy({ channelId, op: "confirm_owner" });
+    try {
+      const answer = await bridge.confirmProtectedServerOwner(serverId);
+      if (answer.kind === "compare_first") {
+        setConfirmed({ channelId, text: ownerConfirmCopy.comparing() });
+        openOwnerCode(answer.userId);
+      } else {
+        setConfirmed({ channelId, text: ownerConfirmCopy.accepted() });
+      }
+    } catch (error) {
+      const hold = ownerConfirmHoldOf(error);
+      const answer = protectedNoticeForError(error, { op: "owner" });
+      const text =
+        hold === null
+          ? (channelFailureCopy(error, answer, sharedPool()) ??
+            errorUiCopy(answer, { failure: error }))
+          : ownerConfirmHoldCopy(hold);
+      if (text) {
+        console.error("[protected] owner device not accepted", {
+          type: hold ?? answer.tag,
+        });
+        setFailure({ channelId, text });
+      }
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  /** A cause's "Try again": this channel, or what is known of the server. */
+  function retryCause() {
+    if (causeOffer() === "retry_channel") {
+      retry();
+      return;
+    }
+    server.retryProtectedServerList().catch(() => {
+      console.warn("[protected] server check failed");
+    });
+  }
 
   /**
    * Runs one owner action from its button click. Errors surface in the
    * panel through A2 + C0 (never `error.message`); native `declined` (the
    * user cancelled the dialog) maps to no copy and stays silent.
    */
-  async function run(op: PillOp) {
+  async function run(op: Exclude<PillOp, "confirm_owner">) {
     if (busy()) return;
     const channelId = props.channel.id;
     const api = ui();
@@ -735,7 +923,9 @@ export function ProtectedChannelPill(props: Props) {
       await action.call(api, channelId);
     } catch (error) {
       const answer = protectedNoticeForError(error, { op: "owner" });
-      const text = errorUiCopy(answer, { failure: error });
+      const text =
+        channelFailureCopy(error, answer, sharedPool()) ??
+        errorUiCopy(answer, { signing: op === "recover", failure: error });
       if (text) {
         console.error("[protected] owner action failed", {
           channelId,
@@ -777,6 +967,10 @@ export function ProtectedChannelPill(props: Props) {
   }
 
   const seatsLine = (s: { used: number; cap: number | null }) => {
+    // The cap is the whole server's there, so it isn't this channel's
+    if (props.channel.server?.protectedMode) {
+      return seatCopy.inChannel(s.used);
+    }
     if (s.cap !== null) return panelCopy.seatsUsed(s.used, s.cap);
     const used = s.used;
     // Local msgid for C16: the cap is unknown (null), so no "of {cap}".
@@ -812,7 +1006,7 @@ export function ProtectedChannelPill(props: Props) {
                   tauriE2eeOff={tauriE2eeOff()}
                   size={20}
                 />
-                <span>{panelCopy.status(shieldLabel(stateNow()))}</span>
+                <span>{panelCopy.status(stateLabel())}</span>
               </PanelState>
               <Show when={ownerAlert()}>
                 <PanelAlert role="alert">
@@ -822,19 +1016,79 @@ export function ProtectedChannelPill(props: Props) {
                   })}
                 </PanelAlert>
               </Show>
-              <Show when={notice()}>
-                {(kind) => (
-                  <PanelNote>
-                    {noticeCopy(kind(), null, null, channelName(), {
-                      signingDevice: signingDevice(),
-                      ownerUser: ownerUser(),
-                      signerUnlisted: readSignerUnlisted(
-                        ui(),
-                        props.channel.id,
-                      ),
-                    })}
-                  </PanelNote>
+              <Show when={causeLines()}>
+                {(lines) => (
+                  <For each={lines()}>
+                    {(line) => <PanelNote>{line}</PanelNote>}
+                  </For>
                 )}
+              </Show>
+              <Switch>
+                <Match
+                  when={
+                    causeOffer() === "retry_channel" ||
+                    causeOffer() === "retry_server"
+                  }
+                >
+                  <PanelAction
+                    type="button"
+                    disabled={busyOp() !== null}
+                    onClick={() => retryCause()}
+                  >
+                    {tryAgainCopy()}
+                  </PanelAction>
+                </Match>
+                <Match when={causeOffer() === "confirm_owner"}>
+                  <PanelNote>{ownerConfirmCopy.explain()}</PanelNote>
+                  <PanelAction type="button" onClick={() => openOwnerCode()}>
+                    {ownerConfirmCopy.compare()}
+                  </PanelAction>
+                  <Show when={uncheckedNames()}>
+                    {(names) => (
+                      <PanelNote>
+                        {ownerConfirmCopy.unchecked(names())}
+                      </PanelNote>
+                    )}
+                  </Show>
+                  <Show when={ownerConfirm()?.hold}>
+                    {(hold) => (
+                      <PanelNote>{ownerConfirmHoldCopy(hold())}</PanelNote>
+                    )}
+                  </Show>
+                  <Show when={ownerConfirm()?.hold === null}>
+                    <PanelAction
+                      type="button"
+                      disabled={busyOp() !== null}
+                      onClick={() => void confirmOwner()}
+                    >
+                      {busyOp() === "confirm_owner"
+                        ? ownerConfirmCopy.accepting()
+                        : ownerConfirmCopy.accept()}
+                    </PanelAction>
+                  </Show>
+                </Match>
+                <Match when={cause() === "owner_unknown" && ownerUser()}>
+                  <PanelNote>{ownerConfirmCopy.owner()}</PanelNote>
+                </Match>
+              </Switch>
+              <Show when={confirmedText()}>
+                {(text) => <PanelNote role="status">{text()}</PanelNote>}
+              </Show>
+              <Show when={causeLines() === null}>
+                <Show when={notice()}>
+                  {(kind) => (
+                    <PanelNote>
+                      {noticeCopy(kind(), null, null, channelName(), {
+                        signingDevice: signingDevice(),
+                        ownerUser: ownerUser(),
+                        signerUnlisted: readSignerUnlisted(
+                          ui(),
+                          props.channel.id,
+                        ),
+                      })}
+                    </PanelNote>
+                  )}
+                </Show>
               </Show>
               <Show when={escalationText()}>
                 {(text) => <PanelEscalation>{text()}</PanelEscalation>}
@@ -843,7 +1097,9 @@ export function ProtectedChannelPill(props: Props) {
                 {(text) => <PanelNote>{text()}</PanelNote>}
               </Show>
               <Show when={details()}>
-                <PanelLine>{panelCopy.encrypted()}</PanelLine>
+                <Show when={pillSaysEncrypted(stateNow())}>
+                  <PanelLine>{panelCopy.encrypted()}</PanelLine>
+                </Show>
                 <Show when={seats()}>
                   {(seat) => <PanelLine>{seatsLine(seat())}</PanelLine>}
                 </Show>
@@ -855,8 +1111,14 @@ export function ProtectedChannelPill(props: Props) {
                     {t`Your devices`}
                   </PanelAction>
                 </Show>
-                <Show when={signerLost()}>
-                  {(kind) => <PanelNote>{noticeCopy(kind())}</PanelNote>}
+                <Show when={signerLostSaid() ? null : signerLost()}>
+                  {(kind) => (
+                    <PanelNote>
+                      {noticeCopy(kind(), null, null, null, {
+                        ownerUser: ownerUser(),
+                      })}
+                    </PanelNote>
+                  )}
                 </Show>
                 <Show when={recoverOffered()}>
                   <PanelAction
@@ -869,7 +1131,10 @@ export function ProtectedChannelPill(props: Props) {
                 </Show>
                 <ProtectedRecoveryCard
                   channel={props.channel}
-                  reasonShown={notice() === "signer_gone"}
+                  reasonShown={
+                    notice() === "signer_gone" ||
+                    (notice() === "owner_device_lost" && ownerUser())
+                  }
                   disabled={busyOp() !== null}
                 />
                 <Show when={retryAction()}>
@@ -922,7 +1187,15 @@ export function ProtectedChannelPill(props: Props) {
           contextMenuHandler: "click",
         }}
       >
-        {shieldLabel(stateNow())}
+        {/* On a phone the icon stands for the text, which is still read out */}
+        <span class={pillTextClass}>{stateLabel()}</span>
+        <span class={pillIconClass}>
+          <ProtectedShieldIcon
+            state={stateNow()}
+            tauriE2eeOff={tauriE2eeOff()}
+            size={18}
+          />
+        </span>
         <Show when={ownerAlert()}>
           <span class={alertDotClass} aria-hidden="true" />
         </Show>
@@ -957,10 +1230,23 @@ const pillClass = css({
   cursor: "pointer",
   animation: "none",
   transition: "none",
-  // A narrow phone header shrinks the pill before the header icons.
   _phone: {
-    flexShrink: 1,
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    minWidth: "32px",
+    minHeight: "32px",
+    padding: "2px 6px",
   },
+});
+
+const pillTextClass = css({
+  _phone: { srOnly: true },
+});
+
+const pillIconClass = css({
+  display: "none",
+  _phone: { display: "inline-flex" },
 });
 
 /** S2 OR-9: the owner-alert mark on the pill (the panel holds the text). */

@@ -13,6 +13,11 @@ interface Props {
    * Channel information
    */
   channel: Channel;
+
+  /**
+   * Nothing can be read here anymore: only the name is shown
+   */
+  over?: boolean;
 }
 
 /**
@@ -34,15 +39,17 @@ export function ConversationStart(props: Props) {
           </Show>
         </Text>
       </Show>
-      <Text class="title">
-        <Switch
-          fallback={<Trans>This is the start of your conversation.</Trans>}
-        >
-          <Match when={props.channel.type === "SavedMessages"}>
-            <Trans>This is the start of your notes.</Trans>
-          </Match>
-        </Switch>
-      </Text>
+      <Show when={!props.over}>
+        <Text class="title">
+          <Switch
+            fallback={<Trans>This is the start of your conversation.</Trans>}
+          >
+            <Match when={props.channel.type === "SavedMessages"}>
+              <Trans>This is the start of your notes.</Trans>
+            </Match>
+          </Switch>
+        </Text>
+      </Show>
     </Base>
   );
 }

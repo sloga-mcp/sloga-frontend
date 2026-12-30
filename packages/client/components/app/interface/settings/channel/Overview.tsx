@@ -93,6 +93,13 @@ export default function ChannelOverview(props: ChannelSettingsProps) {
   const typeTogglesHidden = () =>
     protectedActionsBlocked(isProtected(), "channel_type_toggles");
 
+  /**
+   * In a Protected server a voice channel is always "Encrypted only" and
+   * takes no guests, and there is no announcement or AFK channel. The server
+   * refuses all of these, so none of them is offered.
+   */
+  const inProtectedServer = () => props.channel.server?.protectedMode === true;
+
   /** Where a protected refusal is shown, so it sits by the control. */
   type ProtectedNoticeAt = "info" | "password" | "announcement" | "spoiler";
 
@@ -165,6 +172,7 @@ export default function ChannelOverview(props: ChannelSettingsProps) {
    */
   const canConfigureAfk = () =>
     !typeTogglesHidden() &&
+    !inProtectedServer() &&
     props.channel.isVoice &&
     !!props.channel.serverId &&
     canManageServer();
@@ -372,6 +380,7 @@ export default function ChannelOverview(props: ChannelSettingsProps) {
    */
   const canConfigureVoiceMode = () =>
     !typeTogglesHidden() &&
+    !inProtectedServer() &&
     props.channel.isVoice &&
     props.channel.type === "TextChannel" &&
     !!props.channel.serverId &&
@@ -943,6 +952,7 @@ export default function ChannelOverview(props: ChannelSettingsProps) {
       <Show
         when={
           !typeTogglesHidden() &&
+          !inProtectedServer() &&
           props.channel.type === "TextChannel" &&
           canManageChannel()
         }
@@ -1046,6 +1056,12 @@ export default function ChannelOverview(props: ChannelSettingsProps) {
             </Button>
           </div>
         </Column>
+      </Show>
+
+      <Show when={inProtectedServer() && props.channel.isVoice}>
+        <Text>
+          <Trans>Calls here are always encrypted.</Trans>
+        </Text>
       </Show>
 
       <Show when={canConfigureVoiceMode()}>

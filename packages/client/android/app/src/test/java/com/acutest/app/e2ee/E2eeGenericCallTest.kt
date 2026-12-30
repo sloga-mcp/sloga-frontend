@@ -26,6 +26,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import uniffi.acutest_e2ee.E2eeException
+import uniffi.acutest_e2ee.TextConfirmException
 
 /**
  * Host tests for the split and restore wiring of [E2eePlugin].
@@ -48,6 +49,7 @@ class E2eeGenericCallTest {
     private companion object {
         const val PLUGIN_REL = "src/main/java/com/acutest/app/e2ee/E2eePlugin.kt"
         const val WEB_CLIENT_REL = "src/main/java/com/acutest/app/e2ee/E2eeWebViewClient.kt"
+        const val TEXT_DIALOG_REL = "src/main/java/com/acutest/app/e2ee/TextConfirmDialog.kt"
 
         /** A source file; the unit-test working directory is the app module. */
         fun read(rel: String): String {
@@ -176,6 +178,21 @@ class E2eeGenericCallTest {
                 "e2ee_newest_message" to "newestMessage",
             )
 
+        /** Protected servers: each generic arm and the one engine call it makes. */
+        val SERVER_ARMS =
+            listOf(
+                "e2ee_text_server_pin" to "engine.textServerPin(it)",
+                "e2ee_text_server_map" to "engine.textServerMap(it)",
+                "e2ee_text_server_capability" to "engine.textServerCapability()",
+            )
+
+        /** Protected servers: each command with a dialog and its plugin and engine method. */
+        val SERVER_DIALOGS =
+            listOf(
+                "e2ee_text_server_owner_confirm" to "textServerOwnerConfirm",
+                "e2ee_text_server_seats_sign" to "textServerSeatsSign",
+            )
+
         /**
          * The only arms that may emit `e2ee-messages-removed`, and how each reads its rows
          * (the w2_mobile_rust contract). `removed` in any other result lists devices or user
@@ -250,6 +267,116 @@ class E2eeGenericCallTest {
             0,
             count(code.substring(body("fun call(call: PluginCall)")), "\"e2ee_text_seat_list_recover_commit\""),
         )
+    }
+
+    // ---- Protected servers ----
+
+    @Test
+    fun theServerCommandsThatAskNothingAreGenericArms() {
+        for ((name, method) in SERVER_ARMS) {
+            assertFalse("$name must not be refused by name", genericCallRefuses(name))
+            assertEquals(
+                "$name's arm",
+                "\"$name\"->resolveText(call){$method}",
+                arm(name).filterNot { it.isWhitespace() },
+            )
+        }
+    }
+
+    @Test
+    fun theServerCommandsThatAskAreDialogMethodsOnly() {
+        for ((name, method) in SERVER_DIALOGS) {
+            assertEquals(
+                "$name always asks, so call() has no arm for it",
+                0,
+                count(code.substring(body("fun call(call: PluginCall)")), "\"$name\""),
+            )
+            assertEquals(
+                "$method runs the shared dialog flow and nothing else",
+                "{runTextDialog(call){args,confirm->engine().$method(args,confirm)}}",
+                code.substring(body("fun $method(call: PluginCall)")).filterNot { it.isWhitespace() },
+            )
+            assertTrue(
+                "$method must be a plugin method",
+                code.substring(0, code.indexOf("fun $method(call: PluginCall)")).trimEnd().endsWith("@PluginMethod"),
+            )
+        }
+    }
+
+    /** The screen breaks core's rows again on a narrow phone; the rest of a row is set in. */
+    @Test
+    fun aBrokenDialogRowIsSetInAndTheTextIsCoresOwn() {
+        val dialog = lex(read(TEXT_DIALOG_REL), blankStrings = false).filterNot { it.isWhitespace() }
+        assertEquals("the message is set once", 1, count(dialog, ".setMessage("))
+        assertEquals(1, count(dialog, ".setMessage(hangingRows(payload.message,indent))"))
+        assertEquals(
+            1,
+            count(
+                dialog,
+                "SpannableString(message).apply{setSpan(LeadingMarginSpan.Standard(0,indentPx),0,length," +
+                    "Spanned.SPAN_INCLUSIVE_INCLUSIVE)}",
+            ),
+        )
+        assertEquals("rows begin at the left", 1, count(dialog, "message.textDirection=View.TEXT_DIRECTION_LTR"))
+        assertEquals(1, count(dialog, "message.textAlignment=View.TEXT_ALIGNMENT_TEXT_START"))
+    }
+
+    /** One question, as the dialog asks it: null is a dismissal that nobody answered. */
+    private fun TextQuestions.ask(asked: MutableList<String>, name: String, answer: Boolean?): Boolean? =
+        try {
+            answered {
+                asked.add(name)
+                answer ?: throw TextConfirmException.Failed()
+            }
+        } catch (error: TextConfirmException) {
+            null
+        }
+
+    @Test
+    fun aPersonsAnswersKeepTheCommandGoing() {
+        val questions = TextQuestions()
+        val asked = mutableListOf<String>()
+        // "Go on without", then two pages, the second one refused.
+        assertEquals(false, questions.ask(asked, "compare", false))
+        assertEquals(true, questions.ask(asked, "page 1", true))
+        assertEquals(false, questions.ask(asked, "page 2", false))
+        assertEquals(listOf("compare", "page 1", "page 2"), asked)
+    }
+
+    @Test
+    fun aQuestionNobodyAnsweredEndsTheOthersOfItsCommand() {
+        val questions = TextQuestions()
+        val asked = mutableListOf<String>()
+        assertNull(questions.ask(asked, "compare", null))
+        // Core goes on to the pages. They must not even be shown.
+        assertNull(questions.ask(asked, "page 1", true))
+        assertNull(questions.ask(asked, "page 1 again", true))
+        assertEquals(listOf("compare"), asked)
+
+        // Any other throw ends them too.
+        val broken = TextQuestions()
+        try {
+            broken.answered { throw IllegalStateException() }
+            fail("the throw must get out")
+        } catch (expected: IllegalStateException) {
+            // as it should
+        }
+        assertNull(broken.ask(asked, "after a crash", true))
+        assertEquals(listOf("compare"), asked)
+
+        // The next command has its own.
+        assertEquals(true, TextQuestions().ask(asked, "next command", true))
+    }
+
+    @Test
+    fun onlyAPersonsOwnNoIsANo() {
+        val dialog = lex(read(TEXT_DIALOG_REL), blankStrings = false).filterNot { it.isWhitespace() }
+        assertEquals(1, count(dialog, "setOnCancelListener{settle(false)}"))
+        assertEquals("both cancel buttons", 2, count(dialog, "{_,_->settle(false)}"))
+        assertEquals("nothing else says no", 3, count(dialog, "settle(false)"))
+        assertEquals(1, count(dialog, "setOnDismissListener{dialogs.remove(dialog)settle(null)}"))
+        assertEquals("a cancel by the app would read as a person's", 0, count(dialog, ".cancel("))
+        assertEquals(2, count(dialog, "questions.answered{"))
     }
 
     // ---- Slice 1: timed messages and encrypted delete (plan F8) ----

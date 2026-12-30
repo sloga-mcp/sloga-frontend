@@ -27,8 +27,10 @@ export type CallVoiceMode = "Automatic" | "Open" | "EncryptedOnly";
  *   the call the app was moved from.
  * - `fallback`: a ready-made token and no known mode to carry. Strict, and
  *   not a statement about the channel.
+ * - `pinned`: this device holds the channel's server as Protected. Calls
+ *   there are always Encrypted only, so nothing else was looked at.
  */
-export type CallVoiceModeSource = "reply" | "carried" | "fallback";
+export type CallVoiceModeSource = "reply" | "carried" | "fallback" | "pinned";
 
 export type ResolvedCallVoiceMode = {
   mode: CallVoiceMode;
@@ -71,12 +73,21 @@ function knownMode(value: unknown): CallVoiceMode | undefined {
  *
  * Without an answer the connection is on a ready-made token and takes the
  * carried mode; with none to carry it is Encrypted only (`fallback`).
+ *
+ * 🔴 `pinnedServer` (`Channel.inPinnedServer`) comes before both: in a server
+ * this device holds as Protected the call is Encrypted only, whatever the
+ * answer or the token's old call says. The app always passes it; left out it
+ * is `false`, and any other value than `false` counts as pinned.
  */
 export function callVoiceModeForConnection(input: {
   joined: boolean;
   reply: unknown;
   carried: unknown;
+  pinnedServer?: boolean;
 }): ResolvedCallVoiceMode {
+  if (input.pinnedServer !== undefined && input.pinnedServer !== false) {
+    return { mode: "EncryptedOnly", source: "pinned" };
+  }
   if (input.joined === true) {
     return { mode: callVoiceModeFromJoinReply(input.reply), source: "reply" };
   }
@@ -84,6 +95,46 @@ export function callVoiceModeForConnection(input: {
   return carried !== undefined
     ? { mode: carried, source: "carried" }
     : { mode: "EncryptedOnly", source: "fallback" };
+}
+
+/**
+ * Whether a join has to wait because this device's own list of Protected
+ * servers isn't read yet (`ProtectedServerPins.gate`). Until it is, no server
+ * is known to be an ordinary one, and the join answer is only the server's
+ * word. This rule has no time limit of its own: whoever reads the list opens
+ * the gate after a few seconds when it can't be read (`NativeServerList`).
+ *
+ * Direct messages and groups never wait, unless the device remembers a server
+ * for the channel. A shell with no such list has its gate open from the start.
+ */
+export function joinWaitsForServerList(input: {
+  gate: unknown;
+  channelType: unknown;
+  serverId: string | undefined;
+  rememberedServerId: string | undefined;
+}): boolean {
+  if (input.gate === "open") return false;
+  const privateCall =
+    (input.channelType === "DirectMessage" || input.channelType === "Group") &&
+    !input.serverId &&
+    !input.rememberedServerId;
+  return !privateCall;
+}
+
+/**
+ * Whether a call that is up or being set up must end because its server
+ * turned out to be a Protected one after the call's mode was decided. The
+ * mode is fixed for a connection, so only a new join can take the pin in.
+ */
+export function pinEndsCall(input: {
+  resolved: { source: unknown } | undefined;
+  pinnedServer: boolean;
+}): boolean {
+  return (
+    input.resolved !== undefined &&
+    input.resolved.source !== "pinned" &&
+    input.pinnedServer !== false
+  );
 }
 
 /**
@@ -178,15 +229,18 @@ export function mustAbandonUnencryptable(input: {
 
 /**
  * Whether the loud banner may say "This channel only allows encrypted
- * calls." Only when the server said so for this call (`reply`, `carried`);
- * a `fallback` is the app being careful, not a fact about the channel.
+ * calls." Only when the server said so for this call (`reply`, `carried`) or
+ * this device knows it (`pinned`); a `fallback` is the app being careful, not
+ * a fact about the channel.
  */
 export function mayNameEncryptedOnly(
   resolved: { mode: unknown; source: unknown } | undefined,
 ): boolean {
   return (
     resolved?.mode === "EncryptedOnly" &&
-    (resolved.source === "reply" || resolved.source === "carried")
+    (resolved.source === "reply" ||
+      resolved.source === "carried" ||
+      resolved.source === "pinned")
   );
 }
 

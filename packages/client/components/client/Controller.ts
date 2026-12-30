@@ -2,7 +2,13 @@ import { Accessor, Setter, createMemo, createSignal } from "solid-js";
 
 import { Capacitor } from "@capacitor/core";
 import { detect } from "detect-browser";
-import { API, Client, ConnectionState } from "stoat.js";
+import {
+  API,
+  Client,
+  ConnectionState,
+  EncryptedOnlyBlockedError,
+  SERVER_CHECKING_REASON,
+} from "stoat.js";
 import { ProtocolV1 } from "stoat.js/lib/events/v1";
 
 import {
@@ -32,6 +38,8 @@ import {
   loggingInTarget,
 } from "./loggingInTransition";
 import { IS_OVERLAY_WINDOW } from "./popout";
+import { holdUnaskedWrites } from "./protectedServerNative";
+import { installServerSnapshots } from "./protectedServerStore";
 import { createSignOutHooks, transitionEndsSession } from "./signOutHooks";
 
 export enum State {
@@ -129,6 +137,9 @@ class Lifecycle {
 
   /** Removes the plain write guard's listeners from the current client. */
   #uninstallGuard: (() => void) | undefined;
+
+  /** Ends the current client's readings of its Protected servers. */
+  #endServerSnapshots: (() => void) | undefined;
 
   /**
    * The last guest probe that was answered 401, until something clears it.
@@ -244,6 +255,8 @@ class Lifecycle {
       // A stale client must not feed the latch or the memory any more
       this.#uninstallGuard?.();
       this.#uninstallGuard = undefined;
+      this.#endServerSnapshots?.();
+      this.#endServerSnapshots = undefined;
     }
 
     // A guest probe strike belongs to the client that is replaced here
@@ -294,6 +307,10 @@ class Lifecycle {
       ws: CONFIGURATION.DEFAULT_WS_URL,
     };
 
+    // What the server says of each Protected server, on every platform.
+    // Before the bridge, which follows it.
+    this.#endServerSnapshots = installServerSnapshots(this.client);
+
     // Native E2EE layer (the Tauri and Electron desktop shells, and the
     // Capacitor shells: Android, and iOS when its native E2ee plugin is
     // present): every DM send and E2EE event is routed through the bridge —
@@ -302,6 +319,11 @@ class Lifecycle {
     // sessions (design §8: web-token refusal).
     if (nativeE2EEAvailable()) {
       this.client.e2ee = new E2EEBridge(this.client);
+    } else {
+      // Nothing here can read native's list of Protected servers: a browser,
+      // the friends popout, an iPhone app without the plugin. The app's own
+      // list is all there is, and writes must not wait for another one.
+      this.client.protectedServers.setNative("unavailable");
     }
 
     // Encrypted-only chats: refuse unencrypted writes the policy does not
@@ -309,12 +331,43 @@ class Lifecycle {
     // this client can make a request; its listeners are removed when the
     // client is replaced.
     this.#uninstallGuard = installPlainWriteGuard(this.client);
+    const bridge = this.client.e2ee;
+    if (bridge instanceof E2EEBridge) {
+      holdUnaskedWrites(this.client, bridge, () => {
+        throw new EncryptedOnlyBlockedError(SERVER_CHECKING_REASON);
+      });
+    }
 
     this.client.events.on("state", this.onState);
     this.client.events.on("event", this.onEvent);
     this.client.on("ready", this.onReady);
     this.client.on("policyChanges", this.onPolicyChanges);
     this.client.on("error", this.onError);
+  }
+
+  /**
+   * Connects, once the Protected servers kept outside the page are read:
+   * a page whose own storage was cleared must know them before the server
+   * says anything. Waits a few seconds at most, and only the first time;
+   * writes into servers wait a little longer (`SERVER_LIST_WAIT_MS`). Where
+   * there is no such list, or it was read, this connects at once.
+   */
+  #connect(): void | Promise<void> {
+    const { client } = this;
+    const bridge = client.e2ee;
+    const userId = this.#controller.state.auth.getSession()?.userId;
+    if (
+      !(bridge instanceof E2EEBridge) ||
+      userId === undefined ||
+      client.protectedServers.gate === "open"
+    ) {
+      client.connect();
+      return;
+    }
+    const state = this.state();
+    return bridge.protectedServersBeforeConnect(userId).then(() => {
+      if (this.client === client && this.state() === state) client.connect();
+    });
   }
 
   #enter(nextState: State) {
@@ -353,7 +406,7 @@ class Lifecycle {
               // connects drops the `valid: false` session in Auth.clean and
               // sends the user back to the login form.
               this.#controller.state.auth.markValid();
-              client.connect();
+              return this.#connect();
             }
           })
           .catch((err) => {
@@ -372,7 +425,7 @@ class Lifecycle {
       }
       case State.Connecting:
       case State.Reconnecting:
-        this.client.connect();
+        void this.#connect();
         break;
       case State.Connected:
         // The ring length the server applies. `dispose()` assigns a local

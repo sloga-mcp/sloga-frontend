@@ -3,6 +3,7 @@ import {
   Show,
   Switch,
   createEffect,
+  createMemo,
   createSignal,
   on,
   onCleanup,
@@ -19,6 +20,11 @@ import type { NewestOnScreenCheck } from "@revolt/app/interface/channels/text/ne
 import { useClient } from "@revolt/client";
 import { appLocked } from "@revolt/client/appLock";
 import { isGuestUser } from "@revolt/client/guestPolicy";
+import {
+  readingEnded,
+  voiceWithoutChat,
+} from "@revolt/client/protectedServerNotice";
+import { serverSnapshotsOf } from "@revolt/client/protectedServerStore";
 import { useProtectedChannelOpen } from "@revolt/client/useProtectedChannel";
 import { resolveCurrent } from "@revolt/common";
 import { Keybind, KeybindAction, createKeybind } from "@revolt/keybinds";
@@ -50,6 +56,7 @@ import { MemberSidebar } from "./MemberSidebar";
 import { ProtBanner } from "./ProtBanner";
 import { TextSearchSidebar } from "./TextSearchSidebar";
 import { ThreadsListSidebar } from "./ThreadsListSidebar";
+import { VoiceWithoutChat } from "./VoiceWithoutChat";
 import { useDirectMessageStatus } from "./useDirectMessageStatus";
 
 /**
@@ -71,7 +78,8 @@ export type SidebarState =
     };
 
 /**
- * Side column state for a guest: always the default (the member list)
+ * Side column state for a guest, and for a channel without messages: always
+ * the default (the member list)
  */
 const GUEST_SIDEBAR_STATE: SidebarState = { state: "default" };
 
@@ -151,11 +159,40 @@ export function TextChannel(props: ChannelPageProps) {
   const canConnect = () =>
     props.channel.isVoice && props.channel.havePermission("Connect");
 
+  // While the page of a channel that is gone is still up (the person left
+  // the server), the last answer stands: no list is mounted for it.
+  const withoutChat = createMemo((was: boolean) => {
+    const channel = props.channel as Channel | undefined;
+    if (!channel || !client().channels.has(channel.id)) return was;
+    return voiceWithoutChat({
+      isVoice: channel.isVoice,
+      noText: channel.noText,
+      inPinnedServer: channel.inPinnedServer,
+      isProtected: client().isProtectedChannel(channel.id),
+    });
+  }, false);
+
   // Get a reference to the message box's load latest function
   let jumpToBottomRef: ((nearby?: string) => void) | undefined;
   let jumpToMessageRef: ((messageId: string) => void) | undefined;
 
+  // A list that went away must not be scrolled by the keybind below
+  createEffect(() => {
+    if (!withoutChat()) return;
+    jumpToBottomRef = undefined;
+    jumpToMessageRef = undefined;
+    recheckNewest = undefined;
+  });
+
   const [atEnd, setEnd] = createSignal(true);
+
+  // Sloga closed the server: there is no unread message to jump back to
+  const serverOver = () => {
+    const channel = props.channel as Channel | undefined;
+    return readingEnded(
+      serverSnapshotsOf(client())?.reader.snapshotOf(channel?.serverId ?? ""),
+    );
+  };
 
   // Store last unread message id
   createEffect(
@@ -239,8 +276,9 @@ export function TextChannel(props: ChannelPageProps) {
 
   // What the side column shows. A guest always gets the default, whatever
   // was asked for or left open, so no panel mounts and nothing is fetched.
+  // The same where there are no messages: search, pins and threads read them.
   const sidebarState = (): SidebarState =>
-    guest() ? GUEST_SIDEBAR_STATE : openSidebarState();
+    guest() || withoutChat() ? GUEST_SIDEBAR_STATE : openSidebarState();
 
   // todo: in the future maybe persist per ID?
   createEffect(
@@ -455,7 +493,7 @@ export function TextChannel(props: ChannelPageProps) {
               <BelowFloatingHeader>
                 <div>
                   <NewMessages
-                    lastId={lastId}
+                    lastId={() => (serverOver() ? undefined : lastId())}
                     jumpBack={() => navigate(lastId()!)}
                     dismiss={() => setLastId()}
                   />
@@ -466,41 +504,47 @@ export function TextChannel(props: ChannelPageProps) {
             <VoiceChannelCallCardMount channel={props.channel} />
           </Show>
 
-          <Messages
-            channel={props.channel}
-            lastReadId={lastId}
-            pendingMessages={(pendingProps) => (
-              <DraftMessages
-                channel={props.channel}
-                tail={pendingProps.tail}
-                sentIds={pendingProps.ids}
-              />
-            )}
-            typingIndicator={
-              <TypingIndicator
-                users={props.channel.typing}
-                ownId={client().user!.id}
-              />
-            }
-            highlightedMessageId={highlightMessageId}
-            clearHighlightedMessage={() => navigate(".")}
-            jumpToBottomRef={(ref) => (jumpToBottomRef = ref)}
-            jumpToMessageRef={(ref) => (jumpToMessageRef = ref)}
-            atEnd={[atEnd, setEnd]}
-            onNewestOnScreen={
-              statusList() ? (id) => setNewestOnScreen(id) : undefined
-            }
-            newestOnScreenCheckRef={(check) => (recheckNewest = check)}
-          />
+          {/* A voice channel of a Protected server has no messages at all */}
+          <Show
+            when={!withoutChat()}
+            fallback={<VoiceWithoutChat channel={props.channel} />}
+          >
+            <Messages
+              channel={props.channel}
+              lastReadId={lastId}
+              pendingMessages={(pendingProps) => (
+                <DraftMessages
+                  channel={props.channel}
+                  tail={pendingProps.tail}
+                  sentIds={pendingProps.ids}
+                />
+              )}
+              typingIndicator={
+                <TypingIndicator
+                  users={props.channel.typing}
+                  ownId={client().user!.id}
+                />
+              }
+              highlightedMessageId={highlightMessageId}
+              clearHighlightedMessage={() => navigate(".")}
+              jumpToBottomRef={(ref) => (jumpToBottomRef = ref)}
+              jumpToMessageRef={(ref) => (jumpToMessageRef = ref)}
+              atEnd={[atEnd, setEnd]}
+              onNewestOnScreen={
+                statusList() ? (id) => setNewestOnScreen(id) : undefined
+              }
+              newestOnScreenCheckRef={(check) => (recheckNewest = check)}
+            />
 
-          <Show when={!guest()}>
-            <ScheduledMessagesBar channel={props.channel} />
+            <Show when={!guest()}>
+              <ScheduledMessagesBar channel={props.channel} />
+            </Show>
+
+            <MessageComposition
+              channel={props.channel}
+              onMessageSend={() => jumpToBottomRef?.()}
+            />
           </Show>
-
-          <MessageComposition
-            channel={props.channel}
-            onMessageSend={() => jumpToBottomRef?.()}
-          />
         </main>
       </Content>
     </>

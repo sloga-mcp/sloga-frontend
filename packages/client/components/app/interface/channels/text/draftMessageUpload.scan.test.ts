@@ -249,7 +249,18 @@ test("failed rows say what they said before", () => {
         ),
       ),
     );
-  assert.equal(notice(ROW), notice(BASE));
+  // Two things were added: which storage is full depends on the server, and
+  // the owner has words of their own
+  const before = "noticeCopy(kind(), props.draft.protectedNoticeMax ?? null)";
+  assert.equal(notice(BASE).split(before).length, 2);
+  assert.equal(
+    notice(ROW),
+    notice(BASE).replace(
+      before,
+      "noticeCopy( kind(), props.draft.protectedNoticeMax ?? null, null, null, " +
+        "{ sharedPool: props.channel.inPinnedServer, ownerUser: ownerUser(), }, )",
+    ),
+  );
   // Its stamp and colour
   const code = flat(ROW);
   assert.ok(

@@ -86,6 +86,10 @@ msgid "This chat is encrypted. Send from a device where encryption is set up."
 msgstr "This chat is encrypted. Send from a device where encryption is set up."
 
 #: components/i18n/errors.ts
+msgid "This server is protected, so nothing is sent here without encryption."
+msgstr "This server is protected, so nothing is sent here without encryption."
+
+#: components/i18n/errors.ts
 msgid "This chat is encrypted, and messages to your friend can't be encrypted right now. Try again later."
 msgstr "This chat is encrypted, and messages to your friend can't be encrypted right now. Try again later."
 
@@ -1842,6 +1846,15 @@ msgstr "Audit Log"
 
 #: components/app/interface/settings/ServerSettings.tsx
 #: components/app/interface/settings/ServerSettings.tsx
+#: components/client/protectedServerCopy.ts
+#: components/client/protectedServerCreateCopy.ts
+#: components/client/protectedServerNoticeCopy.ts
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Protected server"
+msgstr "Protected server"
+
+#: components/app/interface/settings/ServerSettings.tsx
+#: components/app/interface/settings/ServerSettings.tsx
 msgid "Protected channels"
 msgstr "Protected channels"
 
@@ -2262,6 +2275,118 @@ msgstr "card"
 #: components/modal/modals/CreateChannel.tsx
 msgid "Category"
 msgstr "Category"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "This device knows of no other text channel in this server. If there should be one, don't go on."
+msgstr "This device knows of no other text channel in this server. If there should be one, don't go on."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Show earlier messages to people you add later"
+msgstr "Show earlier messages to people you add later"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Then people you add later see only new messages. Anyone who moves to a new device may lose older messages, because the others can't pass them on. That can happen to you too: your encrypted backup has limited room."
+msgstr "Then people you add later see only new messages. Anyone who moves to a new device may lose older messages, because the others can't pass them on. That can happen to you too: your encrypted backup has limited room."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Everyone in the server sees the channel's name right away, until you change who can view it in its settings. Sloga can always see it."
+msgstr "Everyone in the server sees the channel's name right away, until you change who can view it in its settings. Sloga can always see it."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Private: only I get a seat for now"
+msgstr "Private: only I get a seat for now"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Set who can view the channel first. Then give those people seats in the server's settings, under \"Protected server\"."
+msgstr "Set who can view the channel first. Then give those people seats in the server's settings, under \"Protected server\"."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "People who can read it from the start"
+msgstr "People who can read it from the start"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Everyone who already has a seat here and will see the channel. Their names come from Sloga's servers, so check the ids in the next window."
+msgstr "Everyone who already has a seat here and will see the channel. Their names come from Sloga's servers, so check the ids in the next window."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "At first only you can read it. You give people seats in the server's settings, under \"Protected server\"."
+msgstr "At first only you can read it. You give people seats in the server's settings, under \"Protected server\"."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Loading the members of this server…"
+msgstr "Loading the members of this server…"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "The members couldn't be loaded, so it isn't known who can get a seat. Try again, or start with only yourself."
+msgstr "The members couldn't be loaded, so it isn't known who can get a seat. Try again, or start with only yourself."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Your devices that can manage it"
+msgstr "Your devices that can manage it"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "If you don't recognize one, don't go on. Remove it from your account first."
+msgstr "If you don't recognize one, don't go on. Remove it from your account first."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Not every channel here could be read, so one of your devices may be missing. You can add it later under \"Your devices\"."
+msgstr "Not every channel here could be read, so one of your devices may be missing. You can add it later under \"Your devices\"."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Your devices couldn't be loaded, so the channel can't be created yet."
+msgstr "Your devices couldn't be loaded, so the channel can't be created yet."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "This device doesn't manage this server, so it can't create a channel. Use a device that does, or add this one there: server settings, \"Protected server\", \"Your devices\"."
+msgstr "This device doesn't manage this server, so it can't create a channel. Use a device that does, or add this one there: server settings, \"Protected server\", \"Your devices\"."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Next, a Sloga window opens and asks you once, on one or more pages. It shows the channel's name, whether new people see earlier messages, your devices that can manage it, and everyone who can read it. Nothing is created before you say yes there."
+msgstr "Next, a Sloga window opens and asks you once, on one or more pages. It shows the channel's name, whether new people see earlier messages, your devices that can manage it, and everyone who can read it. Nothing is created before you say yes there."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Review and create"
+msgstr "Review and create"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Checking that this device is up to date. A Sloga window then asks you to confirm. Read it before you say yes."
+msgstr "Checking that this device is up to date. A Sloga window then asks you to confirm. Read it before you say yes."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Creating the channel…"
+msgstr "Creating the channel…"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Still checking"
+msgstr "Still checking"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "You approved a new channel, and it isn't known yet whether it was created. Sloga goes on checking by itself, also after a restart. It won't be created twice."
+msgstr "You approved a new channel, and it isn't known yet whether it was created. Sloga goes on checking by itself, also after a restart. It won't be created twice."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Checking again. This can take up to a minute."
+msgstr "Checking again. This can take up to a minute."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Channel created"
+msgstr "Channel created"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Keep Sloga open on this device until everyone with a seat has joined. At first only this device can let them in."
+msgstr "Keep Sloga open on this device until everyone with a seat has joined. At first only this device can let them in."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Only you can read it so far. Give people seats in the server's settings, under \"Protected server\"."
+msgstr "Only you can read it so far. Give people seats in the server's settings, under \"Protected server\"."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Only this device can manage it. If you lose it, nobody new can be added until you restore the channel. Add a second device in the server's settings."
+msgstr "Only this device can manage it. If you lose it, nobody new can be added until you restore the channel. Add a second device in the server's settings."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "The channel was created, but it couldn't be put into the category you chose. You can move it in the channel list."
+msgstr "The channel was created, but it couldn't be put into the category you chose. You can move it in the channel list."
 
 #: components/app/interface/settings/user/appearance/AppearanceMenu.tsx
 msgid "Centered"
@@ -4226,6 +4351,22 @@ msgid "Try again in {hours} hours."
 msgstr "Try again in {hours} hours."
 
 #: components/client/protectedCopy.ts
+msgid "Today's download limit is used up. Try again later."
+msgstr "Today's download limit is used up. Try again later."
+
+#: components/client/protectedCopy.ts
+msgid "Today's download limit is used up. Try again in a minute."
+msgstr "Today's download limit is used up. Try again in a minute."
+
+#: components/client/protectedCopy.ts
+msgid "Today's download limit is used up. Try again in {minutes} minutes."
+msgstr "Today's download limit is used up. Try again in {minutes} minutes."
+
+#: components/client/protectedCopy.ts
+msgid "Today's download limit is used up. Try again in {hours} hours."
+msgstr "Today's download limit is used up. Try again in {hours} hours."
+
+#: components/client/protectedCopy.ts
 msgid "Checking whether files are available on this device…"
 msgstr "Checking whether files are available on this device…"
 
@@ -6174,6 +6315,199 @@ msgstr "Hidden by Streamer Mode"
 msgid "Hide"
 msgstr "Hide"
 
+#: components/client/protectedServerNoticeCopy.ts
+msgid "You have a seat in"
+msgstr "You have a seat in"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "No seat in"
+msgstr "No seat in"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Ask the owner to add you to the others."
+msgstr "Ask the owner to add you to the others."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Channel without a name"
+msgstr "Channel without a name"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "You can't ask for a seat here. If you were given one just now, it shows in a moment."
+msgstr "You can't ask for a seat here. If you were given one just now, it shows in a moment."
+
+#: components/client/protectedServerNoticeCopy.ts
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Your request wasn't sent. Try again."
+msgstr "Your request wasn't sent. Try again."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This device knows this channel from another server or under another owner."
+msgstr "This device knows this channel from another server or under another owner."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "It was approved from a device that the owner has removed. Nobody can send messages here until then."
+msgstr "It was approved from a device that the owner has removed. Nobody can send messages here until then."
+
+#: components/client/protectedServerNoticeCopy.ts
+#: components/client/protectedServerNoticeCopy.ts
+msgid "The owner approved this channel from a device that this device doesn't know yet."
+msgstr "The owner approved this channel from a device that this device doesn't know yet."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "If this stays, ask the owner."
+msgstr "If this stays, ask the owner."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "A device is being removed from this channel. Messages wait until that's done."
+msgstr "A device is being removed from this channel. Messages wait until that's done."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Someone is being removed from this channel. Messages wait until that's done."
+msgstr "Someone is being removed from this channel. Messages wait until that's done."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This device lost its place in this channel several times in a row, so it has stopped joining again for now."
+msgstr "This device lost its place in this channel several times in a row, so it has stopped joining again for now."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Tries again at {retryAt}"
+msgstr "Tries again at {retryAt}"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This device lost its place in this channel several times in a row. It waits a little and then joins again by itself."
+msgstr "This device lost its place in this channel several times in a row. It waits a little and then joins again by itself."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Sloga's servers say that you don't have a seat in this channel anymore."
+msgstr "Sloga's servers say that you don't have a seat in this channel anymore."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This device is catching up with this channel. Messages wait until that's done."
+msgstr "This device is catching up with this channel. Messages wait until that's done."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Sloga's servers couldn't read this channel, so nothing is known about it right now."
+msgstr "Sloga's servers couldn't read this channel, so nothing is known about it right now."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This channel isn't compared with Sloga's servers yet."
+msgstr "This channel isn't compared with Sloga's servers yet."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Sloga's servers and this device don't agree which server this channel belongs to, so nothing was done. Don't post anything private here until you know why."
+msgstr "Sloga's servers and this device don't agree which server this channel belongs to, so nothing was done. Don't post anything private here until you know why."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This device doesn't know yet which server this channel belongs to. Wait a moment, then try again."
+msgstr "This device doesn't know yet which server this channel belongs to. Wait a moment, then try again."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Compare the owner's safety code with them first, face to face or on a call where you know their voice. Then you can accept the new device. A Sloga window opens, names the channels and asks you once more."
+msgstr "Compare the owner's safety code with them first, face to face or on a call where you know their voice. Then you can accept the new device. A Sloga window opens, names the channels and asks you once more."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Open this server's settings > Protected server to see which of your devices manage it."
+msgstr "Open this server's settings > Protected server to see which of your devices manage it."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Compare safety code"
+msgstr "Compare safety code"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Sloga's servers can't read these channels right now, so nothing was compared there: {names}"
+msgstr "Sloga's servers can't read these channels right now, so nothing was compared there: {names}"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Accept the owner's new device"
+msgstr "Accept the owner's new device"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Waiting for your answer…"
+msgstr "Waiting for your answer…"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Accepted. The channels are being updated."
+msgstr "Accepted. The channels are being updated."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Nothing was accepted. Compare the code first."
+msgstr "Nothing was accepted. Compare the code first."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "The new device wasn't accepted. Try again."
+msgstr "The new device wasn't accepted. Try again."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Other channels here are still catching up. Try again when they're done."
+msgstr "Other channels here are still catching up. Try again when they're done."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This device doesn't know enough about this server right now. Try again in a few minutes."
+msgstr "This device doesn't know enough about this server right now. Try again in a few minutes."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Someone or a device is still being removed here. Try again when that's done."
+msgstr "Someone or a device is still being removed here. Try again when that's done."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This may still end by itself. You can accept the device after about 10 minutes."
+msgstr "This may still end by itself. You can accept the device after about 10 minutes."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "The owner has removed that device, so it can't be accepted. The owner has to update this channel."
+msgstr "The owner has removed that device, so it can't be accepted. The owner has to update this channel."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "To join this server, press Join again."
+msgstr "To join this server, press Join again."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "As soon as you join, you can use the voice channels open to members, in an app that can join calls. Text channels open once the owner approves you."
+msgstr "As soon as you join, you can use the voice channels open to members, in an app that can join calls. Text channels open once the owner approves you."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Use an up-to-date Sloga app. An old version doesn't know these rules, and what you type or drop there can reach us unencrypted."
+msgstr "Use an up-to-date Sloga app. An old version doesn't know these rules, and what you type or drop there can reach us unencrypted."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Voice channels in a Protected server have no text chat. Write in one of its text channels instead."
+msgstr "Voice channels in a Protected server have no text chat. Write in one of its text channels instead."
+
+#: components/client/protectedServerNoticeCopy.ts
+#: components/i18n/errors.ts
+msgid "Checking encryption on this device. Try again in a moment."
+msgstr "Checking encryption on this device. Try again in a moment."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This server is protected, so its calls are always encrypted. Press Rejoin to connect again."
+msgstr "This server is protected, so its calls are always encrypted. Press Rejoin to connect again."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Remote control isn't available in a Protected server."
+msgstr "Remote control isn't available in a Protected server."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This channel isn't encrypted, although this server is protected. Nothing can be sent here."
+msgstr "This channel isn't encrypted, although this server is protected. Nothing can be sent here."
+
+#: components/client/protectedServerNoticeCopy.ts
+#: components/client/protectedServerNoticeCopy.ts
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Checking encryption…"
+msgstr "Checking encryption…"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Protected servers"
+msgstr "Protected servers"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This device remembers which servers are protected, also after you leave them. It sends no message, file or call there without encryption."
+msgstr "This device remembers which servers are protected, also after you leave them. It sends no message, file or call there without encryption."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Checking your Protected servers"
+msgstr "Checking your Protected servers"
+
 #: src/Interface.tsx
 #: src/Interface.tsx
 msgid "Hide banner"
@@ -6694,6 +7028,10 @@ msgstr "Join"
 #: components/modal/modals/JoinServer.tsx
 msgid "Join a server"
 msgstr "Join a server"
+
+#: components/modal/modals/JoinServer.tsx
+msgid "Joining…"
+msgstr "Joining…"
 
 #: src/interface/ServerEvents.tsx
 msgid "Join channel"
@@ -8154,6 +8492,10 @@ msgstr "No stickers yet. Upload one above!"
 msgid "No verifiable devices yet — send or receive an encrypted message first, then reopen this screen."
 msgstr "No verifiable devices yet — send or receive an encrypted message first, then reopen this screen."
 
+#: components/modal/modals/E2EEVerify.tsx
+msgid "This participant's device is not verified yet. Compare safety codes in person to verify them."
+msgstr "This participant's device is not verified yet. Compare safety codes in person to verify them."
+
 #: components/modal/modals/PollVoters.tsx
 msgid "No votes for this answer yet"
 msgstr "No votes for this answer yet"
@@ -8542,6 +8884,402 @@ msgstr "Open {0}"
 msgid "Open channel"
 msgstr "Open channel"
 
+#: components/client/protectedServerCreateCopy.ts
+msgid "Server settings"
+msgstr "Server settings"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "This device isn't up to date in this server yet, so nothing was created. Leave Sloga open for a moment, then try again."
+msgstr "This device isn't up to date in this server yet, so nothing was created. Leave Sloga open for a moment, then try again."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "This device is still reading its own list of Protected servers, so nothing was created. Wait a moment, then try again."
+msgstr "This device is still reading its own list of Protected servers, so nothing was created. Wait a moment, then try again."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "The Sloga window couldn't open, so nothing was created. Close any other Sloga window that asks you something, then try again."
+msgstr "The Sloga window couldn't open, so nothing was created. Close any other Sloga window that asks you something, then try again."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "This device was removed from the devices that manage this server, so nothing was created. Use another of your devices."
+msgstr "This device was removed from the devices that manage this server, so nothing was created. Use another of your devices."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "This device knows another text channel of this server that isn't in your list. If you deleted it yourself, try again. If not, don't go on."
+msgstr "This device knows another text channel of this server that isn't in your list. If you deleted it yourself, try again. If not, don't go on."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "One of your other devices couldn't be named. Try again to create the channel with this device only. You can add the other one later under \"Your devices\"."
+msgstr "One of your other devices couldn't be named. Try again to create the channel with this device only. You can add the other one later under \"Your devices\"."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "This device knows this server or channel differently from what Sloga's servers say, so nothing was created. Don't post anything private here."
+msgstr "This device knows this server or channel differently from what Sloga's servers say, so nothing was created. Don't post anything private here."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "This server has all the channels it can have. Delete one to make room."
+msgstr "This server has all the channels it can have. Delete one to make room."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "There aren't enough seats for these people. Start with only yourself, then give people seats."
+msgstr "There aren't enough seats for these people. Start with only yourself, then give people seats."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Someone here can't get a seat anymore. Try again in a moment, or start with only yourself."
+msgstr "Someone here can't get a seat anymore. Try again in a moment, or start with only yourself."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "This channel can have at most 100 people with a seat."
+msgstr "This channel can have at most 100 people with a seat."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "This account isn't allowed to create this channel."
+msgstr "This account isn't allowed to create this channel."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Sloga's servers refused to create the channel, so nothing was created. If you tried several times, wait 15 minutes, then try again."
+msgstr "Sloga's servers refused to create the channel, so nothing was created. If you tried several times, wait 15 minutes, then try again."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Sloga's servers didn't answer. Check your connection. If the channel isn't in your list, try again."
+msgstr "Sloga's servers didn't answer. Check your connection. If the channel isn't in your list, try again."
+
+#: components/client/protectedServerCreateCopy.ts
+#: components/client/protectedServerCreateCopy.ts
+msgid "The channel couldn't be created. Try again."
+msgstr "The channel couldn't be created. Try again."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Sloga's servers refused the channel, so it wasn't created. You can create it again."
+msgstr "Sloga's servers refused the channel, so it wasn't created. You can create it again."
+
+#. Protected server or channel state
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Checking"
+msgstr "Checking"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Waiting for the owner to update this channel"
+msgstr "Waiting for the owner to update this channel"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This device is still reading what it knows about this server."
+msgstr "This device is still reading what it knows about this server."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Don't post anything private here. Ask the owner about it in another way, not in this server."
+msgstr "Don't post anything private here. Ask the owner about it in another way, not in this server."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Until that's done, this server doesn't count as checked. It usually ends by itself."
+msgstr "Until that's done, this server doesn't count as checked. It usually ends by itself."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Until that changes, this server doesn't count as checked."
+msgstr "Until that changes, this server doesn't count as checked."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Open this server's settings > Protected server to see what still works."
+msgstr "Open this server's settings > Protected server to see what still works."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Open the channel and press the label next to its name to see why."
+msgstr "Open the channel and press the label next to its name to see why."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Use an up-to-date Sloga app for Windows, Linux or Android."
+msgstr "Use an up-to-date Sloga app for Windows, Linux or Android."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This device is waiting for the list of your servers."
+msgstr "This device is waiting for the list of your servers."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This app couldn't get at the list of Protected servers it keeps on this device. Restart Sloga. If that doesn't help, install the newest version."
+msgstr "This app couldn't get at the list of Protected servers it keeps on this device. Restart Sloga. If that doesn't help, install the newest version."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Sloga couldn't open the list of Protected servers it keeps on this device. If your system asks for a password to unlock it, enter it."
+msgstr "Sloga couldn't open the list of Protected servers it keeps on this device. If your system asks for a password to unlock it, enter it."
+
+#: components/client/protectedServerNoticeCopy.ts
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Sloga's servers say that this server isn't there for you anymore."
+msgstr "Sloga's servers say that this server isn't there for you anymore."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This app couldn't read what Sloga's servers answered. Update Sloga if it stays like this."
+msgstr "This app couldn't read what Sloga's servers answered. Update Sloga if it stays like this."
+
+#: components/client/protectedServerNoticeCopy.ts
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Sloga's servers didn't answer about this server."
+msgstr "Sloga's servers didn't answer about this server."
+
+#: components/client/protectedServerNoticeCopy.ts
+#: components/client/protectedServerNoticeCopy.ts
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Something doesn't match"
+msgstr "Something doesn't match"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "No seat yet"
+msgstr "No seat yet"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "No room for this device"
+msgstr "No room for this device"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Every text channel you can see here is encrypted and checked by this device."
+msgstr "Every text channel you can see here is encrypted and checked by this device."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This device knows this server as protected, but Sloga's servers say it isn't."
+msgstr "This device knows this server as protected, but Sloga's servers say it isn't."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Sloga's servers name another owner than the one this device knows."
+msgstr "Sloga's servers name another owner than the one this device knows."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Sloga's servers and this device don't agree which server or owner a channel here belongs to."
+msgstr "Sloga's servers and this device don't agree which server or owner a channel here belongs to."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This device knows a channel here under another owner than this server's."
+msgstr "This device knows a channel here under another owner than this server's."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "There is a channel here that isn't encrypted. A Protected server has none."
+msgstr "There is a channel here that isn't encrypted. A Protected server has none."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "There is a voice channel here that allows unencrypted calls or has a text chat. A Protected server has none."
+msgstr "There is a voice channel here that allows unencrypted calls or has a text chat. A Protected server has none."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "A channel here couldn't be verified."
+msgstr "A channel here couldn't be verified."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This server is frozen. Nobody can send messages in its text channels right now."
+msgstr "This server is frozen. Nobody can send messages in its text channels right now."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "A channel here is frozen. Nobody can send messages in it right now."
+msgstr "A channel here is frozen. Nobody can send messages in it right now."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This app can't check this server."
+msgstr "This app can't check this server."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This device can't open the encrypted text channels here."
+msgstr "This device can't open the encrypted text channels here."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Turn on encryption for this device in Settings > Encryption, or use an up-to-date Sloga app for Windows, Linux or Android."
+msgstr "Turn on encryption for this device in Settings > Encryption, or use an up-to-date Sloga app for Windows, Linux or Android."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "You don't have a seat in every text channel here."
+msgstr "You don't have a seat in every text channel here."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "There is no room for this device in a channel here."
+msgstr "There is no room for this device in a channel here."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "A channel here has to be updated by you. Nobody can send messages in it until then."
+msgstr "A channel here has to be updated by you. Nobody can send messages in it until then."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Open this server's settings > Protected server to do that."
+msgstr "Open this server's settings > Protected server to do that."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Waiting for the owner to update this channel."
+msgstr "Waiting for the owner to update this channel."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Nobody can send messages there until then."
+msgstr "Nobody can send messages there until then."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "A channel here can't go on by itself."
+msgstr "A channel here can't go on by itself."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This device stopped joining a channel here for now."
+msgstr "This device stopped joining a channel here for now."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "It tries again by itself."
+msgstr "It tries again by itself."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "A channel here is being updated, so that only the right people and devices can read it. New messages in it wait until that's done."
+msgstr "A channel here is being updated, so that only the right people and devices can read it. New messages in it wait until that's done."
+
+#: components/client/protectedServerNoticeCopy.ts
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This usually ends by itself."
+msgstr "This usually ends by itself."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "The owner approved a channel here from a device that this device doesn't know yet."
+msgstr "The owner approved a channel here from a device that this device doesn't know yet."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This server works for now, but there are no new seats."
+msgstr "This server works for now, but there are no new seats."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "A channel here works for now, but there are no new seats in it."
+msgstr "A channel here works for now, but there are no new seats in it."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This device doesn't know this server as protected yet."
+msgstr "This device doesn't know this server as protected yet."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This device couldn't save that this server is protected."
+msgstr "This device couldn't save that this server is protected."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Free up some space, or leave private browsing, and try again."
+msgstr "Free up some space, or leave private browsing, and try again."
+
+#: components/client/protectedServerNoticeCopy.ts
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This device has no recent answer from Sloga's servers about this server."
+msgstr "This device has no recent answer from Sloga's servers about this server."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Sloga's servers didn't say what state this server's protection is in."
+msgstr "Sloga's servers didn't say what state this server's protection is in."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "There is no text channel here to check yet."
+msgstr "There is no text channel here to check yet."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This device is still loading a channel here."
+msgstr "This device is still loading a channel here."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Sloga's servers couldn't read a channel here, so nothing is known about it right now."
+msgstr "Sloga's servers couldn't read a channel here, so nothing is known about it right now."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "A channel here isn't compared with Sloga's servers yet."
+msgstr "A channel here isn't compared with Sloga's servers yet."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This device hasn't confirmed yet that a channel here belongs to this server."
+msgstr "This device hasn't confirmed yet that a channel here belongs to this server."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Server protection: {label}"
+msgstr "Server protection: {label}"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Channels it is about"
+msgstr "Channels it is about"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Hidden from the channel list"
+msgstr "Hidden from the channel list"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "{name}: listed here, but belongs to another server"
+msgstr "{name}: listed here, but belongs to another server"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "{name}: listed here, but doesn't belong to this server"
+msgstr "{name}: listed here, but doesn't belong to this server"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "What this device checks"
+msgstr "What this device checks"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Whether every text channel you can see here is encrypted"
+msgstr "Whether every text channel you can see here is encrypted"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Whether the people in each channel were approved on a device of the owner that this device knows"
+msgstr "Whether the people in each channel were approved on a device of the owner that this device knows"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Whether Sloga's servers name the same owner and the same channels as before"
+msgstr "Whether Sloga's servers name the same owner and the same channels as before"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "What it can't check"
+msgstr "What it can't check"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Channels it wasn't told about"
+msgstr "Channels it wasn't told about"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Names, pictures, topics and roles: they come from Sloga's servers"
+msgstr "Names, pictures, topics and roles: they come from Sloga's servers"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Who someone really is: compare safety codes for that"
+msgstr "Who someone really is: compare safety codes for that"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Calls: the call itself shows whether it is encrypted"
+msgstr "Calls: the call itself shows whether it is encrypted"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "You don't have a seat in this server's text channels yet."
+msgstr "You don't have a seat in this server's text channels yet."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Voice channels don't need a seat."
+msgstr "Voice channels don't need a seat."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Seats used in this channel: {used}"
+msgstr "Seats used in this channel: {used}"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "This server is in its grace period, so there are no new seats right now."
+msgstr "This server is in its grace period, so there are no new seats right now."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "There are no new seats in this server right now."
+msgstr "There are no new seats in this server right now."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Ask for a seat"
+msgstr "Ask for a seat"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Asking…"
+msgstr "Asking…"
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "You asked for a seat on {at}. The owner decides."
+msgstr "You asked for a seat on {at}. The owner decides."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "You asked for a seat already. You can ask again after {at}."
+msgstr "You asked for a seat already. You can ask again after {at}."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "You have a seat in {seats} of {channels} text channels here."
+msgstr "You have a seat in {seats} of {channels} text channels here."
+
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Show which"
+msgstr "Show which"
+
 #: components/app/menus/ChannelContextMenu.tsx
 msgid "Open channel settings"
 msgstr "Open channel settings"
@@ -8695,6 +9433,10 @@ msgstr "Open polls are closed and scheduled messages are canceled when the chann
 #: components/client/protectedCopy.ts
 msgid "Also delete the earlier messages"
 msgstr "Also delete the earlier messages"
+
+#: components/client/protectedCopy.ts
+msgid "Earlier messages and their files will be deleted from Sloga's servers. This can't be undone. Copies on people's devices, forwards, crossposts, reports and our backups may remain."
+msgstr "Earlier messages and their files will be deleted from Sloga's servers. This can't be undone. Copies on people's devices, forwards, crossposts, reports and our backups may remain."
 
 #: components/client/protectedCopy.ts
 msgid "Earlier messages and their files will be deleted from Sloga's servers. This can't be undone. Copies on people's devices, forwards, crossposts and reports may remain."
@@ -8912,6 +9654,431 @@ msgstr "The earlier messages in {channel} were deleted ({count})"
 #: components/client/protectedCopy.ts
 msgid "{actor} started deleting the earlier messages in {channel}"
 msgstr "{actor} started deleting the earlier messages in {channel}"
+
+#: components/client/protectedServerCopy.ts
+msgid "This server's owner works at Sloga. Like any owner, they can read its messages and join its calls. Other Sloga staff accounts can't."
+msgstr "This server's owner works at Sloga. Like any owner, they can read its messages and join its calls. Other Sloga staff accounts can't."
+
+#: components/client/protectedServerCopy.ts
+msgid "Sloga couldn't check whether this server's owner works at Sloga."
+msgstr "Sloga couldn't check whether this server's owner works at Sloga."
+
+#: components/client/protectedServerCopy.ts
+msgid "Backup copies last longer, some of them for several months. Copies of files have no fixed end yet. Encrypted messages and files stay encrypted there."
+msgstr "Backup copies last longer, some of them for several months. Copies of files have no fixed end yet. Encrypted messages and files stay encrypted there."
+
+#: components/client/protectedServerCopy.ts
+msgid "What Sloga can and can't see"
+msgstr "What Sloga can and can't see"
+
+#: components/client/protectedServerCopy.ts
+msgid "A Protected server takes only end-to-end encrypted text channels and calls."
+msgstr "A Protected server takes only end-to-end encrypted text channels and calls."
+
+#: components/client/protectedServerCopy.ts
+msgid "What Sloga can't read"
+msgstr "What Sloga can't read"
+
+#: components/client/protectedServerCopy.ts
+msgid "Messages, files and file names in text channels"
+msgstr "Messages, files and file names in text channels"
+
+#: components/client/protectedServerCopy.ts
+msgid "The sound and picture of calls"
+msgstr "The sound and picture of calls"
+
+#: components/client/protectedServerCopy.ts
+msgid "What Sloga can still see"
+msgstr "What Sloga can still see"
+
+#: components/client/protectedServerCopy.ts
+msgid "The server"
+msgstr "The server"
+
+#: components/client/protectedServerCopy.ts
+msgid "The server's name, icon, banner and description, and the names, topics and settings of its channels and categories"
+msgstr "The server's name, icon, banner and description, and the names, topics and settings of its channels and categories"
+
+#: components/client/protectedServerCopy.ts
+msgid "Its roles and permissions, custom emoji, stickers and sounds, and its invite links with who made them"
+msgstr "Its roles and permissions, custom emoji, stickers and sounds, and its invite links with who made them"
+
+#: components/client/protectedServerCopy.ts
+msgid "How each text channel is set up: the seat limit, the device limit, which devices can manage it, and whether new people see earlier messages"
+msgstr "How each text channel is set up: the seat limit, the device limit, which devices can manage it, and whether new people see earlier messages"
+
+#: components/client/protectedServerCopy.ts
+msgid "The audit log, and the reasons people type when they remove or ban someone"
+msgstr "The audit log, and the reasons people type when they remove or ban someone"
+
+#: components/client/protectedServerCopy.ts
+msgid "What someone writes in a report to us"
+msgstr "What someone writes in a report to us"
+
+#: components/client/protectedServerCopy.ts
+msgid "People"
+msgstr "People"
+
+#: components/client/protectedServerCopy.ts
+msgid "Who owns the server, who is a member and since when, with their roles, nicknames, pronouns, profile pictures and timeouts"
+msgstr "Who owns the server, who is a member and since when, with their roles, nicknames, pronouns, profile pictures and timeouts"
+
+#: components/client/protectedServerCopy.ts
+msgid "Who has a seat in which channel, who had one before, who asked for one, and when"
+msgstr "Who has a seat in which channel, who had one before, who asked for one, and when"
+
+#: components/client/protectedServerCopy.ts
+msgid "Who is online, their status and what they're playing"
+msgstr "Who is online, their status and what they're playing"
+
+#: components/client/protectedServerCopy.ts
+msgid "Which encryption devices each person has, what those are called, when they were last used, and when they join or leave a channel and who let them in"
+msgstr "Which encryption devices each person has, what those are called, when they were last used, and when they join or leave a channel and who let them in"
+
+#: components/client/protectedServerCopy.ts
+msgid "Around messages and files"
+msgstr "Around messages and files"
+
+#: components/client/protectedServerCopy.ts
+msgid "Who sent something, from which of their devices, when, to which channel, how big it was, and how many files it had"
+msgstr "Who sent something, from which of their devices, when, to which channel, how big it was, and how many files it had"
+
+#: components/client/protectedServerCopy.ts
+msgid "Who uploaded or downloaded which file, from which device, when, and how big it was"
+msgstr "Who uploaded or downloaded which file, from which device, when, and how big it was"
+
+#: components/client/protectedServerCopy.ts
+msgid "Who is typing, which channel someone has open, and how far they have read"
+msgstr "Who is typing, which channel someone has open, and how far they have read"
+
+#: components/client/protectedServerCopy.ts
+msgid "Reactions and pins, and who added them"
+msgstr "Reactions and pins, and who added them"
+
+#: components/client/protectedServerCopy.ts
+msgid "That a message was deleted, and by whom"
+msgstr "That a message was deleted, and by whom"
+
+#: components/client/protectedServerCopy.ts
+msgid "Which invite link or custom emoji a message contains, when an app looks it up to show it"
+msgstr "Which invite link or custom emoji a message contains, when an app looks it up to show it"
+
+#: components/client/protectedServerCopy.ts
+msgid "Calls"
+msgstr "Calls"
+
+#: components/client/protectedServerCopy.ts
+msgid "Who is in a call, since when and from which device, and who was moved"
+msgstr "Who is in a call, since when and from which device, and who was moved"
+
+#: components/client/protectedServerCopy.ts
+msgid "Who is speaking and when, who whispers to whom, who is muted or deafened, and who shares a camera or screen"
+msgstr "Who is speaking and when, who whispers to whom, who is muted or deafened, and who shares a camera or screen"
+
+#: components/client/protectedServerCopy.ts
+msgid "Who says they're recording, and who played which sound"
+msgstr "Who says they're recording, and who played which sound"
+
+#: components/client/protectedServerCopy.ts
+msgid "Your app and account"
+msgstr "Your app and account"
+
+#: components/client/protectedServerCopy.ts
+msgid "The connection details every Sloga service sees, such as your IP address"
+msgstr "The connection details every Sloga service sees, such as your IP address"
+
+#: components/client/protectedServerCopy.ts
+msgid "App crash reports, which carry the address of the page that was open"
+msgstr "App crash reports, which carry the address of the page that was open"
+
+#: components/client/protectedServerCopy.ts
+msgid "Your notification settings, and that a notification went to your phone or browser, through Apple, Google, the maker of your browser or the push service you chose. Apple and Google can see which channel or server it is about, not what was written."
+msgstr "Your notification settings, and that a notification went to your phone or browser, through Apple, Google, the maker of your browser or the push service you chose. Apple and Google can see which channel or server it is about, not what was written."
+
+#: components/client/protectedServerCopy.ts
+msgid "That you keep an encrypted backup, for which device, how big it is and when it was saved"
+msgstr "That you keep an encrypted backup, for which device, how big it is and when it was saved"
+
+#: components/client/protectedServerCopy.ts
+msgid "Who paid Sloga, and how much"
+msgstr "Who paid Sloga, and how much"
+
+#: components/client/protectedServerCopy.ts
+msgid "Good to know"
+msgstr "Good to know"
+
+#: components/client/protectedServerCopy.ts
+msgid "Only the server owner can approve people. If the owner loses access to their account, nobody new can be added."
+msgstr "Only the server owner can approve people. If the owner loses access to their account, nobody new can be added."
+
+#: components/client/protectedServerCopy.ts
+msgid "Someone without a seat can ask for one once every 24 hours in each server. The owner decides."
+msgstr "Someone without a seat can ask for one once every 24 hours in each server. The owner decides."
+
+#: components/client/protectedServerCopy.ts
+msgid "Our servers keep a record of who asked for a seat in which server and when. It is deleted after 30 days, also if the server is deleted before that."
+msgstr "Our servers keep a record of who asked for a seat in which server and when. It is deleted after 30 days, also if the server is deleted before that."
+
+#: components/client/protectedServerCopy.ts
+msgid "Approval covers text channels. Any member allowed into a voice channel can hear its calls."
+msgstr "Approval covers text channels. Any member allowed into a voice channel can hear its calls."
+
+#: components/client/protectedServerCopy.ts
+msgid "Anyone with an invite link can join and hear the voice channels open to members. Links can be passed on. Only the owner can make links, unless they let others. To keep someone out, ban them or delete the link."
+msgstr "Anyone with an invite link can join and hear the voice channels open to members. Links can be passed on. Only the owner can make links, unless they let others. To keep someone out, ban them or delete the link."
+
+#: components/client/protectedServerCopy.ts
+msgid "Anyone who is approved can copy or screenshot what they read. Removing someone stops them getting new messages and files. What they already opened stays on their devices."
+msgstr "Anyone who is approved can copy or screenshot what they read. Removing someone stops them getting new messages and files. What they already opened stays on their devices."
+
+#: components/client/protectedServerCopy.ts
+msgid "Messages are signed by your device, so someone who receives one could prove you wrote it."
+msgstr "Messages are signed by your device, so someone who receives one could prove you wrote it."
+
+#: components/client/protectedServerCopy.ts
+msgid "Approving someone approves their devices. A new device on their account is let in without asking you, and can read earlier messages where the channel shows them. You'll see a note in the channel. Compare safety codes to be sure who it is. In a call, check who is listed."
+msgstr "Approving someone approves their devices. A new device on their account is let in without asking you, and can read earlier messages where the channel shows them. You'll see a note in the channel. Compare safety codes to be sure who it is. In a call, check who is listed."
+
+#: components/client/protectedServerCopy.ts
+msgid "Anyone who gets into an approved device can read what that device can read, earlier messages too. If the device manages the server, they can also let people in. Remove a lost device from your account at once."
+msgstr "Anyone who gets into an approved device can read what that device can read, earlier messages too. If the device manages the server, they can also let people in. Remove a lost device from your account at once."
+
+#: components/client/protectedServerCopy.ts
+msgid "Except for an owner who works here, Sloga staff accounts are kept out by rules on our servers. What stops us reading is the encryption: only approved devices have the keys. A new device on an approved account gets them too, so watch for the note and compare safety codes."
+msgstr "Except for an owner who works here, Sloga staff accounts are kept out by rules on our servers. What stops us reading is the encryption: only approved devices have the keys. A new device on an approved account gets them too, so watch for the note and compare safety codes."
+
+#: components/client/protectedServerCopy.ts
+#: components/client/protectedServerCreateCopy.ts
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Encrypted text channels need the Windows, Linux or Android app. A browser, the Mac app and the iPhone app can't open them yet."
+msgstr "Encrypted text channels need the Windows, Linux or Android app. A browser, the Mac app and the iPhone app can't open them yet."
+
+#: components/client/protectedServerCopy.ts
+#: components/client/protectedServerNoticeCopy.ts
+msgid "Calls need the Windows, Linux, Android or iPhone app. A browser or the Mac app can't join them yet."
+msgstr "Calls need the Windows, Linux, Android or iPhone app. A browser or the Mac app can't join them yet."
+
+#: components/client/protectedServerCopy.ts
+msgid "If we ever have to switch call encryption off in an emergency, nobody can join calls here until it's back on. Calls are never sent unencrypted instead."
+msgstr "If we ever have to switch call encryption off in an emergency, nobody can join calls here until it's back on. Calls are never sent unencrypted instead."
+
+#: components/client/protectedServerCopy.ts
+msgid "Files can be up to 20 MB each."
+msgstr "Files can be up to 20 MB each."
+
+#: components/client/protectedServerCopy.ts
+msgid "The whole server shares one daily download limit, and each person has a part of it. When either is used up, files can't be downloaded until midnight UTC."
+msgstr "The whole server shares one daily download limit, and each person has a part of it. When either is used up, files can't be downloaded until midnight UTC."
+
+#: components/client/protectedServerCopy.ts
+msgid "Messages here can't be edited, @mentions don't notify, and a message can't be reported to us yet."
+msgstr "Messages here can't be edited, @mentions don't notify, and a message can't be reported to us yet."
+
+#: components/client/protectedServerCopy.ts
+msgid "Your encrypted backup has limited room. As people join or change devices, the oldest messages, including your private messages, may not come back on a new device."
+msgstr "Your encrypted backup has limited room. As people join or change devices, the oldest messages, including your private messages, may not come back on a new device."
+
+#: components/client/protectedServerCopy.ts
+msgid "An old version of Sloga doesn't know these rules. Text or files put into a voice channel's chat, calendar event text and pictures, captions, and watch-together or drawing content are sent to us before being refused. Versions from before protected channels existed don't recognize the encrypted text channels either, so anything typed or dropped there reaches us the same way. An old version also can't check by itself that a call must be encrypted. Update when you can."
+msgstr "An old version of Sloga doesn't know these rules. Text or files put into a voice channel's chat, calendar event text and pictures, captions, and watch-together or drawing content are sent to us before being refused. Versions from before protected channels existed don't recognize the encrypted text channels either, so anything typed or dropped there reaches us the same way. An old version also can't check by itself that a call must be encrypted. Update when you can."
+
+#: components/client/protectedServerCopy.ts
+msgid "Our servers refuse such text without storing it. Such a file is usually deleted within a few hours, unless the same file is in use elsewhere on Sloga. Its name can stay in our server logs for longer."
+msgstr "Our servers refuse such text without storing it. Such a file is usually deleted within a few hours, unless the same file is in use elsewhere on Sloga. Its name can stay in our server logs for longer."
+
+#: components/client/protectedServerCopy.ts
+msgid "This app remembers a Protected server for good, also after you leave it or it is deleted. If a server you know as protected shows up without its shield, or as a copy under the same name, treat it as not protected."
+msgstr "This app remembers a Protected server for good, also after you leave it or it is deleted. If a server you know as protected shows up without its shield, or as a copy under the same name, treat it as not protected."
+
+#: components/client/protectedServerCopy.ts
+msgid "In a browser or on iPhone, clearing the app's data also clears its memory that this server is protected, and a browser may clear its storage by itself. The Windows, Linux and Android apps remember once encryption is set up on them for your account, as long as that memory can be opened. Clearing all of an app's data, turning encryption off on it, or moving to a new device loses it too, unless you restore a backup."
+msgstr "In a browser or on iPhone, clearing the app's data also clears its memory that this server is protected, and a browser may clear its storage by itself. The Windows, Linux and Android apps remember once encryption is set up on them for your account, as long as that memory can be opened. Clearing all of an app's data, turning encryption off on it, or moving to a new device loses it too, unless you restore a backup."
+
+#: components/client/protectedServerCopy.ts
+msgid "Sloga closed this server for good. Its text channels and calls have stopped. That can't be undone. Its messages can't be read anymore. Its files are being deleted from our servers. In some cases the law makes us keep them longer. You can leave the server, and its owner can delete it."
+msgstr "Sloga closed this server for good. Its text channels and calls have stopped. That can't be undone. Its messages can't be read anymore. Its files are being deleted from our servers. In some cases the law makes us keep them longer. You can leave the server, and its owner can delete it."
+
+#: components/client/protectedServerCopy.ts
+msgid "Sloga closed this server for good. Its text channels and calls have stopped. That can't be undone. Its messages can't be read anymore. They and its files are being deleted from our servers, normally within about two days. In some cases the law makes us keep them longer. You can leave the server, and its owner can delete it."
+msgstr "Sloga closed this server for good. Its text channels and calls have stopped. That can't be undone. Its messages can't be read anymore. They and its files are being deleted from our servers, normally within about two days. In some cases the law makes us keep them longer. You can leave the server, and its owner can delete it."
+
+#: components/client/protectedServerCopy.ts
+msgid "Sloga closed this server for good. Its text channels and calls have stopped. That can't be undone. Its messages were deleted from our servers. Its files are deleted too, normally within about two days, unless the law makes us keep them longer. You can leave the server, and its owner can delete it."
+msgstr "Sloga closed this server for good. Its text channels and calls have stopped. That can't be undone. Its messages were deleted from our servers. Its files are deleted too, normally within about two days, unless the law makes us keep them longer. You can leave the server, and its owner can delete it."
+
+#: components/client/protectedServerCopy.ts
+msgid "There are no new seats, and no new text or voice channels can be made. Everyone who has a seat can go on reading, writing and sharing files, and calls work."
+msgstr "There are no new seats, and no new text or voice channels can be made. Everyone who has a seat can go on reading, writing and sharing files, and calls work."
+
+#: components/client/protectedServerCopy.ts
+msgid "Messages can be read, but nothing can be sent, and files can't be opened or downloaded. There are no new seats, and no new text or voice channels can be made. Calls still work, and the owner can still take away seats."
+msgstr "Messages can be read, but nothing can be sent, and files can't be opened or downloaded. There are no new seats, and no new text or voice channels can be made. Calls still work, and the owner can still take away seats."
+
+#: components/client/protectedServerCopy.ts
+msgid "Messages can be read, but nothing can be sent, and files can't be opened or downloaded. This server's files are being deleted. This can't be undone. There are no new seats, and no new text or voice channels can be made. Calls still work. The owner can still take away seats or delete the server."
+msgstr "Messages can be read, but nothing can be sent, and files can't be opened or downloaded. This server's files are being deleted. This can't be undone. There are no new seats, and no new text or voice channels can be made. Calls still work. The owner can still take away seats or delete the server."
+
+#: components/client/protectedServerCopy.ts
+msgid "Being deleted"
+msgstr "Being deleted"
+
+#: components/client/protectedServerCopy.ts
+msgid "This server is being deleted. There are no new seats, and no new text or voice channels can be made. If it's still here after a few minutes, its owner has to press Delete again."
+msgstr "This server is being deleted. There are no new seats, and no new text or voice channels can be made. If it's still here after a few minutes, its owner has to press Delete again."
+
+#: components/client/protectedServerCopy.ts
+msgid "No seats yet"
+msgstr "No seats yet"
+
+#: components/client/protectedServerCopy.ts
+msgid "This server has no size yet, so nobody can read or write in text channels. Its owner has to choose one."
+msgstr "This server has no size yet, so nobody can read or write in text channels. Its owner has to choose one."
+
+#: components/client/protectedServerCopy.ts
+msgid "State not known"
+msgstr "State not known"
+
+#: components/client/protectedServerCopy.ts
+msgid "This version of Sloga doesn't know the state this server is in. Update Sloga. Until then, some things may not work here."
+msgstr "This version of Sloga doesn't know the state this server is in. Update Sloga. Until then, some things may not work here."
+
+#: components/client/protectedServerCopy.ts
+msgid "This phone can't restore a channel. Use the Sloga app on a computer with Windows or Linux."
+msgstr "This phone can't restore a channel. Use the Sloga app on a computer with Windows or Linux."
+
+#: components/client/protectedServerCopy.ts
+msgid "You haven't approved this change, so it wasn't made here. Start the change again to approve it."
+msgstr "You haven't approved this change, so it wasn't made here. Start the change again to approve it."
+
+#: components/client/protectedServerCopy.ts
+msgid "This change wasn't made here. Start the change again."
+msgstr "This change wasn't made here. Start the change again."
+
+#: components/client/protectedServerCopy.ts
+msgid "This channel was changed, but without these people. Check that they're still in the server and can view this channel, then add them again."
+msgstr "This channel was changed, but without these people. Check that they're still in the server and can view this channel, then add them again."
+
+#: components/client/protectedServerCopy.ts
+msgid "A device that managed this channel was removed. Repair it first, under \"Your devices\"."
+msgstr "A device that managed this channel was removed. Repair it first, under \"Your devices\"."
+
+#: components/client/protectedServerCopy.ts
+msgid "This device can't repair this channel. Restore it under \"Your devices\"."
+msgstr "This device can't repair this channel. Restore it under \"Your devices\"."
+
+#: components/client/protectedServerCopy.ts
+msgid "This device isn't allowed to manage this channel. Use a device that is, and add this one there under \"Your devices\"."
+msgstr "This device isn't allowed to manage this channel. Use a device that is, and add this one there under \"Your devices\"."
+
+#: components/client/protectedServerCopy.ts
+msgid "This device hasn't joined this channel yet. Open the channel, wait until its messages show, then try again."
+msgstr "This device hasn't joined this channel yet. Open the channel, wait until its messages show, then try again."
+
+#: components/client/protectedServerCopy.ts
+msgid "This device doesn't know the newest changes of this channel yet. Open the channel, then try again."
+msgstr "This device doesn't know the newest changes of this channel yet. Open the channel, then try again."
+
+#: components/client/protectedServerCopy.ts
+#: components/client/protectedServerCopy.ts
+msgid "This device can't check right now who is in this channel. Open the channel to see what's wrong, then try again."
+msgstr "This device can't check right now who is in this channel. Open the channel to see what's wrong, then try again."
+
+#: components/client/protectedServerCopy.ts
+msgid "This channel can have at most 100 people with a seat. Unselect someone, then try again."
+msgstr "This channel can have at most 100 people with a seat. Unselect someone, then try again."
+
+#: components/client/protectedServerCopy.ts
+msgid "This channel is still being restored. Finish that first, under \"Your devices\"."
+msgstr "This channel is still being restored. Finish that first, under \"Your devices\"."
+
+#: components/client/protectedServerCopy.ts
+msgid "This device can't confirm that this channel belongs to this server, so it changed nothing there. If you didn't expect that, don't post anything private in it."
+msgstr "This device can't confirm that this channel belongs to this server, so it changed nothing there. If you didn't expect that, don't post anything private in it."
+
+#: components/client/protectedServerCopy.ts
+msgid "This channel may still include someone who shouldn't read it. Check who has a seat here, and unselect them."
+msgstr "This channel may still include someone who shouldn't read it. Check who has a seat here, and unselect them."
+
+#: components/client/protectedServerCopy.ts
+msgid "This channel changed in the meantime. Look at it again, then repeat the change."
+msgstr "This channel changed in the meantime. Look at it again, then repeat the change."
+
+#: components/client/protectedServerCopy.ts
+msgid "Another change of this channel isn't finished yet. Try again in a moment."
+msgstr "Another change of this channel isn't finished yet. Try again in a moment."
+
+#: components/client/protectedServerCopy.ts
+msgid "Sloga's servers refused this change. Refresh, check the seats and try again."
+msgstr "Sloga's servers refused this change. Refresh, check the seats and try again."
+
+#: components/client/protectedServerCopy.ts
+msgid "Sloga's servers refused this change, because these people no longer have a seat in this channel. Make the change again, and it goes on without them:"
+msgstr "Sloga's servers refused this change, because these people no longer have a seat in this channel. Make the change again, and it goes on without them:"
+
+#: components/client/protectedServerCopy.ts
+msgid "These people would have had a seat here although you didn't choose that, so the change wasn't sent. Don't repeat this until you know why:"
+msgstr "These people would have had a seat here although you didn't choose that, so the change wasn't sent. Don't repeat this until you know why:"
+
+#: components/client/protectedServerCopy.ts
+msgid "Their seat wasn't taken away, so they can still read this channel:"
+msgstr "Their seat wasn't taken away, so they can still read this channel:"
+
+#: components/client/protectedServerCopy.ts
+#: components/client/protectedServerCopy.ts
+msgid "Changing who has a seat"
+msgstr "Changing who has a seat"
+
+#: components/client/protectedServerCopy.ts
+msgid "Changing the devices that manage this server"
+msgstr "Changing the devices that manage this server"
+
+#: components/client/protectedServerCopy.ts
+msgid "Creating a channel"
+msgstr "Creating a channel"
+
+#: components/client/protectedServerCopy.ts
+msgid "{done} of {total, plural, one {# channel} other {# channels}} done"
+msgstr "{done} of {total, plural, one {# channel} other {# channels}} done"
+
+#: components/client/protectedServerCopy.ts
+msgid "Still being sent"
+msgstr "Still being sent"
+
+#: components/client/protectedServerCopy.ts
+msgid "These changes are approved. Sloga goes on sending them by itself, also after a restart."
+msgstr "These changes are approved. Sloga goes on sending them by itself, also after a restart."
+
+#: components/client/protectedServerCopy.ts
+msgid "Couldn't take part"
+msgstr "Couldn't take part"
+
+#: components/client/protectedServerCopy.ts
+msgid "You haven't approved this change, so it wasn't made. Start the change again to approve it."
+msgstr "You haven't approved this change, so it wasn't made. Start the change again to approve it."
+
+#: components/client/protectedServerCopy.ts
+msgid "You haven't approved the change for these channels, so it wasn't made there. Start the change again to approve it."
+msgstr "You haven't approved the change for these channels, so it wasn't made there. Start the change again to approve it."
+
+#: components/client/protectedServerCopy.ts
+msgid "This change wasn't made. Start the change again."
+msgstr "This change wasn't made. Start the change again."
+
+#: components/client/protectedServerCopy.ts
+msgid "This change wasn't made in these channels. Start the change again."
+msgstr "This change wasn't made in these channels. Start the change again."
+
+#: components/client/protectedServerCopy.ts
+msgid "Only people whose seat had ended were taken off."
+msgstr "Only people whose seat had ended were taken off."
+
+#: components/client/protectedServerCopy.ts
+msgid "Hide this"
+msgstr "Hide this"
+
+#: components/client/protectedServerCopy.ts
+msgid "Getting the channels ready. A Sloga window then asks you to confirm. Read it before you say yes."
+msgstr "Getting the channels ready. A Sloga window then asks you to confirm. Read it before you say yes."
 
 #: components/client/protectedStaffCopy.ts
 msgid "As Sloga staff, you can protect channels in servers you created at no cost."
@@ -10697,6 +11864,425 @@ msgstr "Sending..."
 msgid "Sending…"
 msgstr "Sending…"
 
+#: components/client/protectedServerCopy.ts
+msgid "Nothing had to be changed."
+msgstr "Nothing had to be changed."
+
+#: components/client/protectedServerCopy.ts
+msgid "Too many changes at once, so only some of them were made. Choose fewer people or channels for the rest."
+msgstr "Too many changes at once, so only some of them were made. Choose fewer people or channels for the rest."
+
+#: components/client/protectedServerCopy.ts
+msgid "Too many changes at once, so your changes weren't made. Choose fewer people or channels."
+msgstr "Too many changes at once, so your changes weren't made. Choose fewer people or channels."
+
+#: components/client/protectedServerCopy.ts
+msgid "Too many changes at once, so nothing was changed. Choose fewer people or channels."
+msgstr "Too many changes at once, so nothing was changed. Choose fewer people or channels."
+
+#: components/client/protectedServerCopy.ts
+msgid "Something changed in the meantime, so only some of the changes were made. Try again for the rest."
+msgstr "Something changed in the meantime, so only some of the changes were made. Try again for the rest."
+
+#: components/client/protectedServerCopy.ts
+msgid "Something changed in the meantime, so your changes weren't made. Try again."
+msgstr "Something changed in the meantime, so your changes weren't made. Try again."
+
+#: components/client/protectedServerCopy.ts
+msgid "This device can't manage this server right now. Use the Windows, Linux or Android app, signed in as the owner, with encryption turned on."
+msgstr "This device can't manage this server right now. Use the Windows, Linux or Android app, signed in as the owner, with encryption turned on."
+
+#: components/client/protectedServerCopy.ts
+msgid "Another change of this server is still running. Wait until it's done, then try again."
+msgstr "Another change of this server is still running. Wait until it's done, then try again."
+
+#: components/client/protectedServerCopy.ts
+msgid "A new channel is still being created. Wait until that's done, then try again."
+msgstr "A new channel is still being created. Wait until that's done, then try again."
+
+#: components/client/protectedServerCopy.ts
+msgid "This device doesn't know enough about this server yet. Wait a moment, then try again."
+msgstr "This device doesn't know enough about this server yet. Wait a moment, then try again."
+
+#: components/client/protectedServerCopy.ts
+msgid "Sloga's servers and this device don't agree about this server, so nothing was changed. Don't post anything private here until you know why."
+msgstr "Sloga's servers and this device don't agree about this server, so nothing was changed. Don't post anything private here until you know why."
+
+#: components/client/protectedServerCopy.ts
+msgid "This device isn't up to date with every text channel here yet. Open the channels, wait until their messages show, then try again."
+msgstr "This device isn't up to date with every text channel here yet. Open the channels, wait until their messages show, then try again."
+
+#: components/client/protectedServerCopy.ts
+msgid "Asking Sloga's servers about this server…"
+msgstr "Asking Sloga's servers about this server…"
+
+#: components/client/protectedServerCopy.ts
+msgid "Sloga's servers didn't answer, so this may be out of date."
+msgstr "Sloga's servers didn't answer, so this may be out of date."
+
+#: components/client/protectedServerCopy.ts
+msgid "Refresh"
+msgstr "Refresh"
+
+#: components/client/protectedServerCopy.ts
+msgid "This device can't manage this server. Use the Windows, Linux or Android app with encryption turned on."
+msgstr "This device can't manage this server. Use the Windows, Linux or Android app with encryption turned on."
+
+#: components/client/protectedServerCopy.ts
+msgid "Names, seat numbers and requests come from Sloga's servers. The Sloga window shows ids. Compare safety codes to know who someone is."
+msgstr "Names, seat numbers and requests come from Sloga's servers. The Sloga window shows ids. Compare safety codes to know who someone is."
+
+#: components/client/protectedServerCopy.ts
+msgid "People and seats"
+msgstr "People and seats"
+
+#: components/client/protectedServerCopy.ts
+msgid "A person with a seat can read and write in the channels selected for them. One seat is enough for all channels."
+msgstr "A person with a seat can read and write in the channels selected for them. One seat is enough for all channels."
+
+#: components/client/protectedServerCopy.ts
+msgid "Loading people…"
+msgstr "Loading people…"
+
+#: components/client/protectedServerCopy.ts
+msgid "The people of this server couldn't be loaded completely, so someone may be missing here."
+msgstr "The people of this server couldn't be loaded completely, so someone may be missing here."
+
+#: components/client/protectedServerCopy.ts
+msgid "This server has no text channels yet. Create one, then give people seats."
+msgstr "This server has no text channels yet. Create one, then give people seats."
+
+#: components/client/protectedServerCopy.ts
+msgid "The number of seats isn't known right now."
+msgstr "The number of seats isn't known right now."
+
+#: components/client/protectedServerCopy.ts
+msgid "A seat that was given up or taken away counts for 14 days more if one of that person's devices was already let in. If not, it's free at once."
+msgstr "A seat that was given up or taken away counts for 14 days more if one of that person's devices was already let in. If not, it's free at once."
+
+#: components/client/protectedServerCopy.ts
+msgid "Search people"
+msgstr "Search people"
+
+#: components/client/protectedServerCopy.ts
+msgid "Nobody found."
+msgstr "Nobody found."
+
+#: components/client/protectedServerCopy.ts
+msgid "Not everyone is shown. Search for a name to find them."
+msgstr "Not everyone is shown. Search for a name to find them."
+
+#: components/client/protectedServerCopy.ts
+msgid "Asked for a seat"
+msgstr "Asked for a seat"
+
+#: components/client/protectedServerCopy.ts
+msgid "Each person can ask once every 24 hours. A request leaves this list after 30 days."
+msgstr "Each person can ask once every 24 hours. A request leaves this list after 30 days."
+
+#: components/client/protectedServerCopy.ts
+msgid "Asked on {when}"
+msgstr "Asked on {when}"
+
+#: components/client/protectedServerCopy.ts
+msgid "Show more requests"
+msgstr "Show more requests"
+
+#: components/client/protectedServerCopy.ts
+msgid "People with a seat"
+msgstr "People with a seat"
+
+#: components/client/protectedServerCopy.ts
+msgid "Other members"
+msgstr "Other members"
+
+#: components/client/protectedServerCopy.ts
+msgid "A channel this device can't show"
+msgstr "A channel this device can't show"
+
+#: components/client/protectedServerCopy.ts
+msgid "You, the owner"
+msgstr "You, the owner"
+
+#: components/client/protectedServerCopy.ts
+msgid "The owner has a seat in every channel."
+msgstr "The owner has a seat in every channel."
+
+#: components/client/protectedServerCopy.ts
+msgid "No seat"
+msgstr "No seat"
+
+#: components/client/protectedServerCopy.ts
+msgid "{n, plural, one {Seat in # channel} other {Seat in # channels}}"
+msgstr "{n, plural, one {Seat in # channel} other {Seat in # channels}}"
+
+#: components/client/protectedServerCopy.ts
+msgid "Called {name} in this server"
+msgstr "Called {name} in this server"
+
+#: components/client/protectedServerCopy.ts
+msgid "Safety codes: compared"
+msgstr "Safety codes: compared"
+
+#: components/client/protectedServerCopy.ts
+#: components/client/protectedServerCopy.ts
+msgid "Safety codes: not compared"
+msgstr "Safety codes: not compared"
+
+#: components/client/protectedServerCopy.ts
+msgid "Safety codes: not known here"
+msgstr "Safety codes: not known here"
+
+#: components/client/protectedServerCopy.ts
+msgid "Compare safety codes with someone before you give them a seat. Sloga can only show here that you did once a device of theirs has joined a channel."
+msgstr "Compare safety codes with someone before you give them a seat. Sloga can only show here that you did once a device of theirs has joined a channel."
+
+#: components/client/protectedServerCopy.ts
+msgid "Not known here whether you compared safety codes. Do that before you give a seat. Sloga can only show it here once a device of theirs has joined a channel."
+msgstr "Not known here whether you compared safety codes. Do that before you give a seat. Sloga can only show it here once a device of theirs has joined a channel."
+
+#: components/client/protectedServerCopy.ts
+msgid "This device doesn't know a device of theirs yet, so there is no code to compare. Send each other an encrypted message first, then open this again."
+msgstr "This device doesn't know a device of theirs yet, so there is no code to compare. Send each other an encrypted message first, then open this again."
+
+#: components/client/protectedServerCopy.ts
+msgid "{name} (@{username})"
+msgstr "{name} (@{username})"
+
+#: components/client/protectedServerCopy.ts
+msgid "ID: {id}"
+msgstr "ID: {id}"
+
+#: components/client/protectedServerCopy.ts
+msgid "Copy the ID of {name}"
+msgstr "Copy the ID of {name}"
+
+#: components/client/protectedServerCopy.ts
+msgid "ID copied"
+msgstr "ID copied"
+
+#: components/client/protectedServerCopy.ts
+msgid "Their old seat counts until {when}"
+msgstr "Their old seat counts until {when}"
+
+#: components/client/protectedServerCopy.ts
+msgid "Changed, not approved yet"
+msgstr "Changed, not approved yet"
+
+#: components/client/protectedServerCopy.ts
+msgid "Select all channels"
+msgstr "Select all channels"
+
+#: components/client/protectedServerCopy.ts
+msgid "Unselect all channels"
+msgstr "Unselect all channels"
+
+#: components/client/protectedServerCopy.ts
+msgid "From Sloga's servers. This device hasn't checked it yet."
+msgstr "From Sloga's servers. This device hasn't checked it yet."
+
+#: components/client/protectedServerCopy.ts
+msgid "Sloga's servers say they have a seat here. What this device checked doesn't show them there."
+msgstr "Sloga's servers say they have a seat here. What this device checked doesn't show them there."
+
+#: components/client/protectedServerCopy.ts
+msgid "Sloga's servers say their seat here is gone. This channel isn't updated for that yet."
+msgstr "Sloga's servers say their seat here is gone. This channel isn't updated for that yet."
+
+#: components/client/protectedServerCopy.ts
+msgid "They can't view this channel. Give them access to it first."
+msgstr "They can't view this channel. Give them access to it first."
+
+#: components/client/protectedServerCopy.ts
+msgid "Bots can't have a seat."
+msgstr "Bots can't have a seat."
+
+#: components/client/protectedServerCopy.ts
+msgid "Sloga staff accounts can't be given a seat."
+msgstr "Sloga staff accounts can't be given a seat."
+
+#: components/client/protectedServerCopy.ts
+msgid "They aren't in this server anymore."
+msgstr "They aren't in this server anymore."
+
+#: components/client/protectedServerCopy.ts
+msgid "There are no new seats in this server right now. You can still take away seats."
+msgstr "There are no new seats in this server right now. You can still take away seats."
+
+#: components/client/protectedServerCopy.ts
+msgid "Your changes"
+msgstr "Your changes"
+
+#: components/client/protectedServerCopy.ts
+msgid "{adds, plural, one {# person gets access in 1 channel.} other {# people get access in 1 channel.}}"
+msgstr "{adds, plural, one {# person gets access in 1 channel.} other {# people get access in 1 channel.}}"
+
+#: components/client/protectedServerCopy.ts
+msgid "{adds, plural, one {# person gets access.} other {# people get access.}}"
+msgstr "{adds, plural, one {# person gets access.} other {# people get access.}}"
+
+#: components/client/protectedServerCopy.ts
+msgid "{removes, plural, one {# person loses access in 1 channel.} other {# people lose access in 1 channel.}}"
+msgstr "{removes, plural, one {# person loses access in 1 channel.} other {# people lose access in 1 channel.}}"
+
+#: components/client/protectedServerCopy.ts
+msgid "{removes, plural, one {# person loses access.} other {# people lose access.}}"
+msgstr "{removes, plural, one {# person loses access.} other {# people lose access.}}"
+
+#: components/client/protectedServerCopy.ts
+msgid "Channels changed: {channels}."
+msgstr "Channels changed: {channels}."
+
+#: components/client/protectedServerCopy.ts
+msgid "{more, plural, one {{names} and # more} other {{names} and # more}}"
+msgstr "{more, plural, one {{names} and # more} other {{names} and # more}}"
+
+#: components/client/protectedServerCopy.ts
+msgid "Access for: {names}"
+msgstr "Access for: {names}"
+
+#: components/client/protectedServerCopy.ts
+msgid "Access ends for: {names}"
+msgstr "Access ends for: {names}"
+
+#: components/client/protectedServerCopy.ts
+msgid "People you add can read everything new in those channels, and earlier messages where the channel shows them."
+msgstr "People you add can read everything new in those channels, and earlier messages where the channel shows them."
+
+#: components/client/protectedServerCopy.ts
+msgid "Safety codes not compared, or not known here: {names}. Compare them first to be sure who someone is."
+msgstr "Safety codes not compared, or not known here: {names}. Compare them first to be sure who someone is."
+
+#: components/client/protectedServerCopy.ts
+msgid "Compare safety codes"
+msgstr "Compare safety codes"
+
+#: components/client/protectedServerCopy.ts
+msgid "{missing, plural, one {There is # seat too few for this. Unselect someone, or refresh if a seat became free.} other {There are # seats too few for this. Unselect people, or refresh if seats became free.}}"
+msgstr "{missing, plural, one {There is # seat too few for this. Unselect someone, or refresh if a seat became free.} other {There are # seats too few for this. Unselect people, or refresh if seats became free.}}"
+
+#: components/client/protectedServerCopy.ts
+msgid "Reason for taking away seats"
+msgstr "Reason for taking away seats"
+
+#: components/client/protectedServerCopy.ts
+msgid "Needed, and kept in the audit log for 45 days. Sloga can read it."
+msgstr "Needed, and kept in the audit log for 45 days. Sloga can read it."
+
+#: components/client/protectedServerCopy.ts
+#: components/client/protectedServerCopy.ts
+msgid "Review and approve"
+msgstr "Review and approve"
+
+#: components/client/protectedServerCopy.ts
+msgid "A Sloga window opens with the people and channels. None of your changes is made before you say yes there."
+msgstr "A Sloga window opens with the people and channels. None of your changes is made before you say yes there."
+
+#: components/client/protectedServerCopy.ts
+msgid "Discard changes"
+msgstr "Discard changes"
+
+#: components/client/protectedServerCopy.ts
+msgid "Remove from the server"
+msgstr "Remove from the server"
+
+#: components/client/protectedServerCopy.ts
+msgid "Remove this person from the server?"
+msgstr "Remove this person from the server?"
+
+#: components/client/protectedServerCopy.ts
+msgid "They also lose their seat in these channels:"
+msgstr "They also lose their seat in these channels:"
+
+#: components/client/protectedServerCopy.ts
+msgid "They have no seat in a text channel."
+msgstr "They have no seat in a text channel."
+
+#: components/client/protectedServerCopy.ts
+msgid "What they already opened stays on their devices. They can come back with an invite link unless you ban them."
+msgstr "What they already opened stays on their devices. They can come back with an invite link unless you ban them."
+
+#: components/client/protectedServerCopy.ts
+msgid "Reason for removing them"
+msgstr "Reason for removing them"
+
+#: components/client/protectedServerCopy.ts
+msgid "Removing…"
+msgstr "Removing…"
+
+#: components/client/protectedServerCopy.ts
+msgid "They couldn't be removed from the server. Refresh to see whether they're still in it, then try again."
+msgstr "They couldn't be removed from the server. Refresh to see whether they're still in it, then try again."
+
+#: components/client/protectedServerCopy.ts
+msgid "{name} was removed from the server and taken off its channels. Sloga's servers stop sending them new messages and files."
+msgstr "{name} was removed from the server and taken off its channels. Sloga's servers stop sending them new messages and files."
+
+#: components/client/protectedServerCopy.ts
+msgid "{name} was removed from the server. As far as this device knows, these channels aren't updated for that yet:"
+msgstr "{name} was removed from the server. As far as this device knows, these channels aren't updated for that yet:"
+
+#: components/client/protectedServerCopy.ts
+msgid "Not taken off every channel yet"
+msgstr "Not taken off every channel yet"
+
+#: components/client/protectedServerCopy.ts
+msgid "These people were removed, but the channels under each name still have to be updated."
+msgstr "These people were removed, but the channels under each name still have to be updated."
+
+#: components/client/protectedServerCopy.ts
+msgid "Updating the channels…"
+msgstr "Updating the channels…"
+
+#: components/client/protectedServerCopy.ts
+msgid "Still on the list of a channel"
+msgstr "Still on the list of a channel"
+
+#: components/client/protectedServerCopy.ts
+msgid "These people were removed from this server, or Sloga's servers show no seat for them in the channels under each name. They stay there until you approve a change that takes them off. If you didn't expect this, ask them before you take them off."
+msgstr "These people were removed from this server, or Sloga's servers show no seat for them in the channels under each name. They stay there until you approve a change that takes them off. If you didn't expect this, ask them before you take them off."
+
+#: components/client/protectedServerCopy.ts
+msgid "Take them off"
+msgstr "Take them off"
+
+#: components/client/protectedServerCopy.ts
+msgid "A device of yours that this one doesn't know"
+msgstr "A device of yours that this one doesn't know"
+
+#: components/client/protectedServerCopy.ts
+msgid "Channels here were approved from another device on your account. This device can't use them until you accept that device."
+msgstr "Channels here were approved from another device on your account. This device can't use them until you accept that device."
+
+#: components/client/protectedServerCopy.ts
+msgid "Don't accept a device you didn't add: remove it from your account. Otherwise compare the safety codes on both devices first. The Sloga window shows the device's id. The ids of your devices are below."
+msgstr "Don't accept a device you didn't add: remove it from your account. Otherwise compare the safety codes on both devices first. The Sloga window shows the device's id. The ids of your devices are below."
+
+#: components/client/protectedServerCopy.ts
+msgid "Sloga's servers can't read these channels right now, so nothing was compared there:"
+msgstr "Sloga's servers can't read these channels right now, so nothing was compared there:"
+
+#: components/client/protectedServerCopy.ts
+msgid "Accept my other device"
+msgstr "Accept my other device"
+
+#: components/client/protectedServerCopy.ts
+msgid "Only these devices can give and take away seats and create text channels here."
+msgstr "Only these devices can give and take away seats and create text channels here."
+
+#: components/client/protectedServerCopy.ts
+#: components/client/protectedServerCreateCopy.ts
+msgid "Loading your devices…"
+msgstr "Loading your devices…"
+
+#: components/client/protectedServerCopy.ts
+msgid "Your devices couldn't be loaded, so nothing can be changed here."
+msgstr "Your devices couldn't be loaded, so nothing can be changed here."
+
+#: components/client/protectedServerCopy.ts
+msgid "This list comes from Sloga's servers. The Sloga window shows ids. Compare them with the ones each device shows here."
+msgstr "This list comes from Sloga's servers. The Sloga window shows ids. Compare them with the ones each device shows here."
+
 #: components/app/interface/settings/user/voice/VoiceProcessingOptions.tsx
 #~ msgid "Sensitivity threshold: {0}%"
 #~ msgstr "Sensitivity threshold: {0}%"
@@ -12389,6 +13975,10 @@ msgid "Seats used: {used} of {cap}"
 msgstr "Seats used: {used} of {cap}"
 
 #: components/client/protectedCopy.ts
+msgid "This server doesn't take messages right now."
+msgstr "This server doesn't take messages right now."
+
+#: components/client/protectedCopy.ts
 msgid "Something went wrong verifying this channel."
 msgstr "Something went wrong verifying this channel."
 
@@ -12452,6 +14042,14 @@ msgstr "Update Sloga to use this protected channel."
 #: components/client/protectedCopy.ts
 msgid "Waiting for a member to come online…"
 msgstr "Waiting for a member to come online…"
+
+#: components/client/protectedCopy.ts
+msgid "The device you last approved this channel on was signed out. Messages are paused until another of your devices takes over."
+msgstr "The device you last approved this channel on was signed out. Messages are paused until another of your devices takes over."
+
+#: components/client/protectedCopy.ts
+msgid "The device the owner last approved this channel on was signed out. Messages are paused until another of the owner's devices takes over."
+msgstr "The device the owner last approved this channel on was signed out. Messages are paused until another of the owner's devices takes over."
 
 #: components/client/protectedCopy.ts
 #: components/i18n/errors.ts
@@ -12645,8 +14243,8 @@ msgid "Ownership can't be recovered on this device right now."
 msgstr "Ownership can't be recovered on this device right now."
 
 #: components/client/protectedCopy.ts
-msgid "This channel can't be recovered on this device. Its member list didn't pass a security check."
-msgstr "This channel can't be recovered on this device. Its member list didn't pass a security check."
+msgid "This channel can't be restored on this device. Its member list didn't pass a security check."
+msgstr "This channel can't be restored on this device. Its member list didn't pass a security check."
 
 #: components/client/protectedCopy.ts
 msgid "This reason can't be used. Check it and try again."
@@ -12763,6 +14361,10 @@ msgid "{name} added a new device."
 msgstr "{name} added a new device."
 
 #: components/client/protectedCopy.ts
+msgid "{name} lost access to this channel and can't come back until the owner gives them a seat again."
+msgstr "{name} lost access to this channel and can't come back until the owner gives them a seat again."
+
+#: components/client/protectedCopy.ts
 msgid "{name} was removed by the server and can't rejoin until the owner re-seats them."
 msgstr "{name} was removed by the server and can't rejoin until the owner re-seats them."
 
@@ -12781,6 +14383,10 @@ msgstr "History keys shared for a protected channel don't match. New members may
 #: components/client/protectedCopy.ts
 msgid "Some earlier history in a protected channel can't be shared with new members: too many people joined or left at once."
 msgstr "Some earlier history in a protected channel can't be shared with new members: too many people joined or left at once."
+
+#: components/client/protectedCopy.ts
+msgid "A protected channel changed before it was restored, so restoring it was canceled. To see which one, open the server's settings and choose Protected channels, or Protected server if that is there instead."
+msgstr "A protected channel changed before it was restored, so restoring it was canceled. To see which one, open the server's settings and choose Protected channels, or Protected server if that is there instead."
 
 #: components/client/protectedCopy.ts
 msgid "Sender couldn't be verified (history)."
@@ -12819,6 +14425,10 @@ msgid "This channel names its owner devices. Update that list to move ownership 
 msgstr "This channel names its owner devices. Update that list to move ownership instead."
 
 #: components/client/protectedCopy.ts
+msgid "Something changed in the meantime, so nothing was changed. Check it and try again."
+msgstr "Something changed in the meantime, so nothing was changed. Check it and try again."
+
+#: components/client/protectedCopy.ts
 msgid "This change was refused because it isn't valid for this channel."
 msgstr "This change was refused because it isn't valid for this channel."
 
@@ -12843,32 +14453,44 @@ msgid "The server's record of this channel doesn't match this device yet. Sloga 
 msgstr "The server's record of this channel doesn't match this device yet. Sloga will check again."
 
 #: components/client/protectedCopy.ts
-msgid "Continue recovery"
-msgstr "Continue recovery"
+msgid "This channel changed before it was restored, so restoring it was canceled. The channel is working again."
+msgstr "This channel changed before it was restored, so restoring it was canceled. The channel is working again."
 
 #: components/client/protectedCopy.ts
-msgid "Recovery of this channel isn't finished. Continue to send it again."
-msgstr "Recovery of this channel isn't finished. Continue to send it again."
+msgid "This channel changed before it was restored, so restoring it was canceled. If messages are still paused, restore the channel again."
+msgstr "This channel changed before it was restored, so restoring it was canceled. If messages are still paused, restore the channel again."
 
 #: components/client/protectedCopy.ts
-msgid "Recovery of this channel isn't finished. Open channel settings to continue or discard it."
-msgstr "Recovery of this channel isn't finished. Open channel settings to continue or discard it."
+msgid "Continue restoring"
+msgstr "Continue restoring"
 
 #: components/client/protectedCopy.ts
-msgid "Discard this recovery"
-msgstr "Discard this recovery"
+msgid "This channel isn't restored yet. Continue to send it again."
+msgstr "This channel isn't restored yet. Continue to send it again."
 
 #: components/client/protectedCopy.ts
-msgid "Recovering this channel…"
-msgstr "Recovering this channel…"
+msgid "This channel isn't restored yet. Open channel settings to continue or stop."
+msgstr "This channel isn't restored yet. Open channel settings to continue or stop."
+
+#: components/client/protectedCopy.ts
+msgid "Stop restoring"
+msgstr "Stop restoring"
+
+#: components/client/protectedCopy.ts
+msgid "Restoring this channel…"
+msgstr "Restoring this channel…"
 
 #: components/client/protectedCopy.ts
 msgid "An earlier change to this channel hasn't finished saving. Finish or discard it in this channel's settings first."
 msgstr "An earlier change to this channel hasn't finished saving. Finish or discard it in this channel's settings first."
 
 #: components/client/protectedCopy.ts
-msgid "An earlier change to this channel hasn't finished saving, so the channel can't be recovered yet."
-msgstr "An earlier change to this channel hasn't finished saving, so the channel can't be recovered yet."
+msgid "An earlier change to this channel hasn't finished saving, so the channel can't be restored yet."
+msgstr "An earlier change to this channel hasn't finished saving, so the channel can't be restored yet."
+
+#: components/client/protectedCopy.ts
+msgid "Nobody can send messages here yet because this device can't finish setting up the channel. You need the Sloga app on another computer with Windows or Linux. A Mac, a phone or a browser won't work."
+msgstr "Nobody can send messages here yet because this device can't finish setting up the channel. You need the Sloga app on another computer with Windows or Linux. A Mac, a phone or a browser won't work."
 
 #: components/client/protectedCopy.ts
 msgid "#{name}: {text}"
@@ -12887,10 +14509,6 @@ msgid "Nobody can send messages here yet. Sloga is still checking whether this d
 msgstr "Nobody can send messages here yet. Sloga is still checking whether this device can finish setting up the channel."
 
 #: components/client/protectedCopy.ts
-msgid "Nobody can send messages here yet because this device can't finish setting up the channel. You need the Sloga app on another computer. A phone or a browser won't work."
-msgstr "Nobody can send messages here yet because this device can't finish setting up the channel. You need the Sloga app on another computer. A phone or a browser won't work."
-
-#: components/client/protectedCopy.ts
 msgid "Open the Sloga app on the other computer. If you have to set it up first, choose Start fresh, not a recovery code."
 msgstr "Open the Sloga app on the other computer. If you have to set it up first, choose Start fresh, not a recovery code."
 
@@ -12899,44 +14517,44 @@ msgid "On that computer, remove this device in Settings > Encryption."
 msgstr "On that computer, remove this device in Settings > Encryption."
 
 #: components/client/protectedCopy.ts
-msgid "Recover this channel on that computer."
-msgstr "Recover this channel on that computer."
+msgid "Restore this channel on that computer."
+msgstr "Restore this channel on that computer."
 
 #: components/client/protectedCopy.ts
-msgid "Any other channels this device manages will pause until you recover them there too."
-msgstr "Any other channels this device manages will pause until you recover them there too."
+msgid "Any other channels this device manages will pause until you restore them there too."
+msgstr "Any other channels this device manages will pause until you restore them there too."
 
 #: components/client/protectedCopy.ts
 msgid "Another confirmation is open, or you just declined one. Wait 30 seconds, then try again."
 msgstr "Another confirmation is open, or you just declined one. Wait 30 seconds, then try again."
 
 #: components/client/protectedCopy.ts
-msgid "This device is still finishing another change. Try again in a moment."
-msgstr "This device is still finishing another change. Try again in a moment."
+msgid "This channel doesn't need to be restored."
+msgstr "This channel doesn't need to be restored."
 
 #: components/client/protectedCopy.ts
-msgid "This channel doesn't need to be recovered."
-msgstr "This channel doesn't need to be recovered."
+msgid "This device is still finishing another change. Try again in a moment."
+msgstr "This device is still finishing another change. Try again in a moment."
 
 #: components/client/protectedCopy.ts
 msgid "Open this channel on another of your devices to let this one in."
 msgstr "Open this channel on another of your devices to let this one in."
 
 #: components/client/protectedCopy.ts
-msgid "The channel changed before the recovery finished. Start again."
-msgstr "The channel changed before the recovery finished. Start again."
+msgid "The channel changed before it was restored. Start again."
+msgstr "The channel changed before it was restored. Start again."
 
 #: components/client/protectedCopy.ts
-msgid "A protected channel changed before its recovery was finished, so the recovery was canceled. To see which one, open the server's settings and choose Protected channels."
-msgstr "A protected channel changed before its recovery was finished, so the recovery was canceled. To see which one, open the server's settings and choose Protected channels."
+msgid "Couldn't reach the server, so the channel isn't restored yet. Continue when you're back online."
+msgstr "Couldn't reach the server, so the channel isn't restored yet. Continue when you're back online."
 
 #: components/client/protectedCopy.ts
-msgid "This channel changed before the recovery was finished, so the recovery was canceled. If messages are still paused, recover the channel again."
-msgstr "This channel changed before the recovery was finished, so the recovery was canceled. If messages are still paused, recover the channel again."
+msgid "The restored channel was sent. Sloga is checking that its servers have it."
+msgstr "The restored channel was sent. Sloga is checking that its servers have it."
 
 #: components/client/protectedCopy.ts
-msgid "This channel changed before the recovery was finished, so the recovery was canceled. The channel is working again."
-msgstr "This channel changed before the recovery was finished, so the recovery was canceled. The channel is working again."
+msgid "Restoring the channel was stopped. Try again."
+msgstr "Restoring the channel was stopped. Try again."
 
 #: components/client/protectedCopy.ts
 msgid "New members of a protected channel still can't read earlier messages. If you want them to, turn that on again in the channel's settings."
@@ -12955,40 +14573,28 @@ msgid "This message is waiting until you can send in this channel again."
 msgstr "This message is waiting until you can send in this channel again."
 
 #: components/client/protectedCopy.ts
-msgid "Couldn't reach the server, so the recovery isn't finished. Continue it when you're back online."
-msgstr "Couldn't reach the server, so the recovery isn't finished. Continue it when you're back online."
-
-#: components/client/protectedCopy.ts
-msgid "The recovery was sent. Sloga is checking that the server has it."
-msgstr "The recovery was sent. Sloga is checking that the server has it."
-
-#: components/client/protectedCopy.ts
-msgid "The recovery was stopped. Try again."
-msgstr "The recovery was stopped. Try again."
-
-#: components/client/protectedCopy.ts
 msgid "Couldn't read your device list. Check your connection and try again."
 msgstr "Couldn't read your device list. Check your connection and try again."
 
 #: components/client/protectedCopy.ts
-msgid "The server didn't accept the recovery. Try again later."
-msgstr "The server didn't accept the recovery. Try again later."
+msgid "Sloga's servers didn't accept the restored channel. Try again later."
+msgstr "Sloga's servers didn't accept the restored channel. Try again later."
 
 #: components/client/protectedCopy.ts
-msgid "The server has no member list for this channel, so there is nothing to recover."
-msgstr "The server has no member list for this channel, so there is nothing to recover."
+msgid "Sloga's servers have no member list for this channel, so there is nothing to restore."
+msgstr "Sloga's servers have no member list for this channel, so there is nothing to restore."
 
 #: components/client/protectedCopy.ts
-msgid "The recovery didn't finish. Try again."
-msgstr "The recovery didn't finish. Try again."
+msgid "The channel wasn't restored. Try again."
+msgstr "The channel wasn't restored. Try again."
 
 #: components/client/protectedCopy.ts
 msgid "Check who stays in this channel"
 msgstr "Check who stays in this channel"
 
 #: components/client/protectedCopy.ts
-msgid "These people are on this channel's member list. Uncheck anyone you don't know. You'll confirm the full list in the next step."
-msgstr "These people are on this channel's member list. Uncheck anyone you don't know. You'll confirm the full list in the next step."
+msgid "These people are on this channel's member list. Unselect anyone you don't know. You'll confirm the full list in the next step."
+msgstr "These people are on this channel's member list. Unselect anyone you don't know. You'll confirm the full list in the next step."
 
 #: components/client/protectedCopy.ts
 msgid "The member list changed, so it has to be checked again."
@@ -13015,16 +14621,16 @@ msgid "Already on this device's list"
 msgstr "Already on this device's list"
 
 #: components/client/protectedCopy.ts
-msgid "Not on the server's list now"
-msgstr "Not on the server's list now"
+msgid "No longer on the list from Sloga's servers"
+msgstr "No longer on the list from Sloga's servers"
 
 #: components/client/protectedCopy.ts
-msgid "These people were on the list this device last checked. The server's list doesn't have them now, so they won't have access after the recovery. To give someone access again, add them to the channel afterward. They may have to join the server again first. If you didn't expect this, cancel and check."
-msgstr "These people were on the list this device last checked. The server's list doesn't have them now, so they won't have access after the recovery. To give someone access again, add them to the channel afterward. They may have to join the server again first. If you didn't expect this, cancel and check."
+msgid "These people were on the list this device last checked. The list from Sloga's servers doesn't have them now, so they won't have access once the channel is restored. To give someone access again, add them to the channel afterward. They may have to join the server again first. If you didn't expect this, cancel and check."
+msgstr "These people were on the list this device last checked. The list from Sloga's servers doesn't have them now, so they won't have access once the channel is restored. To give someone access again, add them to the channel afterward. They may have to join the server again first. If you didn't expect this, cancel and check."
 
 #: components/client/protectedCopy.ts
-msgid "Names and usernames come from the app and the Sloga server and can be copied or look alike. Check the id."
-msgstr "Names and usernames come from the app and the Sloga server and can be copied or look alike. Check the id."
+msgid "Names and usernames come from the app and Sloga's servers and can be copied or look alike. Check the id."
+msgstr "Names and usernames come from the app and Sloga's servers and can be copied or look alike. Check the id."
 
 #: components/client/protectedCopy.ts
 msgid "Same or nearly the same name as another person in this list"
@@ -13037,6 +14643,14 @@ msgstr "Same or nearly the same username as another person in this list"
 #: components/client/protectedCopy.ts
 msgid "Same or nearly the same name and username as another person in this list"
 msgstr "Same or nearly the same name and username as another person in this list"
+
+#: components/client/protectedCopy.ts
+msgid "The name contains the username of another person in this list"
+msgstr "The name contains the username of another person in this list"
+
+#: components/client/protectedCopy.ts
+msgid "Starts unselected because Sloga's servers say this person no longer has a seat."
+msgstr "Starts unselected because Sloga's servers say this person no longer has a seat."
 
 #. Protected channel state
 #: components/client/protectedCopy.ts
@@ -13887,6 +15501,14 @@ msgid "The payment provider didn't respond. Please try again."
 msgstr "The payment provider didn't respond. Please try again."
 
 #: components/i18n/errors.ts
+msgid "Protected servers are unavailable right now."
+msgstr "Protected servers are unavailable right now."
+
+#: components/i18n/errors.ts
+msgid "The file storage here is full."
+msgstr "The file storage here is full."
+
+#: components/i18n/errors.ts
 msgid "This was already done."
 msgstr "This was already done."
 
@@ -13987,6 +15609,10 @@ msgstr "Guests can't do that. Create your account to unlock everything."
 #: components/i18n/errors.ts
 msgid "This call is end-to-end encrypted, so guests can't join it."
 msgstr "This call is end-to-end encrypted, so guests can't join it."
+
+#: components/rtc/state.tsx
+msgid "Nobody can join calls here right now, because encrypted calls are switched off."
+msgstr "Nobody can join calls here right now, because encrypted calls are switched off."
 
 #: components/i18n/errors.ts
 msgid "This account is not activated! Please check your account's inbox and try again."
@@ -14146,9 +15772,18 @@ msgid "This file is too large. The limit is {limit}."
 msgstr "This file is too large. The limit is {limit}."
 
 #: components/client/protectedCopy.ts
+msgid "The file storage here is full. All channels of this server share it."
+msgstr "The file storage here is full. All channels of this server share it."
+
+#: components/client/protectedCopy.ts
 #: components/i18n/errors.ts
 msgid "This channel's file storage is full."
 msgstr "This channel's file storage is full."
+
+#: components/client/protectedCopy.ts
+#: components/i18n/errors.ts
+msgid "You've used your share of the file storage here."
+msgstr "You've used your share of the file storage here."
 
 #: components/client/protectedCopy.ts
 #: components/i18n/errors.ts
@@ -14914,6 +16549,10 @@ msgid "Turn off calls"
 msgstr "Turn off calls"
 
 #: components/app/interface/settings/channel/Overview.tsx
+msgid "Calls here are always encrypted."
+msgstr "Calls here are always encrypted."
+
+#: components/app/interface/settings/channel/Overview.tsx
 msgid "Call Encryption"
 msgstr "Call Encryption"
 
@@ -15174,16 +16813,12 @@ msgid "Unknown user"
 msgstr "Unknown user"
 
 #: components/client/protectedCopy.ts
-msgid "Starts unchecked because the server says this person no longer has a seat."
-msgstr "Starts unchecked because the server says this person no longer has a seat."
-
-#: components/client/protectedCopy.ts
 msgid "People who will lose access: {count}"
 msgstr "People who will lose access: {count}"
 
 #: components/client/protectedCopy.ts
-msgid "People who won't have access afterward: {total} ({unchecked} unchecked, {missing} not on the server's list)"
-msgstr "People who won't have access afterward: {total} ({unchecked} unchecked, {missing} not on the server's list)"
+msgid "People who won't have access afterward: {total} ({unchecked} unselected, {missing} not on the list from Sloga's servers)"
+msgstr "People who won't have access afterward: {total} ({unchecked} unselected, {missing} not on the list from Sloga's servers)"
 
 #: components/client/protectedCopy.ts
 msgid "Everyone on the list keeps access."
@@ -15198,16 +16833,16 @@ msgid "any number"
 msgstr "any number"
 
 #: components/client/protectedCopy.ts
+msgid "Devices each person can read the channel on: {devices} (Sloga's servers say {listed}). Anyone who uses more devices will lose access on some of them."
+msgstr "Devices each person can read the channel on: {devices} (Sloga's servers say {listed}). Anyone who uses more devices will lose access on some of them."
+
+#: components/client/protectedCopy.ts
 msgid "Devices each person can read the channel on: {devices} ({before} before). Anyone who uses more devices will lose access on some of them."
 msgstr "Devices each person can read the channel on: {devices} ({before} before). Anyone who uses more devices will lose access on some of them."
 
 #: components/client/protectedCopy.ts
-msgid "Devices each person can read the channel on: {devices} (the server's list says {listed}). Anyone who uses more devices will lose access on some of them."
-msgstr "Devices each person can read the channel on: {devices} (the server's list says {listed}). Anyone who uses more devices will lose access on some of them."
-
-#: components/client/protectedCopy.ts
-msgid "Devices each person can read the channel on: {devices} ({before} before, the server's list says {listed}). Anyone who uses more devices will lose access on some of them."
-msgstr "Devices each person can read the channel on: {devices} ({before} before, the server's list says {listed}). Anyone who uses more devices will lose access on some of them."
+msgid "Devices each person can read the channel on: {devices} ({before} before, Sloga's servers say {listed}). Anyone who uses more devices will lose access on some of them."
+msgstr "Devices each person can read the channel on: {devices} ({before} before, Sloga's servers say {listed}). Anyone who uses more devices will lose access on some of them."
 
 #: components/app/interface/channels/text/SoftResMessage.tsx
 msgid "Unlock"
@@ -15388,6 +17023,10 @@ msgstr "This upload couldn't be resumed. Try again."
 #: components/client/protectedCopy.ts
 msgid "Files were deleted from Sloga's servers."
 msgstr "Files were deleted from Sloga's servers."
+
+#: components/client/protectedCopy.ts
+msgid "Being deleted from Sloga's servers."
+msgstr "Being deleted from Sloga's servers."
 
 #: components/app/interface/settings/server/Overview.tsx
 msgid "US East"
@@ -16024,6 +17663,10 @@ msgstr "Frozen: top it up to send messages again."
 msgid "Deleted from Sloga's servers."
 msgstr "Deleted from Sloga's servers."
 
+#: components/client/protectedCopy.ts
+msgid "There aren't enough free seats in this server for this change. Unselect someone. Seats that were given up or taken away can count for 14 days more."
+msgstr "There aren't enough free seats in this server for this change. Unselect someone. Seats that were given up or taken away can count for 14 days more."
+
 #: components/ui/components/features/voice/callCard/VoiceCallRecordingBanner.tsx
 msgid "You are recording"
 msgstr "You are recording"
@@ -16355,6 +17998,366 @@ msgstr "never seen"
 #: components/modal/modals/E2EERemoveDevice.tsx
 msgid "This device"
 msgstr "This device"
+
+#: components/client/protectedServerCopy.ts
+msgid "These channels haven't been read yet, so it isn't known which devices manage them:"
+msgstr "These channels haven't been read yet, so it isn't known which devices manage them:"
+
+#: components/client/protectedServerCopy.ts
+msgid "Removed from your account"
+msgstr "Removed from your account"
+
+#: components/client/protectedServerCopy.ts
+msgid "Manages every channel"
+msgstr "Manages every channel"
+
+#: components/client/protectedServerCopy.ts
+msgid "Doesn't manage this server"
+msgstr "Doesn't manage this server"
+
+#: components/client/protectedServerCopy.ts
+msgid "Doesn't manage these channels yet:"
+msgstr "Doesn't manage these channels yet:"
+
+#: components/client/protectedServerCopy.ts
+msgid "Only one device can manage this server. If you lose it, nobody new can be added until you restore each channel. Add a second device."
+msgstr "Only one device can manage this server. If you lose it, nobody new can be added until you restore each channel. Add a second device."
+
+#: components/client/protectedServerCopy.ts
+msgid "At most {max} devices can manage it."
+msgstr "At most {max} devices can manage it."
+
+#: components/client/protectedServerCopy.ts
+msgid "These channels need a repair"
+msgstr "These channels need a repair"
+
+#: components/client/protectedServerCopy.ts
+msgid "A device that managed them was taken off the devices that manage this server. Until you repair them, messages there can be paused."
+msgstr "A device that managed them was taken off the devices that manage this server. Until you repair them, messages there can be paused."
+
+#: components/client/protectedServerCopy.ts
+msgid "Repair"
+msgstr "Repair"
+
+#: components/client/protectedServerCopy.ts
+msgid "Change devices"
+msgstr "Change devices"
+
+#: components/client/protectedServerCopy.ts
+msgid "Devices that can manage this server"
+msgstr "Devices that can manage this server"
+
+#: components/client/protectedServerCopy.ts
+msgid "Unselect every device you don't recognize, and remove it from your account too."
+msgstr "Unselect every device you don't recognize, and remove it from your account too."
+
+#: components/client/protectedServerCopy.ts
+msgid "People who can read afterward"
+msgstr "People who can read afterward"
+
+#: components/client/protectedServerCopy.ts
+msgid "Unselect anyone you don't recognize. Someone with a stolen device could have added them."
+msgstr "Unselect anyone you don't recognize. Someone with a stolen device could have added them."
+
+#: components/client/protectedServerCopy.ts
+msgid "This device couldn't read who is in these channels, so someone may be missing here:"
+msgstr "This device couldn't read who is in these channels, so someone may be missing here:"
+
+#: components/client/protectedServerCopy.ts
+msgid "A Sloga window opens with every device and person. None of your changes is made before you say yes there."
+msgstr "A Sloga window opens with every device and person. None of your changes is made before you say yes there."
+
+#: components/client/protectedServerCopy.ts
+msgid "Lost or stolen device: remove it from your account now, then repair here."
+msgstr "Lost or stolen device: remove it from your account now, then repair here."
+
+#: components/client/protectedServerCopy.ts
+msgid "Old device you still have: unselect it here first. Remove it from your account when every channel is done."
+msgstr "Old device you still have: unselect it here first. Remove it from your account when every channel is done."
+
+#: components/client/protectedServerCopy.ts
+msgid "Remove from my account"
+msgstr "Remove from my account"
+
+#: components/client/protectedServerCopy.ts
+msgid "These channels have to be restored"
+msgstr "These channels have to be restored"
+
+#: components/client/protectedServerCopy.ts
+msgid "This device can't repair them, because it wasn't allowed to manage them."
+msgstr "This device can't repair them, because it wasn't allowed to manage them."
+
+#: components/client/protectedServerCopy.ts
+msgid "Another device of yours still manages this channel. Repair it from there. If you lost that device, remove it from your account. The button to restore the channel then appears here."
+msgstr "Another device of yours still manages this channel. Repair it from there. If you lost that device, remove it from your account. The button to restore the channel then appears here."
+
+#: components/client/protectedServerCopy.ts
+msgid "Until then you can remove anyone you don't recognize from the server. Sloga's servers stop sending them new messages and files, even without a repair."
+msgstr "Until then you can remove anyone you don't recognize from the server. Sloga's servers stop sending them new messages and files, even without a repair."
+
+#: components/client/protectedServerCopy.ts
+msgid "Size and storage"
+msgstr "Size and storage"
+
+#: components/client/protectedServerCopy.ts
+msgid "{used} of {cap} seats used"
+msgstr "{used} of {cap} seats used"
+
+#: components/client/protectedServerCopy.ts
+msgid "{n, plural, one {Up to # device per person} other {Up to # devices per person}}"
+msgstr "{n, plural, one {Up to # device per person} other {Up to # devices per person}}"
+
+#: components/client/protectedServerCopy.ts
+msgid "Files: {used} of {total} used. All channels of this server share this storage."
+msgstr "Files: {used} of {total} used. All channels of this server share this storage."
+
+#: components/client/protectedServerCopy.ts
+msgid "Your files: {used} of the {total} you can use in this server."
+msgstr "Your files: {used} of the {total} you can use in this server."
+
+#: components/client/protectedServerCopy.ts
+msgid "How much file storage is used isn't known right now."
+msgstr "How much file storage is used isn't known right now."
+
+#: components/client/protectedServerCopy.ts
+msgid "You need a seat in a text channel to see how much file storage you use."
+msgstr "You need a seat in a text channel to see how much file storage you use."
+
+#: components/client/protectedServerCopy.ts
+msgid "Downloads: the whole server shares one daily limit, and each person has a part of it. Both start again at midnight UTC."
+msgstr "Downloads: the whole server shares one daily limit, and each person has a part of it. Both start again at midnight UTC."
+
+#: components/client/protectedServerCopy.ts
+msgid "Choose the size of this server"
+msgstr "Choose the size of this server"
+
+#: components/client/protectedServerCopy.ts
+msgid "{seats, plural, one {# seat} other {# seats}}"
+msgstr "{seats, plural, one {# seat} other {# seats}}"
+
+#: components/client/protectedServerCopy.ts
+msgid "{seats, plural, one {# seat} other {# seats}}, up to {devices, plural, one {# device} other {# devices}} per person"
+msgstr "{seats, plural, one {# seat} other {# seats}}, up to {devices, plural, one {# device} other {# devices}} per person"
+
+#: components/client/protectedServerCopy.ts
+msgid "The number of devices per person can't be changed later."
+msgstr "The number of devices per person can't be changed later."
+
+#: components/client/protectedServerCopy.ts
+msgid "Setting the size…"
+msgstr "Setting the size…"
+
+#: components/client/protectedServerCopy.ts
+msgid "If you have a seat in its text channels, you give it up. If you come back, the owner has to give you a new one before you can read them again."
+msgstr "If you have a seat in its text channels, you give it up. If you come back, the owner has to give you a new one before you can read them again."
+
+#: components/client/protectedServerCopy.ts
+msgid "What you already opened can stay on this device. It also goes on remembering that this server is protected."
+msgstr "What you already opened can stay on this device. It also goes on remembering that this server is protected."
+
+#: components/client/protectedServerCopy.ts
+msgid "Delete this server"
+msgstr "Delete this server"
+
+#: components/client/protectedServerCopy.ts
+msgid "This deletes the server for everyone: all channels, messages and files, roles, invite links, bans, the audit log, and who had a seat. Calls end. Its emoji, stickers and sounds can't be used anymore, but their files can stay on our servers. Our record of who asked for a seat, and when, is deleted after 30 days."
+msgstr "This deletes the server for everyone: all channels, messages and files, roles, invite links, bans, the audit log, and who had a seat. Calls end. Its emoji, stickers and sounds can't be used anymore, but their files can stay on our servers. Our record of who asked for a seat, and when, is deleted after 30 days."
+
+#: components/client/protectedServerCopy.ts
+msgid "It can't be undone, by you or by us. What people already opened or saved stays on their devices."
+msgstr "It can't be undone, by you or by us. What people already opened or saved stays on their devices."
+
+#: components/client/protectedServerCopy.ts
+msgid "Deleting can stop halfway, for example when the connection drops. If the server is still in your list after a few minutes, press Delete again. It goes on where it stopped."
+msgstr "Deleting can stop halfway, for example when the connection drops. If the server is still in your list after a few minutes, press Delete again. It goes on where it stopped."
+
+#: components/client/protectedServerCopy.ts
+msgid "Type the server's name to delete it: {name}"
+msgstr "Type the server's name to delete it: {name}"
+
+#: components/client/protectedServerCopy.ts
+msgid "Delete {name}?"
+msgstr "Delete {name}?"
+
+#: components/client/protectedServerCopy.ts
+msgid "Delete server"
+msgstr "Delete server"
+
+#: components/client/protectedServerCopy.ts
+msgid "Delete again"
+msgstr "Delete again"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Turn on encryption in your settings first, then open this again."
+msgstr "Turn on encryption in your settings first, then open this again."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Encryption isn't ready for this on this device. Wait a moment. If that doesn't help, restart Sloga or install the newest version."
+msgstr "Encryption isn't ready for this on this device. Wait a moment. If that doesn't help, restart Sloga or install the newest version."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "New channels in Protected servers are switched off right now. Try again later."
+msgstr "New channels in Protected servers are switched off right now. Try again later."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "This can't be turned off later."
+msgstr "This can't be turned off later."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "To create a Protected server, use the Windows, Linux or Android app. You need one of them to make its text channels."
+msgstr "To create a Protected server, use the Windows, Linux or Android app. You need one of them to make its text channels."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Text channels and calls in it are always end-to-end encrypted. Everyone needs a seat to read its text channels, and you decide who gets one."
+msgstr "Text channels and calls in it are always end-to-end encrypted. Everyone needs a seat to read its text channels, and you decide who gets one."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Not available in a Protected server"
+msgstr "Not available in a Protected server"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Forums, threads, announcement channels, polls, scheduled messages and calendar events"
+msgstr "Forums, threads, announcement channels, polls, scheduled messages and calendar events"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Bots, webhooks, slash commands, dice, and imports into this server"
+msgstr "Bots, webhooks, slash commands, dice, and imports into this server"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Guests, a public listing, join and leave messages, and an AFK channel"
+msgstr "Guests, a public listing, join and leave messages, and an AFK channel"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "In calls: captions, watch-together, drawing and remote control"
+msgstr "In calls: captions, watch-together, drawing and remote control"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Editing messages, sending stickers, @mentions that notify, and reporting a message to us"
+msgstr "Editing messages, sending stickers, @mentions that notify, and reporting a message to us"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Giving the server to another owner"
+msgstr "Giving the server to another owner"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Creating the server…"
+msgstr "Creating the server…"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Protected servers can't be created right now. Nothing was created. Try again later."
+msgstr "Protected servers can't be created right now. Nothing was created. Try again later."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "This account can't create a Protected server. Nothing was created."
+msgstr "This account can't create a Protected server. Nothing was created."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Sloga's servers didn't answer. If the new server isn't in your list, try again."
+msgstr "Sloga's servers didn't answer. If the new server isn't in your list, try again."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Choose a size"
+msgstr "Choose a size"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Your server is created. Without a size it has no seats, and no text channel can be made."
+msgstr "Your server is created. Without a size it has no seats, and no text channel can be made."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "You can also do this later, after a restart too: open the server's settings, then \"Protected server\"."
+msgstr "You can also do this later, after a restart too: open the server's settings, then \"Protected server\"."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Set size"
+msgstr "Set size"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Later"
+msgstr "Later"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Sizes can't be set right now. The server stays without seats. Try again later."
+msgstr "Sizes can't be set right now. The server stays without seats. Try again later."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "This account can't set a size here. The server stays without seats."
+msgstr "This account can't set a size here. The server stays without seats."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "This size isn't on offer anymore. The server stays without seats. Choose another one."
+msgstr "This size isn't on offer anymore. The server stays without seats. Choose another one."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "The size couldn't be set, so the server may have no seats yet. Try again."
+msgstr "The size couldn't be set, so the server may have no seats yet. Try again."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "No size is on offer right now, so the server has no seats yet."
+msgstr "No size is on offer right now, so the server has no seats yet."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Your server is ready"
+msgstr "Your server is ready"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "It has a voice channel and no text channel yet. Create the first text channel next, then give people seats."
+msgstr "It has a voice channel and no text channel yet. Create the first text channel next, then give people seats."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Create a text channel"
+msgstr "Create a text channel"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Open server"
+msgstr "Open server"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "This isn't a Protected server"
+msgstr "This isn't a Protected server"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Sloga's servers created an ordinary server instead. Don't use it for anything that has to be protected. You can delete it in its settings."
+msgstr "Sloga's servers created an ordinary server instead. Don't use it for anything that has to be protected. You can delete it in its settings."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Only the server owner can create encrypted text channels."
+msgstr "Only the server owner can create encrypted text channels."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Asking Sloga's servers whether this server can have another text channel…"
+msgstr "Asking Sloga's servers whether this server can have another text channel…"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Sloga's servers didn't say whether this server can have another text channel."
+msgstr "Sloga's servers didn't say whether this server can have another text channel."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "This server has no size yet, so it can't have text channels. Choose one in the server's settings, under \"Protected server\"."
+msgstr "This server has no size yet, so it can't have text channels. Choose one in the server's settings, under \"Protected server\"."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "This server can't get new channels right now."
+msgstr "This server can't get new channels right now."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "This server has all {max, plural, one {# text channel} other {# text channels}} it can have. Delete one to make room."
+msgstr "This server has all {max, plural, one {# text channel} other {# text channels}} it can have. Delete one to make room."
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Channel name"
+msgstr "Channel name"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Kind of channel"
+msgstr "Kind of channel"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Encrypted text channel"
+msgstr "Encrypted text channel"
+
+#: components/client/protectedServerCreateCopy.ts
+msgid "Voice channel (always encrypted, no chat)"
+msgstr "Voice channel (always encrypted, no chat)"
 
 #: components/modal/modals/E2EERemoveDevice.tsx
 msgid "Remove device"

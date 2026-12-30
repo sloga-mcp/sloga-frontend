@@ -83,6 +83,10 @@ export function useError() {
           return t`This person may no longer use Encrypted-only chats. If you send anyway, your message may not be encrypted.`;
         case "dm":
           return t`This chat is encrypted. Send from a device where encryption is set up.`;
+        case "protected-server":
+          return t`This server is protected, so nothing is sent here without encryption.`;
+        case "server-checking":
+          return t`Checking encryption on this device. Try again in a moment.`;
         default: {
           const exhaustive: never = encryptionSide;
           return exhaustive;
@@ -218,7 +222,8 @@ export function useError() {
           : null;
       if (errType === "ProtectedChannelResecuring")
         return (err as { reason?: unknown }).reason === "owner_device_lost"
-          ? t`The owner's signing device was signed out. Messages are paused until the owner signs in on another device.`
+          ? // Who reads it isn't known here: true for the owner too
+            t`Messages are paused until the owner restores this channel.`
           : t`Re-securing this channel…`;
       if (errType === "NotSeated")
         return t`You don't have a seat in this protected channel. Ask the owner for a seat.`;
@@ -256,6 +261,8 @@ export function useError() {
         const feature = (err as { feature?: unknown }).feature;
         if (feature === "protected_channels")
           return t`Protected channels are unavailable right now.`;
+        if (feature === "protected_servers")
+          return t`Protected servers are unavailable right now.`;
         if (feature === "e2ee")
           return t`Encrypted messaging is unavailable right now.`;
         if (feature === "protected_attachments")
@@ -268,9 +275,9 @@ export function useError() {
       if (errType === "ProtectedBlobInvalid")
         return t`These files couldn't be sent. Try again.`;
       if (errType === "ProtectedStorageFull")
-        return t`This channel's file storage is full.`;
+        return t`The file storage here is full.`;
       if (errType === "ProtectedStorageShareFull")
-        return t`You've used your share of this channel's file storage.`;
+        return t`You've used your share of the file storage here.`;
       // S4 (design 9.2). `ProtectHistoryMoved`: the channel's history moved
       // while it was being protected, so the protect did not land (the
       // `protect_busy` msgid of `protectedCopy.ts`). `HistoryLinkExists` is

@@ -313,7 +313,7 @@ export function ProtectedRecoveryCard(props: Props) {
       }
     } catch (error) {
       const answer = protectedNoticeForError(error, { op: "owner" });
-      const text = recoveryFailureCopy(answer, error);
+      const text = recoveryFailureCopy(answer, error, channel.inPinnedServer);
       if (text !== null) {
         console.error("[protected] recovery failed", {
           channelId: channel.id,
@@ -346,7 +346,7 @@ export function ProtectedRecoveryCard(props: Props) {
       tell(channel, { bridge: api, text, error: false, whileStored: false });
     } catch (error) {
       const answer = protectedNoticeForError(error, { op: "owner" });
-      const text = recoveryFailureCopy(answer, error);
+      const text = recoveryFailureCopy(answer, error, channel.inPinnedServer);
       if (text !== null) {
         tell(channel, { bridge: api, text, error: true, whileStored: false });
       }
@@ -370,7 +370,10 @@ export function ProtectedRecoveryCard(props: Props) {
       await api.settleStoredChange(id);
     } catch (error) {
       const failure = protectedNoticeForError(error, { op: "owner" });
-      const text = errorUiCopy(failure, { failure: error });
+      const text = errorUiCopy(failure, {
+        failure: error,
+        sharedPool: channel.inPinnedServer,
+      });
       if (text !== null) {
         console.error("[protected] stored change not settled", {
           channelId: id,

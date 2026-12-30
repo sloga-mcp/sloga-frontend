@@ -1,7 +1,7 @@
 // Unit spec for apiErrorType. Run with Node's built-in runner from
 // packages/client:
 //   node --test --conditions=browser components/client/apiErrorType.test.ts
-// Declared test count: 10 (the runner also exits 0 when it finds no tests at
+// Declared test count: 11 (the runner also exits 0 when it finds no tests at
 // all, so compare this against its pass count).
 //
 // The last six cover a write refused for not being encrypted. Known-bad
@@ -140,6 +140,22 @@ test("the side dm reads as dm, from the server, the guard and the outbox", () =>
   }
 });
 
+// A write into a Protected server, or while this device does not know yet
+// which servers those are. Control: take the two out of
+// `ENCRYPTION_REQUIRED_SIDES` (they read as `sender`, whose words are wrong).
+test("a Protected server's refusals keep their own side", () => {
+  for (const reason of ["protected-server", "server-checking"]) {
+    const error = new EncryptedOnlyBlockedError(reason);
+    assert.equal(encryptionRequiredSide(error), reason);
+    const stored = describeSendError(error);
+    assert.equal(stored, `EncryptionRequired:${reason}`);
+    assert.deepEqual(encryptionRequiredSendError(stored), {
+      kind: "encryption-required",
+      side: reason,
+    });
+  }
+});
+
 test("an unknown or missing side is still a refusal", () => {
   for (const thrown of [
     '{"type":"EncryptionRequired"}',
@@ -209,6 +225,14 @@ test("the errors mapper words every side, ahead of its other branches", () => {
     [
       ["dm"],
       "This chat is encrypted. Send from a device where encryption is set up.",
+    ],
+    [
+      ["protected-server"],
+      "This server is protected, so nothing is sent here without encryption.",
+    ],
+    [
+      ["server-checking"],
+      "Checking encryption on this device. Try again in a moment.",
     ],
   ];
 

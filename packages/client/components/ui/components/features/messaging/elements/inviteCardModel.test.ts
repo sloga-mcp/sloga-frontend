@@ -51,6 +51,34 @@ function serverInvite(overrides: Partial<InviteSource> = {}): InviteSource {
 
 const notMember = () => false;
 
+describe("Protected server", () => {
+  // Control: `invite.serverProtected !== false` in the model
+  it("says so only when the server says so", () => {
+    for (const serverProtected of [undefined, false]) {
+      const view = inviteCardView(
+        "success",
+        serverInvite({ serverProtected, serverOwnerStaff: true }),
+        notMember,
+      );
+      assert.equal(view.kind, "server");
+      assert.ok(!("protection" in view));
+    }
+  });
+
+  it("carries who the owner works for, and a server that didn't say stays unknown", () => {
+    for (const serverOwnerStaff of [true, false, undefined]) {
+      const view = inviteCardView(
+        "success",
+        serverInvite({ serverProtected: true, serverOwnerStaff }),
+        notMember,
+      );
+      assert.deepEqual(view.kind === "server" && view.protection, {
+        ownerStaff: serverOwnerStaff,
+      });
+    }
+  });
+});
+
 describe("state", () => {
   it("is loading while the fetch is pending", () => {
     assert.deepEqual(inviteCardView("pending", undefined, notMember), {

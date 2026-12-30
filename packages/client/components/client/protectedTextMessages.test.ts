@@ -3050,3 +3050,103 @@ test("an unchecked date is a caption on the plain row, asked again when it chang
   assert.equal(redecide(plain, on), true);
   assert.equal(redecide(plain, off), false);
 });
+
+// Control: ask once per send, before the pause; or take a refused POST for a
+// lost one: each fails.
+test("the manager is asked before every POST and after the last wait; a refusal changes nothing of what is known", async () => {
+  const refusal = { source: "client", reason: "signer_removed" };
+  const h = harness({
+    post: [res(429, { type: "InSlowmode", retry_after: 5 }), "transport"],
+    release: released,
+  });
+  let asked = 0;
+  Object.assign(h.ops, {
+    postRefusal: async () => {
+      h.events.push("ask");
+      return ++asked > 2 ? refusal : null;
+    },
+  });
+  const sleep = h.port.sleep;
+  h.port.sleep = async (ms, signal) => {
+    h.events.push("wait");
+    await sleep(ms, signal);
+  };
+  // 429 (not stored), lost, refused: it may have been delivered
+  await assert.rejects(sendFiles(h), { ...refusal, inDoubt: true });
+  const post = `POST /channels/${CH}/messages`;
+  assert.deepEqual(
+    h.events.filter((e) => ["ask", "wait", post].includes(e)),
+    ["ask", post, "wait", "ask", post, "wait", "ask"],
+  );
+  assert.ok(h.store.has(STORE_KEY));
+  assert.deepEqual(h.releases, []);
+
+  // Refused with nothing posted, or only refusals before it
+  for (const at of [1, 2]) {
+    _resetMessageFlowsForTest();
+    const n = harness({
+      post: [res(429, { type: "InSlowmode", retry_after: 5 })],
+      release: released,
+    });
+    let count = 0;
+    Object.assign(n.ops, {
+      postRefusal: async () => (++count >= at ? refusal : null),
+    });
+    await assert.rejects(sendFiles(n), (e) => {
+      assert.deepEqual(e, refusal);
+      return true;
+    });
+    assert.equal(posts(n).length, at - 1);
+    assert.equal(n.store.size, 0);
+    assert.deepEqual(n.releases, [CID1]);
+  }
+});
+
+// Control: keep the answer over the wait, and this fails.
+test("another message's 429 comes while the manager is asked: asked again after that wait", async () => {
+  const h = harness({ post: [res(200, null)], cids: [CID1, CID2] });
+  let answerFirst: () => void = () => undefined;
+  const first = new Promise<void>((r) => (answerFirst = r));
+  const sent: string[] = [];
+  h.port.api = async (_method, _path, body) => {
+    const { nonce } = body as { nonce: string };
+    sent.push(nonce);
+    if (sent.length > 1) return res(201, row("01MSG", nonce));
+    await first;
+    return res(429, { type: "InSlowmode", retry_after: 5 });
+  };
+  let asked = 0;
+  Object.assign(h.ops, {
+    postRefusal: async () => {
+      if (++asked === 2) {
+        answerFirst();
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      return null;
+    },
+  });
+  const a = encryptAndSend(h.ops, h.port, CH, "a", [], false, "A");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(sent, [CID1]);
+  await encryptAndSend(h.ops, h.port, CH, "b", [], false, "B");
+  await a;
+  assert.deepEqual([...sent].sort(), [CID1, CID1, CID2].sort());
+  assert.equal(asked, 4, "twice for each");
+});
+
+// Control: look at the signal only before the question, and this fails.
+test("stopped while the manager is asked: not posted", async () => {
+  const h = harness({ post: ["transport"], release: released });
+  const stop = new AbortController();
+  Object.assign(h.ops, {
+    postRefusal: async () => {
+      stop.abort();
+      return null;
+    },
+  });
+  await assert.rejects(sendFiles(h, { signal: stop.signal }), {
+    reason: "send_stopped",
+  });
+  assert.equal(posts(h).length, 0);
+  assert.equal(h.store.size, 0);
+});

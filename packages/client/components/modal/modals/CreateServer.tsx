@@ -6,7 +6,13 @@ import { Trans, useLingui } from "@lingui-solid/solid/macro";
 import type { Server } from "stoat.js";
 
 import type { E2EEBridge } from "@revolt/client/e2ee";
+import type { ProtectedServersFlag } from "@revolt/client/protectedChannelsFlag";
 import { noticeCopy } from "@revolt/client/protectedCopy";
+import {
+  createFailure,
+  serverChoice,
+} from "@revolt/client/protectedServerCreate";
+import { createServerCopy } from "@revolt/client/protectedServerCreateCopy";
 import { staffCopy } from "@revolt/client/protectedStaffCopy";
 import {
   createFlowProtectOpts,
@@ -22,9 +28,16 @@ import {
 } from "@revolt/client/useProtectedChannel";
 import { useNavigate } from "@revolt/routing";
 import { Column, Dialog, DialogProps, Form2, Text } from "@revolt/ui";
+import { appKindHere } from "@revolt/ui/components/features/protected/appKindHere";
 
 import { useModals } from "..";
 import { Modals } from "../types";
+
+import { useLastingMessage } from "./CreateProtectedChannel";
+import {
+  ProtectedServerOption,
+  ProtectedServerSize,
+} from "./CreateProtectedServer";
 
 /**
  * Modal to create a new server
@@ -35,11 +48,13 @@ export function CreateServerModal(
   const { t } = useLingui();
   const navigate = useNavigate();
   const { showError } = useModals();
+  const tell = useLastingMessage();
 
   const group = createFormGroup({
     name: createFormControl("", { required: true }),
     // Staff-owner plan D10 (O5): protect the new server's first channel.
     staffProtect: createFormControl(false),
+    protectedServer: createFormControl(false),
   });
 
   /**
@@ -76,6 +91,41 @@ export function CreateServerModal(
       })
     );
   };
+
+  /**
+   * "Protected server": for a staff account, while the server has sizes on
+   * offer. Where it can't be made it is shown switched off, with the reason.
+   */
+  const protectedChoice = () => {
+    const ui = protectedUi();
+    if (ui === null) return null;
+    const flag: object & ProtectedServersFlag = ui.protectedFlag();
+    const bridge = props.client.e2ee as E2EEBridge | undefined;
+    return serverChoice({
+      staff: staff(),
+      offers: flag.servers?.sizes.length ?? 0,
+      app: appKindHere(),
+      able:
+        ui.protectedTextCapable() === true &&
+        bridge?.protectedServerCanBind() === true,
+      e2eeOff: tauriE2eeOffOf({
+        tauri: structuralShellOf(ui),
+        bridgePresent: !!bridge,
+        capable: ui.protectedTextCapable() === true,
+        status: bridge?.status.get("state"),
+      }),
+    });
+  };
+  const protectedWanted = () => group.controls.protectedServer.value;
+  /**
+   * Ticked, and it can't be made any more: then nothing is, until it can be
+   * again or the person takes the tick off. Never an ordinary server instead.
+   */
+  const protectedStuck = () =>
+    protectedWanted() && protectedChoice() !== "offered";
+  const [creatingProtected, setCreatingProtected] = createSignal(false);
+  /** The new Protected server, for its first size. */
+  const [sizing, setSizing] = createSignal<Server | null>(null);
 
   /** The created server while its first channel is protected, or wasn't. */
   const [created, setCreated] = createSignal<Server | null>(null);
@@ -139,7 +189,34 @@ export function CreateServerModal(
     }
   }
 
+  /** Its first channel is not made here: it has no text channel yet. */
+  async function createProtected() {
+    setCreatingProtected(true);
+    try {
+      const server = await props.client.servers.createServer({
+        name: group.controls.name.value,
+        protected_mode: true,
+      });
+      setSizing(server);
+      // Closed meanwhile: the server is there and has no size
+      if (!props.show) {
+        if (server.wireProtectedMode) {
+          tell(`${createServerCopy.sizeWhy()} ${createServerCopy.sizeLater()}`);
+        } else {
+          showError(new Error(createServerCopy.ordinary()));
+        }
+      }
+    } catch (error) {
+      const text = createServerCopy.failed(createFailure(error));
+      showError(text === null ? error : new Error(text));
+    } finally {
+      setCreatingProtected(false);
+    }
+  }
+
   async function onSubmit() {
+    if (protectedStuck()) return;
+    if (protectedWanted()) return createProtected();
     const protectAfter =
       staffProtectShown() && group.controls.staffProtect.value;
     try {
@@ -168,7 +245,7 @@ export function CreateServerModal(
 
   const submit = Form2.useSubmitHandler(group, onPrimary);
 
-  return (
+  const dialog = () => (
     <Dialog
       show={props.show}
       onClose={() => {
@@ -190,7 +267,10 @@ export function CreateServerModal(
             return false;
           },
           isDisabled:
-            protecting() || (created() === null && !Form2.canSubmit(group)),
+            protecting() ||
+            creatingProtected() ||
+            protectedStuck() ||
+            (created() === null && !Form2.canSubmit(group)),
         },
       ]}
       isDisabled={group.isPending || protecting()}
@@ -205,7 +285,20 @@ export function CreateServerModal(
             control={group.controls.name}
             label={t`Server Name`}
           />
-          <Show when={staffProtectShown()}>
+          <Show when={protectedChoice() ?? (protectedWanted() && "not_ready")}>
+            {(choice) => (
+              <ProtectedServerOption
+                choice={choice()}
+                checked={group.controls.protectedServer.value}
+                disabled={creatingProtected() || created() !== null}
+                onChange={(on) => group.controls.protectedServer.setValue(on)}
+              />
+            )}
+          </Show>
+          <Show when={creatingProtected()}>
+            <Text>{createServerCopy.creating()}</Text>
+          </Show>
+          <Show when={staffProtectShown() && !protectedWanted()}>
             <Form2.Checkbox
               name="staffProtect"
               control={group.controls.staffProtect}
@@ -226,5 +319,17 @@ export function CreateServerModal(
         </Column>
       </form>
     </Dialog>
+  );
+
+  return (
+    <Show when={sizing()} fallback={dialog()}>
+      {(server) => (
+        <ProtectedServerSize
+          show={props.show}
+          onClose={props.onClose}
+          server={server()}
+        />
+      )}
+    </Show>
   );
 }

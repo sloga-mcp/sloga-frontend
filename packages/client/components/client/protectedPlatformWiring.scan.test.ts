@@ -1411,6 +1411,9 @@ test("W3: CapacitorTransport routes the 4 dialog commands to their plugin method
       ...routes.map(([c]) => `"${c}"`),
       // Owner recovery's dialog (protectedSeam.scan.test.ts S16).
       '"e2ee_text_seat_list_recover_commit"',
+      // The Protected servers' dialogs (the same file, S17).
+      '"e2ee_text_server_owner_confirm"',
+      '"e2ee_text_server_seats_sign"',
     ],
     "no other text command in the transport",
   );

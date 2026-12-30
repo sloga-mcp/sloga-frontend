@@ -74,6 +74,13 @@ function member(src: string, re: RegExp): string {
 
 const count = (src: string, needle: string) => src.split(needle).length - 1;
 
+/** The client reasons `Draft.ts` takes for "not delivered" */
+const UNDELIVERED = [
+  ...(/const UNDELIVERED_CLIENT_REASONS = new Set\(\[([\s\S]*?)\]\);/
+    .exec(SRC)?.[1]
+    .matchAll(/"([a-z_]+)"/g) ?? []),
+].map((m) => m[1]);
+
 /** Index of `needle` in `src`, failing when absent */
 function at(src: string, needle: string): number {
   const i = src.indexOf(needle);
@@ -452,6 +459,56 @@ describe("protected Draft source scans", () => {
     assert.match(of, /if \(isProtectedSendError\(error\)\) \{/);
   });
 
+  it("S9b: every reason a send can be refused with before it goes out is known, and nothing else is", () => {
+    const read = (name: string) =>
+      stripComments(
+        readFileSync(
+          fileURLToPath(new URL(`../../client/${name}`, import.meta.url)),
+          "utf8",
+        ),
+      );
+    const manager = read("protectedText.ts");
+    const flow = read("protectedTextMessages.ts");
+    const bodies = [
+      ...[
+        /\n {2}async send\(/,
+        /\n {2}async ensureJoined\(/,
+        /\n {2}async postRefusal\(/,
+        /\n {2}async #runJoin\(/,
+        /\n {2}async #joinRecheck\(/,
+        /\n {2}async #recreateUnaccepted\(/,
+        /\n {2}async #createGroup\(/,
+        /\n {2}#endUnsettleableJoin\(/,
+        /\n {2}#refuseWhileRecovering\(/,
+        /\n {2}#refuseSignerRemoved\(/,
+        /\n {2}#refuseAfterWait\(/,
+      ].map((re) => member(manager, re)),
+      ...[
+        /\nfunction checkEncrypted\(/,
+        /\nasync function encrypt\(/,
+        /\nfunction checkSend\(/,
+        /\nasync function uploadFilesAgain\(/,
+      ].map((re) => member(flow, re)),
+      member(read("e2ee.ts"), /\n {2}async handleProtectedSend\(/),
+    ];
+    const thrown = new Set(
+      bodies.flatMap((body) =>
+        [
+          ...body.matchAll(
+            /(?:throw|return|:) (?:failure\(\s*)?(?:clientFailure\(\s*|\{ source: "client", reason: )"([a-z_]+)"/g,
+          ),
+        ].map((m) => m[1]),
+      ),
+    );
+    for (const sure of ["signer_removed", "rejoin_held", "invalid_reply"]) {
+      assert.ok(thrown.has(sure), `the scan sees ${sure}`);
+    }
+    assert.deepEqual(
+      [...thrown].filter((reason) => !UNDELIVERED.includes(reason)),
+      [],
+    );
+  });
+
   it("S10: the bridge contract S9 relies on (B4 encryptAndSend, B5 handleProtectedSend)", () => {
     // After the first POST, encryptAndSend only throws TRANSPORT (bytes kept,
     // unknown), or a refusal / maybe_unsent / re-secure failure after deleting
@@ -501,6 +558,11 @@ describe("protected Draft source scans", () => {
       send,
       /\n {2}const stop = async \(\): Promise<SendAnswer> => \{\s*if \(priorUnknown\) return confirmNow\(\);/,
       "a stop after a post of unknown outcome confirms",
+    );
+    assert.match(
+      member(send, /\n {2}const heldBack = async/),
+      /^\{\s*if \(priorUnknown\) \{\s*throw \{ \.\.\.refusal, inDoubt: true \}/,
+      "a refusal after a post of unknown outcome says so",
     );
     // B5 wraps every rejection, including anything thrown after delivery,
     // whose cause then is not a TextFlowFailure (counted unknown above).
@@ -559,7 +621,7 @@ describe("protected Draft source scans", () => {
     );
     assert.match(
       view,
-      /<Show\s+when=\{props\.draft\.status === "failed" && props\.draft\.protectedNotice\}\s*>\s*\{\(kind\) => \(\s*<SendError>\s*\{props\.draft\.filesLost && kind\(\) !== "maybe_unsent"\s*\? t`This message can't be sent\. Its files are no longer on this device\.`\s*: noticeCopy\(kind\(\), props\.draft\.protectedNoticeMax \?\? null\)\}/,
+      /<Show\s+when=\{props\.draft\.status === "failed" && props\.draft\.protectedNotice\}\s*>\s*\{\(kind\) => \(\s*<SendError>\s*\{props\.draft\.filesLost && kind\(\) !== "maybe_unsent"\s*\? t`This message can't be sent\. Its files are no longer on this device\.`\s*: noticeCopy\(\s*kind\(\),\s*props\.draft\.protectedNoticeMax \?\? null,\s*null,\s*null,\s*\{\s*sharedPool: props\.channel\.inPinnedServer,\s*ownerUser: ownerUser\(\),\s*\},\s*\)\}/,
       "FE-L8: never 'Try again' where nothing can be tried",
     );
     // One that waits for a recovery is no error, and says so only as long as
@@ -1749,6 +1811,83 @@ describe("protected Draft files (S3)", () => {
     assert.equal(load({ ...stored, status: "failed" }).maybeSent, undefined);
     const { protectedSend: _mark, ...elsewhere } = stored;
     assert.equal(load(elsewhere).maybeSent, undefined);
+  });
+
+  it("B44: a refusal that surely came first gives the message back; the same one with an earlier try in doubt says that it may be there", async () => {
+    const notSent = [
+      ...UNDELIVERED.map((reason) => ({ source: "client", reason })),
+      { source: "server", status: 403, type: "NotSeated", body: null },
+      { source: "native", error: { type: "not_seated" } },
+    ];
+    assert.ok(notSent.length > 25);
+    /** One send that ends with `failure`, and the entry after a reload */
+    async function once(failure: unknown, meanwhile: boolean) {
+      const { draft, data } = makeDraft();
+      const { client } = makeClient([P]);
+      const { channel } = makeChannel(P, data, () => {
+        if (meanwhile) data.drafts[P] = { content: "typed meanwhile" };
+        return Promise.reject(new ProtectedSendError(failure));
+      });
+      data.drafts[P] = { content: "once" };
+      await assert.rejects(draft.sendDraft(client as never, channel as never));
+      const kept = draft.clean(structuredClone(data) as never).outbox[P] ?? [];
+      return { text: data.drafts[P].content, now: data.outbox[P], kept };
+    }
+    for (const failure of notSent) {
+      const at = JSON.stringify(failure);
+      // Not sent: the text is back, and no copy of it is left behind.
+      const back = await once(failure, false);
+      assert.equal(back.text, "once", at);
+      assert.deepEqual(back.now, [], at);
+      // Or on its row, when something else was typed.
+      const row = await once(failure, true);
+      assert.equal(row.now[0].status, "failed", at);
+      assert.equal(row.now[0].maybeSent, undefined, at);
+      assert.notEqual(row.now[0].protectedNotice, "maybe_unsent", at);
+      assert.equal(row.kept[0].maybeSent, undefined, at);
+
+      const doubt = await once({ ...failure, inDoubt: true }, false);
+      assert.equal(doubt.text, "", `${at}: never written twice`);
+      assert.equal(doubt.now.length, 1, at);
+      assert.equal(doubt.now[0].status, "failed", at);
+      assert.equal(doubt.now[0].maybeSent, true, at);
+      assert.notEqual(doubt.now[0].protectedNotice, "send_refused", at);
+      assert.equal(doubt.kept[0].maybeSent, true, at);
+    }
+  });
+
+  it("B45: a removed owner device: the files of a message that may be there stay with it, and a retry takes no doubt back", async () => {
+    const removed = { source: "client", reason: "signer_removed" };
+    for (const inDoubt of [false, true]) {
+      const made = makeDraft();
+      const { draft, data } = made;
+      const { client } = makeFileClient([P]);
+      await withFiles(made, client, ["a"], "once");
+      let failure: object = inDoubt ? { ...removed, inDoubt } : removed;
+      const { channel } = makeChannel(P, data, () => {
+        data.drafts[P] = { content: "typed meanwhile" };
+        return Promise.reject(new ProtectedSendError(failure));
+      });
+      await assert.rejects(draft.sendDraft(client as never, channel as never));
+      const entry = () => data.outbox[P][0];
+      const mark = inDoubt ? true : undefined;
+      assert.equal(entry().protectedNotice, noticeOf(removed));
+      assert.equal(entry().filesPosted, mark);
+      assert.equal(entry().maybeSent, mark);
+      // The next try is refused before it looks at what is stored.
+      failure = removed;
+      draft.retrySend(
+        client as never,
+        channel as never,
+        entry().idempotencyKey as string,
+        () => {},
+      );
+      for (let i = 0; i < 4; i++) await tick();
+      assert.equal(entry().status, "failed");
+      assert.equal(entry().filesPosted, mark);
+      assert.equal(entry().maybeSent, mark);
+      if (!inDoubt) assert.notEqual(entry().protectedNotice, "maybe_unsent");
+    }
   });
 
   it("B43: a message whose files were still uploading when the app closed was not sent, unless that could not be noted", async () => {

@@ -1,0 +1,139 @@
+{
+  "_about": "What the backend answers about Protected servers: the fields of each answer in order, and the status of each refusal. Copied from the backend's source. `texts`: words of a refusal that the app goes by.",
+  "sources": [
+    "crates/core/models/src/v0/servers.rs",
+    "crates/core/models/src/v0/channels.rs",
+    "crates/core/models/src/v0/mls.rs",
+    "crates/core/result/src/rocket.rs"
+  ],
+  "structs": {
+    "ResponseProtectedServerState": {
+      "server_id": "String",
+      "mode": "ProtectedServerMode",
+      "state": "Option<ProtectedServerGrantState> (left out when empty)",
+      "messages": "Option<ProtectedServerMessages> (left out when empty)",
+      "slot_cap": "Option<u32> (left out when empty)",
+      "slots_used": "Option<u32> (left out when empty)",
+      "device_cap": "Option<u32> (left out when empty)",
+      "self_seated": "bool",
+      "owner_staff": "Option<bool> (left out when empty)",
+      "channels": "Option<Vec<ProtectedChannelState>> (left out when empty)",
+      "unreadable_channels": "Vec<String> (left out when empty)"
+    },
+    "ProtectedChannelState": {
+      "channel_id": "String",
+      "group_id": "Option<String> (left out when empty)",
+      "generation": "Option<u32> (left out when empty)",
+      "epoch": "Option<i64> (left out when empty)",
+      "list_version": "Option<i64> (left out when empty)",
+      "self_seated": "bool",
+      "pending_removals": "Option<Vec<MlsPendingRemovalInfo>> (left out when empty)",
+      "pending_device_removals": "Option<Vec<MlsPendingDeviceRemovalInfo>> (left out when empty)",
+      "signer_lost": "Option<MlsSignerLostInfo> (left out when empty)",
+      "join_requests": "Option<Vec<MlsJoinRequestInfo>> (left out when empty)"
+    },
+    "ResponseChannelReservation": {
+      "channel_id": "String",
+      "expires_at": "Timestamp"
+    },
+    "ProtectedServerSlot": {
+      "user_id": "String",
+      "channels": "Vec<String>",
+      "cooldown_until": "Option<Timestamp> (left out when empty)"
+    },
+    "ProtectedServerSeatRequest": {
+      "user_id": "String",
+      "at": "Timestamp"
+    },
+    "ResponseProtectedServerMembers": {
+      "slots": "Vec<ProtectedServerSlot>",
+      "requests": "Vec<ProtectedServerSeatRequest>",
+      "next_requests": "Option<String> (left out when empty)"
+    },
+    "ResponseChannelSeats": {
+      "list": "Option<ChannelSeatListInfo>",
+      "as_of_epoch": "Option<i64>",
+      "as_of_group_id": "Option<String>",
+      "as_of_generation": "Option<u32> (left out when empty)",
+      "entitlement_device_cap": "Option<u32>",
+      "slot_cap": "Option<u32>",
+      "device_cap": "Option<u32>",
+      "seats_used": "u32",
+      "seats": "Vec<ChannelSeatInfo>",
+      "cooling": "Vec<ChannelSeatCoolingInfo>",
+      "revoked_owner_devices": "Vec<String> (left out when empty)",
+      "entitlement_source": "Option<ChannelEntitlementSource> (left out when empty)"
+    },
+    "ChannelSeatListInfo": {
+      "version": "i64",
+      "body": "String",
+      "signature": "String",
+      "signer_user_id": "String",
+      "signer_device_id": "String",
+      "handovers": "Vec<SignedHandover>",
+      "authority": "Option<SignedAuthority> (left out when empty)"
+    },
+    "ChannelSeatInfo": {
+      "user_id": "String",
+      "seated_at": "Timestamp",
+      "seated_without_access": "Option<bool> (left out when empty)"
+    },
+    "ChannelSeatCoolingInfo": {
+      "user_id": "String",
+      "released_at": "Timestamp",
+      "cooldown_until": "Timestamp",
+      "cause": "Option<SeatReleaseCauseInfo> (left out when empty)"
+    },
+    "MlsPendingRemovalInfo": {
+      "user_id": "String",
+      "created_at": "Timestamp"
+    },
+    "MlsPendingDeviceRemovalInfo": {
+      "user_id": "String",
+      "device_id": "String",
+      "created_at": "Timestamp"
+    },
+    "MlsJoinRequestInfo": {
+      "user_id": "String",
+      "device_id": "String",
+      "generation": "Option<u32> (left out when empty)",
+      "key_package_ref": "String",
+      "signature": "String",
+      "issued_at": "Option<i64> (left out when empty)",
+      "created_at": "Timestamp",
+      "rejoin": "bool"
+    },
+    "MlsSignerLostInfo": {
+      "user_id": "String",
+      "device_id": "String",
+      "cause": "MlsSignerLostCause",
+      "at": "Timestamp"
+    }
+  },
+  "errors": {
+    "NotFound": 404,
+    "NotOwner": 403,
+    "InvalidOperation": 400,
+    "FeatureDisabled": 400,
+    "FailedValidation": 400,
+    "IsBot": 400,
+    "InSlowmode": 429,
+    "TooManyChannels": 400,
+    "SeatCapReached": 400,
+    "SeatListNamesRemovedUsers": 400,
+    "RemovalReasonRequired": 400,
+    "MissingPermission": 403,
+    "NotSeated": 403,
+    "ProtTankFrozen": 403,
+    "ProtectedChannelResecuring": 409,
+    "ProtectedClientOutdated": 400,
+    "InternalError": 500,
+    "DatabaseError": 500
+  },
+  "texts": {
+    "crates/core/database/src/models/protected_channels/model.rs": [
+      "seat list version must be stored version + 1",
+      "seat list signer device holds no leaf"
+    ]
+  }
+}

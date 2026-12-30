@@ -17,6 +17,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { AT } from "./protectedServerAnswers.testing.ts";
 import { ProtectedTextManager } from "./protectedText.ts";
 import { textGroupId } from "./protectedTextIds.ts";
 import {
@@ -371,7 +372,8 @@ test("send → update_required → in-flight Update awaited → retry encrypts o
           list: { ...LIST, handovers: [] },
           as_of_epoch: port.nat.epoch,
           as_of_group_id: G0,
-          seats: [{ user_id: SELF, seated_at: "" }],
+          as_of_generation: 0,
+          seats: [{ user_id: SELF, seated_at: AT }],
           cooling: [],
           seats_used: 1,
           device_cap: 5,
@@ -533,10 +535,11 @@ test("protect → genesis end to end (real B2): sign, PUT, read back, verify, cr
         list: protectedNow ? { ...LIST, handovers: [] } : null,
         as_of_epoch: groupOpen ? 0 : null,
         as_of_group_id: groupOpen ? G0 : null,
+        ...(groupOpen ? { as_of_generation: 0 } : {}),
         seats: [],
         cooling: [],
         seats_used: 0,
-        device_cap: null,
+        device_cap: protectedNow ? 5 : null,
         slot_cap: 10,
         entitlement_device_cap: 5,
       });

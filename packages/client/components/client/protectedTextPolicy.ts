@@ -1232,6 +1232,23 @@ export function classifySubmit(
 /** Native `MAX_TEXT_LEAVES` (`mls/text/formats.rs`): the leaf ceiling. */
 export const MAX_TEXT_LEAVES = 100;
 
+/**
+ * Whether one more device of `userId` fits into the group, counted as
+ * native `_admit` counts it: every leaf, with no exclusion, against the
+ * leaf ceiling, and every leaf of the user against the signed device cap
+ * (0 = unlimited). An admission asks this before it claims a KeyPackage,
+ * which native would only refuse afterwards.
+ */
+export function admitHasRoom(
+  members: readonly { user_id: string }[],
+  userId: string,
+  deviceCap: number,
+): boolean {
+  if (members.length >= MAX_TEXT_LEAVES) return false;
+  if (deviceCap === 0) return true;
+  return members.filter((m) => m.user_id === userId).length < deviceCap;
+}
+
 /** `ProtectedChannelView.capacity.reason`. */
 export type CapacityReason = "device_cap" | "group_full";
 
@@ -2174,6 +2191,7 @@ export const STORED_ADMIT_REASONS: readonly TextRefreshReason[] = [
   "start",
   "event",
   "manual",
+  "background",
 ];
 
 /**
@@ -2187,6 +2205,7 @@ const REFRESH_REASON_RANK: Record<TextRefreshReason, number> = {
   interval: 3,
   event: 3,
   manual: 3,
+  background: 3,
   start: 2,
   commit: 1,
   resecuring: 1,

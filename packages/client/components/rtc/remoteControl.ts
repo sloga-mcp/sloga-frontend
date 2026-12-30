@@ -2,6 +2,7 @@ import { type Accessor, type Setter, batch, createSignal } from "solid-js";
 
 import type { Room } from "livekit-client";
 
+import { voiceCopy } from "@revolt/client/protectedServerNoticeCopy";
 import { CONFIGURATION } from "@revolt/common";
 import { setKeybindSuppression } from "@revolt/keybinds/suppress";
 import { participantUserId } from "@revolt/ui/components/features/voice/participantIdentity";
@@ -404,7 +405,15 @@ export class RemoteControl {
   readonly handingOff;
   readonly #setHandingOff;
 
-  constructor() {
+  /**
+   * Whether the call takes no remote control at all (a Protected server).
+   * Asked at every step that offers, answers, arms, sends or applies
+   * anything; the steps that end a session never ask.
+   */
+  readonly #refused: () => boolean;
+
+  constructor(refused: () => boolean = () => false) {
+    this.#refused = refused;
     [this.offer, this.#setOffer] = createSignal<RcOffer | undefined>();
     [this.sharing, this.#setSharing] = createSignal<
       | {
@@ -524,6 +533,7 @@ export class RemoteControl {
    * transport rather than behind the work.
    */
   async #openApply(payload: Uint8Array) {
+    if (this.#refused()) return;
     const invoke = tauriInvoke();
     if (!invoke) return;
     try {
@@ -747,6 +757,11 @@ export class RemoteControl {
   }
 
   async #send(stream: number, keyframe: boolean) {
+    if (this.#refused()) {
+      this.#pendingReliable = [];
+      this.#pendingMotion = undefined;
+      return;
+    }
     const invoke = tauriInvoke();
     const controlling = this.controlling();
     const room = this.#room;
@@ -1033,6 +1048,10 @@ export class RemoteControl {
   }): Promise<boolean> {
     const invoke = tauriInvoke();
     if (!invoke) return false;
+    if (this.#refused()) {
+      this.#setError(voiceCopy.noRemoteControl());
+      return false;
+    }
     this.#setError(undefined);
     try {
       const minted = (await invoke("e2ee_rc_offer", {
@@ -1057,6 +1076,12 @@ export class RemoteControl {
         display: args.display,
         durationMs: 0,
       })) as { rcSessionId: string; sharerEphemeralPub: string };
+      // Asked again: the native dialog can stay open for a long time
+      if (this.#refused()) {
+        await invoke("e2ee_rc_cancel", { rcSessionId: minted.rcSessionId });
+        this.#setError(voiceCopy.noRemoteControl());
+        return false;
+      }
 
       // RAW FETCH, not the typed stoat-api client: it sends `{}` for routes
       // it does not know, which would silently drop the ephemeral public and
@@ -1159,7 +1184,7 @@ export class RemoteControl {
   }): Promise<boolean> {
     // One handoff at a time. Two overlapping rotations would release the
     // session the other just offered.
-    if (this.handingOff()) return false;
+    if (this.handingOff() || this.#refused()) return false;
 
     const current = this.sharing();
     if (current && current.controllerId === args.controllerId) {
@@ -1195,6 +1220,7 @@ export class RemoteControl {
    * timeout on a server-lifetimed prompt.
    */
   presentOffer(offer: RcOffer) {
+    if (this.#refused()) return;
     if (this.#offerTimer) clearTimeout(this.#offerTimer);
     this.#setOffer(offer);
     this.#offerTimer = setTimeout(
@@ -1232,6 +1258,7 @@ export class RemoteControl {
   }): Promise<boolean> {
     const invoke = tauriInvoke();
     this.#setOffer(undefined);
+    if (this.#refused()) return false;
     const url = `${args.apiBase}/channels/${args.offer.channelId}/control/offers/${args.offer.offerId}/respond`;
     const headers = {
       [args.authHeader[0]]: args.authHeader[1],
@@ -1264,6 +1291,13 @@ export class RemoteControl {
         sharerEphemeralPub: args.offer.sharerEphemeralPub,
         rcSessionId: args.offer.rcSessionId,
       })) as { controllerEphemeralPub: string; sas: string };
+      if (this.#refused()) {
+        await invoke("rc_end", {
+          sessionId: args.offer.rcSessionId,
+          reason: "respond_rejected",
+        });
+        return false;
+      }
 
       const response = await fetch(url, {
         method: "PUT",
@@ -1339,6 +1373,12 @@ export class RemoteControl {
     const invoke = tauriInvoke();
     const sharing = this.sharing();
     if (!invoke || !sharing) return false;
+    if (this.#refused()) {
+      // The grant exists already: taken down like an arm that failed
+      this.#setSharing({ ...sharing, grantId: args.grantId });
+      await this.endSharing("arm_failed");
+      return false;
+    }
     // The grant was minted at ACCEPT with 16 s of grace, and `e2ee_rc_start`
     // blocks on a human reading the `RcArm` dialog for up to 60 s. The
     // heartbeat must therefore already be running while the dialog is up, or
@@ -1462,7 +1502,8 @@ export class RemoteControl {
     this.#heartbeat = setInterval(() => {
       void (async () => {
         const ctx = this.#heartbeatCtx;
-        if (!this.sharing() || !ctx) return this.#stopHeartbeat();
+        if (!this.sharing() || !ctx || this.#refused())
+          return this.#stopHeartbeat();
         await this.refreshStatus();
         // refreshStatus reconciles against native and may have ended the
         // session (and this heartbeat) itself — re-read before extending a

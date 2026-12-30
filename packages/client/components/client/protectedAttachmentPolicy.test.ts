@@ -359,8 +359,9 @@ test("received files: native's states and reasons; anything unknown is failed", 
     "not_ready",
     "downloads_frozen",
     "deleted",
+    "deleting",
   ]);
-  assert.equal(new Set(PROTECTED_FILE_STATES).size, 14);
+  assert.equal(new Set(PROTECTED_FILE_STATES).size, 15);
 });
 
 test("pure: no Solid, SDK, lingui or app import", () => {

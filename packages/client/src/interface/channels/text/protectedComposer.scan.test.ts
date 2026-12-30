@@ -341,7 +341,7 @@ test("P2 refusals go through protectedNoticeForError, never .message", () => {
   const send = code(SEND_PROTECTED);
   assert.match(
     send,
-    /catch \(error\) \{ storageCalledFull\(channel\.id, error\); if \(waitsForRecovery\(error\)\) return; openModal\(\{ type: "error2", error: new Error\( protectedSendErrorText\(error, notice, files\.length > 0\), \), \}\); \}/,
+    /catch \(error\) \{ storageCalledFull\(channel\.id, error\); noteProtTankRefusal\(client\(\), channel\.id, error\); if \(waitsForRecovery\(error\)\) return; openModal\(\{ type: "error2", error: new Error\( protectedSendErrorText\(error, notice, files\.length > 0, channel\), \), \}\); \}/,
   );
   assert.equal(
     (send.match(/protectedNotice\(\)/g) ?? []).length,
@@ -367,8 +367,16 @@ test("P2 refusals go through protectedNoticeForError, never .message", () => {
     assert.ok(files.includes(`field === "${field}"`), field);
   }
   assert.ok(!/\.message\b/.test(files), "isFilesRefusal reads .message");
+  // The words that depend on the channel's server first, then the general ones
   assert.ok(
-    text.includes("errorUiCopy(protectedSendErrorUi(cause, notice, files))"),
+    text.includes(
+      "const ui = protectedSendErrorUi(cause, notice, files); " +
+        "const snapshot = serverSnapshot(channel); return ( " +
+        "channelFailureCopy( cause, ui, channel.inPinnedServer, " +
+        "serverStateKey(snapshot), snapshot?.messages, ) ?? " +
+        'errorUiCopy(ui) ?? noticeCopy("send_refused") );',
+    ),
+    text,
   );
   const ui = code(ERROR_UI);
   assert.ok(ui.includes("ProtectedChannelUnavailable"));
@@ -2098,6 +2106,8 @@ test("a send that met the start of a recovery opens no error dialog", () => {
   assert.ok(
     code(COMPOSITION).includes(
       "catch (error) { storageCalledFull(channel.id, error); " +
+        // It shows nothing itself: it only closes the box on a refusal
+        "noteProtTankRefusal(client(), channel.id, error); " +
         "if (waitsForRecovery(error)) return; openModal({",
     ),
   );
@@ -2225,9 +2235,16 @@ test("FXU both composer shield notices pass signingDevice from signingDeviceOf",
   assert.ok(
     blocked.includes(
       "noticeCopy( line.notice, null, null, props.channel.name ?? null, " +
-        "{ signingDevice: protectedSigningDevice() }, );",
+        "{ signingDevice: protectedSigningDevice(), " +
+        "ownerUser: protectedOwnerUser(), }, );",
     ),
     `the composer line drops the ctx: ${blocked}`,
+  );
+  // The owner's own channel, and nobody's without a server or an account
+  assert.ok(
+    code(COMPOSITION).includes(
+      "return self !== undefined && props.channel.server?.ownerId === self;",
+    ),
   );
   // ... and the unverified banner.
   const marker = "{noticeCopy(protectedNotice(),";

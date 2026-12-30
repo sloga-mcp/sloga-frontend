@@ -10,6 +10,7 @@ import { OpenInSlogaApp } from "@revolt/common/OpenInSlogaApp";
 import { appOrigin, isNativeShell } from "@revolt/common/lib/appOrigin";
 import { useState } from "@revolt/state";
 import { Avatar, Button, Column, Text } from "@revolt/ui";
+import { ProtectedServerInviteNote } from "@revolt/ui/components/features/protected/ProtectedServerInviteNote";
 
 import { css } from "styled-system/css";
 
@@ -191,6 +192,11 @@ export function PendingInviteCard() {
               </Text>
               {/* Web on a desktop OS only (see OpenInSlogaApp) */}
               <OpenInSlogaApp code={server().code} />
+              <Show when={server().serverProtected}>
+                <ProtectedServerInviteNote
+                  ownerStaff={server().serverOwnerStaff}
+                />
+              </Show>
             </Column>
           </div>
         );

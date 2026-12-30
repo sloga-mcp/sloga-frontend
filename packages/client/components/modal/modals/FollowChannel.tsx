@@ -38,6 +38,8 @@ export function FollowChannelModal(
           channel.type === "TextChannel" &&
           channel.id !== props.channel.id &&
           !!channel.server &&
+          // A Protected server takes no messages from other servers
+          !channel.server.protectedMode &&
           channel.havePermission("ManageWebhooks"),
       )
       .filter((channel) => {

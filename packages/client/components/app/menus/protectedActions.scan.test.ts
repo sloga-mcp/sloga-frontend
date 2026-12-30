@@ -466,10 +466,69 @@ const MENU_TIMED_GATES = {
   pin: '            !timedMessageRefuses(props.message!, "pin") &&\n',
 } as const;
 
+// A reaction or a pin that its channel refuses closes that channel's box and
+// says why (`useActionRefusal`; actionRefusal.test.ts runs it). Any other
+// failure ends as it did: shown where it was shown, thrown on where nothing
+// caught it. Undone byte for byte, so the base hash stays.
+const MENU_REFUSAL: Array<[string, string]> = [
+  ['import { useActionRefusal } from "./useActionRefusal";\n', ""],
+  ["  const actionRefusal = useActionRefusal();\n", ""],
+  [
+    `  /** A reaction or a pin that failed */
+  function actionFailed(error: unknown) {
+    showError(actionRefusal(props.message!.channelId, error) ?? error);
+  }
+
+  /** Only what the channel refuses is said; the rest stays as it was */
+  function actionFailedQuietly(error: unknown) {
+    const said = actionRefusal(props.message!.channelId, error);
+    if (said === null) throw error;
+    showError(said);
+  }
+
+`,
+    "",
+  ],
+  ["    ).catch(actionFailed);\n", "    ).catch(showError);\n"],
+  [".unpin().catch(actionFailed)", ".unpin().catch(showError)"],
+  [".pin().catch(actionFailed)", ".pin().catch(showError)"],
+  [
+    `            onClick={() =>
+              props.message!.clearReactions().catch(actionFailedQuietly)
+            }
+            destructive
+            buttonContent=`,
+    `            onClick={() => props.message!.clearReactions()}
+            destructive
+            buttonContent=`,
+  ],
+  [
+    `                  onClick={() =>
+                    props.message!.unreact(key, true).catch(actionFailedQuietly)
+                  }
+`,
+    `                  onClick={() => props.message!.unreact(key, true)}
+`,
+  ],
+  [
+    `            onClick={() =>
+              props.message!.clearReactions().catch(actionFailedQuietly)
+            }
+            destructive
+          >
+`,
+    `            onClick={() => props.message!.clearReactions()}
+            destructive
+          >
+`,
+  ],
+];
+
 test("A6: non-protected source is byte-identical to main 7fde1662", () => {
   const menu = normalise(
     MENU,
     [
+      ...MENU_REFUSAL,
       // The encrypted-DM delete items (see MENU_DELETE_HELPERS)
       [MENU_DELETE_IMPORT, ""],
       [MENU_DELETE_HELPERS, ""],
@@ -757,8 +816,8 @@ test("A10: Forward, Pin and Publish are hidden on a timed message", () => {
     "Pin and Unpin are one item",
   );
   const pinBlock = showBlock(MENU, "<Trans>Pin message</Trans>");
-  assert.match(pinBlock, /props\.message!\.unpin\(\)\.catch\(showError\)/);
-  assert.match(pinBlock, /props\.message!\.pin\(\)\.catch\(showError\)/);
+  assert.match(pinBlock, /props\.message!\.unpin\(\)\.catch\(actionFailed\)/);
+  assert.match(pinBlock, /props\.message!\.pin\(\)\.catch\(actionFailed\)/);
 
   // Forward / Publish / Pin open or call nothing outside those gates
   assert.equal(count(MENU, 'type: "forward_message"'), 1);

@@ -30,6 +30,11 @@
  *   `grace` split; `effectiveTankStage` adds the `ProtTankFrozen` refusal
  *   latch (contracts 22.1 item 3).
  *
+ * - Protected servers: `ShieldInputs.server` is given only for a channel of a
+ *   server this device holds as Protected. It can take green (or grace) away
+ *   and says why (`cause`); without it nothing here changes, but for a
+ *   channel that native ties to such a server (`server_bound`).
+ *
  * Nothing here holds key material or message text.
  */
 import type { ProtTankStage } from "stoat.js";
@@ -39,6 +44,11 @@ import type {
   ProtectedAttachmentRefusedReason,
 } from "./protectedAttachmentBridge";
 import { isProtectedSendError } from "./protectedSendError.ts";
+import type {
+  ProtectedServerGrantState,
+  ServerSnapshot,
+} from "./protectedServerTypes.ts";
+import { snapshotFresh } from "./protectedServerTypes.ts";
 import { holdsCurrentGroup } from "./protectedTextPolicy.ts";
 import type {
   HistoryStop,
@@ -190,6 +200,84 @@ function tankStopsText(stage: unknown): boolean {
   );
 }
 
+/**
+ * Why a channel of a Protected server is not shown as checked. Keys for the
+ * screens' words; the state itself is `resecuring`, `unverified` for
+ * `conflict`, and `frozen` or `grace` for the ones of the whole server.
+ */
+export const SHIELD_SERVER_CAUSES = [
+  // The whole server's state. No message is taken in the first four
+  "server_terminated",
+  "server_expired",
+  "server_frozen",
+  /** A state this app does not know: nothing may be read as fine. */
+  "server_unknown",
+  /** Messages were refused, and the server has not said why yet. */
+  "server_stopped",
+  /**
+   * Being deleted. Its channels stay as they were, so whether messages are
+   * taken shows only when one is refused.
+   */
+  "server_ending",
+  "server_grace",
+  /** This device holds the channel elsewhere, or under another owner. */
+  "conflict",
+  /** The list was signed by an owner device that was removed since. */
+  "signer_removed",
+  /** The owner's signing device is gone. */
+  "signer_lost",
+  "pending_device_removal",
+  "pending_removal",
+  /** Left too often: only a person's "Retry" joins again. */
+  "rejoin_stopped",
+  /** Left too often: it joins again by itself later. */
+  "rejoin_waiting",
+  /** The server says this person has no seat; this device still holds one. */
+  "seat_unconfirmed",
+  /** The server names a newer group, epoch or list. */
+  "behind",
+  /** Native doesn't know the owner device that signed the list. */
+  "signer_unknown",
+  /** The server could not read the channel: nothing is known about it. */
+  "unreadable",
+  /** No snapshot, one from before the last connect, or too old a one. */
+  "snapshot_stale",
+  /** The snapshot does not say enough about this channel. */
+  "not_compared",
+  /** The list of Protected servers of this device is still being read. */
+  "list_checking",
+] as const;
+
+export type ShieldServerCause = (typeof SHIELD_SERVER_CAUSES)[number];
+
+/** What a caller adds for a channel of a Protected server. */
+export interface ShieldServerFlags {
+  channelId: string;
+  /** `snapshotOf(serverId)` of the snapshot reader. */
+  snapshot: ServerSnapshot | undefined;
+  /**
+   * What this device holds of its Protected servers, or of this one, is not
+   * read yet.
+   */
+  checking: boolean;
+  /**
+   * This app ties channels to their server, so one that is not tied yet has
+   * not been compared. Absent: an app that can't, where that says nothing.
+   */
+  canBind?: boolean;
+  /**
+   * The owner this device's own list of Protected servers holds for the
+   * server, never the server's word. Absent: that list names none.
+   */
+  boundOwner?: string;
+}
+
+export interface ShieldServerInputs extends ShieldServerFlags {
+  /** The clock the snapshot's age is measured with. */
+  nowMs: number;
+  rejoin?: ProtectedChannelView["rejoin"];
+}
+
 /** The design 9.1 inputs plus `capable` per plan D3. */
 export interface ShieldInputs {
   /**
@@ -246,11 +334,17 @@ export interface ShieldInputs {
    * `grace` (step 8).
    */
   tankStage?: ProtTankStage | null;
+  /**
+   * Given for a channel of a Protected server, and only there: it never
+   * raises a state. A channel with `server_bound` and without it is not green.
+   */
+  server?: ShieldServerInputs;
 }
 
 /**
  * Which design 9.1 step decided (`3b` is the fail-closed error catch-all,
- * `3c` S2's outdated client, `3d` the S5b stopped tank).
+ * `3c` S2's outdated client, `3d` the S5b stopped tank, `8s` what a
+ * Protected server adds).
  */
 export type ShieldStep =
   | "1"
@@ -267,6 +361,7 @@ export type ShieldStep =
   | "6d"
   | "7"
   | "8"
+  | "8s"
   | "9";
 
 export interface ShieldExplanation {
@@ -282,6 +377,8 @@ export interface ShieldExplanation {
    * precondition (`pillOwnerChangeReviewable`) and ANDs this in.
    */
   reviewOffered?: boolean;
+  /** Only for a channel of a Protected server, and only when one applies. */
+  cause?: ShieldServerCause;
 }
 
 const has = (list: readonly string[], tag: string | null): boolean =>
@@ -331,6 +428,128 @@ function holdsServerCurrentGroup(
 ): boolean {
   return holdsCurrentGroup(n) && (g === null || n.group_id === g.group_id);
 }
+
+/**
+ * Whether this device holds the channel under another owner than the server
+ * it counts as. Both are its own records; one that is missing says nothing.
+ */
+export function ownerMismatch(
+  n: Pick<TextChannelState, "owner_pin"> | null,
+  boundOwner: string | undefined,
+): boolean {
+  const pinned = n?.owner_pin?.owner_user_id ?? null;
+  return boundOwner !== undefined && pinned !== null && pinned !== boundOwner;
+}
+
+/**
+ * Whether this device's own store holds the channel under another server or
+ * owner or as an ordinary server's, or the whole server under another owner.
+ * The store's answer comes after the first snapshot; the channel's own
+ * binding is known before it.
+ */
+function serverConflict(
+  n: TextChannelState | null,
+  { channelId, snapshot, boundOwner }: ShieldServerInputs,
+): boolean {
+  if (ownerMismatch(n, boundOwner)) return true;
+  if (snapshot === undefined) return false;
+  return (
+    snapshot.owner_conflict === true ||
+    snapshot.conflicts.has(channelId) ||
+    n?.server_ordinary === true ||
+    (n?.server_bound !== undefined && n.server_bound !== snapshot.server_id)
+  );
+}
+
+const some = (list: readonly unknown[] | null | undefined): boolean =>
+  (list?.length ?? 0) > 0;
+
+const SERVER_STATE_CAUSE: Record<
+  ProtectedServerGrantState,
+  ShieldServerCause | null
+> = {
+  active: null,
+  grace: "server_grace",
+  frozen: "server_frozen",
+  expired: "server_expired",
+  terminated: "server_terminated",
+  ending: "server_ending",
+};
+
+/** What the server's own state says about its channels; null: all works. */
+function serverStateCause(
+  snapshot: ServerSnapshot | undefined,
+): ShieldServerCause | null {
+  if (snapshot === undefined) return null;
+  if (snapshot.unknown_state) return "server_unknown";
+  return snapshot.state === null ? null : SERVER_STATE_CAUSE[snapshot.state];
+}
+
+/** The server refuses every message in these, whatever a channel says. */
+const stopsMessages = (cause: ShieldServerCause | null): boolean =>
+  cause === "server_terminated" ||
+  cause === "server_expired" ||
+  cause === "server_frozen" ||
+  cause === "server_unknown";
+
+/**
+ * What keeps a channel of a Protected server from green although this
+ * device finds it in order; null when nothing does. Asked after every other
+ * step, so it only ever takes green away. What is known of an unreadable
+ * channel is from an earlier answer and still counts against it.
+ */
+function serverCause(
+  n: TextChannelState,
+  g: ProtectedTextGroupResponse | null,
+  s: ShieldServerInputs,
+): ShieldServerCause | null {
+  const c = s.snapshot?.channels.get(s.channelId);
+  if (n.owner_signer === "removed") return "signer_removed";
+  if ((c?.signer_lost ?? null) !== null || (g?.signer_lost ?? null) !== null) {
+    return "signer_lost";
+  }
+  if (some(c?.pending_device_removals) || some(g?.pending_device_removals)) {
+    return "pending_device_removal";
+  }
+  if (some(c?.pending_removals)) return "pending_removal";
+  if (s.rejoin !== undefined) return rejoinCause(s.rejoin);
+  if (c !== undefined) {
+    if (c.self_seated !== true) return "seat_unconfirmed";
+    const newer =
+      (c.group_id !== null && c.group_id !== n.group_id) ||
+      (c.epoch !== null && !((n.epoch ?? Number.NaN) >= c.epoch)) ||
+      (c.list_version !== null &&
+        !((n.seat_list?.version ?? Number.NaN) >= c.list_version));
+    if (newer) return "behind";
+  }
+  // A bound channel always has an answer; one without it is not "known"
+  if (
+    n.owner_signer === "unknown" ||
+    (n.server_bound !== undefined && n.owner_signer !== "known")
+  ) {
+    return "signer_unknown";
+  }
+  if (s.snapshot?.unreadable.has(s.channelId)) return "unreadable";
+  if (!snapshotFresh(s.snapshot, s.nowMs)) return "snapshot_stale";
+  // Not told is not "none"
+  if (
+    c === undefined ||
+    c.group_id === null ||
+    c.epoch === null ||
+    c.list_version === null ||
+    c.pending_removals === null ||
+    c.pending_device_removals === null
+  ) {
+    return "not_compared";
+  }
+  if (s.canBind === true && n.server_bound === undefined) return "not_compared";
+  return s.checking === false ? null : "list_checking";
+}
+
+const rejoinCause = (
+  rejoin: NonNullable<ProtectedChannelView["rejoin"]>,
+): ShieldServerCause =>
+  rejoin.state === "waiting" ? "rejoin_waiting" : "rejoin_stopped";
 
 function ownerChangeNotice(i: ShieldInputs): ProtectedNoticeKind {
   const signer = i.native?.owner_pin?.pending_signer ?? null;
@@ -398,12 +617,16 @@ export function explainShield(i: ShieldInputs): ShieldExplanation | null {
   if (pinned && !serverProtected) {
     return { state: "unverified", step: "1", notice: "flag_stripped" };
   }
-  // 2. No usable native text plane here (plan D3).
+  // 2. No usable native text plane here (plan D3). For a server that Sloga
+  // closed another app would show nothing either, so that is what is said.
   if (i.capable !== true) {
     return {
       state: "not_available",
       step: "2",
       notice: i.tauriE2eeOff === true ? "enable_e2ee" : "not_available",
+      ...(serverStateCause(i.server?.snapshot) === "server_terminated"
+        ? { cause: "server_terminated" as const }
+        : {}),
     };
   }
   // 3. Verification failed or the server contradicted a pin.
@@ -436,6 +659,15 @@ export function explainShield(i: ShieldInputs): ShieldExplanation | null {
       notice: gone ? "signer_gone" : "unverified",
     };
   }
+  // A channel this device's own store does not count as that server's.
+  if (i.server !== undefined && serverConflict(i.native, i.server)) {
+    return {
+      state: "unverified",
+      step: "8s",
+      notice: "unverified",
+      cause: "conflict",
+    };
+  }
   // 3c. S2 OR-4: the server refused this client's text protocol; nothing
   // here can join until Sloga is updated. After 3 / 3b on purpose: it
   // comes only from a server 4xx, so it never masks a verified red.
@@ -446,15 +678,29 @@ export function explainShield(i: ShieldInputs): ShieldExplanation | null {
   // "update Sloga" notice) is never hidden; before 4-9, so a stopped
   // channel never reads as sendable. An unrecognised stage stops too
   // (fail closed) and reads as frozen.
+  // In a Protected server its own state stops every channel, and gives the
+  // words also where a refused message was the first to show it.
   const tank = i.tankStage ?? null;
-  if (tankStopsText(tank)) {
+  const says = serverStateCause(i.server?.snapshot);
+  if (stopsMessages(says) || tankStopsText(tank)) {
+    // Never for a server Sloga closed: when its messages go is its own word
+    const deleted =
+      says !== "server_terminated" &&
+      (says === "server_expired" ||
+        tank === "Deleted" ||
+        tank === "Terminated");
     return {
       state: "frozen",
       step: "3d",
-      notice:
-        tank === "Deleted" || tank === "Terminated"
-          ? "tank_deleted"
-          : "tank_frozen",
+      notice: deleted ? "tank_deleted" : "tank_frozen",
+      ...(i.server === undefined
+        ? {}
+        : {
+            cause:
+              says === null || says === "server_grace"
+                ? "server_stopped"
+                : says,
+          }),
     };
   }
   const n = i.native;
@@ -464,6 +710,16 @@ export function explainShield(i: ShieldInputs): ShieldExplanation | null {
   }
   // 5.
   if (n.verdict === "not_seated") {
+    // Nothing is known about a channel the server could not read: not that
+    // there is no seat either.
+    if (i.server?.snapshot?.unreadable.has(i.server.channelId)) {
+      return {
+        state: "resecuring",
+        step: "8s",
+        notice: "resecuring",
+        cause: "unreadable",
+      };
+    }
     return { state: "not_seated", step: "5", notice: "not_seated" };
   }
   // 5b. S2 D35: this device's own join was refused for capacity. Only
@@ -517,6 +773,9 @@ export function explainShield(i: ShieldInputs): ShieldExplanation | null {
       state: "resecuring",
       step: "7",
       notice: i.recoveryOpen === true ? "recovering" : "resecuring",
+      ...(i.server?.rejoin === undefined
+        ? {}
+        : { cause: rejoinCause(i.server.rejoin) }),
     };
   }
   // 8. The ONLY source of green, and of `grace` (S5b D14: Grace keeps
@@ -525,6 +784,27 @@ export function explainShield(i: ShieldInputs): ShieldExplanation | null {
     // Native encrypts nothing for a group that is being replaced.
     if (i.recoveryOpen === true) {
       return { state: "resecuring", step: "8", notice: "recovering" };
+    }
+    // What the Protected server adds: it can only take green away. A channel
+    // this device ties to one that the page doesn't know was compared with
+    // nothing.
+    const cause =
+      i.server !== undefined
+        ? serverCause(n, i.serverGroup, i.server)
+        : n.server_bound !== undefined
+          ? "not_compared"
+          : null;
+    if (cause !== null) {
+      return {
+        state: "resecuring",
+        step: "8s",
+        notice: cause === "signer_lost" ? "owner_device_lost" : "resecuring",
+        cause,
+      };
+    }
+    // Grace or being deleted: messages still go
+    if (says !== null) {
+      return { state: "grace", step: "8s", notice: "tank_grace", cause: says };
     }
     return i.tankStage === "Grace"
       ? { state: "grace", step: "8", notice: "tank_grace" }
@@ -555,6 +835,11 @@ export function shieldInputsFromView(
     tauriE2eeOff?: boolean;
     /** S5b: `effectiveTankStage(...)`; null or absent without a tank. */
     tankStage?: ProtTankStage | null;
+    /**
+     * For every channel of a server this device holds as Protected (its
+     * snapshot may be missing); absent for any other channel.
+     */
+    server?: ShieldServerFlags;
   },
   nowMs: number,
 ): ShieldInputs {
@@ -578,6 +863,15 @@ export function shieldInputsFromView(
     ...(view?.recovery?.signerGone === true ? { signerGone: true } : {}),
     ...(view?.recoveryOpen === true ? { recoveryOpen: true } : {}),
     tankStage: flags.tankStage ?? null,
+    ...(flags.server === undefined
+      ? {}
+      : {
+          server: {
+            ...flags.server,
+            nowMs,
+            ...(view?.rejoin === undefined ? {} : { rejoin: view.rejoin }),
+          },
+        }),
   };
 }
 
@@ -776,6 +1070,7 @@ export const PROTECTED_NOTICE_KINDS = [
   "files_too_many",
   "files_not_permitted",
   "files_retry_later",
+  "downloads_used_up",
   "storage_full",
   "storage_share_full",
   "file_too_large",
@@ -821,7 +1116,8 @@ export interface ProtectedErrorContext {
 
 /**
  * - `notice`: show this notice (`max` fills `{max}`, null when absent; it is
- *   bytes on `file_too_large` and seconds on `files_retry_later`);
+ *   bytes on `file_too_large` and seconds on `files_retry_later` and
+ *   `downloads_used_up`);
  * - `marker`: render this marker instead of the message body. S4: `walk`
  *   is present (and true) only on an `unknown_epoch` row the history walk may
  *   still open; the marker is what the row shows until the walk imports its
@@ -1202,13 +1498,13 @@ export function protectedRetryAfterMs(err: unknown): number | null {
 }
 
 /** Whole seconds, rounded up: never sooner than the server said. */
-function retryNotice(err: unknown, tag: string): ProtectedErrorUi {
+function retryNotice(
+  err: unknown,
+  tag: string,
+  kind: "files_retry_later" | "downloads_used_up" = "files_retry_later",
+): ProtectedErrorUi {
   const ms = protectedRetryAfterMs(err);
-  return notice(
-    "files_retry_later",
-    tag,
-    ms === null ? null : Math.ceil(ms / 1000),
-  );
+  return notice(kind, tag, ms === null ? null : Math.ceil(ms / 1000));
 }
 
 const isFileOp = (c: ProtectedErrorContext): boolean =>
@@ -1271,7 +1567,12 @@ function serverFileRule(
   }
   switch (type) {
     case "InSlowmode":
-      return retryNotice(err, type);
+      // To a download only a day's limit answers this
+      return retryNotice(
+        err,
+        type,
+        down ? "downloads_used_up" : "files_retry_later",
+      );
     case "MissingPermission":
       return c.op === "upload" && f.permission === "SendMessage"
         ? notice("files_not_permitted", type)
@@ -1314,10 +1615,16 @@ const FILE_FAILURE_RULES: Record<
   share_full: ["storage_share_full", "file_load_failed"],
   frozen: ["uploads_frozen", "downloads_frozen"],
   not_found: ["files_send_failed", "file_unavailable"],
-  rate_limited: (f) => {
+  rate_limited: (f, c) => {
     const ms = f.retryAfterMs;
     const known = typeof ms === "number" && ms > 0 && ms <= RETRY_AFTER_MAX_MS;
-    return notice("files_retry_later", "", known ? Math.ceil(ms / 1000) : null);
+    return notice(
+      f.daily === true && c.op === "download"
+        ? "downloads_used_up"
+        : "files_retry_later",
+      "",
+      known ? Math.ceil(ms / 1000) : null,
+    );
   },
   feature_disabled: (f) =>
     notice(
@@ -1548,6 +1855,10 @@ export function protectedNoticeForError(
         : notice("network_error", "transport");
     case "client": {
       const reason = err.reason;
+      // The channel waits for the owner's repair, as its shield says
+      if (reason === "signer_removed" && ctx.op !== "message") {
+        return notice("resecuring", "client");
+      }
       if (
         ctx.op !== "message" &&
         typeof reason === "string" &&

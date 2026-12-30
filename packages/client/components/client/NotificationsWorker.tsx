@@ -114,6 +114,24 @@ function isProtectedRow(message: Message, client: Client): boolean {
 }
 
 /**
+ * Whether a message is not announced at all: it isn't encrypted and its
+ * channel is in a server this device holds as Protected. stoat.js stores no
+ * such row; this keeps one that reached the worker some other way quiet too.
+ *
+ * Run by `protectedNotifications.scan.test.ts` with its types stripped: keep
+ * it to erasable TypeScript (no enums, no parameter properties).
+ * @param message Message
+ * @param client The client that received it
+ * @returns Whether to say nothing about it
+ */
+function isRefusedRow(message: Message, client: Client): boolean {
+  return (
+    message.encrypted === undefined &&
+    client.isInPinnedServer(message.channelId)
+  );
+}
+
+/**
  * Toast times already shown, per bridge and map key. At module scope, so a
  * remounted worker does not show the same entry again; per bridge, so a new
  * session starts clear.
@@ -628,6 +646,10 @@ export function NotificationsWorker() {
     // text either, since the OS keeps what it draws. The body is fixed copy.
     // Decided after the awaits: a channel only ever becomes protected.
     const protectedRow = isProtectedRow(message, receiver);
+
+    // A row that isn't encrypted is not a message of a Protected server: no
+    // sound, no toast and no notification
+    if (isRefusedRow(message, receiver)) return;
 
     // A timed message's text stays off every notification built here unless
     // the user turned `notifications:timed_preview` on (owner decision 3):

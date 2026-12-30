@@ -39,6 +39,8 @@ import {
   dividerAfter,
   nativeHistoryInput,
 } from "@revolt/client/protectedRowPolicy";
+import { readingEnded } from "@revolt/client/protectedServerNotice";
+import { serverSnapshotsOf } from "@revolt/client/protectedServerStore";
 import {
   historyFloorNotice,
   protectedActionsBlocked,
@@ -937,6 +939,17 @@ export function Messages(props: Props) {
   });
 
   /**
+   * Whether Sloga closed the server: what isn't loaded can't be read anymore,
+   * so the top of the list isn't the start of the conversation
+   */
+  const serverOver = () =>
+    readingEnded(
+      serverSnapshotsOf(client())?.reader.snapshotOf(
+        props.channel.serverId ?? "",
+      ),
+    );
+
+  /**
    * Whether we've reached the start of the conversation
    */
   const [atStart, setStart] = createSignal(false);
@@ -1145,12 +1158,16 @@ export function Messages(props: Props) {
       // Assume we are not at the end if we jumped to a message
       // NB. we set this late to not display the "jump to bottom" bar
       if (typeof nearby === "string") {
+        // Nothing around it means nothing at all: both ends are here
+        const empty = messages.length === 0;
+        setStart(empty);
         setEnd(
           // If the messages fetched include the latest message,
           // then we are at the end and mark the channel as such.
-          messages.findIndex(
-            (msg) => msg.id === props.channel.lastMessageId,
-          ) !== -1,
+          empty ||
+            messages.findIndex(
+              (msg) => msg.id === props.channel.lastMessageId,
+            ) !== -1,
         );
       }
       // Check if we're at the start of the conversation otherwise
@@ -1601,8 +1618,10 @@ export function Messages(props: Props) {
 
       // Assume we are somewhere in history
       // NB. we could be clever here, but best not to be
-      setStart(false);
-      setEnd(false);
+      // An empty page is an empty channel, with nothing before or after it
+      const empty = messages.length === 0;
+      setStart(empty);
+      setEnd(empty);
 
       // Replace the messages
       setMessagesSafely(messages);
@@ -2224,9 +2243,10 @@ export function Messages(props: Props) {
           </EncryptedOnlyNotice>
         )}
       </Show>
+      {/* It says who can read here, and in a closed server nobody can */}
       <ProtectedStaffOwnerNotice
         channel={props.channel}
-        protected={protectedTranscript()}
+        protected={protectedTranscript() && !serverOver()}
       />
       <ListView2
         fetchTop={caseFetchUpwards}
@@ -2243,7 +2263,10 @@ export function Messages(props: Props) {
           <div>
             <div ref={listRef}>
               <Show when={atStart()}>
-                <ConversationStart channel={props.channel} />
+                <ConversationStart
+                  channel={props.channel}
+                  over={serverOver()}
+                />
               </Show>
               {/* TODO: else show (loading icon) OR (load more) */}
               <For each={messagesWithTail()}>

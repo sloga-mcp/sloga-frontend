@@ -29,7 +29,7 @@ import { styled } from "styled-system/jsx";
 import { ContextMenu, ContextMenuButton } from "@revolt/app/menus/ContextMenu";
 import { useClient } from "@revolt/client";
 import { isGuestUser } from "@revolt/client/guestPolicy";
-import { shieldLabel } from "@revolt/client/protectedCopy";
+import { channelStateLabel } from "@revolt/client/protectedServerNoticeCopy";
 import { shieldPresentation } from "@revolt/client/protectedShield";
 import { useProtectedShield } from "@revolt/client/useProtectedChannel";
 import { voiceModeFlagsNow } from "@revolt/client/voiceModeFlags";
@@ -85,6 +85,10 @@ import { ServerMemberSidebar } from "../../channels/text/MemberSidebar";
 import { parseChannelPassword } from "../../../lib/channelPassword";
 import { showsEncryptedOnlyLock } from "../../../lib/voiceChannelMode";
 
+import {
+  ProtectedServerSeatNote,
+  ProtectedServerShield,
+} from "./ProtectedServerShield";
 import { VoiceChannelIcon } from "./VoiceChannelIcon";
 import {
   CategoryPayload,
@@ -1183,6 +1187,9 @@ export const ServerSidebar = (props: Props) => {
           </Header>
         </Match>
       </Switch>
+      {/* Only in a Protected server, for someone without a seat in all of
+          its text channels */}
+      <ProtectedServerSeatNote server={props.server} />
       <div
         ref={channelScrollTarget}
         use:invisibleScrollable
@@ -1436,6 +1443,8 @@ function ServerInfo(
       <ServerName onClick={props.openServerInfo}>
         <TextWithEmoji content={props.server.name} />
       </ServerName>
+      {/* Renders nothing for any other server */}
+      <ProtectedServerShield server={props.server} />
       <Show when={props.server.havePermission("ManageChannel")}>
         <div ref={setCreateAnchor} style={{ display: "flex" }}>
           <IconButton
@@ -1451,10 +1460,10 @@ function ServerInfo(
         </div>
         <HeaderCreateMenu server={props.server} anchor={createAnchor} />
       </Show>
-      {/* The events page is not open to a guest, so the button is left out.
-          The create and settings buttons beside it need permissions a guest
-          never holds. */}
-      <Show when={!isGuestUser(client().user)}>
+      {/* The events page is not open to a guest, and a Protected server has no
+          calendar, so the button is left out. The create and settings buttons
+          beside it need permissions a guest never holds. */}
+      <Show when={!isGuestUser(client().user) && !props.server.protectedMode}>
         <IconButton
           size="xs"
           width="narrow"
@@ -2194,13 +2203,14 @@ function Entry(
   // for a channel that is neither protected nor pinned, which leaves the
   // row exactly as it was.
   //
-  // The row reads only the state and never branches on it: the glyph and
-  // hue come from `ProtectedShieldIcon`, the title from `shieldLabel` and
-  // the tint from `shieldPresentation`, each an exhaustive switch over the
-  // states. A new state (S2 D35 capacity: neutral shield, no tint) needs
-  // no arm here.
+  // The row reads the state and its cause and never branches on them: the
+  // glyph and hue come from `ProtectedShieldIcon`, the title from
+  // `channelStateLabel` (the words of the channel's own label) and the tint
+  // from `shieldPresentation`, each an exhaustive switch over the states. A
+  // new state (S2 D35 capacity: neutral shield, no tint) needs no arm here.
   const protectedShield = useProtectedShield(() => props.channel.id);
   const protectedState = () => protectedShield()?.state;
+  const protectedCause = () => protectedShield()?.cause;
   const protectedTint = createMemo(() => {
     const state = protectedState();
     return protectedNameTint(
@@ -2285,7 +2295,7 @@ function Entry(
                 {(state) => (
                   <ProtectedShieldIcon
                     state={state()}
-                    title={shieldLabel(state())}
+                    title={channelStateLabel(state(), protectedCause())}
                   />
                 )}
               </Match>

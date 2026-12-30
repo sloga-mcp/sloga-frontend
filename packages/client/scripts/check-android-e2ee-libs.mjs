@@ -71,8 +71,8 @@ export const ABIS = {
 };
 
 // The protected text plane (S7 A1, plus S2's text_authority_sign, S4's two
-// history commands, S3's channel file methods and the owner recovery commands)
-// and the two text capability probes, as regen-android.sh lists them
+// history commands, S3's channel file methods, the owner recovery commands and
+// the Protected server commands) and the four capability probes, as regen-android.sh lists them
 // (TEXT_METHODS: same names, same order).
 export const TEXT_METHODS = [
   "text_group_create",
@@ -116,6 +116,11 @@ export const TEXT_METHODS = [
   "text_seat_list_recover_abandon",
   "text_seat_list_recover_cancel",
   "text_recovery_capability",
+  "text_server_pin",
+  "text_server_map",
+  "text_server_owner_confirm",
+  "text_server_seats_sign",
+  "text_server_capability",
 ];
 
 // Timed messages and encrypted delete (Slice 1, plan F8), as regen-android.sh

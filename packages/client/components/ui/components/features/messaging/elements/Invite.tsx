@@ -16,6 +16,7 @@ import { Avatar, CircularProgress } from "@revolt/ui/components/design";
 // `legacy` barrel into this import cycle, and the built app boots blank
 // (`Switch.Override` read before initialization).
 import { Tooltip } from "@revolt/ui/components/floating/Tooltip";
+import { ProtectedServerInviteNote } from "@revolt/ui/components/features/protected/ProtectedServerInviteNote";
 import { Symbol } from "@revolt/ui/components/utils/Symbol";
 
 import {
@@ -117,6 +118,14 @@ export function Invite(props: Props) {
                   </Stats>
                   <Show when={info().establishedAt}>
                     {(at) => <Established at={at()} />}
+                  </Show>
+                  <Show when={info().protection}>
+                    {(protection) => (
+                      <ProtectedServerInviteNote
+                        brief
+                        ownerStaff={protection().ownerStaff}
+                      />
+                    )}
                   </Show>
                   <Show when={showButton(info().joined)}>
                     <JoinButton

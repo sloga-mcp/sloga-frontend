@@ -23,8 +23,13 @@
  */
 import { createSignal } from "solid-js";
 
-import type { Channel, Client, PlainWriteKind } from "stoat.js";
-import { EncryptedOnlyBlockedError } from "stoat.js";
+import type {
+  Channel,
+  Client,
+  GuardedWriteKind,
+  PlainWriteKind,
+} from "stoat.js";
+import { EncryptedOnlyBlockedError, isServerWriteKind } from "stoat.js";
 
 import { dmMarks } from "./dmMarks.ts";
 import {
@@ -512,16 +517,29 @@ export function noteEvent(client: Client, event: unknown): void {
 
 /**
  * The guard itself: refuse an unencrypted write the policy does not allow.
+ *
+ * Protected servers come first: a channel of a server this device holds as
+ * Protected takes none, and while the device's own list of them isn't read
+ * yet no server does. The SDK's own writes ask the same before they get
+ * here; this covers the requests the app makes itself.
  * @param client Client
  * @param channel Where the write goes
  * @param kind What is about to be written
- * @throws EncryptedOnlyBlockedError with the policy's reason
+ * @throws EncryptedOnlyBlockedError with the policy's reason, or
+ * `PROTECTED_SERVER_REASON` / `SERVER_CHECKING_REASON`
  */
 export function checkPlainWrite(
   client: Client,
   channel: Channel,
-  kind: PlainWriteKind,
+  kind: GuardedWriteKind,
 ): void {
+  // Optional only for the stand-in clients of specs
+  const refused = client.plainWriteRefusal?.(channel.id);
+  if (refused) throw new EncryptedOnlyBlockedError(refused);
+
+  // The rest is about private chats, which these writes are allowed in
+  if (isServerWriteKind(kind)) return;
+
   // Whatever the cache says right now counts, even if no event named it
   syncOwnFlag(client);
   noteChannel(client, channel);
@@ -531,6 +549,19 @@ export function checkPlainWrite(
     buildPlainWriteInput(client, channel, { kind }),
   );
   if (reason) throw new EncryptedOnlyBlockedError(reason);
+}
+
+/**
+ * The same for a write that names a server and no channel, such as a
+ * calendar event.
+ * @param client Client
+ * @param serverId Server the write goes to
+ * @throws EncryptedOnlyBlockedError with `PROTECTED_SERVER_REASON` or
+ * `SERVER_CHECKING_REASON`
+ */
+export function checkPlainServerWrite(client: Client, serverId: string): void {
+  const refused = client.plainServerWriteRefusal(serverId);
+  if (refused) throw new EncryptedOnlyBlockedError(refused);
 }
 
 /**
@@ -545,6 +576,8 @@ export function installPlainWriteGuard(client: Client): () => void {
   // A one-off check of the current facts at each write, not a tracked scope
   client.plainWriteGuard = (channel, kind) =>
     checkPlainWrite(client, channel, kind);
+  client.plainServerWriteGuard = (serverId) =>
+    checkPlainServerWrite(client, serverId);
 
   const onReady = () => syncOnReady(client);
   const onEvent = (event: unknown) => noteEvent(client, event);

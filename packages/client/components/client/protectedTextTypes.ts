@@ -35,6 +35,7 @@ import type {
   MlsSubmitCommit,
 } from "./e2ee";
 import type { ResecureInputs } from "./protectedResecurePolicy";
+import type { ShieldServerFlags } from "./protectedShield";
 import type { RowOps, WalkBatch } from "./protectedTextMessages";
 
 export type { MlsRemovalReason, MlsRemovedReason } from "./e2ee";
@@ -174,6 +175,8 @@ export interface TextProcessOutcome {
    * verbatim, never rebuilt.
    */
   history_link?: HistoryLinkWire;
+  /** The Protected server whose owner devices this changed. */
+  server_changed?: string;
 }
 
 /** `e2ee_text_encrypt`. `nonce` is the cid native minted (plan D10). */
@@ -355,7 +358,17 @@ export interface TextChannelState {
    * shell that does not know the field.
    */
   staged_groups?: StagedGroup[];
+  // Protected servers: each is absent from a shell that does not know them.
+  /** The Protected server this channel belongs to on this device. */
+  server_bound?: string;
+  /** Marked as a channel of an ordinary server; absent when it is not. */
+  server_ordinary?: true;
+  /** What this device knows of the held list's signer device. */
+  owner_signer?: OwnerSignerState;
 }
+
+/** `TextChannelState.owner_signer`. */
+export type OwnerSignerState = "known" | "removed" | "unknown";
 
 /** An entry of `TextChannelState.staged_groups`. */
 export interface StagedGroup {
@@ -378,6 +391,8 @@ export interface SeatListVerdict {
   pinned_now: boolean;
   /** S2: owner-device alert raised by this adoption; absent when none. */
   owner_notice?: OwnerDeviceNotice;
+  /** The Protected server whose owner devices this changed. */
+  server_changed?: string;
 }
 
 /** S2 (design 4.4.1 rule 9): why an owner-user device is told. */
@@ -440,17 +455,17 @@ export interface ServerSeatList {
 /** Dialog copy input (plan D24, note X4: a struct, not a tuple). */
 export interface DisplayName {
   user_id: string;
+  /** The account's own display name, never a server nickname. */
   name: string;
-}
-
-/** A person in the names a recovery sends along. */
-export interface RecoverDisplayName extends DisplayName {
   /**
    * The unique username with its discriminator, without a leading `@`. Left
-   * out when it is not known.
+   * out when it is not known. A shell that does not show it yet ignores it.
    */
   username?: string;
 }
+
+/** A person in the names a recovery sends along. */
+export type RecoverDisplayName = DisplayName;
 
 /** `e2ee_mls_group_kind` (null: no local table knows the id). */
 export type GroupKind = "call" | "text";
@@ -1421,6 +1436,10 @@ export const NATIVE_ERROR_TAGS = [
   "recovery_list_invalid",
   "recovery_superseded",
   "recovery_refused_bounds",
+  // Protected servers. Not text-plane tags: no single channel's list raises
+  // them, so everywhere else they stay with the unknown, closed ones.
+  "server_owner_mismatch",
+  "server_binding_conflict",
 ] as const;
 
 export type NativeErrorTag = (typeof NATIVE_ERROR_TAGS)[number];
@@ -1663,7 +1682,19 @@ export type NativeError =
   | { type: "recovery_list_invalid"; channel_id: string }
   /** Another list won: the pending recovery is gone, verify again. */
   | { type: "recovery_superseded"; channel_id: string }
-  | { type: "recovery_refused_bounds"; channel_id: string };
+  | { type: "recovery_refused_bounds"; channel_id: string }
+  /**
+   * The signer is not an owner device this server's channels agree on here.
+   * `removed`: it was one and was taken out.
+   */
+  | {
+      type: "server_owner_mismatch";
+      server_id: string;
+      channel_id: string;
+      removed: boolean;
+    }
+  /** The channel belongs elsewhere on this device. Nothing was adopted. */
+  | { type: "server_binding_conflict"; channel_id: string };
 
 /** Plan `TextNativeError`: the text-plane subset of `NativeError`. */
 export type TextNativeError = Extract<
@@ -1990,7 +2021,15 @@ export type TextApiMethod = "GET" | "POST" | "PUT" | "DELETE";
  * reason, as stoat.js sends it (trimmed; blank = no header; otherwise
  * `encodeURIComponent`). The server caps it at 512 characters.
  */
-export type TextApiHeaders = Readonly<Record<"X-Audit-Log-Reason", string>>;
+export type TextApiHeaders = Readonly<
+  Record<"X-Audit-Log-Reason", string> &
+    Partial<Record<"X-Protected-Server", "1">>
+>;
+
+/** Which server a seat list is verified for. */
+export type SeatListServer =
+  | { serverId: string; ordinary?: undefined }
+  | { ordinary: true; serverId?: undefined };
 
 /**
  * `bridge.textApi` answer. Never thrown for a non-2xx; only a network
@@ -2164,6 +2203,18 @@ export interface ProtectedChannelView {
    * not read back: nothing is sent into it from here until then.
    */
   recoveryOpen?: true;
+  /**
+   * The server's data made this device leave and join again too often.
+   * `waiting`: it joins again at `retryAtMs`. `stopped`: too often; it
+   * tries once more at `retryAtMs`, up to an hour away, or at a person's
+   * "Retry" (`retryNow`). Absent when neither.
+   */
+  rejoin?: { state: "waiting" | "stopped"; retryAtMs: number };
+  /**
+   * The channel's list was signed by an owner device removed since: nothing
+   * is sent here until the owner repaired it.
+   */
+  signerRemoved?: true;
 }
 
 /** A device of this account, as the owner's screens name it. */
@@ -2572,6 +2623,30 @@ export interface ProtectedTextPort {
   attachments?: ProtectedAttachmentPort;
   /** Owner recovery. Optional: without it none is ever offered here. */
   recovery?: ProtectedRecoveryPort;
+  /**
+   * Which server a channel's seat list is verified for. null on a shell that
+   * does not take it. "not_yet": this device can't tell yet, and native would
+   * judge a first list as if no server were known, for good. So a FIRST list
+   * waits for the answer; one of a channel already held is verified without
+   * it, and native stores no mark.
+   */
+  seatListServer?(channelId: string): SeatListServer | "not_yet" | null;
+  /**
+   * Whether the channel is one of a server this device holds as Protected.
+   * Optional: absent reads as no.
+   */
+  inProtectedServer?(channelId: string): boolean;
+  /**
+   * Whether a Protected server claims the channel while it is named as
+   * another one's. Nothing is verified, joined or claimed for it then.
+   * Optional: absent reads as no.
+   */
+  serverConflict?(channelId: string): boolean;
+  /**
+   * What the shield adds for a channel of such a server; undefined for any
+   * other channel. Optional: absent reads as undefined.
+   */
+  shieldServer?(channelId: string): ShieldServerFlags | undefined;
 }
 
 /** Why a refresh runs (D8, D26). */
@@ -2586,7 +2661,9 @@ export type TextRefreshReason =
   /** S2: a `ProtectedChannelChanged` event. */
   | "event"
   /** S2: the UI's one-off `retryNow` (no interval; never an open). */
-  | "manual";
+  | "manual"
+  /** Work a Protected server's snapshot shows, the channel open or not. */
+  | "background";
 
 /** Per-channel state the manager exposes to the owner/message flows. */
 export interface ManagerState {

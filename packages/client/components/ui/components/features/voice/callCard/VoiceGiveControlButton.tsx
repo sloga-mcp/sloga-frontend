@@ -188,6 +188,7 @@ export function VoiceGiveControlButton(props: { size: "xs" | "sm" }) {
     CONFIGURATION.ENABLE_REMOTE_CONTROL &&
     serverAllows() &&
     supported() === true &&
+    !voice.callInPinnedServer() &&
     voice.screenshare() &&
     serverSeesShare() &&
     !rc.sharing() &&

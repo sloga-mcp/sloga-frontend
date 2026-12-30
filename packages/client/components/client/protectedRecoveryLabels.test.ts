@@ -7,9 +7,16 @@
 // `recover_lines_*` and `recover_people_*` in shell/text.rs): the same label
 // has to come out here and there.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 
 import {
+  EAST_ASIAN,
+  SCRIPTS,
+  STYLED_LETTERS,
+  WIDE_LETTERS,
+  labelColumns,
+  recoveryDeviceLabel,
   recoveryLabel,
   recoveryLabels,
   recoverySharedLabels,
@@ -171,6 +178,61 @@ const marks = (...rows: [string | null, string | null][]) => {
   return rows.map((_, i) => shared.get(`U${i}`) ?? "");
 };
 
+// The same names as in the native spec for these marks.
+// Control: leave `others` out, compare with the own username too, keep the
+// number after "#", look for a short username anywhere, or stop at the first
+// place it stands.
+test("a name with another person's username in it is marked, and only that one", () => {
+  const mark = (name: string, username: string) =>
+    marks([name, "mallory#6666"], ["Tom", username]);
+  for (const [name, username] of [
+    ["Mara @mara", "mara#0001"],
+    ["mara#0001", "mara#0001"],
+    ["The real M\u00c1RA!", "mara"],
+    ["Al, really", "al#0001"],
+    ["ann_backup", "ann"],
+    ["Team m.k", "m.k"],
+    // Six characters count anywhere
+    ["Rosemarian", "marian"],
+    // A later place, and one that overlaps
+    ["Joanna or Ann", "ann"],
+    ["xa.a.a", "a.a"],
+    // Also in the part that is cut off
+    [`${HAN.repeat(26)} mara`, "mara"],
+  ]) {
+    assert.deepEqual(mark(name, username), ["borrowed", ""], name);
+  }
+  for (const [name, username] of [
+    ["Mallory", "mara#0001"],
+    ["Alice", "al#0001"],
+    ["Joanna", "ann"],
+    ["Jordan", "dan"],
+    ["Tamara", "mara"],
+    ["Rosemarie", "marie"],
+    ["Tom.kay", "m.k"],
+    ["Mara1", "mara"],
+    // Five characters, though ten units, beside a letter of two units
+    ["\u{20000}".repeat(7), "\u{20000}".repeat(5)],
+    ["\u{20000}mara", "mara"],
+    ["mara\u{20000}", "mara"],
+    ["Mara", "#0001"],
+    ["Mara", ACCENT],
+  ]) {
+    assert.deepEqual(mark(name, username), ["", ""], name);
+  }
+  // The same name says more, and one mark is enough
+  assert.deepEqual(marks(["Mara", "mallory#6666"], ["Mara", "mara#0001"]), [
+    "name",
+    "name",
+  ]);
+  // It says more than the same username
+  assert.deepEqual(marks(["The real Mara", "mara"], ["Tom", "mara"]), [
+    "borrowed",
+    "username",
+  ]);
+  assert.deepEqual(marks([null, "mallory"], ["Tom", "mara"]), ["", ""]);
+});
+
 test("a name two rows share is marked on each of them", () => {
   const names = (...all: (string | null)[]) =>
     marks(...all.map((n): [string | null, null] => [n, null]));
@@ -221,10 +283,173 @@ test("a username two rows share is marked, alone or with the name", () => {
     "name",
     "username",
   ]);
-  // A name is not compared with a username, and nothing is not a username
+  // A name that is somebody's username is not the same name, and nothing is
+  // not a username
   assert.deepEqual(marks(["kim", null], ["Lee", "kim"], ["Max", null]), [
-    "",
+    "borrowed",
     "",
     "",
   ]);
+});
+
+// Control: take one character out of `COLON` or `GAP`.
+test("a colon and a character that only leaves a gap count as a space", () => {
+  for (const gap of "\u070f\u2800\ufffc\u{13441}\u{13442}\u{1d159}\u3164\u2003\u3000\u1680") {
+    const code = gap.codePointAt(0)!.toString(16);
+    assert.equal(recoveryLabel(gap.repeat(30)), null, code);
+  }
+  assert.equal(recoveryLabel("Bob\u2800\u2800\u{1d159}Lee"), "Bob Lee");
+  for (const colon of ":\u02d0\u02f8\u0589\u05c3\u0703\u0704\u205a\u2236\ua789\ufe13\ufe30\ufe55\uff1a") {
+    assert.equal(
+      recoveryLabel(`In this channel${colon} x`),
+      "In this channel x",
+      colon.codePointAt(0)!.toString(16),
+    );
+  }
+});
+
+// Control: compare only the whole word "you", or drop the look-alikes, the
+// small capitals or the styled letters.
+test('a name whose letters read "you" is no name', () => {
+  for (const you of [
+    ..."you, You ,Y\u00f3u,y.o.u,YOU!,Yo\u0308u,Y o u,you 2".split(","),
+    // Cyrillic, then Greek letters
+    "Y\u043eu",
+    "\u0423\u043eu",
+    "\u04afou",
+    "Y\u03bfu",
+    "\u03a5\u03bf\u03c5",
+    "\u03d2ou",
+    // Small capitals; full width, mathematical, circled
+    "\u028f\u1d0f\u1d1c",
+    "\uff39\uff4f\uff55",
+    "\u{1d418}\u{1d428}\u{1d42e}",
+    "\u24ce\u24de\u24e4",
+    // Three styled letters, whatever they say
+    "\uff22\uff4f\uff42",
+  ]) {
+    assert.equal(recoveryLabel(you), null, JSON.stringify(you));
+    assert.equal(
+      recoveryLabels({ name: "Mara", username: you }).username,
+      null,
+    );
+  }
+  for (const name of [
+    "Yousef",
+    "Not you",
+    "Bob",
+    "Yan",
+    "\u041e\u043b\u044f",
+    "\uff34om",
+    "\u{1d418}\u{1d428}\u{1d42e}\u{1d42b}",
+  ]) {
+    assert.equal(recoveryLabel(name), name);
+  }
+});
+
+const HAN = "\u6f22";
+
+// Control: return the label uncut, or count every character as one column.
+test("a label is cut by how wide it is drawn", () => {
+  for (const [text, columns] of [
+    ["x\u0301\u200b", 1],
+    ["\u05d0\u0627\u0416\u2026", 4],
+    [HAN, 2],
+    ["\u{1f600}", 2],
+    ["\u0bb9\u2031", 8],
+    ["\ufdfd\u{12000}\u2e3b", 24],
+  ] as [string, number][]) {
+    assert.equal(labelColumns(text), columns, JSON.stringify(text));
+  }
+  assert.equal(recoveryLabel("x".repeat(48)), "x".repeat(48));
+  assert.equal(recoveryLabel(HAN.repeat(24)), HAN.repeat(24));
+  assert.equal(recoveryLabel(HAN.repeat(25)), `${HAN.repeat(23)}…`);
+  // No space before the ellipsis
+  assert.equal(
+    recoveryLabel(`${HAN.repeat(23)} ${HAN.repeat(3)}`),
+    `${HAN.repeat(23)}…`,
+  );
+  assert.equal(
+    recoveryLabels({ name: "Mara", username: `@${HAN.repeat(48)}` }).username,
+    `${HAN.repeat(23)}…`,
+  );
+});
+
+// Control: compare only the whole labels, or only the cut ones.
+test("labels that differ only in what is cut off are marked", () => {
+  const start = HAN.repeat(30);
+  assert.deepEqual(
+    marks([`${start}\u5b57`, null], [`${start}\u5c0f`, null], ["Bob", null]),
+    ["name", "name", ""],
+  );
+  assert.deepEqual(marks(["Ann", `${start}a`], ["Bob", `${start}b`]), [
+    "username",
+    "username",
+  ]);
+  // The Kelvin sign is a wide "k": cut elsewhere, and still the same name
+  assert.deepEqual(marks(["\u212a".repeat(30), null], ["k".repeat(30), null]), [
+    "name",
+    "name",
+  ]);
+});
+
+// Control: take out the words, the styled letters, the plain ones, the check
+// of the scripts or the cut, or give U+02BC the Latin script.
+test("a device name that could mislead is none, and a long one is cut", () => {
+  for (const name of [
+    "L\u0430ptop",
+    "Ph\u03bfne",
+    "Work l\u0430ptop",
+    "\uff30\uff48\uff4f\uff4e\uff45",
+    "\u{1d40f}\u{1d421}\u{1d428}\u{1d427}\u{1d41e}",
+    "\u24c5hone",
+    "th\u0131s dev\u0131ce",
+    "\u1d1b\u029c\u026a\ua731 \u1d05\u1d07\u1d20\u026a\u1d04\u1d07",
+    "Ver\u0131f\u0131ed",
+    "This device",
+    "Laptop (compared)",
+    "re-moved",
+    "",
+    null,
+  ]) {
+    assert.equal(recoveryDeviceLabel(name), null, JSON.stringify(name));
+  }
+  for (const name of [
+    "Work laptop 2",
+    "T\u00e9l\u00e9phone",
+    "Komp\u02bcyuter",
+    "\u041a\u043e\u043c\u043f\u02bc\u044e\u0442\u0435\u0440",
+    "K\u0131z\u0131n iPhone",
+    "\u041c\u043e\u0439 iPhone",
+    "iPhone-\u0418\u0432\u0430\u043d",
+    "\u5c0f\u660e\u7684iPhone",
+    "\u0e42\u0e17\u0e23\u0e28\u0e31\u0e1e",
+    "PC\u30d1\u30bd\u30b3\u30f3",
+  ]) {
+    assert.equal(recoveryDeviceLabel(name), name);
+  }
+  assert.equal(recoveryDeviceLabel(HAN.repeat(48)), `${HAN.repeat(11)}…`);
+  assert.equal(recoveryDeviceLabel("x".repeat(24)), "x".repeat(24));
+  assert.equal(recoveryDeviceLabel("x".repeat(25)), `${"x".repeat(23)}…`);
+});
+
+// The tables are copies of the ones in shell/text_server.rs (WIDE_LETTERS)
+// and shell/text.rs (the others). A change there changes these hashes: the
+// SHA-256 of the numbers, in decimal, with commas.
+// Control: change one number of any table.
+test("the tables are the ones of the native pages", () => {
+  const hash = (table: readonly number[]) =>
+    createHash("sha256").update(table.join(",")).digest("hex").slice(0, 16);
+  assert.deepEqual(
+    [WIDE_LETTERS, SCRIPTS, EAST_ASIAN, STYLED_LETTERS].map((t) => [
+      t.length,
+      hash(t),
+    ]),
+    [
+      [92, "60c35aee7f3fbfca"],
+      [120, "4023a871be8a5232"],
+      [16, "c67471f88a1bde41"],
+      [10, "b2538a61731ebc80"],
+    ],
+  );
 });

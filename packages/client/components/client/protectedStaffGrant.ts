@@ -20,7 +20,7 @@
  * - `protectAsStaffOwner`: seats read, grant, seats read again, protect. It
  *   stops before any sign when a rule above says no, so a native dialog is
  *   never shown for a channel that can't be protected.
- * - `staffOwnerNoticeShown`: the members' "owner is Sloga staff" notice
+ * - `staffOwnerNotice`: the members' "owner is Sloga staff" notice
  *   (D6), never shown to the owner itself.
  * - `deviceCapForProtect`: the genesis list's device cap (one copy; the
  *   settings page imports it).
@@ -224,20 +224,33 @@ export async function protectAsStaffOwner(
  * account. Shown in a protected transcript only, when the owner is known to
  * be staff, and never to the owner itself (live test 2026-12-21: it is for
  * the members). Every input must be literal.
+ *
+ * In a Protected server its own answer decides too, and one that can't be had
+ * is said ("not_told"); null: nothing to say, or not yet.
  */
-export function staffOwnerNoticeShown(i: {
+export function staffOwnerNotice(i: {
   protectedTranscript: unknown;
   ownerId: unknown;
   selfId: unknown;
   ownerPrivileged: unknown;
-}): boolean {
-  return (
-    i.protectedTranscript === true &&
-    typeof i.ownerId === "string" &&
+  /** `channel.inPinnedServer`. */
+  pinnedServer?: unknown;
+  /** What `ownerStaffOf` says of the server. */
+  ownerStaff?: unknown;
+}): "staff" | "not_told" | null {
+  if (i.protectedTranscript !== true) return null;
+  if (i.pinnedServer === true) {
+    const own = typeof i.selfId === "string" && i.ownerId === i.selfId;
+    if (own) return null;
+    if (i.ownerStaff === true || i.ownerPrivileged === true) return "staff";
+    return i.ownerStaff === "not_told" ? "not_told" : null;
+  }
+  return typeof i.ownerId === "string" &&
     i.ownerId.length > 0 &&
     i.ownerId !== i.selfId &&
     i.ownerPrivileged === true
-  );
+    ? "staff"
+    : null;
 }
 
 /** A seats body as the one click reads it: an object, else null. */

@@ -151,9 +151,11 @@ export function ServerContextMenu(props: { server: Server }) {
   /**
    * Whether the server advertises Prot (the upstream config type has no
    * `prot`). Every member may look; the dialog gates pledging and the
-   * owner's controls itself.
+   * owner's controls itself. Never in a Protected server, which has no goals
+   * for single channels.
    */
   const protEnabled = () =>
+    !props.server.protectedMode &&
     parseProtFeature(
       (client().configuration?.features as { prot?: unknown } | undefined)
         ?.prot,

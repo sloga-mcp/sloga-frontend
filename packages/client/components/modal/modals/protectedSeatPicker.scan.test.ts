@@ -206,7 +206,7 @@ const BODY = componentBody();
 
 /** S2 lane U8's local msgids, as lingui extracts them (L9 inserts them). */
 const U8_MSGIDS = [
-  "Unknown member",
+  "Unknown user",
   "Released seats",
   "Removed from the seat list",
   "Removed from the server",
@@ -376,7 +376,22 @@ describe("Protected channel seat picker (lane C12)", () => {
     );
 
     // The component normalises the prop and gates through the helpers.
-    assert.match(BODY, /const slotCap = seatCapOf\(props\.slotCap\);/);
+    // In a Protected server the cap is not this channel's: it is not known
+    // here, so nobody is refused for it, and no "of N" or seats left is said
+    assert.match(
+      BODY,
+      /const inServer = props\.channel\.server\?\.protectedMode === true;/,
+    );
+    assert.match(
+      BODY,
+      /const slotCap = inServer \? null : seatCapOf\(props\.slotCap\);/,
+    );
+    assert.equal(BODY.split("props.slotCap").length, 2);
+    assert.match(
+      BODY,
+      /\{slotCap === null \? \(\s*<span>\s*\{inServer \? seatCopy\.inChannel\(used\(\)\) : unknownCapLine\(used\(\)\)\}\s*<\/span>\s*\) : \(/,
+    );
+    assert.equal(BODY.split("seatPickerCopy.seatsLeft(").length, 2);
     assert.doesNotMatch(
       CODE,
       /slotCap \?\? 0\)?\s*(?:[-<>=]|\|\|)/,
@@ -545,7 +560,7 @@ describe("Protected channel seat picker (lane C12)", () => {
     // F2 (pin updated by lane U8): the failure rides along (P7b).
     assert.match(
       BODY,
-      /setError\(\s*errorUiCopy\(ui, \{ removedUserNames: displayNames, failure: err \}\),?\s*\);/,
+      /setError\(\s*errorUiCopy\(ui, \{\s*removedUserNames: displayNames,\s*signing: true,\s*sharedPool: inServer,\s*failure: err,\s*\}\),?\s*\);/,
     );
     // S2 (count replaced by lane U8: the owner actions added error sites):
     // every error shown is cleared (null), a D17 mapping, or the one local
@@ -575,8 +590,12 @@ describe("Protected channel seat picker (lane C12)", () => {
     // confirm, discard, re-sign, re-create
     assert.equal(calls.length, 4, "errorUiCopy sites");
     for (const [call, args] of calls) {
-      assert.match(args, /\bfailure: err \}$/, call);
+      assert.match(args, /\bfailure: err,?\s*\}$/, call);
     }
+    // Only the seats and the owner devices are signed
+    assert.equal((BODY.match(/signing: true/g) ?? []).length, 2);
+    // The seats are the whole server's there: each that can send a list says so
+    assert.equal((BODY.match(/sharedPool: inServer,/g) ?? []).length, 3);
     // the owner-action catches map through the same D17 helper
     for (const fn of ["discard", "resignDevices", "recreate"]) {
       const from = BODY.indexOf(`async function ${fn}()`);
@@ -584,7 +603,14 @@ describe("Protected channel seat picker (lane C12)", () => {
       const body = BODY.slice(from, BODY.indexOf("\n  }\n", from));
       assert.match(
         body,
-        /\} catch \(err\) \{[\s\S]*setError\(errorUiCopy\(errorUiOf\(err\), \{ failure: err \}\)\);[\s\S]*\} finally \{\s*setPending\(false\);/,
+        {
+          discard:
+            /\} catch \(err\) \{\s*setError\(\s*errorUiCopy\(errorUiOf\(err\), \{ sharedPool: inServer, failure: err \}\),\s*\);\s*\} finally \{\s*setPending\(false\);/,
+          resignDevices:
+            /\} catch \(err\) \{[\s\S]*setError\(\s*errorUiCopy\(errorUiOf\(err\), \{\s*signing: true,\s*sharedPool: inServer,\s*failure: err,\s*\}\),\s*\);\s*\} finally \{\s*setPending\(false\);/,
+          recreate:
+            /\} catch \(err\) \{[\s\S]*setError\(errorUiCopy\(errorUiOf\(err\), \{ failure: err \}\)\);[\s\S]*\} finally \{\s*setPending\(false\);/,
+        }[fn] as RegExp,
         fn,
       );
     }
@@ -1189,5 +1215,39 @@ describe("Protected channel seat picker (lane C12)", () => {
     assert.match(imp, /\btype SeatReleaseCause,/);
     assert.doesNotMatch(CODE, /\bREMOVAL_WAITING_MS = /);
     assert.doesNotMatch(CODE, /\bSEAT_RELEASE_CAUSES\b/);
+  });
+
+  it("P23 every row has the @username under the name, always, and every sentence names people with it", () => {
+    // Not only where two names are the same: anyone can take a name
+    assert.match(
+      BODY,
+      /<SeatText>\s*<SeatName>\{row\.name\}<\/SeatName>\s*<AccountLine\s+username=\{row\.username\}\s+id=\{/,
+    );
+    assert.equal(BODY.match(/<SeatName>/g)?.length, 2);
+    // Both kinds of row: a member, and a seat whose member isn't loaded
+    assert.equal(BODY.match(/username: labels\.username,/g)?.length, 2);
+    assert.match(BODY, /name: labels\.name \?\? candidate\.id,/);
+    assert.match(BODY, /name: labels\.name \?\? id,/);
+    assert.match(
+      BODY,
+      /return namedAccount\(\s*shownLabels\(member\?\.displayName \?\? user\?\.displayName, user\),?\s*\);/,
+    );
+    // What is read there can be searched for
+    assert.match(BODY, /`@\$\{row\.username \?\? ""\}`\.toLowerCase\(\)/);
+  });
+
+  it("P24 a long name never makes the dialog wider than a phone", () => {
+    assert.match(
+      CODE,
+      /const SeatName = styled\("span", \{\s*base: \{ fontSize: "0\.9rem", overflowWrap: "anywhere" \},\s*\}\);/,
+    );
+    assert.doesNotMatch(CODE, /nowrap/i);
+    // `Dialog` takes a wish for the whole screen, without its own edges
+    const [tag] = BODY.match(/<Dialog\s[\s\S]*?title=/) ?? [""];
+    assert.ok(tag !== "");
+    assert.doesNotMatch(tag, /minWidth/);
+    // The name keeps room; the devices go below it
+    assert.match(CODE, /const SeatText = [\s\S]{0,120}?flex: "1 1 140px"/);
+    assert.match(CODE, /const SeatButton = [\s\S]{0,90}?flexWrap: "wrap"/);
   });
 });

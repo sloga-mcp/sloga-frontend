@@ -925,7 +925,7 @@ export function UserContextMenu(props: {
             enforces the allowlist on every stroke. The revoke here is the
             one-action clear-ALL, and its label says so — per-person removal
             deliberately does not exist. */}
-        <Show when={voice.screenshare()}>
+        <Show when={voice.screenshare() && !voice.callInPinnedServer()}>
           <Show
             when={voice.annotations.mayDraw(
               voice.annotations.localUserId,
@@ -934,9 +934,7 @@ export function UserContextMenu(props: {
             fallback={
               <ContextMenuButton
                 icon={MdDraw}
-                onClick={() =>
-                  void voice.channel()?.allowAnnotator(props.user.id)
-                }
+                onClick={() => void voice.allowDrawing(props.user.id)}
               >
                 <Trans>Let them draw on my shared screen</Trans>
               </ContextMenuButton>

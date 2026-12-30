@@ -345,22 +345,22 @@ test("staffGrantPrecheck: seats read and the grant only, never a sign", async ()
   );
 });
 
-test("staffOwnerNoticeShown: members of a staff owner's protected channel, never the owner", () => {
+test("staffOwnerNotice: members of a staff owner's protected channel, never the owner", () => {
   const shown = {
     protectedTranscript: true,
     ownerId: "OWNER",
     selfId: "MEMBER",
     ownerPrivileged: true,
   };
-  assert.equal(m.staffOwnerNoticeShown(shown), true);
+  assert.equal(m.staffOwnerNotice(shown), "staff");
   assert.equal(
-    m.staffOwnerNoticeShown({ ...shown, selfId: "OWNER" }),
-    false,
+    m.staffOwnerNotice({ ...shown, selfId: "OWNER" }),
+    null,
     "the staff owner itself",
   );
   assert.equal(
-    m.staffOwnerNoticeShown({ ...shown, selfId: undefined }),
-    true,
+    m.staffOwnerNotice({ ...shown, selfId: undefined }),
+    "staff",
     "a member whose own id is not known yet",
   );
   for (const [key, bad] of [
@@ -372,10 +372,48 @@ test("staffOwnerNoticeShown: members of a staff owner's protected channel, never
     ["ownerPrivileged", undefined],
   ] as const) {
     assert.equal(
-      m.staffOwnerNoticeShown({ ...shown, [key]: bad }),
-      false,
+      m.staffOwnerNotice({ ...shown, [key]: bad }),
+      null,
       `${key}=${String(bad)}`,
     );
+  }
+});
+
+test("staffOwnerNotice in a Protected server: said on the server's word, and no answer is said too", () => {
+  // Control: `ownerStaff !== false` for "staff"
+  const shown = {
+    protectedTranscript: true,
+    ownerId: "OWNER",
+    selfId: "MEMBER",
+    ownerPrivileged: undefined,
+    pinnedServer: true,
+    ownerStaff: true as unknown,
+  };
+  assert.equal(m.staffOwnerNotice(shown), "staff");
+  assert.equal(
+    m.staffOwnerNotice({ ...shown, ownerStaff: "not_told" }),
+    "not_told",
+  );
+  for (const ownerStaff of ["loading", undefined, null, false, "true"]) {
+    assert.equal(m.staffOwnerNotice({ ...shown, ownerStaff }), null);
+  }
+  assert.equal(m.staffOwnerNotice({ ...shown, ownerId: undefined }), "staff");
+  // The owner's own mark says it: the line stands
+  for (const ownerStaff of [false, "loading", "not_told"]) {
+    assert.equal(
+      m.staffOwnerNotice({ ...shown, ownerStaff, ownerPrivileged: true }),
+      "staff",
+    );
+  }
+  for (const ownerStaff of [true, "not_told"]) {
+    const said = { ...shown, ownerStaff };
+    assert.equal(m.staffOwnerNotice({ ...said, selfId: "OWNER" }), null);
+    assert.equal(
+      m.staffOwnerNotice({ ...said, protectedTranscript: false }),
+      null,
+    );
+    // Any other server goes by the owner's mark alone, as before
+    assert.equal(m.staffOwnerNotice({ ...said, pinnedServer: false }), null);
   }
 });
 

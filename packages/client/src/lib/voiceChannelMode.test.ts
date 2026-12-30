@@ -1336,6 +1336,8 @@ test("channel settings offer the section only behind every condition", () => {
       CHANNEL_OVERVIEW,
       "  const canConfigureVoiceMode = () =>\n" +
         "    !typeTogglesHidden() &&\n" +
+        // Fixed in a Protected server, whose voice channels have one mode
+        "    !inProtectedServer() &&\n" +
         "    props.channel.isVoice &&\n" +
         '    props.channel.type === "TextChannel" &&\n' +
         "    !!props.channel.serverId &&\n" +

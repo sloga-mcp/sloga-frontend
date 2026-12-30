@@ -238,7 +238,8 @@ test("A3: a failed file is never the red marker", () => {
   const hint = between(CODE, "const hint = () => {", "\n  };\n");
   assert.equal(
     squash(hint),
-    'const hint = () => { const refused = refusal(); if (refused && held()) { const left = refused.max === null ? null : Math.ceil(heldMs() / 1000); return noticeCopy(refused.notice, left); } if (refused && refused.retryAt === null) { return noticeCopy(refused.notice, refused.max); } if (broken() && state() === "ready" && !canSave()) { return fileStateCopy("type_unsupported"); } return fileStateCopy(state(), props.meta.size); };',
+    // `fileNotice` is `noticeCopy` with the channel's server
+    'const hint = () => { const refused = refusal(); if (refused && held()) { const left = refused.max === null ? null : Math.ceil(heldMs() / 1000); return fileNotice(refused.notice, left); } if (refused && refused.retryAt === null) { return fileNotice(refused.notice, refused.max); } if (broken() && state() === "ready" && !canSave()) { return fileStateCopy("type_unsupported"); } return fileStateCopy(state(), props.meta.size); };',
   );
   // The wait shown is what is left of it.
   assert.match(

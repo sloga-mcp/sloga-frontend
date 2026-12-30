@@ -7,7 +7,9 @@
  *       enabled: bool, default_device_cap: u32, formats_v2: bool,
  *       history_setting: bool, owner_recovery: bool, ios: bool,
  *       attachments: bool,
- *       attachment_max_size?: u64, attachments_per_message?: usize } } }
+ *       attachment_max_size?: u64, attachments_per_message?: usize,
+ *       servers?: bool, server_max_text_channels?: u32,
+ *       server_sizes?: [{ seats: u32, devices: u32 }] } } }
  *
  * (backend `crates/delta/src/routes/root.rs` `ProtectedChannelsFeature`;
  * `enabled` is already the effective value, i.e. false unless E2EE is on as
@@ -124,9 +126,56 @@ export interface ProtectedAttachmentsFlag {
   attachmentStreamedMaxSize?: number;
 }
 
-/** What the parser answers: the W4 flag plus the S3 fields. */
+/**
+ * The Protected servers part. It gates offers only: starting a Protected
+ * server, a new channel in one. What such a server is on this device, and
+ * what is refused there, never depends on it.
+ */
+export interface ProtectedServersFlag {
+  /**
+   * Absent: off, or an advert with anything malformed in it. A server that
+   * does not know Protected servers is parsed exactly as before.
+   */
+  servers?: {
+    /** Most text channels a Protected server can have. */
+    maxTextChannels: number;
+    /** The sizes on offer. */
+    sizes: readonly ProtectedServerSize[];
+  };
+}
+
+export interface ProtectedServerSize {
+  /** People who can read. */
+  seats: number;
+  /** Devices per person; 0 is no limit. */
+  devices: number;
+}
+
+/** What the parser answers: the W4 flag plus the S3 and server fields. */
 export type ProtectedChannelsAdvert = ProtectedChannelsFlag &
-  ProtectedAttachmentsFlag;
+  ProtectedAttachmentsFlag &
+  ProtectedServersFlag;
+
+function isU32(v: unknown): v is number {
+  return typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= U32_MAX;
+}
+
+/** One malformed field turns the whole group off, and nothing else. */
+function serversFlag(raw: Record<string, unknown>): ProtectedServersFlag {
+  const max = raw.server_max_text_channels;
+  const sizes = raw.server_sizes;
+  if (raw.servers !== true || !isU32(max) || max < 1 || !Array.isArray(sizes)) {
+    return {};
+  }
+  const out: ProtectedServerSize[] = [];
+  for (const s of sizes) {
+    if (!isRecord(s) || !isU32(s.seats) || s.seats < 1 || !isU32(s.devices)) {
+      return {};
+    }
+    out.push({ seats: s.seats, devices: s.devices });
+  }
+  return { servers: { maxTextChannels: max, sizes: out } };
+}
 
 /**
  * The size limit from an untrusted value. Malformed is the default; a limit
@@ -272,6 +321,7 @@ export function parseProtectedChannelsFeature(
     attachmentMaxSize: attachmentMaxSize(raw.attachment_max_size),
     attachmentsPerMessage: attachmentsPerMessage(raw.attachments_per_message),
     ...attachmentStreamedMaxSize(raw.attachment_max_size),
+    ...serversFlag(raw),
   };
 }
 

@@ -115,7 +115,7 @@ export const STORAGE_LOOKUPS_IN_FLIGHT = 4;
 
 /**
  * Asks for the users of a list, each once, a few at a time. A lookup that
- * fails is not asked again: its row keeps "Unknown member".
+ * fails is not asked again: its row keeps "Unknown user".
  */
 export class StorageMemberLookups {
   readonly #fetch: (userId: string) => Promise<unknown>;
@@ -158,7 +158,7 @@ export class StorageMemberLookups {
     try {
       await this.#fetch(id);
     } catch {
-      // the row reads "Unknown member"; nothing else depends on it
+      // the row reads "Unknown user"; nothing else depends on it
     }
   }
 }

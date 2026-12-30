@@ -42,9 +42,12 @@ export function captionBroadcastSupported(): boolean {
   return captionSttEngineKind() !== "none";
 }
 
-/** The engine for this shell; a no-broadcast shell still gets a (dormant) web engine. */
-export function createCaptionEngine(): CaptionEngine {
+/**
+ * The engine for this shell; a no-broadcast shell still gets a (dormant) web
+ * engine. `mayListen` is asked before every start of the recognizer.
+ */
+export function createCaptionEngine(mayListen: () => boolean): CaptionEngine {
   return capacitorSpeechSupported()
-    ? new CapacitorSpeechCaptionEngine()
-    : new WebSpeechCaptionEngine();
+    ? new CapacitorSpeechCaptionEngine(mayListen)
+    : new WebSpeechCaptionEngine(mayListen);
 }

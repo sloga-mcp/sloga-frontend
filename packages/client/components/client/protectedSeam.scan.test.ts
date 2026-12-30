@@ -62,6 +62,7 @@ import { test } from "node:test";
 import { encryptedLimit } from "../common/lib/e2eeSendLimit.ts";
 import { isChunkedSize } from "../common/lib/e2eeSizes.ts";
 import { isUnknownCommand } from "./e2eeEphemeral.ts";
+import { capacitorNativeE2EE } from "./e2eePlatform.ts";
 import * as Bridge from "./protectedAttachmentBridge.ts";
 import { canAttach } from "./protectedAttachmentPolicy.ts";
 import {
@@ -82,7 +83,13 @@ import {
   toProtectedSendError,
   waitsForRecovery,
 } from "./protectedSendError.ts";
-import { computeShieldState, shieldInputsFromView } from "./protectedShield.ts";
+import { seatListServerFor } from "./protectedServerNative.ts";
+import { TEXT_SERVER_COMMANDS } from "./protectedServerTypes.ts";
+import {
+  type ShieldServerFlags,
+  computeShieldState,
+  shieldInputsFromView,
+} from "./protectedShield.ts";
 import {
   TEXT_ATTACHMENT_COMMANDS,
   TEXT_CHUNKED_COMMANDS,
@@ -212,9 +219,14 @@ const SRC = readFileSync(FILE, "utf8");
  * afac1803) it only ADDS code (`diff` removes one comment line, reworded):
  * - `E2eeCapacitorPlugin.textSeatListRecoverCommit`;
  * - `CapacitorTransport.invoke`: its dialog route, the S5 pattern above.
+ *
+ * Re-pinned for Protected servers, on purpose. Against 0a6625cf... it only
+ * ADDS code (`diff` removes one comment line, reworded):
+ * - `E2eeCapacitorPlugin.textServerOwnerConfirm` and `.textServerSeatsSign`;
+ * - `CapacitorTransport.invoke`: their two dialog routes, the same pattern.
  */
 const TRANSPORT_REGION_SHA256 =
-  "0a6625cf749d773384bedfd4a8e58ab76e4d4809ed98dc181098a2ca852580d3";
+  "5f3d578765173b65bc340f7a3ad2f39f587c4a00b205642ec73d382050ca844f";
 
 /**
  * S7 D9 / PA-7: the text commands Android signs only after a tap on a native
@@ -231,14 +243,21 @@ const CAPACITOR_DIALOG_ROUTES: Readonly<Record<string, string>> = {
 };
 
 /**
- * A text command literal. The file commands are S14's and the owner recovery
- * commands S16's: each has its own list, dispatch and exact sites.
+ * A text command literal. The file commands are S14's, the owner recovery
+ * commands S16's and the server commands S17's: each has its own list,
+ * dispatch and exact sites.
  */
 const TEXT_LIT =
-  /"e2ee_text_(?!attachment_|seat_list_recover_|recovery_)\w+"|"e2ee_mls_group_kind"/g;
+  /"e2ee_text_(?!attachment_|seat_list_recover_|recovery_|server_)\w+"|"e2ee_mls_group_kind"/g;
 
 /** The one recovery command `CapacitorTransport.invoke` names (S16). */
 const CAPACITOR_RECOVERY_SITES = 1;
+
+/** The Protected server commands with a dialog on Android (S17). */
+const CAPACITOR_SERVER_ROUTES: Readonly<Record<string, string>> = {
+  e2ee_text_server_owner_confirm: "textServerOwnerConfirm",
+  e2ee_text_server_seats_sign: "textServerSeatsSign",
+};
 
 /**
  * `#encryptedIds.add(` call sites at 4363b406 and at origin/main 1dcdd1b4;
@@ -593,7 +612,9 @@ test("S5 (S7 D9): outside textInvoke's dispatch, only CapacitorTransport.invoke 
   // No prefix or pattern dispatch of text commands in the transport.
   assert.equal(
     count(stripComments(capInvoke), "e2ee_text_"),
-    outside.length + CAPACITOR_RECOVERY_SITES,
+    outside.length +
+      CAPACITOR_RECOVERY_SITES +
+      Object.keys(CAPACITOR_SERVER_ROUTES).length,
     "CapacitorTransport.invoke names e2ee_text_ only in the routes",
   );
   assert.equal(count(stripComments(capInvoke), "e2ee_mls_group_kind"), 0);
@@ -2393,6 +2414,8 @@ interface FileHarness {
   stripped: boolean;
   flag: object;
   tank: { stage: string } | undefined;
+  /** What `protectedShieldServer` answers for CH. */
+  server: ShieldServerFlags | undefined;
   protectedFetchAllowed(c: string): boolean;
   cancelProtectedSend(c: string, key: string): void;
   protectedAttachmentsAvailable(): Promise<boolean>;
@@ -2489,7 +2512,9 @@ function fileHarness(
     channels: { get: () => ({ havePermission: (p) => p === "UploadFiles" && this.permitted }) },
     isProtectedFlagStripped: () => this.stripped,
     protTanks: { get: () => this.tank },
+    server: () => this.server,
   };
+  server = undefined;
   view = greenView();
   permitted = true;
   stripped = false;
@@ -2547,6 +2572,7 @@ function fileHarness(
     "encryptedLimit",
     "computeShieldState",
     "shieldInputsFromView",
+    "protectedShieldServer",
     "greenView",
     "isProtectedSendError",
     "toProtectedSendError",
@@ -2577,6 +2603,7 @@ function fileHarness(
     encryptedLimit,
     computeShieldState,
     shieldInputsFromView,
+    (client: { server(): unknown }) => client.server(),
     greenView,
     isProtectedSendError,
     toProtectedSendError,
@@ -3732,6 +3759,12 @@ test("S14 run: no fetch unless the shield is protected or grace: no native call 
       false,
     ],
     ["not cached", (h) => (h.info = null), false],
+    [
+      "in a Protected server that has not answered",
+      (h) =>
+        (h.server = { channelId: CH, snapshot: undefined, checking: false }),
+      false,
+    ],
   ];
   for (const [why, set, allowed] of cases) {
     const h = fileHarness("web", { fetch: () => assert.fail(why) });
@@ -3915,6 +3948,7 @@ function flagHarness() {
   async #protectedReplenish() { this.replenished++; }
   #protectedEnsureManager() {}
   async #protectedOpen() {}
+  #protectedServerOnScreen() {}
   refresh() { return this.#protectedRefreshFlag(); }
   reread() { this.#protectedRereadFlag(); }
   ${members.join("\n  ")}
@@ -3992,6 +4026,787 @@ test("S15: the flag is re-read on a protected channel's open, at most once per 3
     /this\.#ptFlagReread\.note\(\);\s*void this\.#protectedRefreshFlag\(\);\s*\}$/,
   );
   assert.equal(count(SRC, "this.#protectedRereadFlag()"), 2, "connect, open");
+});
+
+// ---- S17 Protected servers ----------------------------------------------------
+
+// Control: name a server command anywhere else in e2ee.ts, or drop the
+// capability check of the two that sign or confirm, and this fails. The pin
+// has its own check: the server's switch must not decide what this device
+// remembers of the server (S19).
+test("S17: the server commands have their own list and dispatch; the two reads alone run before the store is known", () => {
+  for (const name of TEXT_SERVER_COMMANDS) {
+    assert.ok(!(TEXT_COMMANDS as readonly string[]).includes(name), name);
+    assert.ok(
+      !(TEXT_RECOVERY_COMMANDS as readonly string[]).includes(name),
+      name,
+    );
+  }
+  const raw = member(SRC, /\n {2}#protectedServerDispatch</);
+  const dispatch = stripComments(raw);
+  for (const name of TEXT_SERVER_COMMANDS) {
+    assert.equal(
+      count(
+        dispatch,
+        `case "${name}":\n        return this.#invoke<Out>("${name}", a);`,
+      ),
+      1,
+      `${name}: its one arm`,
+    );
+  }
+  assert.equal(count(dispatch, "case "), TEXT_SERVER_COMMANDS.length);
+  assert.equal(count(dispatch, "this.#invoke"), TEXT_SERVER_COMMANDS.length);
+  assert.match(dispatch, /const _exhaustive: never = command;/);
+  assert.equal(count(SRC, "this.#protectedServerDispatch("), 1);
+
+  const body = stripComments(member(SRC, /\n {2}async #protectedServerInvoke</));
+  assert.match(
+    body,
+    /const reads =\s*cmd === "e2ee_text_server_capability" \|\| cmd === "e2ee_text_server_map";\s*const allowed =\s*cmd === "e2ee_text_server_pin"\s*\? this\.#protectedPinAllowed\(\)\s*: this\.protectedTextCapable\(\);\s*if \(!reads && !allowed\) \{\s*throw \{ source: "client", reason: "not_capable" \};\s*\}/,
+  );
+  assert.match(
+    body,
+    /if \(!reads && type === "mls_store_owned_by_another_account"\) \{\s*this\.#raiseStoreOwnedByAnotherAccount\(\);/,
+  );
+  const rest = stripComments(SRC.replace(raw, ""));
+  assert.deepEqual(
+    [...rest.matchAll(/"(e2ee_text_server_\w+)"/g)].map((m) => m[1]).sort(),
+    [
+      // The guard, the call and, for a dialog, its route on Android
+      "e2ee_text_server_capability",
+      "e2ee_text_server_capability",
+      "e2ee_text_server_map",
+      "e2ee_text_server_map",
+      "e2ee_text_server_owner_confirm",
+      "e2ee_text_server_owner_confirm",
+      "e2ee_text_server_pin",
+      "e2ee_text_server_pin",
+      "e2ee_text_server_seats_sign",
+      "e2ee_text_server_seats_sign",
+    ],
+  );
+  const cap = stripComments(
+    member(
+      member(SRC, /\nclass CapacitorTransport implements NativeTransport /),
+      /\n {2}async invoke<T>\(/,
+    ),
+  );
+  const generic = cap.indexOf("this.#plugin.call(");
+  for (const [name, method] of Object.entries(CAPACITOR_SERVER_ROUTES)) {
+    const at = cap.search(
+      new RegExp(
+        String.raw`if \(command === "${name}"\) \{\s*const \{ json \} = await this\.#plugin\.${method}\(\s*\(args as Record<string, unknown>\) \?\? \{\},\s*\);\s*return JSON\.parse\(json\) as T;\s*\}`,
+      ),
+    );
+    assert.ok(at >= 0 && at < generic, `${name} goes to ${method}`);
+    assert.equal(count(cap, `"${name}"`), 1, name);
+  }
+});
+
+/** e2ee.ts's own members around native's list, on stand-ins for the rest. */
+function serverSeam() {
+  const env = {
+    calls: [] as string[],
+    gate: "checking",
+    servers: ["S"],
+    pinned: new Set(["S"]),
+    status: { enabled: true, device_id: "D" } as Record<string, unknown>,
+    other: false,
+    put: { kind: "ok" } as Record<string, unknown>,
+    read: () => Promise.resolve(),
+    snapshot: undefined as unknown,
+    timers: [] as { fn: () => void; ms: number }[],
+  };
+  const members = [
+    /\n {2}#protectedServersNow\(\): void /,
+    /\n {2}#protectedServersRead\(/,
+    /\n {2}async protectedServersBeforeConnect\(/,
+    /\n {2}#protectedServerRead\(/,
+    /\n {2}#protectedPinAllowed\(\): boolean /,
+    /\n {2}#protectedPinInput\(/,
+    /\n {2}mlsPutKeyPackages\(/,
+  ].map((head) => memberDecl(SRC, head));
+  members.push(bracedMember("  #protectedPinFor("));
+  const ts = `class Harness {
+  #client = {
+    user: { id: "ME" },
+    servers: {
+      toList: () => env.servers.map((id) => ({ id })),
+      get: (id) => ({ id, ownerId: "O" }),
+      isPartial: () => false,
+    },
+    protectedServers: {
+      get gate() { return env.gate; },
+      has: (id) => env.pinned.has(id),
+    },
+  };
+  #ptSignedOut = false;
+  #disposed = false;
+  #ptServersKnown = false;
+  #ptServersWaited = false;
+  #ptServerSeen = new Map();
+  #ptServerParts = { list: { bits: 7 } };
+  #ptManager = {
+    onServerSnapshot: (s) => env.calls.push("manager " + s.server_id),
+  };
+  status = { get: () => env.status };
+  storeOwnedByAnotherAccount = { has: () => env.other };
+  protectedTextCapable() { return false; }
+  #protectedServerChannels() {
+    return { named: ["C", "X"], mislabelled: ["X"] };
+  }
+  #apiMls() { return Promise.resolve(env.put); }
+  #protectedServers() {
+    return {
+      list: { read: (user, ids) => {
+        env.calls.push("read " + (ids ?? "?"));
+        return env.read();
+      } },
+      pinner: {
+        tell: (id) => { env.calls.push("pin " + id); return Promise.resolve(); },
+        tellAll: () => env.calls.push("pin all"),
+      },
+    };
+  }
+  #protectedServerResume(id) { env.calls.push("resume " + id); }
+  known() { this.#ptServersKnown = true; }
+  signOut() { this.#ptSignedOut = true; }
+  now() { this.#protectedServersNow(); }
+  readAlone() { this.#protectedServersRead(); }
+  snapshot() { this.#protectedServerRead("S"); }
+  pinInput() { return this.#protectedPinInput("S"); }
+  pinAllowed() { return this.#protectedPinAllowed(); }
+  ${members.join("\n  ")}
+}`;
+  const Cls = new Function(
+    "env",
+    "serverSnapshotsOf",
+    "serverPinInput",
+    "SERVER_CAP_PIN",
+    "errorName",
+    "setTimeout",
+    "clearTimeout",
+    `${stripTypeScriptTypes(ts)}\nreturn Harness;`,
+  )(
+    env,
+    () => ({ store: { snapshotOf: () => env.snapshot } }),
+    (i: unknown) => i,
+    1,
+    String,
+    (fn: () => void, ms: number) => env.timers.push({ fn, ms }),
+    () => undefined,
+  );
+  const bridge = new Cls() as {
+    known(): void;
+    signOut(): void;
+    now(): void;
+    readAlone(): void;
+    snapshot(): void;
+    pinInput(): unknown;
+    pinAllowed(): boolean;
+    protectedServersBeforeConnect(userId: string): Promise<void>;
+    mlsPutKeyPackages(body: unknown): Promise<unknown>;
+  };
+  return { env, bridge };
+}
+
+// Control: ask `protectedTextCapable()` for the pin again, and this fails:
+// a server that switches the feature off would keep itself out of the store.
+test("S19: a server is remembered in native also while the server's switch is off", () => {
+  const { env, bridge } = serverSeam();
+  assert.equal(bridge.pinAllowed(), true);
+  assert.ok(bridge.pinInput());
+  env.other = true;
+  assert.equal(bridge.pinInput(), null, "another account's store");
+  env.other = false;
+  env.status = { enabled: false, device_id: "D" };
+  assert.equal(bridge.pinInput(), null, "encryption is off");
+  env.status = { enabled: true, device_id: "D" };
+  bridge.signOut();
+  assert.equal(bridge.pinInput(), null, "signed out");
+});
+
+/** A member whose return type has braces of its own. */
+function bracedMember(head: string): string {
+  const at = SRC.indexOf(head);
+  assert.ok(at > 0, head);
+  return SRC.slice(at, SRC.indexOf("\n  }\n", at) + 4);
+}
+
+// Control: tell native every channel the server names, keep the mislabelled
+// ones from the owner's work, look at a channel twice, or hand the owner's
+// work a reading from before a change, and this fails.
+test("S25: a channel that counts as another server's is never told to native as this one's", () => {
+  const told = serverSeam().bridge.pinInput() as {
+    input: { channels: string[][] };
+    mislabelled: string[];
+  };
+  assert.deepEqual(told.input.channels, [["C"]]);
+  assert.deepEqual(told.mislabelled, ["X"], "reported with the pin call");
+  const members = [
+    memberDecl(SRC, /\n {2}#protectedServerPort\(/),
+    bracedMember("  #protectedServerChannels(serverId: string): {"),
+  ];
+  const counted: Record<string, [string | null, boolean]> = {
+    OWN: ["P", false],
+    FOREIGN: ["P", true],
+    READ: ["P", false],
+    DARK: ["Q", false],
+    NEW: [null, false],
+    KEPT: ["P", false],
+    KEPT2: ["P", true],
+    ELSE: ["O", false],
+  };
+  const looked: string[] = [];
+  let changing = false;
+  const h = new Function(
+    "serverSnapshotsOf",
+    "serverOfChannel",
+    "client",
+    `${stripTypeScriptTypes(`class H {
+      #client = client;
+      #ptServerParts = null;
+      #ptManager = null;
+      #protectedServerInvoke() { return null; }
+      #protectedServers() { return null; }
+      #ptMemberReads = null;
+      #ptMembers = null;
+      #readMembers() {}
+      #ptIndexed = new Set(["KEPT", "KEPT2", "ELSE"]);
+      #ptServerCreated = new Map([["P", new Set(["NEW"])]]);
+      mislabelled() { return this.#protectedServerChannels("P").mislabelled; }
+      snapshot() { return this.#protectedServerPort({}).snapshotOf("P"); }
+      ownerChannels() { return this.#protectedServerPort({}).channelIds("P"); }
+      ${members.join("\n")}
+    }`)}\nreturn new H();`,
+  )(
+    () => ({
+      store: {
+        changing: () => changing,
+        snapshotOf: () => ({
+          outdated: false,
+          channels: new Map([["READ", {}]]),
+          unreadable: new Set(["DARK"]),
+        }),
+      },
+    }),
+    (_: unknown, id: string) => {
+      looked.push(id);
+      return { serverId: counted[id][0], conflict: counted[id][1] };
+    },
+    {
+      servers: {
+        getUnderlyingObject: () => ({
+          channelIds: new Set(["OWN", "FOREIGN"]),
+        }),
+      },
+      channels: { toList: () => [{ id: "ELSE" }, { id: "OWN" }] },
+      isProtectedChannel: (id: string) => id !== "READ",
+    },
+  ) as {
+    mislabelled(): string[];
+    ownerChannels(): string[];
+    snapshot(): { outdated: boolean };
+  };
+  assert.deepEqual(h.mislabelled().sort(), ["DARK", "FOREIGN", "KEPT2"]);
+  assert.deepEqual(looked.sort(), Object.keys(counted).sort(), "each once");
+  // The owner signs and accepts nothing by a reading from before a change
+  assert.equal(h.snapshot().outdated, false);
+  changing = true;
+  assert.equal(h.snapshot().outdated, true);
+  // The owner's work names them instead of passing them over
+  assert.deepEqual(h.ownerChannels().sort(), [
+    "DARK",
+    "FOREIGN",
+    "KEPT",
+    "KEPT2",
+    "NEW",
+    "OWN",
+  ]);
+});
+
+// Control: wait without the timer, or on every connect, and this fails.
+test("S20: a connect waits 3 seconds at most for native's list, and once", async () => {
+  const { env, bridge } = serverSeam();
+  env.read = () => new Promise(() => undefined);
+  let connected = false;
+  const first = bridge.protectedServersBeforeConnect("ME").then(() => {
+    connected = true;
+  });
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  assert.equal(connected, false);
+  assert.deepEqual(env.timers.map((t) => t.ms), [3_000]);
+  env.timers[0].fn();
+  await first;
+  await bridge.protectedServersBeforeConnect("ME");
+  assert.equal(env.timers.length, 1, "no second wait");
+  assert.deepEqual(env.calls, ["read ?", "read ?"], "but read again");
+  env.gate = "open";
+  await bridge.protectedServersBeforeConnect("ME");
+  assert.equal(env.calls.length, 2, "nothing left to ask");
+
+  const quick = serverSeam();
+  await quick.bridge.protectedServersBeforeConnect("ME");
+  assert.deepEqual(quick.env.calls, ["read ?"], "read: no wait");
+});
+
+// Control: take the call out of the key publish, and this fails: a store
+// that had no account yet would not be told before the next connect.
+test("S21: after this device's keys were published native's list is read again and every server told", async () => {
+  const { env, bridge } = serverSeam();
+  bridge.known();
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  env.put = { kind: "error" };
+  await bridge.mlsPutKeyPackages({});
+  await settle();
+  assert.deepEqual(env.calls, []);
+  env.put = { kind: "ok" };
+  await bridge.mlsPutKeyPackages({});
+  await settle();
+  assert.deepEqual(env.calls, ["read S", "pin all", "resume S"]);
+});
+
+// Control: read it only after the start-up, or only before it, and this
+// fails. Sends into every server wait for the first one.
+test("S21a: at ready native's list is read beside the start-up, and once more after it", async () => {
+  const at = SRC.indexOf('\n    client.on("ready", () => {');
+  assert.ok(at > 0);
+  const handler = stripComments(SRC.slice(at, SRC.indexOf("\n    });", at)));
+  const last = handler.slice(handler.indexOf("this.#ptMembers.reconnected()"));
+  const { env, bridge } = serverSeam();
+  bridge.known();
+  let end = () => {};
+  const order: string[] = [];
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  new Function(
+    "h",
+    `${last
+      .replaceAll("this.#ptMembers.reconnected();", "")
+      .replaceAll("this.#", "h.")}`,
+  )({
+    protectedServersRead: () => {
+      order.push("read");
+      bridge.readAlone();
+    },
+    runStartup: () => {
+      order.push("start-up");
+      return new Promise<void>((resolve) => (end = resolve));
+    },
+    protectedServersNow: () => {
+      order.push("now");
+      bridge.now();
+    },
+  });
+  await settle();
+  // The start-up may take as long as it likes
+  assert.deepEqual(order, ["read", "start-up"]);
+  assert.deepEqual(env.calls, ["read S"], "nothing is told to native yet");
+  end();
+  await settle();
+  assert.deepEqual(order, ["read", "start-up", "now"]);
+  assert.deepEqual(env.calls, ["read S", "read S", "pin all", "resume S"]);
+});
+
+// Control: drop the pin or the resume from `#protectedServerRead`, and this
+// fails.
+test("S22: every new snapshot of a Protected server is acted on, told to native, and resumes the owner's work", () => {
+  const { env, bridge } = serverSeam();
+  const acted = ["manager S", "pin S", "resume S"];
+  bridge.snapshot();
+  assert.deepEqual(env.calls, [], "none yet");
+  env.snapshot = { server_id: "S", fetchedAt: 1, outdated: false };
+  bridge.snapshot();
+  assert.deepEqual(env.calls, acted);
+  bridge.snapshot();
+  assert.equal(env.calls.length, 3, "the same one is no news");
+  env.snapshot = { server_id: "S", fetchedAt: 2, outdated: true };
+  bridge.snapshot();
+  assert.equal(env.calls.length, 3, "nor an old one");
+  env.snapshot = { server_id: "S", fetchedAt: 3, outdated: false };
+  bridge.snapshot();
+  assert.deepEqual(env.calls.slice(3), acted);
+  env.pinned.clear();
+  env.snapshot = { server_id: "S", fetchedAt: 4, outdated: false };
+  bridge.snapshot();
+  assert.equal(env.calls.length, 6, "an ordinary server");
+});
+
+// Control: go by the channel's own object, and this fails: another server's
+// owner would decide who the owner of a Protected channel is.
+test("S24: a Protected server's channel is judged by that server's owner, whatever its object names", () => {
+  const info = memberDecl(SRC, /\n {2}#protectedChannelInfo\(/);
+  const counted = memberDecl(SRC, /\n {2}#protectedServerOfChannel\(/);
+  const of = (server: string | null, pinned: string[]) =>
+    new Function(
+      "serverOfChannel",
+      "client",
+      `${stripTypeScriptTypes(`class H {
+        #client = client;
+        info() { return this.#protectedChannelInfo("C"); }
+        ${info}
+        ${counted}
+      }`)}\nreturn new H().info();`,
+    )(() => ({ serverId: server, conflict: false }), {
+      channels: {
+        get: () => ({ name: "n", serverId: "O", server: { ownerId: "o" } }),
+      },
+      servers: { get: (id: string) => ({ ownerId: `owner of ${id}` }) },
+      protectedServers: { has: (id: string) => pinned.includes(id) },
+      protectedPins: { has: () => true },
+    }) as { serverId: string; serverOwnerId: string };
+  const p = of("P", ["P"]);
+  assert.deepEqual([p.serverId, p.serverOwnerId], ["P", "owner of P"]);
+  const o = of("R", []);
+  assert.deepEqual([o.serverId, o.serverOwnerId], ["O", "o"], "as before");
+});
+
+// Control: go by the gate alone, and this fails: it also opens when the list
+// could not be read in time, and native marks an ordinary channel for good.
+test("S26: a seat list is verified for an ordinary server only where native's list is certain", () => {
+  const seat = memberDecl(SRC, /\n {2}#protectedSeatServer\(/);
+  const of = (sure: boolean | null, gate = "open") =>
+    new Function(
+      "seatListServerFor",
+      "client",
+      "list",
+      `${stripTypeScriptTypes(`class H {
+        #client = client;
+        #ptServerParts = list && { list };
+        #protectedServerOfChannel() { return "S"; }
+        seat() { return this.#protectedSeatServer("C"); }
+        ${seat}
+      }`)}\nreturn new H().seat();`,
+    )(
+      seatListServerFor,
+      {
+        servers: {
+          get: () => ({ id: "S", ownerId: "O", wireProtectedMode: false }),
+          isPartial: () => false,
+        },
+        protectedServers: { has: () => false, gate },
+      },
+      sure === null
+        ? null
+        : { answered: true, bits: 7, sure: (id: string) => sure && id === "S" },
+    ) as unknown;
+  assert.deepEqual(of(true), { ordinary: true });
+  assert.equal(of(true, "checking"), "not_yet");
+  assert.equal(of(false), "not_yet", "the wait ended without the list");
+  assert.equal(of(null), "not_yet");
+});
+
+// Control: leave `holdUnaskedWrites` out of `Controller`, or put it before
+// the guards it adds to, and this fails.
+test("S23: Controller holds plain writes back for a server native was not asked about", () => {
+  const controller = stripComments(
+    readFileSync(new URL("./Controller.ts", import.meta.url), "utf8"),
+  );
+  assert.match(
+    controller,
+    /installPlainWriteGuard\(this\.client\);\s*const bridge = this\.client\.e2ee;\s*if \(bridge instanceof E2EEBridge\) \{\s*holdUnaskedWrites\(this\.client, bridge, \(\) => \{\s*throw new EncryptedOnlyBlockedError\(SERVER_CHECKING_REASON\);/,
+  );
+  const ready = stripComments(SRC);
+  assert.match(
+    ready,
+    /client\.on\("serverCreate", \(server\) => \{[^}]*list\.ask\(server\.id\);\s*this\.#protectedServersKnown\(\);/,
+  );
+});
+
+// Control: ask by the channel's own server alone, or leave out the wait while
+// the store names only what it is asked about, and this fails.
+test("S26: whether a channel waits is asked of every server it is tied to", () => {
+  const run = new Function(
+    "channelTiedTo",
+    `${stripTypeScriptTypes(`class H {
+      #client = "client";
+      #ptServerBits = new Map();
+      #ptServerParts;
+      constructor(list) { this.#ptServerParts = { list }; }
+      ${memberDecl(SRC, /\n {2}protectedChannelUnasked\(/)}
+    }`)}\nreturn (list, id) => new H(list).protectedChannelUnasked(id);`,
+  )(
+    (client: unknown, id: string, which: (s: string) => boolean) =>
+      client === "client" && which(`server of ${id}`),
+  ) as (list: unknown, id: string) => boolean;
+  const checking = (id: string) => id === "server of A";
+  assert.equal(run({ partial: true, checking }, "A"), true);
+  assert.equal(run({ partial: true, checking }, "B"), false);
+  assert.equal(run({ partial: false, checking }, "A"), false);
+});
+
+// Control: drop either call of `#protectedManagerChanged`, make it earlier
+// than the work it follows, or read the plain field alone, and this fails.
+test("S28: a page that asks for the owner's work is told when the manager comes and goes", () => {
+  const code = stripComments(SRC);
+  assert.match(
+    code,
+    /void this\.#protectedOpen\(channelId\);\s*this\.#protectedManagerChanged\(\);\s*this\.#ptFlagReread\.note\(\);/,
+  );
+  assert.match(
+    code,
+    /this\.#ptManager = null;[^]*this\.protectedChannels\.clear\(\);[^]*\n {4}if \(manager\) this\.#protectedManagerChanged\(\);\s*this\.protectedToast/,
+  );
+  assert.equal(code.split("this.#protectedManagerChanged()").length, 3);
+  const reads: string[] = [];
+  const counts = new Map<string, number>();
+  const run = new Function(
+    "counts",
+    "ProtectedServerOwner",
+    `${stripTypeScriptTypes(`class H {
+      #ptManagers = counts;
+      #ptManager = null;
+      #ptServerOwner = null;
+      protectedServerBatches = new Map();
+      #protectedServerPort() { return null; }
+      set(m) { this.#ptManager = m; this.#protectedManagerChanged(); }
+      ${memberDecl(SRC, /\n {2}protectedServerOwner\(/)}
+      ${memberDecl(SRC, /\n {2}#protectedManagerChanged\(/)}
+    }`)}\nreturn new H();`,
+  )(
+    {
+      get: (k: string) => (reads.push(k), counts.get(k)),
+      set: (k: string, n: number) => counts.set(k, n),
+    },
+    class {},
+  ) as { protectedServerOwner(): unknown; set(m: unknown): void };
+  assert.equal(run.protectedServerOwner(), null);
+  assert.deepEqual(reads, ["count"], "tracked while there is none");
+  run.set({ serverPort: null });
+  assert.equal(counts.get("count"), 1);
+  const owner = run.protectedServerOwner();
+  assert.ok(owner);
+  assert.equal(run.protectedServerOwner(), owner, "the same one");
+  run.set(null);
+  assert.equal(counts.get("count"), 2);
+  assert.equal(run.protectedServerOwner(), null);
+});
+
+// Control: take the channels from the views alone, or from the snapshot
+// alone, and this fails.
+test("S29: the lists still to be updated come from every channel held or named, as the server's own", () => {
+  const view = (id: string, bound?: string) => ({
+    native: { server_bound: bound, seat_list: `list ${id}` },
+    seats: `seats ${id}`,
+  });
+  const h = new Function(
+    "serverSnapshotsOf",
+    "serverOfChannel",
+    "client",
+    "views",
+    `${stripTypeScriptTypes(`class H {
+      #client = client;
+      #ptManager = null;
+      #ptServerParts = null;
+      #ptServerCreated = new Map();
+      #ptMemberReads = new Map();
+      #ptMembers = { of: (id) => "members of " + id };
+      protectedChannels = views;
+      #protectedServerInvoke() { return null; }
+      #protectedServers() { return null; }
+      #protectedServerChannels() { return null; }
+      #readMembers() {}
+      port(m) { return this.#protectedServerPort(m); }
+      ${memberDecl(SRC, /\n {2}#protectedServerPort\(/)}
+    }`)}\nreturn new H();`,
+  )(
+    () => ({
+      reader: {
+        snapshotOf: () => ({
+          channels: new Map([
+            ["BOTH", "told BOTH"],
+            ["NAMED", "told NAMED"],
+          ]),
+          unreadable: new Set(["DARK"]),
+        }),
+      },
+    }),
+    (_: unknown, id: string) => ({ serverId: id === "ELSE" ? "O" : "P" }),
+    {},
+    new Map([
+      ["BOTH", view("BOTH", "P")],
+      ["HELD", view("HELD", "P")],
+      ["ELSE", view("ELSE", "O")],
+    ]),
+  ) as { port(m: unknown): Record<string, (a: unknown) => unknown> };
+  const asked: unknown[] = [];
+  const port = h.port({ readInTurn: (ids: unknown) => asked.push(ids) });
+  const none = { list: null, seats: null };
+  assert.deepEqual(port.listsOf("P"), [
+    {
+      channelId: "BOTH",
+      list: "list BOTH",
+      seats: "seats BOTH",
+      told: "told BOTH",
+    },
+    {
+      channelId: "HELD",
+      list: "list HELD",
+      seats: "seats HELD",
+      told: undefined,
+    },
+    { channelId: "NAMED", ...none, told: "told NAMED" },
+    { channelId: "DARK", ...none, told: undefined },
+  ]);
+  assert.equal(port.members("P"), "members of P");
+  port.readAgain(["A"]);
+  assert.deepEqual(asked, [["A"]]);
+});
+
+// Control: leave out the events, the new connection, or the tracked read, and
+// this fails.
+test("S30: a server's members come from one full answer, kept up by the events", () => {
+  const code = stripComments(SRC);
+  const told: string[] = [];
+  const ons: ((event: object) => void)[] = [];
+  const h = new Function(
+    "told",
+    "ons",
+    `${stripTypeScriptTypes(`class H {
+      #client = { events: { on: (name, fn) => {
+        told.push("on " + name);
+        ons.push(fn);
+      } } };
+      #ptMembersFollowed = false;
+      #ptMembers = {
+        read: async (id) => told.push("read " + id),
+        joined: (id, user) => told.push("joined " + id + user),
+        left: (id, user) => told.push("left " + id + user),
+      };
+      read(id) { this.#readMembers(id); }
+      ${memberDecl(SRC, /\n {2}#readMembers\(/)}
+    }`)}\nreturn new H();`,
+  )(told, ons) as { read(id: string): void };
+  h.read("S");
+  h.read("S");
+  ons[0]({ type: "ServerMemberJoin", id: "S", user: "a" });
+  ons[0]({ type: "ServerMemberLeave", id: "S", user: "b" });
+  ons[0]({ type: "Message", id: "S", user: "c" });
+  assert.deepEqual(told, ["on event", "read S", "read S", "joined Sa", "left Sb"]);
+  assert.match(
+    code,
+    /client\.on\("ready", \(\) => \{[^}]*this\.#ptMembers\.reconnected\(\);/,
+  );
+  assert.match(
+    code,
+    /fetch: \(serverId\) =>\s*this\.#api<unknown>\("GET", `\/servers\/\$\{serverId\}\/members`\),/,
+  );
+  assert.match(
+    code,
+    /members: \(serverId\) => \{\s*this\.#ptMemberReads\.get\(serverId\);\s*return this\.#ptMembers\.of\(serverId\);/,
+  );
+  assert.match(
+    code,
+    /changed: \(serverId\) =>\s*this\.#ptMemberReads\.set\(/,
+  );
+  assert.match(
+    code,
+    /readMembers: \(serverId\) => this\.#readMembers\(serverId\),/,
+  );
+});
+
+// Control: send the names without the usernames, and this fails.
+test("S27: every native dialog gets the account's name and username by the one helper", () => {
+  assert.match(
+    stripComments(SRC),
+    /\n {6}displayNames: \(userIds\) =>\s*dialogNames\(userIds, \(id\) => this\.#client\.users\.get\(id\)\),/,
+  );
+});
+
+/**
+ * What `Controller` does with `client` in one kind of window: its own
+ * statement, with e2ee.ts's own `nativeE2EEAvailable`.
+ */
+function startIn(
+  page: Record<string, unknown>,
+  capacitor: { platform: string; plugin: boolean } | null,
+  second: "popout" | "overlay" | null,
+) {
+  const controller = readFileSync(
+    new URL("./Controller.ts", import.meta.url),
+    "utf8",
+  );
+  const at = controller.indexOf("    if (nativeE2EEAvailable()) {");
+  assert.ok(at > 0, "Controller builds the bridge");
+  const then = matchBrace(controller, controller.indexOf("{", at));
+  assert.match(controller.slice(then), /^ else \{/);
+  const end = matchBrace(controller, controller.indexOf("{", then));
+  const set: unknown[] = [];
+  const bridges = new Function(
+    "window",
+    "Capacitor",
+    "capacitorNativeE2EE",
+    "IS_POPOUT_WINDOW",
+    "IS_OVERLAY_WINDOW",
+    "set",
+    `${stripTypeScriptTypes(
+      memberDecl(SRC, /\nexport function nativeE2EEAvailable\(/).replace(
+        /^\s*export /,
+        "",
+      ),
+    )}
+    const made = [];
+    class E2EEBridge { constructor() { made.push(this); } }
+    (function () { ${controller.slice(at, end)} }).call({
+      client: { protectedServers: { setNative: (a) => set.push(a) } },
+    });
+    return made;`,
+  )(
+    page,
+    {
+      isNativePlatform: () => capacitor !== null,
+      getPlatform: () => capacitor?.platform ?? "web",
+      isPluginAvailable: () => capacitor?.plugin === true,
+    },
+    capacitorNativeE2EE,
+    second === "popout",
+    second === "overlay",
+    set,
+  ) as unknown[];
+  return { set, bridge: bridges.length === 1 };
+}
+
+// Control: drop the `else` in `Controller`, and this fails: on a desktop
+// shell the popout would hold back every write into any server for good.
+test("S18: a window without native's list of Protected servers says so at once; one with it asks", () => {
+  const tauri = { __TAURI__: { core: { invoke() {} } } };
+  const electron = { slogaShell: { e2ee: {} } };
+  const kinds: [
+    string,
+    Record<string, unknown>,
+    { platform: string; plugin: boolean } | null,
+    "popout" | "overlay" | null,
+    boolean,
+  ][] = [
+    ["the website", {}, null, null, false],
+    ["the friends popout, website", {}, null, "popout", false],
+    ["the friends popout, Windows", tauri, null, "popout", false],
+    ["the friends popout, Electron", electron, null, "popout", false],
+    [
+      "the friends popout, a phone",
+      {},
+      { platform: "android", plugin: true },
+      "popout",
+      false,
+    ],
+    ["the overlay, Windows", tauri, null, "overlay", false],
+    ["the overlay, Electron", electron, null, "overlay", false],
+    [
+      "an iPhone app without the plugin",
+      {},
+      { platform: "ios", plugin: false },
+      null,
+      false,
+    ],
+    ["the main window, Windows", tauri, null, null, true],
+    ["the main window, Electron", electron, null, null, true],
+    ["Android", {}, { platform: "android", plugin: true }, null, true],
+    ["an iPhone", {}, { platform: "ios", plugin: true }, null, true],
+  ];
+  for (const [kind, page, capacitor, second, bridge] of kinds) {
+    const r = startIn(page, capacitor, second);
+    assert.equal(r.bridge, bridge, kind);
+    assert.deepEqual(r.set, bridge ? [] : ["unavailable"], kind);
+  }
 });
 
 // ---- S16 owner recovery -------------------------------------------------------

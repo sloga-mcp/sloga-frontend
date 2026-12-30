@@ -7,6 +7,7 @@ import { ServerPublicInvite } from "stoat.js";
 
 import { OpenInSlogaApp } from "@revolt/common/OpenInSlogaApp";
 import { Avatar, Dialog, DialogProps, Row } from "@revolt/ui";
+import { ProtectedServerInviteNote } from "@revolt/ui/components/features/protected/ProtectedServerInviteNote";
 
 import { css } from "styled-system/css";
 
@@ -90,6 +91,13 @@ export function InviteModal(props: DialogProps & Modals & { type: "invite" }) {
               code={(props.invite as ServerPublicInvite).code}
               class={css({ marginTop: "var(--gap-md)" })}
             />
+            <Show when={(props.invite as ServerPublicInvite).serverProtected}>
+              <ProtectedServerInviteNote
+                ownerStaff={
+                  (props.invite as ServerPublicInvite).serverOwnerStaff
+                }
+              />
+            </Show>
           </Show>
         </Match>
       </Switch>

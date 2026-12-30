@@ -55,7 +55,8 @@
 // "dismissed" answers need the folder picker, so they are not driven here.
 //
 // Owner recovery of a protected channel: its five names are `.out` (156
-// rows, out 54) and close the `.out` block.
+// rows, out 54). Protected servers add five more (161 rows, out 59), which
+// now close the `.out` block.
 //
 // Phase 4 send side (sending large files): the `.largeSend`,
 // `.engineUpload`, `.engineUploadCancel` and `.uploadUpkeep` routes with
@@ -830,14 +831,14 @@ final class CommandTableTests: XCTestCase {
         XCTAssertEqual(chunkedFetchCancel.count, 1)
         XCTAssertEqual(chunkedSave.count, pin(1, wrong: 0))
         XCTAssertEqual(networkMetered.count, 1)
-        XCTAssertEqual(out.count, 54)
+        XCTAssertEqual(out.count, 59)
         XCTAssertEqual(out.count, E2eeCommands.outCount)
         // Protected S4 appended the two history names, S3 the twelve file
         // commands, Phase 4 renderer R1 the two streamed channel file names
-        // and owner recovery its five; iOS never builds the text manager, so all stay `.out`.
+        // owner recovery its five and Protected servers theirs; iOS never builds the text manager, so all stay `.out`.
         // The `.out` block ends with them again now that Slice 3's receipt
         // rows are generic.
-        XCTAssertEqual(Array(out.suffix(21)), [
+        XCTAssertEqual(Array(out.suffix(26)), [
             "e2ee_text_history_link_build",
             "e2ee_text_history_import",
             "e2ee_text_attachment_prepare",
@@ -859,6 +860,11 @@ final class CommandTableTests: XCTestCase {
             "e2ee_text_seat_list_recover_abandon",
             "e2ee_text_seat_list_recover_cancel",
             "e2ee_text_recovery_capability",
+            "e2ee_text_server_capability",
+            "e2ee_text_server_pin",
+            "e2ee_text_server_map",
+            "e2ee_text_server_seats_sign",
+            "e2ee_text_server_owner_confirm",
         ])
         XCTAssertTrue(Set(out).isDisjoint(with: contractSliceThree), "the receipt commands are no longer .out")
         XCTAssertEqual(E2eeCommands.genericCount, 47)
@@ -873,12 +879,12 @@ final class CommandTableTests: XCTestCase {
         XCTAssertEqual(E2eeCommands.engineUploadCount, 2)
         XCTAssertEqual(E2eeCommands.engineUploadCancelCount, 1)
         XCTAssertEqual(E2eeCommands.uploadUpkeepCount, 3)
-        XCTAssertEqual(E2eeCommands.outCount, 54)
+        XCTAssertEqual(E2eeCommands.outCount, 59)
         // Phase 4 slice 4 added four new names (none moved out of `.out`):
         // 126 before it. Phase 4 renderer R1 added four more: 130 before it.
         // Phase 4 send side added seventeen: 134 before it.
-        XCTAssertEqual(E2eeCommands.table.count, 47 + 2 + 22 + 8 + 3 + 1 + 1 + 1 + 11 + 2 + 1 + 3 + 54)
-        XCTAssertEqual(E2eeCommands.table.count, 156)
+        XCTAssertEqual(E2eeCommands.table.count, 47 + 2 + 22 + 8 + 3 + 1 + 1 + 1 + 11 + 2 + 1 + 3 + 59)
+        XCTAssertEqual(E2eeCommands.table.count, 161)
     }
 
     func testChunkedFetchSetsAreExactlyTheContract() {

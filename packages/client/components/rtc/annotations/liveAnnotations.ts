@@ -115,10 +115,24 @@ export class LiveAnnotations {
    */
   #consentTouched = new Set<string>();
   #now: () => number;
+  readonly #refused: () => boolean;
 
-  /** @param now Injected clock so specs can drive the TTL deterministically. */
-  constructor(now: () => number = () => Date.now()) {
+  /**
+   * @param now Injected clock so specs can drive the TTL deterministically.
+   * @param refused Whether the call takes no drawing at all (a Protected
+   * server): nobody may draw, and relayed strokes and consent are dropped.
+   */
+  constructor(
+    now: () => number = () => Date.now(),
+    refused: () => boolean = () => false,
+  ) {
     this.#now = now;
+    this.#refused = refused;
+  }
+
+  /** Whether drawing is refused in this call, for the surfaces that send. */
+  get refused(): boolean {
+    return this.#refused();
   }
 
   get localIdentity(): string {
@@ -131,6 +145,7 @@ export class LiveAnnotations {
 
   /** May `annotatorId` draw on `sharerId`'s surface, per mirrored consent? */
   mayDraw(sharerId: string, annotatorId: string): boolean {
+    if (this.#refused()) return false;
     return this.consent.get(sharerId)?.includes(annotatorId) ?? false;
   }
 
@@ -160,6 +175,7 @@ export class LiveAnnotations {
    * request and must never resurrect a just-revoked entry.
    */
   seedConsent(entries: { sharer_id: string; allowed: string[] }[]) {
+    if (this.#refused()) return;
     for (const entry of entries) {
       if (this.#consentTouched.has(entry.sharer_id)) continue;
       if (entry.allowed.length > 0) {
@@ -224,6 +240,8 @@ export class LiveAnnotations {
    */
   handleConsent(detail: { sharerId: string; allowed: string[] }): void {
     this.#consentTouched.add(detail.sharerId);
+    // A refused call takes no grant; a revoke still clears
+    if (detail.allowed.length > 0 && this.#refused()) return;
     if (detail.allowed.length === 0) {
       this.consent.delete(detail.sharerId);
     } else {

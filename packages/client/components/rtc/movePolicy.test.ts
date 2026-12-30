@@ -3382,14 +3382,26 @@ test("🔴 the move path disarms the auto-rejoin loop before connecting", () => 
   }
 });
 
-test("#rejoinSeq is bumped in exactly the two places that may cancel the loop", () => {
-  // `disconnect()` and the move. `#autoRejoin`'s own `++this.#rejoinSeq` is a
-  // prefix bump and deliberately not counted here.
+test("#rejoinSeq is bumped in exactly the three places that may cancel the loop", () => {
+  // `disconnect()`, the move, and the end of a call whose server turned out
+  // to be a Protected one. The last two need their own bump for the same
+  // reason: `disconnect()` leaves it out while the loop's own attempt is in
+  // flight. `#autoRejoin`'s own `++this.#rejoinSeq` is a prefix bump and
+  // deliberately not counted here.
   const bumps = STATE_CODE.match(/this\.#rejoinSeq\+\+/g) ?? [];
   assert.equal(
     bumps.length,
-    2,
-    `expected 2 #rejoinSeq bumps (disconnect + move), saw ${bumps.length}`,
+    3,
+    `expected 3 #rejoinSeq bumps (disconnect + move + pin), saw ${bumps.length}`,
+  );
+  const pinAt = STATE_CODE.indexOf("#endCallForPin(channel: Channel): void {");
+  assert.ok(pinAt !== -1, "no #endCallForPin body to scan");
+  assert.ok(
+    STATE_CODE.slice(
+      pinAt,
+      STATE_CODE.indexOf("this.disconnect();", pinAt),
+    ).includes("this.#rejoinSeq++;"),
+    "#endCallForPin no longer cancels the rejoin loop before it hangs up",
   );
 });
 

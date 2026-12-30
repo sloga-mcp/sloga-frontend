@@ -422,7 +422,7 @@ test(
     // Seat PUT: header reason, validated (same 512 cap)
     const seats = read(SOURCE.seats);
     assert.ok(
-      seats.includes("    reason: AuditLogReason,\n    target: Reference<'_>,"),
+      seats.includes("    reason: AuditLogReason,\n    aware: ProtectedServerAware,\n    target: Reference<'_>,"),
     );
     assert.ok(seats.includes("let reason = reason.validated()?;"));
 

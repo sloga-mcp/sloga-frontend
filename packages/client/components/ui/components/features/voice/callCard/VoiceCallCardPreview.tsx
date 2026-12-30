@@ -4,6 +4,7 @@ import { Trans, useLingui } from "@lingui-solid/solid/macro";
 import { Channel } from "stoat.js";
 import { styled } from "styled-system/jsx";
 
+import { voiceCopy } from "@revolt/client/protectedServerNoticeCopy";
 import { voiceModeFlagsNow } from "@revolt/client/voiceModeFlags";
 import { useUsers } from "@revolt/markdown/users";
 import { useVoice } from "@revolt/rtc";
@@ -72,17 +73,19 @@ export function VoiceCallCardPreview(props: { channel: Channel }) {
   // last answer for it was a terminal refusal (joinRefusalPolicy). The
   // 2026-09-06 storm was one attempt per press on an affordance that
   // re-rendered as if nothing had happened; a refused card says why instead.
-  const blocked = () => voice.joinBlocked(props.channel);
+  // The same while this device doesn't know yet which servers are protected.
+  const waits = () => voice.joinWaitsForServers(props.channel);
+  const blocked = () => !!voice.joinBlocked(props.channel) || waits();
 
   return (
     <Preview
-      blocked={!!blocked()}
-      aria-disabled={!!blocked()}
+      blocked={blocked()}
+      aria-disabled={blocked()}
       onClick={() => {
         if (!blocked()) voice.connect(props.channel);
       }}
     >
-      <Ripple disabled={!!blocked()} />
+      <Ripple disabled={blocked()} />
       <Row>
         <For
           each={users()}
@@ -106,7 +109,8 @@ export function VoiceCallCardPreview(props: { channel: Channel }) {
         </Show>
       </Text>
       <Text class="body">
-        {voice.joinRefusalMessage(props.channel) ?? subtext()}
+        {voice.joinRefusalMessage(props.channel) ??
+          (waits() ? voiceCopy.joinWaits() : subtext())}
       </Text>
       {/* Warn BEFORE the click that joins. Placed above the encryption badge
           because it is the more consequential fact: an encrypted call that is

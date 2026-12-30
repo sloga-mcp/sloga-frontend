@@ -32,6 +32,7 @@ import {
 import { humanFileSize } from "../ui/components/utils/files/humanFileSize.ts";
 
 import { toastSessionName } from "./e2eeDeviceToast.ts";
+import { changedInWindow } from "./protectedServerPolicy.ts";
 
 import type {
   CanAttachResult,
@@ -77,6 +78,11 @@ function protectedChannelCopy(): string {
 /** Seat usage line: the settings page and the pill panel. */
 function seatsUsedCopy(used: number, cap: number): string {
   return t`Seats used: ${used} of ${cap}`;
+}
+
+/** A message was refused in a Protected server that didn't say why yet. */
+export function serverTakesNoneCopy(): string {
+  return t`This server doesn't take messages right now.`;
 }
 
 /** Design 9.2 catch-all, also the generic `unverified` notice. */
@@ -161,13 +167,23 @@ function fileTooLargeCopy(maxBytes: number | null): string {
   return t`This file is too large. The limit is ${limit}.`;
 }
 
-/** Notice and refusal `storage_full` (409 `ProtectedStorageFull`). */
-function storageFullCopy(): string {
+/**
+ * Notice and refusal `storage_full` (409 `ProtectedStorageFull`).
+ * `sharedPool`: the channel is in a Protected server, where all channels
+ * share one storage.
+ */
+function storageFullCopy(sharedPool?: boolean): string {
+  if (sharedPool === true) {
+    return t`The file storage here is full. All channels of this server share it.`;
+  }
   return t`This channel's file storage is full.`;
 }
 
 /** Notice and refusal `share_full` (409 `ProtectedStorageShareFull`). */
-function storageShareFullCopy(): string {
+function storageShareFullCopy(sharedPool?: boolean): string {
+  if (sharedPool === true) {
+    return t`You've used your share of the file storage here.`;
+  }
   return t`You've used your share of this channel's file storage.`;
 }
 
@@ -209,7 +225,7 @@ function displayName(name: string | null | undefined): string | null {
 }
 
 /** `text` with a direction of its own, so it can't reorder its sentence. */
-function isolated(text: string): string {
+export function isolated(text: string): string {
   return `\u2068${text}\u2069`;
 }
 
@@ -306,7 +322,8 @@ function noGroupRefusedCopy(): string {
 /**
  * Notice text for a channel-level kind. `max` is `ProtectedErrorUi.max`
  * (seat or device cap, bytes on `file_too_large`, seconds on
- * `files_retry_later`); null or absent falls back to copy without a count.
+ * `files_retry_later` and `downloads_used_up`); null or absent falls back to
+ * copy without a count.
  * `_names` is ignored by every kind: the refusal that names users is
  * `errorUiCopy`'s, and the slot stays so positional callers keep
  * `channelName`. `channelName`: the channel's display name for
@@ -317,10 +334,13 @@ function noGroupRefusedCopy(): string {
  * other device (the owner has to act). FXP F-L6: `"no_group"` is any device
  * holding no group (its own join was refused): it is never told to wait for
  * the owner, nor that it re-secures (`noGroupRefusedCopy`). `ctx.ownerUser`:
- * this account owns the channel, so `signer_gone` is about one of its own
- * devices; absent or false reads a line that holds for anyone.
+ * this account owns the channel, so `signer_gone` and `owner_device_lost` are
+ * about one of its own devices; absent or false reads a line that holds for
+ * anyone.
  * `ctx.signerUnlisted` (`signerUnlisted` in protectedResecurePolicy): a
  * fresh device list lacks that device, which only then is said.
+ * `ctx.sharedPool`: the channel is in a Protected server (one storage and one
+ * number of seats for all).
  */
 export function noticeCopy(
   kind: ProtectedNoticeKind,
@@ -331,8 +351,13 @@ export function noticeCopy(
     signingDevice?: boolean | "no_group";
     ownerUser?: boolean;
     signerUnlisted?: boolean;
+    sharedPool?: boolean;
   } = {},
 ): string {
+  // Nobody tops up a channel of a Protected server
+  if (kind === "tank_frozen" && ctx.sharedPool === true) {
+    return serverTakesNoneCopy();
+  }
   switch (kind) {
     // shield states
     case "resecuring":
@@ -363,7 +388,10 @@ export function noticeCopy(
       return t`Waiting for a member to come online…`;
     // S2 owner signing device (9.2, OR-10)
     case "owner_device_lost":
-      return t`The owner's signing device was signed out. Messages are paused until the owner signs in on another device.`;
+      // Also where none of the owner's other devices may manage it yet
+      return ctx.ownerUser === true
+        ? t`The device you last approved this channel on was signed out. Messages are paused until another of your devices takes over.`
+        : t`The device the owner last approved this channel on was signed out. Messages are paused until another of the owner's devices takes over.`;
     case "owner_account_unavailable":
       return t`The owner's account is unavailable. Messages are paused.`;
     // The device that signed the member list is said to be gone. What the
@@ -426,6 +454,10 @@ export function noticeCopy(
     case "channel_full":
       return channelFullCopy();
     case "seat_cap_reached":
+      // The number is the whole server's, and some of it can still be free
+      if (ctx.sharedPool === true) {
+        return t`There aren't enough free seats in this server for this change. Unselect someone. Seats that were given up or taken away can count for 14 days more.`;
+      }
       return max === null
         ? t`All seats are in use. Released seats count for 14 days.`
         : t`All ${max} seats are in use. Released seats count for 14 days.`;
@@ -472,7 +504,7 @@ export function noticeCopy(
       return t`Ownership can't be recovered on this device right now.`;
     case "recovery_refused":
       // Native refused the list it would start from; nothing was signed.
-      return t`This channel can't be recovered on this device. Its member list didn't pass a security check.`;
+      return t`This channel can't be restored on this device. Its member list didn't pass a security check.`;
     case "publish_in_flight":
       return publishInFlightCopy();
     case "history_hide_pending":
@@ -500,10 +532,12 @@ export function noticeCopy(
       return t`You don't have permission to send files in this channel.`;
     case "files_retry_later":
       return retryAfterCopy(max);
+    case "downloads_used_up":
+      return downloadsUsedUpCopy(max);
     case "storage_full":
-      return storageFullCopy();
+      return storageFullCopy(ctx.sharedPool);
     case "storage_share_full":
-      return storageShareFullCopy();
+      return storageShareFullCopy(ctx.sharedPool);
     case "file_too_large":
       return fileTooLargeCopy(max);
     case "file_empty":
@@ -569,7 +603,10 @@ const _ownerNoIdFields: [
   ? true
   : never = true;
 
-/** Display names listed inline; null when the list can't be shown whole. */
+/**
+ * Display names listed inline, each isolated; null when the list can't be
+ * shown whole.
+ */
 function namedList(names: readonly string[] | null): string | null {
   const shown = (names ?? []).map((n) => n.trim());
   if (
@@ -579,7 +616,7 @@ function namedList(names: readonly string[] | null): string | null {
   ) {
     return null;
   }
-  return shown.join(", ");
+  return shown.map(isolated).join(", ");
 }
 
 /** Banner or notice text for an owner-device notice or alert. */
@@ -684,7 +721,7 @@ function historyFloorCopy(stop: HistoryStop): string {
 }
 
 /**
- * A local timeline line; `name` is the member's display name (a history
+ * A local timeline line; `displayName` is the member's (a history
  * floor names no one and ignores it). `opts.historyVisible`: the channel's
  * verified history setting is `visible` and the server's history advert is
  * on, so a new device reads earlier messages too (S4, design 9.5; the
@@ -692,16 +729,17 @@ function historyFloorCopy(stop: HistoryStop): string {
  */
 export function timelineCopy(
   m: TimelineMarker,
-  name: string,
+  displayName: string,
   opts: { historyVisible?: boolean } = {},
 ): string {
+  const name = isolated(displayName);
   switch (m.kind) {
     case "new_device":
       return opts.historyVisible === true
         ? t`${name} added a new device. It can read this channel's history.`
         : t`${name} added a new device.`;
     case "forced_removal":
-      return t`${name} was removed by the server and can't rejoin until the owner re-seats them.`;
+      return t`${name} lost access to this channel and can't come back until the owner gives them a seat again.`;
     case "history_floor":
       return historyFloorCopy(m.stop);
     default: {
@@ -731,7 +769,7 @@ export function toastCopy(kind: ProtectedToastKind): string {
     case "history_too_large":
       return t`Some earlier history in a protected channel can't be shared with new members: too many people joined or left at once.`;
     case "recovery_superseded":
-      return t`A protected channel changed before its recovery was finished, so the recovery was canceled. To see which one, open the server's settings and choose Protected channels.`;
+      return t`A protected channel changed before it was restored, so restoring it was canceled. To see which one, open the server's settings and choose Protected channels, or Protected server if that is there instead.`;
     case "history_still_hidden":
       return t`New members of a protected channel still can't read earlier messages. If you want them to, turn that on again in the channel's settings.`;
     default: {
@@ -936,6 +974,11 @@ function clientReasonOf(failure: unknown): ClientReasonWithCopy | null {
     : null;
 }
 
+/** Something moved before it was signed, and nothing was. */
+export function changedInWindowCopy(): string {
+  return t`Something changed in the meantime, so nothing was changed. Check it and try again.`;
+}
+
 /**
  * Text for a `protectedNoticeForError` answer; null for `none` (the bridge
  * handled it, or the user cancelled a native dialog). `ui` is always a
@@ -943,16 +986,30 @@ function clientReasonOf(failure: unknown): ClientReasonWithCopy | null {
  * save here (not `noticeCopy`'s note); `opts.removedUserNames` lets the
  * owner UI name its users. `opts.failure` is the failure `ui` was mapped
  * from: a client reason in `CLIENT_REASONS_WITH_COPY` replaces a notice's
- * text. A marker, toast or `none` is never replaced.
+ * text. `opts.signing`: the operation signs a list after its native dialog, so
+ * a list that moved can have done so behind it. `opts.sharedPool` as in
+ * `noticeCopy`. A marker, toast or `none` is never replaced.
  */
 export function errorUiCopy(
   ui: ProtectedErrorUi,
-  opts: { removedUserNames?: RemovedUserNames; failure?: unknown } = {},
+  opts: {
+    removedUserNames?: RemovedUserNames;
+    failure?: unknown;
+    signing?: boolean;
+    sharedPool?: boolean;
+  } = {},
 ): string | null {
   switch (ui.kind) {
     case "notice": {
       const reason = clientReasonOf(opts.failure);
       if (reason !== null) return clientReasonCopy(reason);
+      if (
+        opts.signing === true &&
+        ui.notice === "seat_list_behind" &&
+        changedInWindow(opts.failure)
+      ) {
+        return changedInWindowCopy();
+      }
       if (ui.notice === "seat_list_names_removed_users") {
         return removedUsersRefusedNamedCopy(
           resolvedNames(ui, opts.removedUserNames),
@@ -964,7 +1021,9 @@ export function errorUiCopy(
       if (ui.notice === "invalid_change" || ui.notice === "replayed_change") {
         return t`This change was refused because it isn't valid for this channel.`;
       }
-      return noticeCopy(ui.notice, ui.max);
+      return noticeCopy(ui.notice, ui.max, null, null, {
+        sharedPool: opts.sharedPool,
+      });
     }
     case "marker":
       return markerCopy(ui.marker);
@@ -989,11 +1048,16 @@ export function errorUiCopy(
  * a name. A list that can't be shown whole names no device.
  */
 function recoveryOtherDeviceCopy(names: readonly (string | null)[]): string {
+  // Isolated already
   const shown = deviceNames(names);
-  const list = shown.includes(null) ? null : namedList(shown as string[]);
-  if (list === null) {
+  if (
+    shown.length === 0 ||
+    shown.length > REMOVED_NAMES_LISTED_MAX ||
+    shown.includes(null)
+  ) {
     return t`Another of your devices manages this channel. Use it, or remove it from your account if you no longer have it.`;
   }
+  const list = shown.join(", ");
   if (shown.length === 1) {
     const device = list;
     return t`${device} manages this channel. Use it, or remove it from your account if you no longer have it.`;
@@ -1017,47 +1081,47 @@ function recoveryHandoversCopy(): string {
  */
 function recoverySupersededCopy(works: boolean): string {
   if (works) {
-    return t`This channel changed before the recovery was finished, so the recovery was canceled. The channel is working again.`;
+    return t`This channel changed before it was restored, so restoring it was canceled. The channel is working again.`;
   }
-  return t`This channel changed before the recovery was finished, so the recovery was canceled. If messages are still paused, recover the channel again.`;
+  return t`This channel changed before it was restored, so restoring it was canceled. If messages are still paused, restore the channel again.`;
 }
 
 export const recoveryCopy = {
   /** Resumes a recovery that is signed and not on the server. */
-  resume: (): string => t`Continue recovery`,
+  resume: (): string => t`Continue restoring`,
   /** Above the resume button. */
   resumeNote: (): string =>
-    t`Recovery of this channel isn't finished. Continue to send it again.`,
+    t`This channel isn't restored yet. Continue to send it again.`,
   /** The same away from those buttons: in place of the composer and on a row. */
   unfinished: (): string =>
-    t`Recovery of this channel isn't finished. Open channel settings to continue or discard it.`,
+    t`This channel isn't restored yet. Open channel settings to continue or stop.`,
   /** Opens the place with those two buttons. */
   openSettings: (): string => t`Open channel settings`,
   /** Takes a notice off that has been read. */
   dismiss: (): string => t`Dismiss`,
   /** Ends a recovery that never reached the server. */
-  discard: (): string => t`Discard this recovery`,
+  discard: (): string => t`Stop restoring`,
   /** While a run is going, dialogs included. */
-  running: (): string => t`Recovering this channel…`,
+  running: (): string => t`Restoring this channel…`,
   /** Another stored change of the channel comes first. */
   finishChange: (): string =>
     t`An earlier change to this channel hasn't finished saving. Finish or discard it in this channel's settings first.`,
   /** The same for one the settings can neither finish nor discard. */
   changeUnsettled: (): string =>
-    t`An earlier change to this channel hasn't finished saving, so the channel can't be recovered yet.`,
+    t`An earlier change to this channel hasn't finished saving, so the channel can't be restored yet.`,
   /**
    * This device manages the channel and can't make its first group. A phone
    * and a browser can't recover a channel. A recovery code can bring back the
    * record that is in the way here, so a new device starts without one.
    */
   noGroup: (): { why: string; steps: string[]; after: string } => ({
-    why: t`Nobody can send messages here yet because this device can't finish setting up the channel. You need the Sloga app on another computer. A phone or a browser won't work.`,
+    why: t`Nobody can send messages here yet because this device can't finish setting up the channel. You need the Sloga app on another computer with Windows or Linux. A Mac, a phone or a browser won't work.`,
     steps: [
       t`Open the Sloga app on the other computer. If you have to set it up first, choose Start fresh, not a recovery code.`,
       t`On that computer, remove this device in Settings > Encryption.`,
-      t`Recover this channel on that computer.`,
+      t`Restore this channel on that computer.`,
     ],
-    after: t`Any other channels this device manages will pause until you recover them there too.`,
+    after: t`Any other channels this device manages will pause until you restore them there too.`,
   }),
   /** The same before it is known whether this device can. */
   noGroupYet: (): string =>
@@ -1119,7 +1183,7 @@ export function recoveryResultCopy(
       }
       return t`Another confirmation is open, or you just declined one. Wait 30 seconds, then try again.`;
     case "not_needed":
-      return t`This channel doesn't need to be recovered.`;
+      return t`This channel doesn't need to be restored.`;
     case "asked_to_join":
       return t`Open this channel on another of your devices to let this one in.`;
     case "other_device":
@@ -1127,15 +1191,15 @@ export function recoveryResultCopy(
     case "wait_until_tomorrow":
       return recoveryTomorrowCopy();
     case "changed":
-      return t`The channel changed before the recovery finished. Start again.`;
+      return t`The channel changed before it was restored. Start again.`;
     case "superseded":
       return recoverySupersededCopy(false);
     case "pending":
       switch (result.why) {
         case "network":
-          return t`Couldn't reach the server, so the recovery isn't finished. Continue it when you're back online.`;
+          return t`Couldn't reach the server, so the channel isn't restored yet. Continue when you're back online.`;
         case "read_back":
-          return t`The recovery was sent. Sloga is checking that the server has it.`;
+          return t`The restored channel was sent. Sloga is checking that its servers have it.`;
         case "handovers_changed":
           return recoveryHandoversCopy();
         default: {
@@ -1169,16 +1233,16 @@ export type RecoveryFailureReason = (typeof RECOVERY_FAILURE_REASONS)[number];
 function recoveryFailureReasonCopy(reason: RecoveryFailureReason): string {
   switch (reason) {
     case "aborted":
-      return t`The recovery was stopped. Try again.`;
+      return t`Restoring the channel was stopped. Try again.`;
     case "device_listing_unreadable":
       return t`Couldn't read your device list. Check your connection and try again.`;
     case "publish_refused":
-      return t`The server didn't accept the recovery. Try again later.`;
+      return t`Sloga's servers didn't accept the restored channel. Try again later.`;
     case "not_protected":
-      return t`The server has no member list for this channel, so there is nothing to recover.`;
+      return t`Sloga's servers have no member list for this channel, so there is nothing to restore.`;
     case "invalid_argument":
     case "unexpected_error":
-      return t`The recovery didn't finish. Try again.`;
+      return t`The channel wasn't restored. Try again.`;
     default: {
       const _exhaustive: never = reason;
       return verifyChannelFailedCopy();
@@ -1189,11 +1253,13 @@ function recoveryFailureReasonCopy(reason: RecoveryFailureReason): string {
 /**
  * Text for a failed recovery run. `ui` is the `protectedNoticeForError`
  * answer for `failure`; a client reason in `RECOVERY_FAILURE_REASONS` wins
- * over it, everything else reads as `errorUiCopy` has it.
+ * over it, everything else reads as `errorUiCopy` has it. `sharedPool` as in
+ * `noticeCopy`.
  */
 export function recoveryFailureCopy(
   ui: ProtectedErrorUi,
   failure: unknown,
+  sharedPool = false,
 ): string | null {
   if (typeof failure === "object" && failure !== null) {
     const f = failure as { source?: unknown; reason?: unknown };
@@ -1204,14 +1270,14 @@ export function recoveryFailureCopy(
       return recoveryFailureReasonCopy(f.reason as RecoveryFailureReason);
     }
   }
-  return errorUiCopy(ui, { failure });
+  return errorUiCopy(ui, { failure, sharedPool });
 }
 
 /** The review screen. It signs nothing: native shows and asks again. */
 export const recoveryReviewCopy = {
   title: (): string => t`Check who stays in this channel`,
   intro: (): string =>
-    t`These people are on this channel's member list. Uncheck anyone you don't know. You'll confirm the full list in the next step.`,
+    t`These people are on this channel's member list. Unselect anyone you don't know. You'll confirm the full list in the next step.`,
   /** The run started over because the server's list changed meanwhile. */
   restarted: (): string =>
     t`The member list changed, so it has to be checked again.`,
@@ -1229,14 +1295,14 @@ export const recoveryReviewCopy = {
   /** Heading over everyone else, shown only beside the one above. */
   known: (): string => t`Already on this device's list`,
   /** Heading over people this device's list has and the server's has not. */
-  missing: (): string => t`Not on the server's list now`,
+  missing: (): string => t`No longer on the list from Sloga's servers`,
   missingNote: (): string =>
-    t`These people were on the list this device last checked. The server's list doesn't have them now, so they won't have access after the recovery. To give someone access again, add them to the channel afterward. They may have to join the server again first. If you didn't expect this, cancel and check.`,
+    t`These people were on the list this device last checked. The list from Sloga's servers doesn't have them now, so they won't have access once the channel is restored. To give someone access again, add them to the channel afterward. They may have to join the server again first. If you didn't expect this, cancel and check.`,
   you: (): string => t`You`,
   unknownUser: (): string => t`Unknown user`,
   /** Above the rows. */
   namesNote: (): string =>
-    t`Names and usernames come from the app and the Sloga server and can be copied or look alike. Check the id.`,
+    t`Names and usernames come from the app and Sloga's servers and can be copied or look alike. Check the id.`,
   /** Under what two or more rows show; native marks them the same. */
   same: (shared: RecoveryShared): string => {
     switch (shared) {
@@ -1246,6 +1312,8 @@ export const recoveryReviewCopy = {
         return t`Same or nearly the same username as another person in this list`;
       case "both":
         return t`Same or nearly the same name and username as another person in this list`;
+      case "borrowed":
+        return t`The name contains the username of another person in this list`;
       default: {
         const _exhaustive: never = shared;
         return "";
@@ -1254,13 +1322,13 @@ export const recoveryReviewCopy = {
   },
   /** Why a person starts unchecked. */
   released: (): string =>
-    t`Starts unchecked because the server says this person no longer has a seat.`,
+    t`Starts unselected because Sloga's servers say this person no longer has a seat.`,
   /** How many people are unchecked now. */
   losing: (count: number): string => t`People who will lose access: ${count}`,
   /** In its place while the server's list lacks people this device knew. */
   notStaying: (unchecked: number, missing: number): string => {
     const total = unchecked + missing;
-    return t`People who won't have access afterward: ${total} (${unchecked} unchecked, ${missing} not on the server's list)`;
+    return t`People who won't have access afterward: ${total} (${unchecked} unselected, ${missing} not on the list from Sloga's servers)`;
   },
   /** While everyone is checked and nobody is missing from the list. */
   everyoneStays: (): string => t`Everyone on the list keeps access.`,
@@ -1271,14 +1339,14 @@ export const recoveryReviewCopy = {
     const limit = (n: number) => (n === 0 ? t`any number` : `${n}`);
     if (than.held === null) {
       const listed = limit(than.served);
-      return t`Devices each person can read the channel on: ${devices} (the server's list says ${listed}). Anyone who uses more devices will lose access on some of them.`;
+      return t`Devices each person can read the channel on: ${devices} (Sloga's servers say ${listed}). Anyone who uses more devices will lose access on some of them.`;
     }
     const before = limit(than.held);
     if (than.served === null) {
       return t`Devices each person can read the channel on: ${devices} (${before} before). Anyone who uses more devices will lose access on some of them.`;
     }
     const listed = limit(than.served);
-    return t`Devices each person can read the channel on: ${devices} (${before} before, the server's list says ${listed}). Anyone who uses more devices will lose access on some of them.`;
+    return t`Devices each person can read the channel on: ${devices} (${before} before, Sloga's servers say ${listed}). Anyone who uses more devices will lose access on some of them.`;
   },
   cancel: (): string => t`Cancel`,
   confirm: (): string => t`Continue`,
@@ -1522,7 +1590,7 @@ export const settingsCopy = {
   deleteEarlierOption: (): string => t`Also delete the earlier messages`,
   /** What a wipe does, under the checkbox and the wipe action. */
   wipeDescription: (): string =>
-    t`Earlier messages and their files will be deleted from Sloga's servers. This can't be undone. Copies on people's devices, forwards, crossposts and reports may remain.`,
+    t`Earlier messages and their files will be deleted from Sloga's servers. This can't be undone. Copies on people's devices, forwards, crossposts, reports and our backups may remain.`,
   /** History visibility toggle label. */
   historyToggle: (): string => t`New members can read earlier messages`,
   /**
@@ -1700,12 +1768,35 @@ export function retryAfterCopy(seconds: number | null): string {
   return t`Try again in ${hours} hours.`;
 }
 
-/** Why files can't be attached (`canAttach`), with the limit it names. */
+/**
+ * A day's download limit is used up. Whose limit it was isn't said, as the
+ * server doesn't tell it. `seconds` as in `retryAfterCopy`.
+ */
+export function downloadsUsedUpCopy(seconds: number | null): string {
+  if (seconds === null || !Number.isSafeInteger(seconds) || seconds <= 0) {
+    return t`Today's download limit is used up. Try again later.`;
+  }
+  if (seconds <= 60) {
+    return t`Today's download limit is used up. Try again in a minute.`;
+  }
+  if (seconds <= 7140) {
+    const minutes = Math.ceil(seconds / 60);
+    return t`Today's download limit is used up. Try again in ${minutes} minutes.`;
+  }
+  const hours = Math.ceil(seconds / 3600);
+  return t`Today's download limit is used up. Try again in ${hours} hours.`;
+}
+
+/**
+ * Why files can't be attached (`canAttach`), with the limit it names.
+ * `ctx.sharedPool` as in `noticeCopy`.
+ */
 export function attachRefusalCopy(
   refusal: Pick<
     Extract<CanAttachResult, { ok: false }>,
     "reason" | "maxSize" | "maxCount"
   >,
+  ctx: { sharedPool?: boolean } = {},
 ): string {
   const reason: ProtectedAttachRefusal = refusal.reason;
   switch (reason) {
@@ -1736,9 +1827,9 @@ export function attachRefusalCopy(
     case "too_big":
       return fileTooLargeCopy(refusal.maxSize);
     case "storage_full":
-      return storageFullCopy();
+      return storageFullCopy(ctx.sharedPool);
     case "share_full":
-      return storageShareFullCopy();
+      return storageShareFullCopy(ctx.sharedPool);
     default: {
       const _exhaustive: never = reason;
       return filesUnavailableCopy();
@@ -1789,6 +1880,8 @@ export function fileStateCopy(
       return downloadsFrozenCopy();
     case "deleted":
       return t`Files were deleted from Sloga's servers.`;
+    case "deleting":
+      return t`Being deleted from Sloga's servers.`;
     default: {
       const _exhaustive: never = state;
       return fileLoadFailedCopy();

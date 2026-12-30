@@ -53,6 +53,7 @@ import type {
   Message,
 } from "stoat.js";
 import {
+  PROTECTED_SERVER_HEADERS,
   ProtectedChannelUnavailable,
   ProtectedFieldRefusedClient,
   UserFlags,
@@ -258,6 +259,7 @@ import {
   writeResumeRecord,
 } from "./mlsResumeKeep";
 import { IS_OVERLAY_WINDOW, IS_POPOUT_WINDOW } from "./popout";
+import { dialogNames } from "./protectedAccountName";
 import {
   type BlobAnswer,
   type NativeFetchAnswer,
@@ -336,6 +338,36 @@ import {
   isProtectedSendError,
   toProtectedSendError,
 } from "./protectedSendError";
+import { ServerMembers } from "./protectedServerMembers";
+import {
+  type NativeListProblem,
+  type PinCall,
+  NativeServerList,
+  seatListServerFor,
+  serverCommandAbsent,
+  serverPinInput,
+  ServerPinner,
+} from "./protectedServerNative";
+import {
+  type OwnerConfirmResult,
+  type ProtectedServerPort,
+  ProtectedServerOwner,
+} from "./protectedServerOwner";
+import {
+  channelTiedTo,
+  protectedShieldServer,
+  serverOfChannel,
+  serverSnapshotsOf,
+} from "./protectedServerStore";
+import {
+  type ServerBatchProgress,
+  type TextServerCommand,
+  type TextServerCommandArgs,
+  type TextServerCommandResult,
+  SERVER_CAP_BINDING,
+  SERVER_CAP_OWNER,
+  SERVER_CAP_PIN,
+} from "./protectedServerTypes";
 import {
   type ProtectedShieldState,
   computeShieldState,
@@ -346,6 +378,7 @@ import {
   type ProtectedTextManagerExtraCallbacks,
   PROTECTED_HISTORY_EPOCH_KEY_PREFIX,
   ProtectedTextManager,
+  recoverySeats,
 } from "./protectedText";
 import { TextIdIndex } from "./protectedTextIds";
 import {
@@ -384,6 +417,7 @@ import {
   type ProtectedUiApi,
   type RecoveryResult,
   type RecoveryReviewer,
+  type SeatListServer,
   type TextApiHeaders,
   type TextApiMethod,
   type TextApiResponse,
@@ -2554,7 +2588,8 @@ type E2eeCapacitorPlugin = {
    * `declined` on cancel, `busy` while another consent dialog is open, and
    * `unavailable` on the legacy bridge or when no prompt could be shown.
    * S2 adds `textAuthoritySign`, the same way, and owner recovery
-   * `textSeatListRecoverCommit`, whose dialog has several pages.
+   * `textSeatListRecoverCommit`, whose dialog has several pages, as the
+   * dialogs of the two Protected server commands do.
    */
   textSeatListSign(options: Record<string, unknown>): Promise<{ json: string }>;
   textOwnerConfirmChange(
@@ -2567,6 +2602,12 @@ type E2eeCapacitorPlugin = {
     options: Record<string, unknown>,
   ): Promise<{ json: string }>;
   textSeatListRecoverCommit(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  textServerOwnerConfirm(
+    options: Record<string, unknown>,
+  ): Promise<{ json: string }>;
+  textServerSeatsSign(
     options: Record<string, unknown>,
   ): Promise<{ json: string }>;
   /**
@@ -2763,6 +2804,18 @@ class CapacitorTransport implements NativeTransport {
       }
       if (command === "e2ee_text_seat_list_recover_commit") {
         const { json } = await this.#plugin.textSeatListRecoverCommit(
+          (args as Record<string, unknown>) ?? {},
+        );
+        return JSON.parse(json) as T;
+      }
+      if (command === "e2ee_text_server_owner_confirm") {
+        const { json } = await this.#plugin.textServerOwnerConfirm(
+          (args as Record<string, unknown>) ?? {},
+        );
+        return JSON.parse(json) as T;
+      }
+      if (command === "e2ee_text_server_seats_sign") {
+        const { json } = await this.#plugin.textServerSeatsSign(
           (args as Record<string, unknown>) ?? {},
         );
         return JSON.parse(json) as T;
@@ -3732,7 +3785,20 @@ export class E2EEBridge implements E2EEAdapter {
       // and no combined answer is trusted until read on this connect
       this.#resetPlain();
       this.#resetStatusConnect();
-      void this.#runStartup();
+      this.#ptServersKnown = true;
+      this.#ptMembers.reconnected();
+      // Beside the start-up, which can take a while: sends into servers wait
+      // for this. Once more after it, when the store may know its account.
+      this.#protectedServersRead();
+      void this.#runStartup().finally(() => this.#protectedServersNow());
+    });
+    serverSnapshotsOf(client)?.store.subscribe((serverId) =>
+      this.#protectedServerRead(serverId),
+    );
+    client.on("serverCreate", (server) => {
+      if (!this.#ptServersKnown || this.#ptSignedOut || this.#disposed) return;
+      this.#protectedServers().list.ask(server.id);
+      this.#protectedServersKnown();
     });
     // The courier's view only (see `#socketDown`): `#claimAccepted` itself
     // keeps its meaning for the group proof on every shell.
@@ -8565,7 +8631,7 @@ export class E2EEBridge implements E2EEAdapter {
       return `${name} has ${devices} for calls.`;
     }
     return userId === row.conversation
-      ? `${name} has ${devices}. If you didn't expect this, compare safety numbers.`
+      ? `${name} has ${devices}. If you didn't expect this, compare safety codes.`
       : `${name} has ${devices}.`;
   }
 
@@ -12814,6 +12880,7 @@ export class E2EEBridge implements E2EEAdapter {
     this.#stopEphemeral();
     this.#stopReceipts();
     this.#stopLargeSends();
+    this.#ptServerParts?.list.close();
     if (this.#disposed) return;
     this.#disposed = true;
     this.#claimAccepted = null;
@@ -13832,10 +13899,24 @@ export class E2EEBridge implements E2EEAdapter {
     payload: MlsPublishKeyPackages,
     mfaTicket?: string,
   ): Promise<MlsHttpResult<ResponsePublishMlsKeyPackages>> {
-    return this.#apiMls("PUT", "/mls/key_packages", payload, {
-      mfaRetryable: true,
-      headers: mfaTicket ? { "X-MFA-Ticket": mfaTicket } : undefined,
-    });
+    const run = this.#apiMls<ResponsePublishMlsKeyPackages>(
+      "PUT",
+      "/mls/key_packages",
+      payload,
+      {
+        mfaRetryable: true,
+        headers: mfaTicket ? { "X-MFA-Ticket": mfaTicket } : undefined,
+      },
+    );
+    // The store knows its account from the first of these on: what it holds
+    // of Protected servers is read, and told to it, again
+    run.then(
+      (res) => {
+        if (res.kind === "ok") this.#protectedServersNow();
+      },
+      () => undefined,
+    );
+    return run;
   }
 
   /**
@@ -13879,6 +13960,11 @@ export class E2EEBridge implements E2EEAdapter {
    */
   readonly #ptPreIndex = new MlsInboundBuffer();
   #ptManager: ProtectedTextManager | null = null;
+  /**
+   * Counts the managers that came and went: a page that asks for the owner's
+   * work before the first one is up must be told of it.
+   */
+  readonly #ptManagers = new ReactiveMap<"count", number>();
   /** The manager's lifetime; aborted on dispose (`port.sleep` rejects). */
   #ptLife: AbortController | null = null;
   /** `<userId>:<deviceId>` the manager was built for. */
@@ -14747,10 +14833,18 @@ export class E2EEBridge implements E2EEAdapter {
         this.#protectedReplayPending(started);
       },
     );
+    // A snapshot read before this manager ran was acted on by nobody
+    this.#protectedServerSnapshots(started);
     // Channels the UI opened before this manager existed.
     for (const channelId of this.#ptOpen) void this.#protectedOpen(channelId);
+    // Who waits for it runs at once, and finds everything in place
+    this.#protectedManagerChanged();
     this.#ptFlagReread.note();
     void this.#protectedRefreshFlag();
+  }
+
+  #protectedManagerChanged(): void {
+    this.#ptManagers.set("count", (this.#ptManagers.get("count") ?? 0) + 1);
   }
 
   /**
@@ -14837,6 +14931,7 @@ export class E2EEBridge implements E2EEAdapter {
     this.protectedChannels.clear();
     this.protectedViews.clear();
     this.protectedTimelineMarkers.clear();
+    if (manager) this.#protectedManagerChanged();
     this.protectedToast.clear();
     // Translations of decrypted text are views too. Last, so the teardown
     // above is already done whatever this does.
@@ -15393,6 +15488,7 @@ export class E2EEBridge implements E2EEAdapter {
           locallyPinned: info.locallyPinned,
           capable: this.protectedTextCapable(),
           tankStage: this.#client.protTanks.get(channelId)?.stage ?? null,
+          server: protectedShieldServer(this.#client, channelId),
         },
         now,
       ),
@@ -15886,6 +15982,9 @@ export class E2EEBridge implements E2EEAdapter {
           ...(reason
             ? { "X-Audit-Log-Reason": encodeURIComponent(reason) }
             : {}),
+          ...(headers?.["X-Protected-Server"] === "1"
+            ? PROTECTED_SERVER_HEADERS
+            : {}),
         },
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal,
@@ -15968,12 +16067,7 @@ export class E2EEBridge implements E2EEAdapter {
       },
       channelInfo: (channelId) => this.#protectedChannelInfo(channelId),
       displayNames: (userIds) =>
-        userIds.flatMap((id) => {
-          const user = this.#client.users.get(id);
-          return user
-            ? [{ user_id: id, name: user.displayName || user.username }]
-            : [];
-        }),
+        dialogNames(userIds, (id) => this.#client.users.get(id)),
       store: {
         get: (key) => {
           try {
@@ -16023,6 +16117,15 @@ export class E2EEBridge implements E2EEAdapter {
       // S4 (R-W4-9): the root advert's `history_setting`, read the same way.
       historySetting: () => this.protectedFlag().historySetting === true,
       recovery: this.#protectedRecoveryPort(),
+      seatListServer: (channelId) => this.#protectedSeatServer(channelId),
+      inProtectedServer: (channelId) => {
+        const id = this.#protectedServerOfChannel(channelId);
+        return id !== null && this.#client.protectedServers.has(id);
+      },
+      serverConflict: (channelId) =>
+        serverOfChannel(this.#client, channelId).conflict,
+      shieldServer: (channelId) =>
+        protectedShieldServer(this.#client, channelId),
       // S3: what the send flow may ask about a send's files.
       attachments: {
         blobIds: (channelId, localIds) =>
@@ -16065,11 +16168,17 @@ export class E2EEBridge implements E2EEAdapter {
   #protectedChannelInfo(channelId: string): ProtectedChannelInfo | null {
     const channel = this.#client.channels.get(channelId);
     if (!channel) return null;
+    // A Protected server's channel is judged by that server's owner, whatever
+    // server its object names
+    const counted = this.#protectedServerOfChannel(channelId);
+    const pinned =
+      counted !== null && this.#client.protectedServers.has(counted);
+    const server = pinned ? this.#client.servers.get(counted) : channel.server;
     return {
       channelId,
       name: channel.name ?? "",
-      serverId: channel.serverId || null,
-      serverOwnerId: channel.server?.ownerId || null,
+      serverId: pinned ? counted : channel.serverId || null,
+      serverOwnerId: server?.ownerId || null,
       serverProtected: channel.isProtected,
       locallyPinned: this.#client.protectedPins.has(channelId),
     };
@@ -16188,6 +16297,577 @@ export class E2EEBridge implements E2EEAdapter {
       nonce: message.nonce ?? null,
       encrypted: message.encrypted ?? null,
       blobIds: (message as { blobIds?: string[] }).blobIds ?? [],
+    };
+  }
+
+  // ---- Protected servers ----
+
+  #ptServerParts: { list: NativeServerList; pinner: ServerPinner } | null =
+    null;
+  #ptServerOwner: {
+    manager: ProtectedTextManager;
+    owner: ProtectedServerOwner;
+  } | null = null;
+  /** The account's servers are loaded: this connection was ready once. */
+  #ptServersKnown = false;
+  /** The connect has waited for native's list once; never again. */
+  #ptServersWaited = false;
+  /** Channels created here that the server's row does not list yet. */
+  readonly #ptServerCreated = new Map<string, Set<string>>();
+  /** The snapshot acted on last, per server (its `fetchedAt`). */
+  readonly #ptServerSeen = new Map<string, number>();
+  /**
+   * Why native's list of Protected servers is not read yet. Nothing written
+   * unencrypted goes into any server until it is read, or
+   * `SERVER_LIST_WAIT_MS` has passed. Empty: read, or there is none. The
+   * screen for it offers `retryProtectedServerList`.
+   */
+  readonly protectedServerCheck = new ReactiveMap<"state", NativeListProblem>();
+  /** The shell's capability bits, once it answered. */
+  readonly #ptServerBits = new ReactiveMap<"bits" | "reads", number>();
+  /** Whom a server has as members, for the servers an owner's page asked of. */
+  readonly #ptMembers = new ServerMembers({
+    fetch: (serverId) =>
+      this.#api<unknown>("GET", `/servers/${serverId}/members`),
+    selfUserId: () => this.#client.user?.id ?? null,
+    changed: (serverId) =>
+      this.#ptMemberReads.set(
+        serverId,
+        (this.#ptMemberReads.get(serverId) ?? 0) + 1,
+      ),
+    log: (line) => console.warn(line),
+  });
+  readonly #ptMemberReads = new ReactiveMap<string, number>();
+  #ptMembersFollowed = false;
+  /** How far the owner's work on each server is. */
+  readonly protectedServerBatches = new ReactiveMap<
+    string,
+    ServerBatchProgress
+  >();
+
+  /**
+   * `#protectedServerInvoke`'s native call; nothing else calls it. One
+   * literal arm per command, as for the text commands.
+   */
+  #protectedServerDispatch<C extends TextServerCommand>(
+    cmd: C,
+    args: TextServerCommandArgs[C],
+  ): Promise<TextServerCommandResult[C]> {
+    type Out = TextServerCommandResult[C];
+    const a = args as unknown as Record<string, unknown>;
+    const command: TextServerCommand = cmd;
+    switch (command) {
+      case "e2ee_text_server_capability":
+        return this.#invoke<Out>("e2ee_text_server_capability", a);
+      case "e2ee_text_server_pin":
+        return this.#invoke<Out>("e2ee_text_server_pin", a);
+      case "e2ee_text_server_map":
+        return this.#invoke<Out>("e2ee_text_server_map", a);
+      case "e2ee_text_server_seats_sign":
+        return this.#invoke<Out>("e2ee_text_server_seats_sign", a);
+      case "e2ee_text_server_owner_confirm":
+        return this.#invoke<Out>("e2ee_text_server_owner_confirm", a);
+      default: {
+        const _exhaustive: never = command;
+        return Promise.reject({ source: "client", reason: "not_allowed" });
+      }
+    }
+  }
+
+  /**
+   * The ONLY way a server command reaches native. The capability and the
+   * list are asked for before anything is known of the store, so they are
+   * not behind `protectedTextCapable()`; neither changes anything. The pin
+   * has its own check. A dialog that could not be shown is `busy`, to be
+   * tried again.
+   */
+  async #protectedServerInvoke<C extends TextServerCommand>(
+    cmd: C,
+    args: TextServerCommandArgs[C],
+  ): Promise<TextServerCommandResult[C]> {
+    const reads =
+      cmd === "e2ee_text_server_capability" || cmd === "e2ee_text_server_map";
+    const allowed =
+      cmd === "e2ee_text_server_pin"
+        ? this.#protectedPinAllowed()
+        : this.protectedTextCapable();
+    if (!reads && !allowed) {
+      throw { source: "client", reason: "not_capable" };
+    }
+    try {
+      const answer = await this.#protectedServerDispatch(cmd, args);
+      const { server_changed: changed } = (answer ?? {}) as {
+        server_changed?: unknown;
+      };
+      if (typeof changed === "string") this.#ptManager?.serverChanged(changed);
+      return answer;
+    } catch (error) {
+      const type = (error as NativeError | null)?.type as string | undefined;
+      if (!reads && type === "mls_store_owned_by_another_account") {
+        this.#raiseStoreOwnedByAnotherAccount();
+      }
+      const dialog =
+        cmd === "e2ee_text_server_seats_sign" ||
+        cmd === "e2ee_text_server_owner_confirm";
+      throw dialog && type === "unavailable" ? { type: "busy" } : error;
+    }
+  }
+
+  /**
+   * Whether a server may be remembered in native. Not whether the text plane
+   * runs: the server's own switch is part of that, and it must not decide
+   * what this device remembers of it. Native checks the account the call
+   * names against its store.
+   */
+  #protectedPinAllowed(): boolean {
+    const status = this.status.get("state");
+    return (
+      status?.enabled === true &&
+      !!status.device_id &&
+      !!this.#client.user?.id &&
+      !this.#ptSignedOut &&
+      !this.storeOwnedByAnotherAccount.has("state")
+    );
+  }
+
+  /** What the app knows of its servers has changed. */
+  #protectedServersKnown(): void {
+    this.#ptServerBits.set("reads", (this.#ptServerBits.get("reads") ?? 0) + 1);
+    this.#ptManager?.serverKnown();
+  }
+
+  /**
+   * Whether this server came after native was asked, and native names only
+   * what it is asked about: it may be a Protected one, so nothing plain goes
+   * into it until the answer is there, or a few seconds have passed. Reactive.
+   */
+  protectedServerUnasked(serverId: string): boolean {
+    this.#ptServerBits.get("reads"); // tracked
+    return this.#ptServerParts?.list.checking(serverId) === true;
+  }
+
+  /**
+   * The same of a channel, by every server anything ties it to
+   * (`channelTiedTo`): its object alone may name another one. Reactive.
+   */
+  protectedChannelUnasked(channelId: string): boolean {
+    this.#ptServerBits.get("reads"); // tracked
+    const list = this.#ptServerParts?.list;
+    return (
+      list?.partial === true &&
+      channelTiedTo(this.#client, channelId, (id) => list.checking(id))
+    );
+  }
+
+  /**
+   * Whether native's list of Protected servers could not be read yet, also
+   * when nothing waits for it any more. Reactive.
+   */
+  protectedServerListOwed(): boolean {
+    this.#ptServerBits.get("reads"); // tracked
+    return this.#ptServerParts?.list.known === false;
+  }
+
+  #protectedServers(): { list: NativeServerList; pinner: ServerPinner } {
+    const client = this.#client;
+    this.#ptServerParts ??= {
+      list: new NativeServerList({
+        target: client.protectedServers,
+        capability: () =>
+          this.#protectedServerInvoke("e2ee_text_server_capability", {}),
+        map: (userId, serverIds) =>
+          this.#protectedServerInvoke("e2ee_text_server_map", {
+            userId,
+            serverIds,
+          }),
+        missing: (command, err) =>
+          serverCommandAbsent(command, err, () => this.#invoke("e2ee_status")),
+        setTimer: (fn, ms) => setTimeout(fn, ms),
+        clearTimer: (timer) =>
+          clearTimeout(timer as ReturnType<typeof setTimeout>),
+        report: (problem) => {
+          this.#ptServerBits.set("bits", this.#ptServerParts?.list.bits ?? 0);
+          if (problem === null) this.protectedServerCheck.delete("state");
+          else {
+            this.protectedServerCheck.set("state", problem);
+            console.warn("[protected] server list not read", { problem });
+          }
+          this.#protectedServersKnown();
+        },
+      }),
+      pinner: new ServerPinner({
+        account: (serverId) => this.#protectedPinFor(serverId)?.userId ?? null,
+        input: (serverId) => this.#protectedPinInput(serverId),
+        servers: () =>
+          client.servers
+            .toList()
+            .map((server) => server.id)
+            .filter((id) => client.protectedServers.has(id)),
+        send: (input) =>
+          this.#protectedServerInvoke("e2ee_text_server_pin", { input }),
+        facts: (serverId, facts) =>
+          serverSnapshotsOf(client)?.store.setPinFacts(serverId, facts),
+        // Every answer is followed where it is received
+        serverChanged: () => undefined,
+        setTimer: (fn, ms) => setTimeout(fn, ms),
+        clearTimer: (timer) =>
+          clearTimeout(timer as ReturnType<typeof setTimeout>),
+        log: (outcome, conflicts) =>
+          console.warn("[protected] server pin", { outcome, conflicts }),
+      }),
+    };
+    return this.#ptServerParts;
+  }
+
+  /**
+   * Native's list is read, then every Protected server told to native. Never
+   * throws and never rejects: it runs after work that has to end well.
+   */
+  #protectedServersNow(): void {
+    this.#protectedServersRead((joined) => {
+      this.#protectedServers().pinner.tellAll();
+      for (const id of joined) this.#protectedServerResume(id);
+    });
+  }
+
+  /** Reads native's list for the servers the account is in, then `after`. */
+  #protectedServersRead(after?: (joined: readonly string[]) => void): void {
+    const userId = this.#client.user?.id;
+    if (!userId || this.#ptSignedOut || this.#disposed) return;
+    void (async () => {
+      const joined = this.#ptServersKnown
+        ? this.#client.servers.toList().map((server) => server.id)
+        : undefined;
+      await this.#protectedServers().list.read(userId, joined);
+      if (this.#ptSignedOut || this.#disposed) return;
+      after?.(joined ?? []);
+    })().catch((error: unknown) => {
+      console.error("[protected] server list not started", errorName(error));
+    });
+  }
+
+  /**
+   * Reads native's list ahead of a connect. Resolves when it is read, or
+   * after `waitMs`: the app then connects with writes still held back.
+   */
+  async protectedServersBeforeConnect(
+    userId: string,
+    waitMs = 3_000,
+  ): Promise<void> {
+    if (this.#client.protectedServers.gate === "open") return;
+    const read = this.#protectedServers().list.read(userId);
+    if (this.#ptServersWaited) return;
+    this.#ptServersWaited = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      read,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, waitMs);
+      }),
+    ]);
+    clearTimeout(timer);
+  }
+
+  /**
+   * Whether this app can tie a channel to its server, the server shield's
+   * `canBind`; false until the shell answered. Reactive.
+   */
+  protectedServerCanBind(): boolean {
+    return ((this.#ptServerBits.get("bits") ?? 0) & SERVER_CAP_BINDING) !== 0;
+  }
+
+  /**
+   * The owner native holds for a Protected server; undefined where its list
+   * names none. Reactive.
+   */
+  protectedServerBoundOwner(serverId: string): string | undefined {
+    this.#ptServerBits.get("reads"); // tracked
+    return this.#ptServerParts?.list.ownerOf(serverId);
+  }
+
+  /** The server of the channel opened last is read ahead of the others. */
+  #protectedServerOnScreen(): void {
+    const channelId = [...this.#ptOpen].at(-1);
+    serverSnapshotsOf(this.#client)?.store.opened(
+      channelId === undefined
+        ? null
+        : this.#protectedServerOfChannel(channelId),
+    );
+  }
+
+  /** The person's "Retry" while native's list can't be read. */
+  retryProtectedServerList(): Promise<void> {
+    return this.#protectedServers().list.retry();
+  }
+
+  /**
+   * The server a channel counts as one of (`channelServer`): the one of
+   * `client.pinnedServerOf`, if there is any.
+   */
+  #protectedServerOfChannel(channelId: string): string | null {
+    return serverOfChannel(this.#client, channelId).serverId;
+  }
+
+  /** `ProtectedTextPort.seatListServer`. */
+  #protectedSeatServer(channelId: string): SeatListServer | "not_yet" | null {
+    const serverId = this.#protectedServerOfChannel(channelId);
+    const list = this.#ptServerParts?.list;
+    const row = serverId === null ? null : this.#client.servers.get(serverId);
+    return seatListServerFor({
+      bits: list?.answered ? list.bits : null,
+      serverId,
+      pinned: serverId !== null && this.#client.protectedServers.has(serverId),
+      gate:
+        serverId !== null && list?.sure(serverId)
+          ? this.#client.protectedServers.gate
+          : "checking",
+      rowLoaded:
+        !!row && !!row.ownerId && !this.#client.servers.isPartial(row.id),
+      wireProtected: row?.wireProtectedMode === true,
+    });
+  }
+
+  /**
+   * `named`: every channel named or remembered as one of the server's.
+   * `mislabelled`: those of them that count as another server's, or whose
+   * servers disagree; they are never told to native as this one's. Looks at
+   * every channel the app holds: ask once and pass it on.
+   */
+  #protectedServerChannels(serverId: string): {
+    named: string[];
+    mislabelled: string[];
+  } {
+    const client = this.#client;
+    const snapshot = serverSnapshotsOf(client)?.store.snapshotOf(serverId);
+    const named = new Set<string>([
+      ...(client.servers.getUnderlyingObject(serverId).channelIds ?? []),
+      ...(snapshot?.channels.keys() ?? []),
+      ...(snapshot?.unreadable ?? []),
+      ...(this.#ptServerCreated.get(serverId) ?? []),
+    ]);
+    const mislabelled: string[] = [];
+    for (const id of new Set([
+      ...named,
+      // Those this device remembers and the server no longer names
+      ...this.#ptIndexed,
+      ...client.channels.toList().map((channel) => channel.id),
+    ])) {
+      const counted = serverOfChannel(client, id);
+      if (counted.serverId === serverId) named.add(id);
+      else if (!named.has(id)) continue;
+      // One just created is not known anywhere yet
+      const other = counted.serverId !== null && counted.serverId !== serverId;
+      if (counted.conflict || other) mislabelled.push(id);
+    }
+    return { named: [...named], mislabelled };
+  }
+
+  /** For whom native can be told about a server now, and whose it is. */
+  #protectedPinFor(
+    serverId: string,
+  ): { ownerId: string; userId: string } | null {
+    const client = this.#client;
+    const row = client.servers.get(serverId);
+    if (
+      !row ||
+      client.servers.isPartial(serverId) ||
+      !client.protectedServers.has(serverId) ||
+      ((this.#ptServerParts?.list.bits ?? 0) & SERVER_CAP_PIN) === 0 ||
+      !this.#protectedPinAllowed()
+    ) {
+      return null;
+    }
+    const { ownerId } = row;
+    const userId = client.user?.id;
+    return ownerId && userId ? { ownerId, userId } : null;
+  }
+
+  #protectedPinInput(serverId: string): PinCall | null {
+    const by = this.#protectedPinFor(serverId);
+    if (by === null) return null;
+    const { named, mislabelled } = this.#protectedServerChannels(serverId);
+    const foreign = new Set(mislabelled);
+    const channels = [named.filter((id) => !foreign.has(id))];
+    const input = serverPinInput({ serverId, ...by, channels });
+    return input && { input, mislabelled };
+  }
+
+  /** A server's snapshot was read, or got old (null: only the clock moved). */
+  #protectedServerRead(serverId: string | null): void {
+    if (serverId === null || this.#ptSignedOut || this.#disposed) return;
+    const client = this.#client;
+    if (!client.protectedServers.has(serverId)) return;
+    const snapshot = serverSnapshotsOf(client)?.store.snapshotOf(serverId);
+    if (!snapshot || snapshot.outdated) return;
+    // What the pin answers is noted in the snapshot too, and is no new one
+    if (this.#ptServerSeen.get(serverId) === snapshot.fetchedAt) return;
+    this.#ptServerSeen.set(serverId, snapshot.fetchedAt);
+    this.#ptManager?.onServerSnapshot(snapshot);
+    void this.#protectedServers().pinner.tell(serverId);
+    this.#protectedServerResume(serverId);
+  }
+
+  /** Every snapshot already read, for a manager that has just started. */
+  #protectedServerSnapshots(manager: ProtectedTextManager): void {
+    const client = this.#client;
+    if (this.#ptManager !== manager) return;
+    for (const serverId of this.#ptServerSeen.keys()) {
+      const snapshot = serverSnapshotsOf(client)?.store.snapshotOf(serverId);
+      if (snapshot && !snapshot.outdated) manager.onServerSnapshot(snapshot);
+    }
+  }
+
+  #protectedServerResume(serverId: string): void {
+    this.protectedServerOwner()
+      ?.resume(serverId)
+      .catch((error: unknown) => {
+        console.warn("[protected] server work not resumed", errorName(error));
+      });
+  }
+
+  /**
+   * The owner's work on whole servers, for the screens: batches, a new
+   * channel, "try again". null while the text plane does not run here.
+   * Reactive: a page opened during a slow start gets it once it runs.
+   */
+  protectedServerOwner(): ProtectedServerOwner | null {
+    this.#ptManagers.get("count"); // tracked
+    const manager = this.#ptManager;
+    if (!manager) return null;
+    if (this.#ptServerOwner?.manager !== manager) {
+      this.#ptServerOwner = {
+        manager,
+        owner: new ProtectedServerOwner(
+          manager,
+          manager.serverPort,
+          this.#protectedServerPort(manager),
+          (progress) =>
+            this.protectedServerBatches.set(progress.serverId, progress),
+        ),
+      };
+    }
+    return this.#ptServerOwner.owner;
+  }
+
+  /**
+   * Whether `confirmProtectedServerOwner` can be offered now, and the
+   * channels the server can't read, to be named beside it. null while the
+   * text plane does not run here.
+   */
+  protectedServerOwnerConfirm(
+    serverId: string,
+  ): ReturnType<ProtectedServerOwner["confirmState"]> | null {
+    const owner = this.protectedServerOwner();
+    const unknown = this.#ptManager?.unknownOwners(serverId);
+    return owner && unknown ? owner.confirmState(serverId, unknown) : null;
+  }
+
+  /** Accepting an owner device in every channel of a server. */
+  async confirmProtectedServerOwner(
+    serverId: string,
+  ): Promise<OwnerConfirmResult> {
+    const owner = this.protectedServerOwner();
+    const manager = this.#ptManager;
+    if (!owner || !manager) throw new ProtectedChannelUnavailable();
+    const result = await owner.confirmOwner(
+      serverId,
+      manager.unknownOwners(serverId),
+    );
+    // A channel once held as an ordinary server's may be the server's now
+    if (result.kind === "confirmed") {
+      void this.#protectedServers().pinner.tell(serverId);
+    }
+    return result;
+  }
+
+  /** Listens from the first reading on, and before it is asked for. */
+  #readMembers(serverId: string): void {
+    if (!this.#ptMembersFollowed) {
+      this.#ptMembersFollowed = true;
+      // As they come: `serverMemberJoin` is silent for someone still held
+      this.#client.events.on("event", (event) => {
+        if (event.type === "ServerMemberJoin") {
+          this.#ptMembers.joined(event.id, event.user);
+        } else if (event.type === "ServerMemberLeave") {
+          this.#ptMembers.left(event.id, event.user);
+        }
+      });
+    }
+    void this.#ptMembers.read(serverId);
+  }
+
+  #protectedServerPort(manager: ProtectedTextManager): ProtectedServerPort {
+    const client = this.#client;
+    const bits = () => this.#ptServerParts?.list.bits ?? 0;
+    return {
+      invoke: (cmd, args) => this.#protectedServerInvoke(cmd, args),
+      offered: (serverId) =>
+        (bits() & SERVER_CAP_OWNER) !== 0 &&
+        this.#ptManager === manager &&
+        this.protectedTextCapable() &&
+        client.protectedServers.has(serverId) &&
+        client.servers.get(serverId)?.ownerId === client.user?.id,
+      serverName: (serverId) => client.servers.get(serverId)?.name || null,
+      channelIds: (serverId) =>
+        // Mislabelled ones too: the owner is told that they are left out
+        this.#protectedServerChannels(serverId).named.filter((id) =>
+          client.isProtectedChannel(id),
+        ),
+      channelName: (channelId) => client.channels.get(channelId)?.name || null,
+      // Native shows the ids; no name is known for certain here
+      deviceNames: () => [],
+      // Stricter than the shields: nothing is signed or accepted by a reading
+      // from before a change
+      snapshotOf: (serverId) => {
+        const store = serverSnapshotsOf(client)?.store;
+        const snapshot = store?.snapshotOf(serverId);
+        return snapshot && store?.changing(serverId)
+          ? { ...snapshot, outdated: true }
+          : snapshot;
+      },
+      listsOf: (serverId) => {
+        const told = serverSnapshotsOf(client)?.reader.snapshotOf(serverId);
+        const ids = new Set([
+          ...this.protectedChannels.keys(),
+          ...(told?.channels.keys() ?? []),
+          ...(told?.unreadable ?? []),
+        ]);
+        return [...ids].flatMap((channelId) => {
+          const view = this.protectedChannels.get(channelId);
+          const native = view?.native;
+          if (
+            native?.server_bound !== serverId &&
+            serverOfChannel(client, channelId).serverId !== serverId
+          ) {
+            return [];
+          }
+          return [
+            {
+              channelId,
+              list: native?.seat_list ?? null,
+              seats: view?.seats ?? null,
+              told: told?.channels.get(channelId),
+            },
+          ];
+        });
+      },
+      members: (serverId) => {
+        // Read for the tracking
+        this.#ptMemberReads.get(serverId);
+        return this.#ptMembers.of(serverId);
+      },
+      readMembers: (serverId) => this.#readMembers(serverId),
+      readAgain: (channelIds) => manager.readInTurn(channelIds),
+      unreadableSince: (serverId) => manager.unreadableSince(serverId),
+      tellNative: async (serverId, channelId) => {
+        if (channelId !== undefined) {
+          const ids = this.#ptServerCreated.get(serverId) ?? new Set();
+          this.#ptServerCreated.set(serverId, ids.add(channelId));
+        }
+        await this.#protectedServers().pinner.tell(serverId);
+      },
+      keptSeats: (held, snapshot, refused) =>
+        recoverySeats(held, snapshot, client.user?.id ?? "", refused),
     };
   }
 
@@ -16513,6 +17193,7 @@ export class E2EEBridge implements E2EEAdapter {
    */
   protectedOpen(channelId: string): void {
     this.#ptOpen.add(channelId);
+    this.#protectedServerOnScreen();
     this.#protectedEnsureManager();
     void this.#protectedOpen(channelId);
     this.#protectedRereadFlag();
@@ -16536,6 +17217,7 @@ export class E2EEBridge implements E2EEAdapter {
 
   protectedClose(channelId: string): void {
     this.#ptOpen.delete(channelId);
+    this.#protectedServerOnScreen();
     this.#ptManager?.close(channelId);
   }
 

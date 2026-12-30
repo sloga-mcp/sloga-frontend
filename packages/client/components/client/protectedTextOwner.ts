@@ -92,6 +92,7 @@
  * so `node --test --conditions=browser` loads it over fakes.
  */
 import type { MlsMemberDevice } from "./e2ee";
+import { accountUsername } from "./protectedAccountName.ts";
 import { TEXT_PROTOCOL } from "./protectedPlatform.ts";
 import { reasonRefusal } from "./protectedRemovalReasonPolicy.ts";
 import { textGroupId } from "./protectedTextIds.ts";
@@ -135,6 +136,7 @@ import type {
   RecoverReview,
   RecoverSigned,
   SeatListInput,
+  SeatListServer,
   SeatListVerdict,
   ServerSeatList,
   SignedAuthority,
@@ -240,6 +242,12 @@ export interface StoredPublish {
    * before the group is created, so a repeated create names the same one.
    */
   group?: { supersedes: string; generation: number };
+  /**
+   * Signed with other channels of a Protected server in one approval. Its
+   * PUTs say so (`X-Protected-Server`), and carry the reason the owner gave
+   * for the people it leaves out, whichever flow or session sends them.
+   */
+  server?: { reason: string | null };
 }
 
 /**
@@ -452,6 +460,18 @@ function reasonHeader(reason: string | null): TextApiHeaders | undefined {
   return reason === null ? undefined : { "X-Audit-Log-Reason": reason };
 }
 
+/** The headers of a seat PUT; a server batch's own reason goes first. */
+function seatHeaders(
+  entry: StoredPublish,
+  reason: string | null,
+): TextApiHeaders | undefined {
+  if (entry.server === undefined) return reasonHeader(reason);
+  return {
+    "X-Audit-Log-Reason": entry.server.reason ?? reason ?? "",
+    "X-Protected-Server": "1",
+  };
+}
+
 /** Where a stored publish lives: the flow context, or `{ port, key }`. */
 type StoreAt = Pick<Ctx, "port" | "key">;
 
@@ -482,6 +502,14 @@ function readStored(ctx: StoreAt): StoredPublish | "corrupt" | null {
       ...(v.recovery === true ? { recovery: true as const } : {}),
       ...(v.history === "visible" || v.history === "hidden"
         ? { history: v.history }
+        : {}),
+      ...(isRecord(v.server)
+        ? {
+            server: {
+              reason:
+                typeof v.server.reason === "string" ? v.server.reason : null,
+            },
+          }
         : {}),
       ...(v.flow === "recover" ? recoveryFields(v) : {}),
     };
@@ -728,6 +756,29 @@ async function pinIdentity(ctx: Ctx, userId: string, deviceId: string) {
   }
 }
 
+/** How long an owner's action waits to learn a first list's server. */
+const SERVER_KNOWN_WAITS = 20;
+const SERVER_KNOWN_WAIT_MS = 500;
+
+/**
+ * `seatListServer` for a verify now. A FIRST list is not verified while the
+ * server is not known; the action then fails, and the manager's own refresh
+ * verifies the list once it is.
+ */
+async function listServer(ctx: Ctx): Promise<SeatListServer | null> {
+  for (let i = 0; ; i++) {
+    if (ctx.port.serverConflict?.(ctx.channelId) === true) {
+      throw clientFailure("server_conflict");
+    }
+    const server = ctx.port.seatListServer?.(ctx.channelId) ?? null;
+    if (server !== "not_yet") return server;
+    const held = ctx.ops.stateOf(ctx.channelId)?.native?.seat_list ?? null;
+    if (held !== null) return null;
+    if (i >= SERVER_KNOWN_WAITS) throw clientFailure("server_not_known");
+    await pause(ctx, SERVER_KNOWN_WAIT_MS);
+  }
+}
+
 /**
  * `_seat_list_verify` with the snapshot's `as_of_*` (never dropped). Catch
  * up first when the held group is behind the snapshot (design 4.4 step 0);
@@ -760,6 +811,7 @@ async function verifyList(
     asOfEpoch,
     asOfGroupId,
     asOfGeneration,
+    ...(await listServer(ctx)),
   };
   let caughtUp = catchUp === "never";
   let pinned = false;
@@ -1017,7 +1069,7 @@ async function publishSeats(
       "PUT",
       `/channels/${ctx.channelId}/seats`,
       dataSeatList(signed, entry.handover),
-      reasonHeader(reason),
+      seatHeaders(entry, reason),
     );
     const step = publishStep(answer, { op: "seats", failures });
     if (step.kind === "resend") {
@@ -1386,6 +1438,12 @@ function validProtectOpts(opts: unknown): boolean {
 function bodyLine(body: string, key: string): string | null {
   const lines = body.split("\n").filter((l) => l.startsWith(`${key}:`));
   return lines.length === 1 ? lines[0].slice(key.length + 1) : null;
+}
+
+/** The people a signed list names, by its own body; null: not readable. */
+export function signedSeats(list: { body: string }): string[] | null {
+  const line = bodyLine(list.body, "seats");
+  return line === null || line === "" ? null : line.split(",");
 }
 
 /** Whether a signed body seats `userId` and nobody else. */
@@ -2158,37 +2216,245 @@ export async function setSeats(
       snap.asOfGroupId,
       snap.asOfGeneration,
     );
-    const unique = [...new Set(seats)];
-    const raw = await port.invoke("e2ee_text_seat_list_sign", {
-      channelId,
-      userId: port.selfUserId,
-      seats: unique,
-      deviceCap,
-      serverList: { version: snap.list.version, body: snap.list.body },
-      format: nextFormat(port, snap.list),
-      authority: null,
-      recovery: false,
-      ...historySignArgs({ kind: "plain" }),
-      channelName: ctx.channelName,
-      displayNames: port.displayNames(unique),
-    });
-    const signed = parseSigned(raw);
-    if (
-      signed === null ||
-      signed.version !== snap.list.version + 1 ||
-      !isOwn(ctx, signed)
-    ) {
-      throw clientFailure("publish_refused");
-    }
-    const entry: StoredPublish = {
-      v: 1,
-      op: "seats",
-      signed,
-      answer: "unsent",
-    };
-    persist(ctx, entry);
-    await publishSeats(ctx, entry, sentReason);
+    await signSeats(ctx, snap.list, seats, deviceCap, sentReason);
   });
+}
+
+/** Sign the next list over the verified `list`, store it and publish it. */
+async function signSeats(
+  ctx: Ctx,
+  list: ServerList,
+  seats: string[],
+  deviceCap: number,
+  reason: string | null,
+): Promise<void> {
+  const { port, channelId } = ctx;
+  const unique = [...new Set(seats)];
+  const raw = await port.invoke("e2ee_text_seat_list_sign", {
+    channelId,
+    userId: port.selfUserId,
+    seats: unique,
+    deviceCap,
+    serverList: { version: list.version, body: list.body },
+    format: nextFormat(port, list),
+    authority: null,
+    recovery: false,
+    ...historySignArgs({ kind: "plain" }),
+    channelName: ctx.channelName,
+    displayNames: port.displayNames(unique),
+  });
+  const signed = parseSigned(raw);
+  if (
+    signed === null ||
+    signed.version !== list.version + 1 ||
+    !isOwn(ctx, signed)
+  ) {
+    throw clientFailure("publish_refused");
+  }
+  const entry: StoredPublish = {
+    v: 1,
+    op: "seats",
+    signed,
+    answer: "unsent",
+  };
+  persist(ctx, entry);
+  await publishSeats(ctx, entry, reason);
+}
+
+// ---------------------------------------------------------------------------
+// Many channels of a Protected server in one approval
+// ---------------------------------------------------------------------------
+
+/** What the next list of a channel is signed over. */
+export interface BatchBase {
+  /** Exactly the list the server serves, verified and held here. */
+  list: { version: number; body: string };
+  seats: string[];
+  /** The served snapshot: whom the server released. */
+  snapshot: Record<string, unknown>;
+}
+
+/**
+ * One channel while a batch holds it: no other owner flow can sign for it
+ * between the reading and the storing, dialogs included.
+ */
+export interface BatchChannel {
+  readonly channelId: string;
+  /**
+   * Settles what is stored for the channel, then reads and verifies.
+   * `reason`: see `giveReason`.
+   */
+  base(reason?: string | null): Promise<BatchBase>;
+  /** A list that only leaves people out: signed without a dialog. */
+  leaveOut(seats: string[]): Promise<void>;
+  /** Stores a signed list. Throws, and nothing may be sent, if it can't. */
+  store(signed: SignedSeatList, over: BatchBase, opts: BatchStore): void;
+  /**
+   * Sends the stored list and follows it; rejects while unanswered.
+   * `reason`: see `giveReason`.
+   */
+  sendStored(reason?: string | null): Promise<void>;
+}
+
+export interface BatchStore {
+  ownerDevices: boolean;
+  reason: string | null;
+}
+
+/** Transient answers one call waits out; then the list stays stored. */
+export const BATCH_RETRY_BUDGET = 4;
+
+/**
+ * Runs `fn` with every one of the channels held that no other owner flow
+ * has; `busy` names the others.
+ */
+export async function withBatchChannels<T>(
+  ops: GroupOps,
+  port: ProtectedTextPort,
+  channelIds: readonly string[],
+  fn: (held: BatchChannel[], busy: string[]) => Promise<T>,
+): Promise<T> {
+  const mine: string[] = [];
+  const held: BatchChannel[] = [];
+  const busy: string[] = [];
+  try {
+    for (const channelId of new Set(channelIds)) {
+      const key = publishStoreKey(port.selfUserId, channelId);
+      const info = port.channelInfo(channelId);
+      if (running.has(key) || !info || info.serverOwnerId === null) {
+        busy.push(channelId);
+        continue;
+      }
+      running.add(key);
+      mine.push(key);
+      held.push(
+        batchChannel({
+          ops,
+          port,
+          channelId,
+          key,
+          serverOwnerId: info.serverOwnerId,
+          channelName: info.name,
+          signal: new AbortController().signal,
+          retryBudget: BATCH_RETRY_BUDGET,
+        }),
+      );
+    }
+    return await fn(held, busy);
+  } finally {
+    for (const key of mine) running.delete(key);
+  }
+}
+
+/**
+ * A stored list the server wants a reason for takes the one given now. One of
+ * a server batch keeps it, whatever the list was signed for: nobody else can
+ * give it a reason, and a restart must not lose it. Any other gets it for this
+ * time only, as `carriesReason` allows. Answers what to send along.
+ */
+function giveReason(ctx: Ctx, reason: string | null): string | null {
+  const stored = reason === null ? null : readStored(ctx);
+  if (
+    stored === null ||
+    stored === "corrupt" ||
+    stored.reasonRequired !== true
+  ) {
+    return null;
+  }
+  if (stored.server !== undefined) {
+    persist(ctx, { ...stored, server: { reason } });
+  }
+  return carriesReason(stored) ? reason : null;
+}
+
+function batchChannel(ctx: Ctx): BatchChannel {
+  const read = async (): Promise<
+    BatchBase & { full: ServerList; cap: number }
+  > => {
+    const snap = await readSeats(ctx);
+    if (snap.list === null) throw clientFailure("not_protected");
+    const verdict = await verifyList(
+      ctx,
+      snap.list,
+      snap.asOfEpoch,
+      snap.asOfGroupId,
+      snap.asOfGeneration,
+    );
+    return {
+      list: { version: snap.list.version, body: snap.list.body },
+      seats: verdict.seats,
+      snapshot: snap.body,
+      full: snap.list,
+      cap: verdict.device_cap,
+    };
+  };
+  const failing = <T>(run: () => Promise<T>): Promise<T> =>
+    run().catch((e: unknown) => {
+      throw toFailure(e);
+    });
+  return {
+    channelId: ctx.channelId,
+    base: (reason = null) =>
+      failing(async () => {
+        await resumeStored(ctx, giveReason(ctx, reason));
+        assertSignAllowed(ctx);
+        return read();
+      }),
+    leaveOut: (seats) =>
+      failing(async () => {
+        assertSignAllowed(ctx);
+        const now = await read();
+        const keep = new Set(seats);
+        await signSeats(
+          ctx,
+          now.full,
+          now.seats.filter((id) => keep.has(id)),
+          now.cap,
+          null,
+        );
+      }),
+    store: (raw, over, opts) => {
+      const signed = parseSigned(raw);
+      if (
+        signed === null ||
+        signed.version !== over.list.version + 1 ||
+        !isOwn(ctx, signed)
+      ) {
+        throw clientFailure("publish_refused");
+      }
+      storeBeforeSending(
+        ctx,
+        {
+          v: 1,
+          op: "seats",
+          signed,
+          ...(opts.ownerDevices ? { ownerDevices: true as const } : {}),
+          server: { reason: opts.reason },
+          answer: "unsent",
+        },
+        null,
+      );
+    },
+    sendStored: (reason = null) =>
+      failing(async () => {
+        const given = giveReason(ctx, reason);
+        const entry = readStored(ctx);
+        if (entry === null || entry === "corrupt") return;
+        await resolveStoredSeats(ctx, entry, given);
+      }),
+  };
+}
+
+/** Whether a list a batch signed for the channel is still on its way. */
+export function batchListStored(
+  port: ProtectedTextPort,
+  channelId: string,
+): boolean {
+  const e = readStored({
+    port,
+    key: publishStoreKey(port.selfUserId, channelId),
+  });
+  return e !== null && e !== "corrupt" && e.server !== undefined;
 }
 
 /**
@@ -3891,13 +4157,7 @@ async function readPeople(
         typeof v.display_name === "string" && v.display_name !== ""
           ? v.display_name
           : v.username,
-      // Without the discriminator it is not unique, so not sent as if it were
-      username:
-        v.username !== "" &&
-        typeof v.discriminator === "string" &&
-        v.discriminator !== ""
-          ? `${v.username}#${v.discriminator}`
-          : null,
+      username: accountUsername(v.username, v.discriminator),
     });
   };
   const read = async (path: string): Promise<unknown> => {

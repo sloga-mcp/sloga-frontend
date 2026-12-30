@@ -1,6 +1,12 @@
 /// <reference lib="webworker" />
 import { cleanupOutdatedCaches, precacheAndRoute } from "workbox-precaching";
 
+import {
+  PUSH_FALLBACK_BODY,
+  parsePush,
+  seatRequestNotification,
+} from "./pushPayload.ts";
+
 declare let self: ServiceWorkerGlobalScope;
 
 interface ChannelPartial {
@@ -11,11 +17,11 @@ interface ChannelPartial {
 interface StoatPushNotification {
   title?: string;
   author?: string;
-  body: string;
+  body?: string;
   icon?: string;
   channel?: ChannelPartial;
   url?: string;
-  /** Calendar pushes (invited / cancelled / reminder) carry ids, not a url. */
+  /** Calendar pushes and seat requests carry ids, not a url. */
   kind?: string;
   event_id?: string;
   server_id?: string;
@@ -37,7 +43,11 @@ self.addEventListener("push", (event) => {
   if (!event.data) return;
   const payload = event.data.text();
 
-  const notification: StoatPushNotification = JSON.parse(payload);
+  const notification = parsePush<StoatPushNotification>(payload);
+  Object.assign(
+    notification,
+    seatRequestNotification(notification, self.registration.scope),
+  );
 
   if (!notification.title) {
     if (notification.channel) {
@@ -67,7 +77,7 @@ self.addEventListener("push", (event) => {
   event.waitUntil(
     self.registration.showNotification(notification.title || "Sloga", {
       icon: notification.icon,
-      body: notification.body,
+      body: notification.body ?? PUSH_FALLBACK_BODY,
       data: notification.url,
     }),
   );
