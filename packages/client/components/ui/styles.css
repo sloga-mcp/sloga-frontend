@@ -141,6 +141,16 @@ html[data-applock] body > :not([data-applock-keep]) { visibility: hidden !import
 }
 
 /*
+ * A layer that fills the window and lets clicks through (the emoji, GIF and
+ * sticker window's). It must not cancel the caption region of the title bar
+ * underneath; what is drawn on it stays no-drag. `initial`: see below.
+ */
+#floating [data-click-through] {
+  -webkit-app-region: initial;
+  app-region: initial;
+}
+
+/*
  * Main's own title bar (MainTitleBar) with a modal open. A modal scrim
  * covers the whole window, bar included, but paints below the bar (998 vs
  * 999), so the bar's buttons stay the click target. Left no-drag by the rule

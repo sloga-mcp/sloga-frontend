@@ -21,6 +21,37 @@ function between(source: string, from: string, to: string) {
   return source.slice(start, end);
 }
 
+describe("media picker over a call", () => {
+  const layer = (name: string) =>
+    Number(new RegExp(`const ${name} = (\\d+);`).exec(PICKER)?.[1]);
+
+  it("is drawn above the call window", () => {
+    const card = read("../../../voice/callCard/VoiceCallCard.tsx");
+    const float = between(card, 'const Float = styled("div", {', "variants:");
+    const call = Number(/zIndex: (\d+),/.exec(float)?.[1]);
+    assert.ok(call > 0);
+    assert.ok(layer("LAYER_OVER_CALL") > call);
+    assert.ok(layer("LAYER_OVER_SETTINGS") > 100);
+  });
+
+  it("sets the layer on the fading element, not inside it", () => {
+    const motion = between(PICKER, "<Motion", "<Picker");
+    assert.match(motion, /"z-index": props\.emojiOnly/);
+    assert.match(motion, /"pointer-events": "none"/);
+    // Without this no window could be moved while the picker is open
+    assert.match(motion, /data-click-through/);
+    assert.match(
+      read("../../../../../styles.css"),
+      /#floating \[data-click-through\] \{\s*-webkit-app-region: initial;\s*app-region: initial;/,
+    );
+    assert.equal(PICKER.match(/"z-index":/g)?.length, 1);
+    assert.match(
+      between(PICKER, 'const Base = styled("div", {', "});"),
+      /pointerEvents: "auto"/,
+    );
+  });
+});
+
 describe("media picker after a pick", () => {
   it("sends the GIF or sticker, then closes", () => {
     assert.match(

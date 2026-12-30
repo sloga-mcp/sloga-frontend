@@ -65,6 +65,12 @@ interface Props {
   emojiOnly?: boolean;
 }
 
+/** Above the call window (`Float` in `VoiceCallCard.tsx`, z-index 10) */
+const LAYER_OVER_CALL = 11;
+
+/** Above the settings overlay (z-index 100) as well */
+const LAYER_OVER_SETTINGS = 101;
+
 type PickerContext = {
   onMessage: (content: string) => void;
   onTextReplacement: (node: string) => void;
@@ -128,6 +134,19 @@ export function CompositionMediaPicker(props: Props) {
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               transition={{ duration: 0.2, easing: [0.87, 0, 0.13, 1] }}
+              // The layer goes on this element, not on the picker inside it:
+              // while the fade runs, the picker cannot rise above what this
+              // element is under. Fills the window, so the picker is placed
+              // as before; clicks beside the picker go through.
+              data-click-through
+              style={{
+                position: "fixed",
+                inset: 0,
+                "pointer-events": "none",
+                "z-index": props.emojiOnly
+                  ? LAYER_OVER_SETTINGS
+                  : LAYER_OVER_CALL,
+              }}
             >
               <Picker
                 anchor={() => altRef || anchor()}
@@ -195,7 +214,6 @@ function Picker(
               top: `${position.y ?? 0}px`,
               left: `${position.x ?? 0}px`,
             }),
-        ...(props.emojiOnly ? { "z-index": 101 } : {}),
       }}
     >
       <Container>
@@ -250,6 +268,7 @@ const Base = styled("div", {
     height: "400px",
     maxWidth: "100%",
     maxHeight: "calc(100% - 72px)",
+    pointerEvents: "auto",
   },
 });
 
