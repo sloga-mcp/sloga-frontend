@@ -8,6 +8,7 @@ import { CONFIGURATION } from "@revolt/common";
 import { ALLOWED_IMAGE_TYPES } from "@revolt/state/stores/Draft";
 import { Ripple, typography } from "@revolt/ui/components/design";
 import { OverflowingText, iconSize } from "@revolt/ui/components/utils";
+import { Symbol } from "@revolt/ui/components/utils/Symbol";
 import type { ZipJob } from "@revolt/ui/components/utils/files/zipProgress";
 
 import MdAdd from "@material-design-icons/svg/outlined/add.svg?component-solid";
@@ -52,6 +53,11 @@ interface Props {
    * Folders being zipped, shown as placeholders until their zip is attached
    */
   zipping?: ZipJob[];
+
+  /**
+   * Said under the files, about what happens to them once sent
+   */
+  notice?: string;
 
   /**
    * Remove file by ID
@@ -242,6 +248,14 @@ export function FileCarousel(props: Props) {
             )}
           </Show>
         </div>
+        <Show when={props.notice}>
+          {(notice) => (
+            <Notice role="status">
+              <Symbol size={16}>schedule</Symbol>
+              <span>{notice()}</span>
+            </Notice>
+          )}
+        </Show>
       </Container>
     </Show>
   );
@@ -450,6 +464,19 @@ const FileName = styled("span", {
 const Size = styled("span", {
   base: {
     ...typography.raw({ class: "label", size: "small" }),
+  },
+});
+
+/**
+ * Line under the files
+ */
+const Notice = styled("div", {
+  base: {
+    display: "flex",
+    alignItems: "center",
+    gap: "var(--gap-sm)",
+
+    ...typography.raw({ class: "label" }),
   },
 });
 
