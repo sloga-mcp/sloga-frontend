@@ -4807,6 +4807,10 @@ msgid "Keep encrypted"
 msgstr "Mantenha criptografado"
 
 #: components/auth/src/flows/FlowLogin.tsx
+msgid "Google sign-in only works in a browser. If you signed up with Google, press Reset password to add a password, then sign in here with your email."
+msgstr "O login com o Google só funciona no navegador. Se você criou sua conta com o Google, toque em Redefinir senha para adicionar uma senha e depois entre aqui com seu e-mail."
+
+#: components/auth/src/flows/FlowLogin.tsx
 msgid "Keep me logged in"
 msgstr "Mantenha-me conectado"
 

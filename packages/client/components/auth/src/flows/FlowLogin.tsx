@@ -39,9 +39,11 @@ import { useState } from "@revolt/state";
 import { styled } from "styled-system/jsx";
 import { FlowTitle } from "./Flow";
 import { Fields, Form, FormError } from "./Form";
+import { isAppShell } from "./InviteLanding";
 import hopOnSloga from "./hop-on-sloga.mp4";
 import { usePasskeySession } from "./passkeySession";
 import { passkeyRecoveryOffered, sessionFailureLine } from "./passkeySignup";
+import { googleSignInOffered } from "./pendingInvite";
 
 /**
  * Outcome of checking a referral code against the server
@@ -330,26 +332,31 @@ function ChooseUsername() {
 }
 
 /**
- * Whether the server offers Google OAuth login.
- *
- * Hidden inside the Tauri/Capacitor webviews: Google rejects OAuth from
- * embedded webviews (disallowed_useragent), so the button is web-only
- * until a deep-link flow exists.
+ * What the login form shows about Google sign-in: the button, the note for
+ * the apps (where it cannot work), or nothing
  */
-async function fetchOauthGoogleEnabled() {
-  const win = window as {
-    __TAURI__?: unknown;
-    Capacitor?: { isNativePlatform?: () => boolean };
-  };
-  if (win.__TAURI__ || win.Capacitor?.isNativePlatform?.()) return false;
+type GoogleSignIn = "offer" | "app" | "off";
+
+/**
+ * Decide what the login form shows about Google sign-in. Nothing unless the
+ * server has it turned on.
+ *
+ * The button is for browsers only. Google refuses sign-in from embedded
+ * webviews (disallowed_useragent), and the Electron app hands the page to the
+ * system browser, which then signs in there and never in the app. The iPhone
+ * app shows neither the button nor the note.
+ */
+async function fetchGoogleSignIn(): Promise<GoogleSignIn> {
+  if (Capacitor.getPlatform() === "ios") return "off";
 
   try {
     const response = await fetch(`${CONFIGURATION.DEFAULT_API_URL}/`);
-    const config = await response.json();
-    return Boolean(config?.features?.oauth_google);
+    if (!googleSignInOffered(false, await response.json())) return "off";
   } catch {
-    return false;
+    return "off";
   }
+
+  return isAppShell() ? "app" : "offer";
 }
 
 /**
@@ -405,7 +412,7 @@ export default function FlowLogin() {
   const passkeySession = usePasskeySession();
 
   const [keepLoggedIn, setKeepLoggedIn] = createSignal(true);
-  const [oauthGoogle] = createResource(fetchOauthGoogleEnabled);
+  const [googleSignIn] = createResource(fetchGoogleSignIn);
   const [passkeySignIn] = createResource(fetchPasskeySignIn);
   const [passkeyRecovery] = createResource(fetchPasskeyRecovery);
 
@@ -658,7 +665,16 @@ export default function FlowLogin() {
                     </a>
                   </Row>
                 </Show>
-                <Show when={oauthGoogle()}>
+                <Show when={googleSignIn() === "app"}>
+                  <Text class="label" size="small">
+                    <Trans>
+                      Google sign-in only works in a browser. If you signed up
+                      with Google, press Reset password to add a password, then
+                      sign in here with your email.
+                    </Trans>
+                  </Text>
+                </Show>
+                <Show when={googleSignIn() === "offer"}>
                   <Row align justify>
                     <Button
                       size="md"

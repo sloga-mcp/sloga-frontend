@@ -28,7 +28,7 @@ import { googleSignInOffered, pendingInviteCode } from "./pendingInvite";
  */
 async function fetchGoogleSignInOffered(): Promise<boolean> {
   // Checked first so the desktop and phone apps never make the request
-  const nativeShell = isNativeShell();
+  const nativeShell = isAppShell();
   if (nativeShell) return false;
 
   try {
@@ -204,7 +204,7 @@ export function PendingInviteCard() {
  * The Electron app only exposes `window.slogaShell`, which `isNativeShell()`
  * does not look for, so it is checked here as well.
  */
-function isAppShell(): boolean {
+export function isAppShell(): boolean {
   return isNativeShell() || "slogaShell" in window;
 }
 
