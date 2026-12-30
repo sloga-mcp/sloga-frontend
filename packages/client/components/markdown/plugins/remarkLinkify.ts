@@ -1,10 +1,7 @@
-import LinkifyIt from "linkify-it";
 import { Plugin } from "unified";
 import { visit } from "unist-util-visit";
 
-const linkify = new LinkifyIt({
-  fuzzyLink: false,
-});
+import { linkify } from "../plainLinks";
 
 export const remarkLinkify: Plugin = () => (tree) => {
   visit(
