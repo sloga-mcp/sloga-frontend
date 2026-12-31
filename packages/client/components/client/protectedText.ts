@@ -540,6 +540,22 @@ const WALK_COMMITS_KEPT = 2_100;
 export const PROOF_WALK_WAIT_MS = 15_000;
 export const PROOF_WALK_WAIT_MAX_MS = 10 * 60_000;
 
+/**
+ * S4: how long a walk waits out a 429 of the server. Told to wait longer, it
+ * ends and is taken up later: the rows and other walks wait for it meanwhile.
+ */
+export const WALK_LIMITED_WAIT_MAX_MS = 15_000;
+
+/**
+ * Markers of a row native stopped at for want of its key, before any check
+ * that only a live message gets.
+ */
+const NO_KEY_MARKERS: readonly ProtectedMarkerKind[] = [
+  "sent_before_join",
+  "unknown_key",
+  "decrypt_failed",
+];
+
 /** S4: walks of other requests one walk request sits out before it defers. */
 const WALK_JOIN_ROUNDS = 8;
 
@@ -1213,7 +1229,7 @@ interface LinkAsk {
 
 /** What one history walk came to. */
 interface WalkSeen {
-  /** `group:epoch` of every holder it asked about. */
+  /** `group:epoch` of every holder it asked about, in its order: downwards. */
   epochs: Set<string>;
   /**
    * `group:epoch:user`: whose messages of that epoch can prove nothing new.
@@ -2001,6 +2017,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       this.#background(this.#intervalLoop(rec, ctl.signal));
     }
     this.#askForLink(rec, "open");
+    this.#walkForAuthor(rec);
     // Opening is the manual retry of a stalled join (design 9.1 6d); the
     // re-broadcast backoff restarts with it (S2-D28). FXF: so is the 6c
     // red ("try opening the channel again"): its budget starts over.
@@ -3671,8 +3688,14 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       if (rec && rec.floorMarker !== null) this.#placeFloor(rec, row);
       if (rec) this.#walkForAuthor(rec, row);
     }
-    // A late history result never overwrites a live one.
-    if (!live && this.#viewLive.has(row.id)) return;
+    // A late history result never overwrites a live one, unless that one only
+    // lacked the key and this one opened the row.
+    if (!live && this.#viewLive.has(row.id)) {
+      if (view.status !== "ok" || !this.#lacksKey(this.#views.get(row.id))) {
+        return;
+      }
+      this.#viewLive.delete(row.id);
+    }
     if (live || (own && view.status === "ok")) this.#viewLive.add(row.id);
     // S4: a row the walk could not settle is never a final view; it is
     // decrypted again when a walk result arrives (`#rerunPending`).
@@ -9179,7 +9202,9 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       const n = await this.#invoke("e2ee_text_state", { channelId: rec.id });
       this.#report(rec.id, n.group_id, n.generation, "state");
       if (rec.native?.group_id !== n.group_id) rec.walkCommits.clear();
+      const was = rec.native;
       rec.native = n;
+      this.#redecryptReached(rec, was);
       rec.stateReads += 1;
       if (!this.#signerUnknown(rec)) rec.signerAsked = false;
       this.#endStateWait(rec);
@@ -10391,7 +10416,8 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
 
   /**
    * A GET of a walk. The server's limit is shared with this person's own
-   * commits, so a 429 is waited out, once; a second one ends the walk.
+   * commits, so a 429 is waited out, once. A second one ends the walk, and so
+   * does a wait longer than `WALK_LIMITED_WAIT_MAX_MS`.
    */
   async #walkGet(
     signal: AbortSignal,
@@ -10400,6 +10426,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     const r = await this.#api("GET", path);
     if (r === null || r.status !== 429) return r;
     const wait = retryAfterMs(r) ?? publishBackoffMs(0);
+    if (wait > WALK_LIMITED_WAIT_MAX_MS) return r;
     return (await this.#historyWait(signal, wait)) ? this.#api("GET", path) : r;
   }
 
@@ -10564,6 +10591,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
           end.floor === null
             ? null
             : { groupId: end.floor.group_id, epoch: end.floor.epoch },
+          seen,
         );
       }
     }
@@ -10708,12 +10736,14 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
    * be the proof, walk once more: older pages open that way, one after the
    * other. After a walk that brought nothing the next one waits, longer each
    * time (`PROOF_WALK_WAIT_MS`); the row is found again when that is over.
-   * `only`: look at this one row.
+   * Only while the channel is open: opening it looks again. `only`: look at
+   * this one row.
    */
   #walkForAuthor(rec: ChannelRec, only?: ProtectedMessageRow): void {
     const seen = rec.walkSeen;
     const floor = rec.walkFloor;
     if (seen === null || floor === null || rec.walk !== null) return;
+    if (rec.openCtl === null) return;
     if (this.#disposed || rec.stripped || !this.#historyRuns()) return;
     for (const row of only ? [only] : this.#rows.values()) {
       const e = row.encrypted;
@@ -10781,8 +10811,9 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
    * timeline marker. There is one per channel; a later stop replaces it
    * only when it is lower (another group, or a lower epoch of the same
    * one) or gives another reason for the same floor. A loud one is replaced
-   * by one that is not loud only when that is really lower: the server could
-   * otherwise take the link it was caught with away again. A stop this build
+   * by one that is not loud only when that walk passed it on its way down:
+   * the server could otherwise take the link it was caught with away again,
+   * and a walk that started below knows nothing about it. A stop this build
    * does not know is passed on as it came and reads loud (L1s
    * `historyFloorNotice`). Where and when the marker is raised is
    * `#placeFloor`'s (R-W4-32).
@@ -10791,6 +10822,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     rec: ChannelRec,
     stop: HistoryStop,
     reported: { groupId: string; epoch: number } | null,
+    seen: WalkSeen,
   ): void {
     const native = rec.native === null ? null : this.#floorOf(rec.native);
     const floor =
@@ -10828,7 +10860,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       last !== null &&
       !loud &&
       historyFloorNotice(last.stop).tone === "loud" &&
-      !this.#floorBelow(rec, floor, last)
+      !this.#passed(seen, last, floor)
     ) {
       return;
     }
@@ -10836,17 +10868,15 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     this.#placeFloor(rec);
   }
 
-  /**
-   * Floor `a` is known to be lower than `b`: a lower epoch of its group, or
-   * in a predecessor while `b` is in the held group.
-   */
-  #floorBelow(
-    rec: ChannelRec,
-    a: { groupId: string; epoch: number },
-    b: { groupId: string; epoch: number },
+  /** A walk came through the floor `from` and ended at the lower one `to`. */
+  #passed(
+    seen: WalkSeen,
+    from: { groupId: string; epoch: number },
+    to: { groupId: string; epoch: number },
   ): boolean {
-    if (a.groupId === b.groupId) return a.epoch < b.epoch;
-    return b.groupId === (rec.native?.group_id ?? null);
+    const path = [...seen.epochs];
+    const at = path.indexOf(`${from.groupId}:${from.epoch}`);
+    return at >= 0 && path.indexOf(`${to.groupId}:${to.epoch}`) > at;
   }
 
   /**
@@ -10956,10 +10986,16 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     }
   }
 
+  #lacksKey(view: ProtectedMessageView | undefined): boolean {
+    return view?.status === "marker" && NO_KEY_MARKERS.includes(view.kind);
+  }
+
   /**
    * Rows whose view is a marker for a key that was missing, and whose
-   * epoch a walk just imported: decrypt them again (never a live view:
-   * native's live-only checks ran on that one).
+   * epoch a walk just imported: decrypt them again, as rows of the history.
+   * Of the live views only those that lacked the key: native's live-only
+   * checks (a replay, a removed sender) ran on every other one, and what they
+   * said stands.
    */
   #redecryptImported(
     rec: ChannelRec,
@@ -10968,12 +11004,14 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     const got = new Set(imported.map((r) => `${r.group_id}:${r.epoch}`));
     const batch = newWalkBatch();
     for (const [id, view] of [...this.#views]) {
-      if (view.status !== "marker" || this.#viewLive.has(id)) continue;
+      if (view.status !== "marker") continue;
+      if (this.#viewLive.has(id) && !this.#lacksKey(view)) continue;
       const row = this.#rows.get(id);
       const e = row?.encrypted ?? null;
       if (!row || row.channelId !== rec.id || e === null) continue;
       if (!got.has(`${e.group_id}:${e.epoch}`)) continue;
       this.#views.delete(id);
+      this.#viewLive.delete(id);
       this.#background(this.#decryptOne(row, false, false, batch));
     }
   }
@@ -10993,6 +11031,35 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       const row = this.#rows.get(id);
       if (!row || row.channelId !== rec.id) continue;
       if (row.encrypted?.group_id !== groupId) continue;
+      this.#views.delete(id);
+      const live = this.#viewLive.has(id);
+      this.#background(this.#decryptOne(row, live, false, batch));
+    }
+  }
+
+  /**
+   * Rows of `rec` shown as `decrypt_failed` because their epoch was ahead and
+   * the catch-up did not get there: a commit waits for the person's yes to
+   * the owner's new device, or the server did not answer. Once native stands
+   * at the epoch, by whatever way, they are decrypted again, once. Native
+   * stopped at the missing key then, before any live-only check, so a live
+   * row is decrypted again as live. `was`: native's state before this one.
+   */
+  #redecryptReached(rec: ChannelRec, was: TextChannelState | null): void {
+    const top = (n: TextChannelState | null, groupId: string) =>
+      n?.state === "active" && n.group_id === groupId ? (n.epoch ?? -1) : -1;
+    const groupId = rec.native?.group_id ?? null;
+    if (groupId === null) return;
+    const from = top(was, groupId);
+    const to = top(rec.native, groupId);
+    if (to <= from) return;
+    const batch = newWalkBatch();
+    for (const [id, view] of [...this.#views]) {
+      if (view.status !== "marker" || view.kind !== "decrypt_failed") continue;
+      const row = this.#rows.get(id);
+      const e = row?.encrypted ?? null;
+      if (!row || row.channelId !== rec.id || e === null) continue;
+      if (e.group_id !== groupId || e.epoch <= from || e.epoch > to) continue;
       this.#views.delete(id);
       const live = this.#viewLive.has(id);
       this.#background(this.#decryptOne(row, live, false, batch));

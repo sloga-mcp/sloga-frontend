@@ -37,6 +37,7 @@ import {
   PROOF_WALK_WAIT_MS,
   PROTECTED_HISTORY_EPOCH_KEY_PREFIX,
   ProtectedTextManager,
+  WALK_LIMITED_WAIT_MAX_MS,
 } from "./protectedText.ts";
 import { textGroupId } from "./protectedTextIds.ts";
 import {
@@ -4327,7 +4328,7 @@ test("history: a walk that ended for a reason that is final is not made again fo
     shallow(env, 10, 1);
     env.oldest.set(G0, 10);
     const m = make(env);
-    await m.refresh(CH, "open");
+    void m.open(CH);
     await env.advance(0);
     m.decryptHistory(CH, [row(at(7_000), 7, G0, OWNER)]);
     await env.advance(0);
@@ -4348,7 +4349,7 @@ test("history: a walk that reached the start is made again for each row that can
   shallow(env, 10, 1);
   env.oldest.set(G0, 10);
   const m = make(env);
-  await m.refresh(CH, "open");
+  void m.open(CH);
   await env.advance(0);
   m.decryptHistory(CH, [
     row(at(8_000), 8, G0, OWNER),
@@ -4384,7 +4385,7 @@ test("history: a walk that reached the start is made again for each row that can
   m.dispose();
 });
 
-// Control: leave `#floorBelow` out of `#noteFloor`, or count only a loud stop
+// Control: leave `#passed` out of `#noteFloor`, or count only a loud stop
 // as one that may not be replaced by `missing`.
 test("floor marker: a loud one is not replaced by a quiet one at the same floor, only by a lower one", async () => {
   for (const [first, quiet] of [
@@ -4479,7 +4480,7 @@ async function longChannel(env: Env) {
   for (let e = 50; e >= 1; e--) env.links.push(link(G0, e));
   env.oldest.set(G0, 50);
   const m = make(env);
-  await m.refresh(CH, "open");
+  void m.open(CH);
   await env.advance(0);
   return m;
 }
@@ -4692,5 +4693,368 @@ test("history: a walk for a row that breaks off is made again after the wait", a
   await env.advance(1);
   assert.equal(walks(env), 3);
   assert.equal(env.msgViews.get(at(40_000))?.status, "ok");
+  m.dispose();
+});
+
+// Control: skip every live row in `#redecryptImported`, open a live row that
+// was refused for another reason too, or leave `#viewLive` as it is there.
+test("live rows: one that came before this device was let in opens with the key of a link; what the live checks refused stays", async () => {
+  const env = new Env();
+  beforeWelcome(env);
+  const decrypt = env.handlers.e2ee_text_decrypt;
+  assert.ok(decrypt);
+  env.handlers.e2ee_text_decrypt = (a) => {
+    if (a.messageId === at(2_500) && a.live) {
+      throw { type: "replay", cid: a.nonce, first_message_id: at(1) };
+    }
+    return decrypt(a);
+  };
+  const m = make(env);
+  void m.open(CH);
+  await env.advance(0);
+  m.onMessage(row(at(2_000), 2), true);
+  m.onMessage(row(at(2_500), 2), true);
+  await env.advance(0);
+  m.onEnvelope(envelope("W4", 4, { content_type: "mls_welcome" }));
+  await env.advance(0);
+  const before = { status: "marker", kind: "sent_before_join" };
+  const replayed = { status: "marker", kind: "replay" };
+  assert.deepEqual(env.msgViews.get(at(2_000)), before);
+  assert.deepEqual(env.msgViews.get(at(2_500)), replayed);
+  // Another device writes the links a moment later
+  env.links.push(link(G0, 4), link(G0, 3));
+  await env.advance(LINK_ASK_MS[0] * 2);
+  assert.equal(env.msgViews.get(at(2_000))?.status, "ok");
+  assert.deepEqual(env.msgViews.get(at(2_500)), replayed);
+  assert.deepEqual(
+    decryptsOf(env, at(2_000)).map((c) => c.live),
+    [true, true, false],
+  );
+  assert.deepEqual(
+    decryptsOf(env, at(2_500)).map((c) => c.live),
+    [true],
+  );
+  m.dispose();
+});
+
+// Control: drop every late history result again, or let any of them in.
+test("live rows: a late history result replaces a live view only when that one lacked the key and it opened the row", async () => {
+  const noKey = { type: "unknown_epoch", group_id: G0, epoch: 3, current: 3 };
+  const replay = { type: "replay", cid: "C", first_message_id: at(1) };
+  for (const [name, live, late, want] of [
+    ["no key, opened", noKey, null, "ok"],
+    ["replay, opened", replay, null, "replay"],
+    ["no key, refused", noKey, { type: "bad_signature" }, "decrypt_failed"],
+    ["read, refused", null, noKey, "ok"],
+  ] as const) {
+    const env = new Env();
+    env.flag = false;
+    const m = await ready(env);
+    const gate = deferred();
+    const decrypt = env.handlers.e2ee_text_decrypt;
+    assert.ok(decrypt);
+    env.handlers.e2ee_text_decrypt = async (a) => {
+      if (!a.live) await gate.promise;
+      const refused = a.live ? live : late;
+      if (refused !== null) throw refused;
+      return decrypt(a);
+    };
+    const r = row(at(3_000), 3);
+    m.onMessage(r, false);
+    m.onMessage(r, true);
+    await env.advance(0);
+    gate.resolve();
+    await env.advance(0);
+    const v = env.msgViews.get(r.id);
+    assert.equal(v?.status === "marker" ? v.kind : v?.status, want, name);
+    // And that is the view that is kept, too
+    m.onMessage(r, false);
+    await env.advance(0);
+    assert.deepEqual(env.msgViews.get(r.id), v, name);
+    m.dispose();
+  }
+});
+
+/** The commit into epoch 4 is signed for by a new device of the owner. */
+function newOwnerDevice(env: Env) {
+  const s = { confirmed: false };
+  const signer = { user_id: OWNER, device_id: "dev-owner-2" };
+  env.group = groupBody({ current_epoch: 4 });
+  env.tops.set(G0, 4);
+  env.rows.push(storedCommit(4));
+  const process = env.handlers.e2ee_text_process;
+  assert.ok(process);
+  env.handlers.e2ee_text_process = (a) => {
+    if (!s.confirmed) {
+      const n = env.state();
+      n.owner_pin = {
+        ...n.owner_pin,
+        pending_signer: { ...signer, same_user: true, verified: true },
+      } as TextChannelState["owner_pin"];
+      throw {
+        type: "owner_changed",
+        channel_id: CH,
+        signer_user_id: signer.user_id,
+        signer_device_id: signer.device_id,
+        same_user: true,
+        verified: true,
+      };
+    }
+    return process(a);
+  };
+  env.handlers.e2ee_text_decrypt = withCurrent(env);
+  env.handlers.e2ee_text_owner_confirm_change = (() => {
+    s.confirmed = true;
+    const n = env.state();
+    n.owner_pin = { ...n.owner_pin, pending_signer: null };
+    return null;
+  }) as unknown as Handlers["e2ee_text_owner_confirm_change"];
+  return s;
+}
+
+/** Native names the epoch this device stands at, not the server's. */
+function withCurrent(env: Env): Handlers["e2ee_text_decrypt"] {
+  const decrypt = env.handlers.e2ee_text_decrypt;
+  assert.ok(decrypt);
+  return (a) => {
+    env.tops.set(G0, env.state().epoch ?? 0);
+    env.oldest.set(G0, 0);
+    return decrypt(a);
+  };
+}
+
+// Control: leave `#redecryptReached` out of `#readStateDirect`.
+test("catch-up: what the owner wrote before this person's yes to the owner's new device opens after the yes, without a restart", async () => {
+  const env = new Env();
+  newOwnerDevice(env);
+  const m = make(env);
+  void m.open(CH);
+  await env.advance(0);
+  m.onMessage(row(at(4_000), 4, G0, OWNER), true);
+  m.decryptHistory(CH, [row(at(4_100), 4, G0, OWNER)]);
+  await env.advance(200_000);
+  for (const n of [4_000, 4_100]) {
+    assert.deepEqual(env.msgViews.get(at(n)), {
+      status: "marker",
+      kind: "decrypt_failed",
+    });
+  }
+  assert.equal(env.views.get(CH)?.ownerChangePending, true);
+  const tries = decryptsOf(env, at(4_000)).length;
+  assert.equal(tries, 1, "nothing is tried while the yes is missing");
+  await m.confirmOwnerChange(CH);
+  await env.advance(1_000);
+  for (const n of [4_000, 4_100]) {
+    assert.equal(env.msgViews.get(at(n))?.status, "ok", `${n}`);
+  }
+  assert.deepEqual(
+    decryptsOf(env, at(4_000)).map((c) => c.live),
+    [true, true],
+  );
+  m.dispose();
+});
+
+// Control: look at every `decrypt_failed` row at each new epoch.
+test("catch-up: a row whose catch-up failed opens when its epoch comes; one that is refused then is not tried at every epoch", async () => {
+  const env = new Env();
+  env.handlers.e2ee_text_decrypt = withCurrent(env);
+  const m = await ready(env);
+  // The server answers no catch-up: the commits come by themselves later
+  env.routes.push((method, path) =>
+    path.includes("from_epoch=") ? ok({ type: "NotFound" }, 404) : undefined,
+  );
+  const process = env.handlers.e2ee_text_process;
+  assert.ok(process);
+  env.handlers.e2ee_text_process = (a) => {
+    const out = process(a);
+    env.held.delete(`${G0}:5`);
+    return out;
+  };
+  m.onMessage(row(at(4_000), 4), true);
+  m.onMessage(row(at(5_000), 5), true);
+  await env.advance(0);
+  const failed = { status: "marker", kind: "decrypt_failed" };
+  assert.deepEqual(env.msgViews.get(at(4_000)), failed);
+  assert.deepEqual(env.msgViews.get(at(5_000)), failed);
+  for (const epoch of [4, 5, 6, 7]) {
+    m.onEnvelope(envelope(`C${epoch}`, epoch));
+    await env.advance(1_000);
+  }
+  assert.equal(env.state().epoch, 7);
+  assert.equal(env.msgViews.get(at(4_000))?.status, "ok");
+  assert.deepEqual(env.msgViews.get(at(5_000)), failed);
+  assert.equal(decryptsOf(env, at(4_000)).length, 2);
+  assert.equal(decryptsOf(env, at(5_000)).length, 2);
+  m.dispose();
+});
+
+// Control: leave the maximum out of `#walkGet`.
+test("history: a walk told by the server to wait longer than 15 seconds ends at once and is taken up later", async () => {
+  for (const [ms, waits] of [
+    [WALK_LIMITED_WAIT_MAX_MS, true],
+    [WALK_LIMITED_WAIT_MAX_MS + 1, false],
+  ] as const) {
+    const env = new Env();
+    const m = await longChannel(env);
+    let limited = 1;
+    env.routes.push((method, path) =>
+      path.includes("/history_links?") && limited-- > 0
+        ? { status: 429, resetAfterMs: ms, body: null }
+        : undefined,
+    );
+    m.decryptHistory(CH, [row(at(45_000), 45)]);
+    await env.advance(0);
+    const now = env.views.get(CH)?.historyWalk;
+    assert.equal(now, waits ? "running" : "retry_later");
+    await env.advance(WALK_LIMITED_WAIT_MAX_MS);
+    const later = env.msgViews.get(at(45_000))?.status;
+    assert.equal(later, waits ? "ok" : "pending");
+    m.walkHistory(CH);
+    await env.advance(0);
+    assert.equal(env.msgViews.get(at(45_000))?.status, "ok");
+    m.dispose();
+  }
+});
+
+// Control: leave the look at `openCtl` out of `#walkForAuthor`, or the look at
+// the rows out of `open`.
+test("history: no walk for a row while the channel is closed; opening it looks again", async () => {
+  const env = new Env();
+  const m = await longChannel(env);
+  m.decryptHistory(CH, [row(at(45_000), 45, G0, OWNER)]);
+  await env.advance(0);
+  assert.equal(walks(env), 1);
+  m.close(CH);
+  m.decryptHistory(CH, [row(at(44_000), 44)]);
+  m.onMessage(row(at(43_000), 43), false);
+  await env.advance(3_600_000);
+  assert.equal(walks(env), 1);
+  void m.open(CH);
+  await env.advance(0);
+  assert.equal(walks(env), 2);
+  assert.equal(env.msgViews.get(at(43_000))?.status, "ok");
+  // Closed while a row waits its turn: the same
+  env.proves = false;
+  m.decryptHistory(CH, [row(at(30_000), 30)]);
+  await env.advance(0);
+  assert.equal(walks(env), 3);
+  m.decryptHistory(CH, [row(at(29_000), 29)]);
+  await env.advance(0);
+  m.close(CH);
+  await env.advance(3_600_000);
+  assert.equal(walks(env), 3);
+  void m.open(CH);
+  await env.advance(0);
+  assert.equal(walks(env), 4);
+  m.dispose();
+  assert.equal(env.sleeps.length, 0);
+});
+
+// Control: compare the two floors alone, or look only whether the walk came
+// to the loud one.
+test("floor marker: a loud one stays when a walk that started below it ends quietly, and goes when one came through it", async () => {
+  const env = new Env();
+  env.stop = "conflict";
+  const m = await stopped(env, true);
+  assert.deepEqual(floors(env), [[G0, 10, "conflict"]]);
+  const again = async (id: number, epoch: number) => {
+    m.flagStripped(CH);
+    m.channelProtected(CH);
+    await m.refresh(CH, "manual");
+    await env.advance(0);
+    m.decryptHistory(CH, [row(at(id), epoch)]);
+    await env.advance(0);
+  };
+  // Native's own record is lower now, and the walk starts there
+  env.stop = "missing";
+  env.held.add(`${G0}:5`);
+  env.state().history_floor = { group_id: G0, epoch: 5, stopped: null };
+  await again(3_000, 3);
+  assert.equal(starts(env).at(-1), 5);
+  assert.deepEqual(
+    new Set(floors(env).map((f) => f[2])),
+    new Set(["conflict"]),
+  );
+  // From above, through the loud one
+  env.state().history_floor = { group_id: G0, epoch: 12, stopped: null };
+  env.held.delete(`${G0}:11`);
+  env.held.delete(`${G0}:10`);
+  env.held.delete(`${G0}:5`);
+  env.oldest.set(G0, 12);
+  for (let e = 12; e >= 6; e--) env.links.push(link(G0, e));
+  await again(2_000, 2);
+  assert.equal(starts(env).at(-1), 12);
+  assert.deepEqual(floors(env).at(-1), [G0, 5, "missing"]);
+  m.dispose();
+});
+
+test("floor marker: a loud one is replaced by the end of a walk that came through it into the group before", async () => {
+  const env = new Env();
+  const floor = { group_id: G1, epoch: 2, stopped: null };
+  env.states.set(
+    CH,
+    st({ group_id: G1, generation: 1, epoch: 6, history_floor: floor }),
+  );
+  env.group = groupBody({ group_id: G1, generation: 1, current_epoch: 6 });
+  env.seats = seatsBody({ as_of_group_id: G1, as_of_epoch: 6 });
+  env.tops.set(G0, 9);
+  env.held.clear();
+  env.stop = "invalid";
+  const m = await ready(env);
+  for (let e = 2; e <= 6; e++) env.held.add(`${G1}:${e}`);
+  m.decryptHistory(CH, [row(at(4_000), 4)]);
+  await env.advance(0);
+  assert.deepEqual(floors(env), [[G1, 2, "invalid"]]);
+  env.stop = "missing";
+  env.links.push(link(G1, 2), link(G1, 1), link(G1, 0, G0, 9), link(G0, 9));
+  m.flagStripped(CH);
+  m.channelProtected(CH);
+  await env.advance(0);
+  m.decryptHistory(CH, [row(at(4_500), 4)]);
+  await env.advance(0);
+  assert.deepEqual(floors(env).at(-1), [G0, 8, "missing"]);
+  m.dispose();
+});
+
+// Control: leave the group out of the look at native's state before.
+test("catch-up: a message of the owner's restored group opens once this device is let into it", async () => {
+  const env = new Env();
+  const m = make(env);
+  void m.open(CH);
+  await env.advance(0);
+  const decrypt = env.handlers.e2ee_text_decrypt;
+  assert.ok(decrypt);
+  env.handlers.e2ee_text_decrypt = (a) => {
+    const { group_id, epoch } = a.encrypted;
+    if (env.state().group_id === group_id) return decrypt(a);
+    throw {
+      type: "unknown_epoch",
+      group_id,
+      epoch,
+      oldest_held: null,
+      current: -1,
+      removed_self: false,
+    };
+  };
+  m.onMessage(row(at(2_000), 2, G1, OWNER), true);
+  await env.advance(0);
+  assert.deepEqual(env.msgViews.get(at(2_000)), {
+    status: "marker",
+    kind: "decrypt_failed",
+  });
+  env.group = groupBody({ group_id: G1, generation: 1, current_epoch: 2 });
+  env.seats = seatsBody({ as_of_group_id: G1, as_of_epoch: 2 });
+  env.tops.set(G1, 2);
+  env.handlers.e2ee_text_process = () => {
+    // A lower epoch than the one held in the group before
+    env.states.set(CH, st({ group_id: G1, generation: 1, epoch: 2 }));
+    env.held.add(`${G1}:2`);
+    return outcome({ kind: "welcome_joined", epoch: 2, group_id: G1 });
+  };
+  m.onEnvelope(
+    envelope("W2", 2, { content_type: "mls_welcome", group_id: G1 }),
+  );
+  await env.advance(0);
+  assert.equal(env.msgViews.get(at(2_000))?.status, "ok");
   m.dispose();
 });

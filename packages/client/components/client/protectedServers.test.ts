@@ -33,6 +33,11 @@ class Clock {
   clear = (t: unknown) => {
     this.#timers = this.#timers.filter((x) => x !== t);
   };
+  /** The device sleeps: the time goes on, and no timer does. */
+  sleep(ms: number): void {
+    this.now += ms;
+    for (const t of this.#timers) t.at += ms;
+  }
   async forward(ms: number): Promise<void> {
     const end = this.now + ms;
     for (;;) {
@@ -508,6 +513,26 @@ test("a pin conflict stays over every snapshot until native ends it", async () =
   r.store.setPinFacts(S1, { conflicts: new Map(), ownerConflict: false });
   assert.equal(r.store.snapshotOf(S1)?.conflicts.size, 0);
   assert.equal(r.store.snapshotOf(S1)?.owner_conflict, undefined);
+});
+
+// Control: keep the older timer whatever the clock says, and this fails.
+test("after the device slept, Retry and an event read at once, and once", async () => {
+  for (const ask of ["readNow", "changed"] as const) {
+    const r = rig();
+    r.store.connected();
+    await r.clock.forward(1);
+    assert.equal(r.asked.length, 1);
+    // The clock is an hour on; the timer of the next reading stood still
+    r.clock.sleep(60 * MIN);
+    r.store[ask](S1);
+    r.store[ask](S1);
+    await r.clock.forward(1);
+    assert.equal(r.asked.length, 2, ask);
+    await r.clock.forward(7 * MIN);
+    assert.equal(r.asked.length, 2, ask);
+    await r.clock.forward(MIN);
+    assert.equal(r.asked.length, 3, ask);
+  }
 });
 
 test("after dispose nothing runs", async () => {

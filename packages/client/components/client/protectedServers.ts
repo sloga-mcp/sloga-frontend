@@ -513,8 +513,14 @@ export class ServerSnapshotStore implements ServerSnapshotReader {
       e.again = true;
       return;
     }
-    const dueAt = this.#deps.now() + ms;
-    if (e.timer !== null && e.dueAt <= dueAt) return;
+    const now = this.#deps.now();
+    let dueAt = now + ms;
+    if (e.timer !== null && e.dueAt <= dueAt) {
+      if (e.dueAt > now) return;
+      // Overdue: the device slept, and the timer still has the rest to run
+      dueAt = now;
+      ms = 0;
+    }
     this.#clear(e);
     e.dueAt = dueAt;
     e.timer = this.#deps.setTimer(() => {
