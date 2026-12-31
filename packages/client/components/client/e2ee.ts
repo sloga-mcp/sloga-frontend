@@ -258,6 +258,7 @@ import {
   prefetchResume as runResumePrefetch,
   writeResumeRecord,
 } from "./mlsResumeKeep";
+import { plainCopy } from "./plainArgs";
 import { IS_OVERLAY_WINDOW, IS_POPOUT_WINDOW } from "./popout";
 import { dialogNames } from "./protectedAccountName";
 import {
@@ -2383,7 +2384,8 @@ class ElectronTransport implements NativeTransport {
         throw { type: "invalid_argument", field: "args" };
       }
     } else {
-      payload = args;
+      // The context bridge refuses the proxies a Solid store hands out
+      payload = plainCopy(args);
     }
 
     const res = (await this.#e2ee.invoke(command, payload)) as {
@@ -16288,14 +16290,18 @@ export class E2EEBridge implements E2EEAdapter {
     }
   }
 
-  /** The SDK row as the manager sees it (`?? null`, never undefined). */
+  /**
+   * The SDK row as the manager sees it (`?? null`, never undefined). The
+   * payload is a copy: the message store hands out a proxy, which the
+   * Electron shell can not take. No event changes the payload of a row.
+   */
   #protectedRow(message: Message): ProtectedMessageRow {
     return {
       id: message.id,
       channelId: message.channelId,
       authorId: message.authorId ?? "",
       nonce: message.nonce ?? null,
-      encrypted: message.encrypted ?? null,
+      encrypted: plainCopy(message.encrypted ?? null),
       blobIds: (message as { blobIds?: string[] }).blobIds ?? [],
     };
   }

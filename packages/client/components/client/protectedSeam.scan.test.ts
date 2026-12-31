@@ -63,6 +63,7 @@ import { encryptedLimit } from "../common/lib/e2eeSendLimit.ts";
 import { isChunkedSize } from "../common/lib/e2eeSizes.ts";
 import { isUnknownCommand } from "./e2eeEphemeral.ts";
 import { capacitorNativeE2EE } from "./e2eePlatform.ts";
+import { plainCopy } from "./plainArgs.ts";
 import * as Bridge from "./protectedAttachmentBridge.ts";
 import { canAttach } from "./protectedAttachmentPolicy.ts";
 import {
@@ -224,9 +225,14 @@ const SRC = readFileSync(FILE, "utf8");
  * ADDS code (`diff` removes one comment line, reworded):
  * - `E2eeCapacitorPlugin.textServerOwnerConfirm` and `.textServerSeatsSign`;
  * - `CapacitorTransport.invoke`: their two dialog routes, the same pattern.
+ *
+ * Re-pinned for the Linux app, on purpose. Against 5f3d5787... one line
+ * changes: `ElectronTransport.invoke` passes `plainCopy(args)` (and a comment
+ * says why), since the context bridge refuses a store's proxies
+ * (`plainArgs.test.ts`).
  */
 const TRANSPORT_REGION_SHA256 =
-  "5f3d578765173b65bc340f7a3ad2f39f587c4a00b205642ec73d382050ca844f";
+  "f47d12af2519ad012ebcc434813f3ddec0b4a8f2d2b9c066724a1bedd6b08429";
 
 /**
  * S7 D9 / PA-7: the text commands Android signs only after a tap on a native
@@ -975,7 +981,7 @@ test("S8: D12 gate, no Idempotency-Key, no draft-guard resolver", () => {
   // Rows map `?? null`, never undefined.
   const row = member(SRC, /\n {2}#protectedRow\(/);
   assert.match(row, /nonce: message\.nonce \?\? null/);
-  assert.match(row, /encrypted: message\.encrypted \?\? null/);
+  assert.match(row, /encrypted: plainCopy\(message\.encrypted \?\? null\)/);
   // S3: the outer file list goes with the row, `[]` when the SDK has none.
   assert.match(
     row,
@@ -1163,9 +1169,13 @@ function harness(warn: unknown[][] = []): Harness {
 }`;
   const Cls = new Function(
     "errorName",
+    "plainCopy",
     "console",
     `${stripTypeScriptTypes(ts)}\nreturn Harness;`,
-  )(String, { warn: (...a: unknown[]) => warn.push(a), error: () => {} });
+  )(String, plainCopy, {
+    warn: (...a: unknown[]) => warn.push(a),
+    error: () => {},
+  });
   return new Cls() as Harness;
 }
 
