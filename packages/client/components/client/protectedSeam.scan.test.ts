@@ -5216,3 +5216,21 @@ test("S16 run: keys are published now: a top-up while it fits, the whole set oth
   await assert.rejects(gone.port().publishKeys(), { reason: "not_registered" });
   await assert.rejects(publish(0, null), { reason: "no_keys" });
 });
+
+// Control: leave the filter out, or filter before `current()` is asked.
+test("history floor: a line that no longer holds leaves the channel's timeline, other lines stay", () => {
+  const arm = /\n {6}onHistoryFloorGone: (\(channelId\) => \{.*?\n {6}\}),\n/s;
+  const found = arm.exec(SRC);
+  assert.ok(found, "onHistoryFloorGone is handed to the manager");
+  const make = new Function("current", `return ${found[1]};`);
+  const lines = new Map([
+    ["C1", [{ kind: "history_floor" }, { kind: "new_device" }]],
+    ["C2", [{ kind: "history_floor" }]],
+  ]);
+  const self = { protectedTimelineMarkers: lines };
+  make.call(self, () => false)("C1");
+  assert.equal(lines.get("C1")?.length, 2, "nothing after the session ended");
+  make.call(self, () => true)("C1");
+  assert.deepEqual(lines.get("C1"), [{ kind: "new_device" }]);
+  assert.equal(lines.get("C2")?.length, 1);
+});

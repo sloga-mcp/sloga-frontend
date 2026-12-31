@@ -414,6 +414,22 @@ export function commitForNative(
   return out;
 }
 
+/** Keep `value` in `map`; past `max` entries the oldest ones go. */
+export function keepNewest<V>(
+  map: Map<string, V>,
+  key: string,
+  value: V,
+  max: number,
+): void {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) return;
+    map.delete(oldest);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // The walk (design 3.14.8)
 // ---------------------------------------------------------------------------
@@ -450,7 +466,18 @@ export interface WalkPorts {
 
 export type WalkEnd =
   | { kind: "anchored" }
-  | { kind: "stopped"; stop: HistoryStop; floor: HistoryEpochRef | null }
+  | {
+      kind: "stopped";
+      stop: HistoryStop;
+      /** The bottom of the held run the walk ended in. */
+      floor: HistoryEpochRef | null;
+      /**
+       * The last holder native was asked about. For `missing` it is the one
+       * without a link, and for `genesis` the channel's first epoch; both can
+       * lie far below `floor`, since native keeps nothing without proof.
+       */
+      holder: HistoryEpochRef;
+    }
   | {
       kind: "retry_later";
       reason: "unanchored" | "transport" | "pin" | "argument";
@@ -897,7 +924,12 @@ async function walkFrom(
           epoch: last.holder_epoch,
         });
       }
-      return { kind: "stopped", stop: out.stopped, floor: out.floor };
+      return {
+        kind: "stopped",
+        stop: out.stopped,
+        floor: out.floor,
+        holder: { group_id: last.holder_group_id, epoch: last.holder_epoch },
+      };
     }
     if (!out.need_more) return { kind: "anchored" };
 
@@ -935,8 +967,9 @@ async function walkFrom(
  * the missing one, with a sealed history key). Never rejects.
  *
  * - `anchored`: the walk met a held epoch and native verified the join.
- * - `stopped`: native stopped at `floor` for `stop`. A stop value this build
- *   does not know is passed on as it came; render it as a stop.
+ * - `stopped`: native stopped at `floor` for `stop`; `holder` is the last one
+ *   it was asked about. A stop value this build does not know is passed on as
+ *   it came; render it as a stop.
  * - `retry_later`: nothing final. `unanchored` (session caps), `transport`
  *   (a fetch or the bridge failed), `pin` (an identity pin is still owed:
  *   the pin step failed, native asked for the same device twice, or one

@@ -23,6 +23,7 @@ import {
   WALK_MAX_START_BUMPS,
   commitForNative,
   isMissingCommandError,
+  keepNewest,
   pickProbes,
   runWalk,
   walkTrigger,
@@ -783,6 +784,7 @@ test("runWalk: stops on missing with an empty-candidate step", async () => {
     kind: "stopped",
     stop: "missing",
     floor: { group_id: G, epoch: 15 },
+    holder: { group_id: G, epoch: 15 },
   });
   const steps = w.calls.flatMap((c) => c.steps);
   assert.equal(steps.at(-1)?.holder_epoch, 15);
@@ -812,6 +814,7 @@ test("runWalk: stops on hidden", async () => {
     kind: "stopped",
     stop: "hidden",
     floor: { group_id: G, epoch: 18 },
+    holder: { group_id: G, epoch: 1 },
   });
   assert.equal(w.calls.length, 1);
 });
@@ -828,6 +831,7 @@ test("runWalk: stops on conflict", async () => {
     kind: "stopped",
     stop: "conflict",
     floor: { group_id: G, epoch: 15 },
+    holder: { group_id: G, epoch: 15 },
   });
   assert.equal(w.calls.length, 3, "the walk ends with the stop");
 });
@@ -843,6 +847,7 @@ test("runWalk: genesis at holder epoch 0 is a stop, with no commits sent", async
     kind: "stopped",
     stop: "genesis",
     floor: { group_id: G, epoch: 0 },
+    holder: { group_id: G, epoch: 0 },
   });
   const steps = w.calls.flatMap((c) => c.steps);
   assert.deepEqual(
@@ -877,6 +882,7 @@ test("runWalk: a stop this build does not know is a stop, never anchored", async
     kind: "stopped",
     stop: "frozen",
     floor: { group_id: G, epoch: 19 },
+    holder: { group_id: G, epoch: 1 },
   });
   assert.deepEqual(
     w.logs.map((l) => [l.level, l.msg]),
@@ -940,6 +946,7 @@ test("runWalk: an answer it cannot read never ends anchored", async () => {
     kind: "stopped",
     stop: "invalid",
     floor: null,
+    holder: { group_id: G, epoch: 1 },
   });
 });
 
@@ -1893,6 +1900,7 @@ test("runWalk (D1): a link row whose prev_epoch is not an epoch is never sent; t
     kind: "stopped",
     stop: "missing",
     floor: { group_id: G, epoch: 5 },
+    holder: { group_id: G, epoch: 5 },
   });
   assert.deepEqual(
     only.calls.flatMap((c) => c.steps.map((s) => s.candidates.length)),
@@ -1947,4 +1955,21 @@ test("runWalk: a missing import command ends unsupported, not a retry, after one
       { kind: "retry_later", reason: "transport" },
     );
   }
+});
+
+// Control: never delete, or delete the newest.
+test("keepNewest: past the limit the oldest entries go, and one kept again counts as new", () => {
+  const map = new Map<string, number>();
+  for (let n = 1; n <= 4; n++) keepNewest(map, `k${n}`, n, 3);
+  assert.deepEqual([...map.keys()], ["k2", "k3", "k4"]);
+  keepNewest(map, "k2", 22, 3);
+  keepNewest(map, "k5", 5, 3);
+  assert.deepEqual(
+    [...map],
+    [
+      ["k4", 4],
+      ["k2", 22],
+      ["k5", 5],
+    ],
+  );
 });

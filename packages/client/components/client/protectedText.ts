@@ -74,6 +74,7 @@ import {
   type WalkPorts,
   type WalkResult,
   isMissingCommandError,
+  keepNewest,
   runWalk,
 } from "./protectedHistoryWalk.ts";
 import { TEXT_PROTOCOL } from "./protectedPlatform.ts";
@@ -197,6 +198,7 @@ import {
 import type {
   CancelPendingSeatsResult,
   GroupOps,
+  HistoryEpochRef,
   HistoryLinkBuilt,
   HistoryLinkWire,
   HistoryStop,
@@ -490,6 +492,29 @@ export const HISTORY_LINK_PAGE = 200;
  */
 export const HISTORY_LINK_PAGE_ONE = 5;
 
+/**
+ * A walk can end where no link is stored yet: the member who writes it waits
+ * its turn, or is offline. The server announces no stored link, so an open
+ * channel asks for it again after these waits, then every
+ * `LINK_ASK_SLOW_MS`, and also when it is opened or its history changes.
+ */
+export const LINK_ASK_MS: readonly number[] = [
+  2_000,
+  5_000,
+  15_000,
+  60_000,
+  4 * 60_000,
+];
+
+/** From then on, as long as the channel is open: 10 to 14.5 minutes. */
+export const LINK_ASK_SLOW_MS = 10 * 60_000;
+
+/** Between two such asks when the channel is opened again and again. */
+export const LINK_ASK_GAP_MS = 15_000;
+
+/** A changed history reaches every device at once: they ask within this time. */
+export const LINK_ASK_SPREAD_MS = 5_000;
+
 /** S4 owner contest check: the newest holders with stored links it opens. */
 export const OWNER_CHECK_HOLDERS = 5;
 
@@ -501,6 +526,19 @@ export const BACKUP_REFRESH_EPOCHS = 20;
 
 /** S4: stored commit rows asked for at once while a walk goes down. */
 const WALK_COMMIT_WINDOW = 8;
+
+/**
+ * S4: stored commit rows kept per channel, so that a walk made again does not
+ * ask for them again. A little more than the 2,000 holders of one walk.
+ */
+const WALK_COMMITS_KEPT = 2_100;
+
+/**
+ * S4: a walk made for one more row (`#walkForAuthor`) that brought nothing:
+ * the next one waits this long, twice as long each time, up to the maximum.
+ */
+export const PROOF_WALK_WAIT_MS = 15_000;
+export const PROOF_WALK_WAIT_MAX_MS = 10 * 60_000;
 
 /** S4: walks of other requests one walk request sits out before it defers. */
 const WALK_JOIN_ROUNDS = 8;
@@ -578,6 +616,8 @@ export interface ProtectedTextPortExtensions {
 export interface ProtectedTextManagerExtraCallbacks {
   onWelcomeJoined(channelId: string, groupId: string): void;
   onGroupReported(channelId: string, groupId: string, generation: number): void;
+  /** The channel's `history_floor` marker stands no more: earlier rows opened. */
+  onHistoryFloorGone(channelId: string): void;
 }
 
 /**
@@ -1154,6 +1194,47 @@ interface StickyGroupError {
   generation: number;
 }
 
+/** A link that was not stored when the last walk came to its holder. */
+interface LinkAsk {
+  /** The holder without a link. */
+  groupId: string;
+  epoch: number;
+  /** The walk's floor. A new walk starts there: native holds that epoch. */
+  floor: { groupId: string; epoch: number };
+  /** How many of the timed asks were made. */
+  asked: number;
+  /** When it was last asked; the walk counts too. */
+  atMs: number;
+  /** When to ask because of an opening or a changed history; null: not. */
+  dueMs: number | null;
+  /** Ends the asks that go on now. */
+  wait: AbortController | null;
+}
+
+/** What one history walk came to. */
+interface WalkSeen {
+  /** `group:epoch` of every holder it asked about. */
+  epochs: Set<string>;
+  /**
+   * `group:epoch:user`: whose messages of that epoch can prove nothing new.
+   * It had one of them, or that user wrote a link to the epoch.
+   */
+  known: Set<string>;
+}
+
+/** What one walk learned about the stored commit rows. */
+interface WalkCommits {
+  /** By `group:epoch`; null = none stored. */
+  rows: Map<string, unknown>;
+  /** Per group: no row is stored below this epoch. */
+  lowest: Map<string, number>;
+}
+
+/** The stops that only say how far a walk came; every other one is final. */
+function plainStop(stop: HistoryStop): boolean {
+  return stop === "missing" || stop === "genesis";
+}
+
 interface ChannelRec {
   id: string;
   seatListError: ViewErrorTag | null;
@@ -1310,6 +1391,26 @@ interface ChannelRec {
    * answered without another walk, until `walkHistory` asks again.
    */
   walkFloor: { groupId: string; epoch: number } | null;
+  /** The link the last walk found missing, while it is asked for again. */
+  linkAsk: LinkAsk | null;
+  /**
+   * What the last walk came to (`#walkForAuthor`). Null unless it stopped at
+   * the channel's start or at a missing link.
+   */
+  walkSeen: WalkSeen | null;
+  /**
+   * Stored commit rows the walks of this channel found, by `group:epoch`,
+   * at most `WALK_COMMITS_KEPT`. That none is stored is never kept.
+   */
+  walkCommits: Map<string, unknown>;
+  /** The last wait after a walk for a row brought nothing; 0: none. */
+  proofWaitMs: number;
+  /** No walk for one more row before this. */
+  proofAtMs: number;
+  /** A row waits for that moment. */
+  proofTimer: boolean;
+  /** The floor marker the timeline shows now; null: none. */
+  floorShown: { atMs: number; stop: HistoryStop } | null;
   /**
    * S4: the channel's `history_floor` marker. `atMs` is where it was last
    * raised (R-W4-32); null while no loaded row places it, and then it was
@@ -1763,6 +1864,8 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       }
       // S4: duty staggers, link PUT backoffs and the walk end here.
       rec.historyCtl.abort();
+      rec.linkAsk?.wait?.abort();
+      rec.walkCommits.clear();
       // B6: no own Update is owed or remembered past this manager.
       rec.historyEpoch = null;
       rec.historyUpdateTries.clear();
@@ -1848,6 +1951,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
           restored = true;
           this.#log("info", "flag restored", { channelId });
           this.#emit(rec);
+          this.#askForLink(rec, "open");
         }
         if (!this.#started) return undefined;
         const seeded = this.#seed(rec);
@@ -1879,6 +1983,9 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         // PUT retries and walk stop. A restored flag starts from new ones.
         rec.historyCtl.abort();
         rec.historyCtl = new AbortController();
+        rec.linkAsk?.wait?.abort();
+        rec.walkFloor = null;
+        rec.walkCommits.clear();
         this.#emit(rec);
       }),
     );
@@ -1893,6 +2000,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       this.#serverQueue.first(channelId);
       this.#background(this.#intervalLoop(rec, ctl.signal));
     }
+    this.#askForLink(rec, "open");
     // Opening is the manual retry of a stalled join (design 9.1 6d); the
     // re-broadcast backoff restarts with it (S2-D28). FXF: so is the 6c
     // red ("try opening the channel again"): its budget starts over.
@@ -1922,6 +2030,10 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     if (!rec) return;
     rec.openCtl?.abort();
     rec.openCtl = null;
+    if (rec.linkAsk !== null) {
+      rec.linkAsk.wait?.abort();
+      rec.linkAsk.dueMs = null;
+    }
     if (this.#gone(rec)) this.#endStateWait(rec);
   }
 
@@ -3242,8 +3354,8 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
    * refusal (f): the refresh then joins again.
    *
    * S4: scope `history` (a link was contested) runs the owner's contest
-   * check while the history flag is on, and nothing else; with the flag
-   * off it is ignored like any unknown item.
+   * check while the history flag is on, and an open channel asks for the link
+   * its walk missed; with the flag off it is ignored like any unknown item.
    */
   onChannelChanged(channelId: string, scope: readonly string[]): void {
     if (this.#disposed) return;
@@ -3252,6 +3364,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     if (!Array.isArray(scope)) return;
     if (scope.some((s) => s === "history") && this.#historyRuns()) {
       this.#ownerHistoryCheck(rec);
+      this.#askForLink(rec, "changed");
     }
     if (!scope.some((s) => s === "seats" || s === "text_group")) return;
     if (rec.capacity !== null) {
@@ -3489,7 +3602,10 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         // R-W4-32 / R-W4-39: the floor marker is placed (or moved) once
         // for the whole page, after native answered for each of its rows.
         const rec = this.#channels.get(channelId);
-        if (rec && !this.#disposed) this.#placeFloor(rec);
+        if (rec && !this.#disposed) {
+          this.#placeFloor(rec);
+          this.#walkForAuthor(rec);
+        }
       })(),
     );
   }
@@ -3553,6 +3669,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     if (place) {
       const rec = this.#channels.get(row.channelId);
       if (rec && rec.floorMarker !== null) this.#placeFloor(rec, row);
+      if (rec) this.#walkForAuthor(rec, row);
     }
     // A late history result never overwrites a live one.
     if (!live && this.#viewLive.has(row.id)) return;
@@ -8905,6 +9022,13 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         walk: null,
         historyWalk: "idle",
         walkFloor: null,
+        linkAsk: null,
+        walkSeen: null,
+        walkCommits: new Map(),
+        proofWaitMs: 0,
+        proofAtMs: 0,
+        proofTimer: false,
+        floorShown: null,
         floorMarker: null,
         oldestHeld: new Map(),
         walkRetry: null,
@@ -9054,6 +9178,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     try {
       const n = await this.#invoke("e2ee_text_state", { channelId: rec.id });
       this.#report(rec.id, n.group_id, n.generation, "state");
+      if (rec.native?.group_id !== n.group_id) rec.walkCommits.clear();
       rec.native = n;
       rec.stateReads += 1;
       if (!this.#signerUnknown(rec)) rec.signerAsked = false;
@@ -9629,19 +9754,21 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
    * One page of `GET /mls/groups/:id/history_links`: the links whose holder
    * epoch is below `before`, newest holder first. `"end"` is an EMPTY page,
    * the only end there is; `"failed"` is every answer that is not a
-   * readable 2xx. The rows are handed on as the server sent them.
+   * readable 2xx. The rows are handed on as the server sent them. `walk`:
+   * the signal of the walk that asks (`#walkGet`).
    */
   async #linkPage(
     groupId: string,
     before: number | null,
     limit: number,
+    walk?: AbortSignal,
   ): Promise<HistoryLinkWire[] | "end" | "failed"> {
     const query =
       before === null ? `limit=${limit}` : `before=${before}&limit=${limit}`;
-    const r = await this.#api(
-      "GET",
-      `/mls/groups/${encodeURIComponent(groupId)}/history_links?${query}`,
-    );
+    const path = `/mls/groups/${encodeURIComponent(groupId)}/history_links?${query}`;
+    const r = walk
+      ? await this.#walkGet(walk, path)
+      : await this.#api("GET", path);
     const links: unknown =
       r !== null && is2xx(r.status) && isRecord(r.body) ? r.body.links : null;
     if (!Array.isArray(links)) {
@@ -10051,21 +10178,21 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
    * R-W4-39: native decrypted `messageId`. It is no floor row any more,
    * and the floor marker may not stand above the oldest such row: one
    * raised above it is placed again, lower, when a row is there to place
-   * it by. Never throws.
+   * it by. A row that stood below the marker until now may have been the
+   * last one it was there for. Never throws.
    */
   #noteDecrypted(channelId: unknown, messageId: unknown): void {
     try {
       if (!str(channelId) || !str(messageId)) return;
-      this.#floorRefused.delete(messageId);
+      const refused = this.#floorRefused.delete(messageId);
       const rec = this.#channels.get(channelId);
       const at = ulidTimeMs(messageId);
       if (!rec || at === null) return;
-      if (rec.oldestOkMs !== null && rec.oldestOkMs <= at) return;
-      rec.oldestOkMs = at;
-      const raised = rec.floorMarker?.atMs ?? null;
-      if (raised !== null && raised > at && !this.#disposed) {
-        this.#placeFloor(rec);
-      }
+      const oldest = rec.oldestOkMs === null || at < rec.oldestOkMs;
+      if (oldest) rec.oldestOkMs = at;
+      const raised = rec.floorShown?.atMs ?? null;
+      if (raised === null || this.#disposed) return;
+      if (refused || (oldest && raised > at)) this.#placeFloor(rec);
     } catch {
       // nothing is placed by an answer this cannot read
     }
@@ -10168,18 +10295,21 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   /**
    * Start the channel's walk (callers checked none is running). The
    * promise never rejects; it settles after the result was applied.
+   * `forRow`: it is made again for one more row (`#walkForAuthor`).
    */
   #startWalk(
     rec: ChannelRec,
     start: { groupId: string; holderEpoch: number },
+    forRow = false,
   ): Promise<WalkEnd> {
     rec.historyWalk = "running";
     this.#emit(rec);
     const signal = rec.historyCtl.signal;
+    const seen: WalkSeen = { epochs: new Set(), known: new Set() };
     const run = (async (): Promise<WalkEnd> => {
       let result: WalkResult;
       try {
-        result = await runWalk(this.#walkPorts(rec, signal), start);
+        result = await runWalk(this.#walkPorts(rec, signal, seen), start);
       } catch {
         // `runWalk` never rejects; nothing is read into it if it does.
         result = {
@@ -10191,7 +10321,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       // C4: `walkHistory` takes a walk that could not finish up from here.
       rec.walkRetry = result.end.kind === "retry_later" ? start : null;
       try {
-        await this.#afterWalk(rec, result);
+        await this.#afterWalk(rec, result, seen, forRow);
       } catch (err) {
         if (!isDisposed(err)) {
           this.#log("warn", "history walk result not applied", {
@@ -10209,29 +10339,42 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     // Rows an earlier walk left pending are decided by this result.
     void done.then((end) => {
       if (end.kind !== "retry_later") this.#rerunPending(rec);
+      // One that was loaded while this walk ran
+      this.#walkForAuthor(rec);
     });
     return done;
   }
 
   /** L1w's ports over the real courier, native and listing pin. */
-  #walkPorts(rec: ChannelRec, signal: AbortSignal): WalkPorts {
-    // Stored commit rows of this walk by `group:epoch`; null = none stored.
-    const commits = new Map<string, unknown>();
+  #walkPorts(rec: ChannelRec, signal: AbortSignal, seen: WalkSeen): WalkPorts {
+    const commits: WalkCommits = { rows: new Map(), lowest: new Map() };
     const alive = () => {
       if (signal.aborted) throw clientFailure("history_stopped");
     };
     return {
       links: async (groupId, before) => {
         if (signal.aborted) return "failed";
-        return this.#linkPage(groupId, before, HISTORY_LINK_PAGE);
+        return this.#linkPage(groupId, before, HISTORY_LINK_PAGE, signal);
       },
       commit: async (groupId, epoch) => {
         alive();
-        return this.#walkCommit(commits, groupId, epoch);
+        return this.#walkCommit(rec, signal, commits, groupId, epoch);
       },
-      probeRows: async (groupId, epoch) => this.#probeRows(rec, groupId, epoch),
+      probeRows: async (groupId, epoch) => {
+        const rows = this.#probeRows(rec, groupId, epoch);
+        seen.epochs.add(`${groupId}:${epoch}`);
+        for (const row of rows) {
+          seen.known.add(`${groupId}:${epoch}:${row.authorId}`);
+        }
+        return rows;
+      },
       importSteps: (groupId, session, steps) => {
         alive();
+        for (const link of steps.flatMap((step) => step.candidates)) {
+          seen.known.add(
+            `${link.prev_group_id}:${link.prev_epoch}:${link.writer_user_id}`,
+          );
+        }
         return this.#enqueue(rec.id, () =>
           this.#invoke("e2ee_text_history_import", {
             groupId,
@@ -10247,24 +10390,48 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
   }
 
   /**
+   * A GET of a walk. The server's limit is shared with this person's own
+   * commits, so a 429 is waited out, once; a second one ends the walk.
+   */
+  async #walkGet(
+    signal: AbortSignal,
+    path: string,
+  ): Promise<TextApiResponse | null> {
+    const r = await this.#api("GET", path);
+    if (r === null || r.status !== 429) return r;
+    const wait = retryAfterMs(r) ?? publishBackoffMs(0);
+    return (await this.#historyWait(signal, wait)) ? this.#api("GET", path) : r;
+  }
+
+  /**
    * The stored commit row of `epoch` for the walk, or null when the server
    * holds none (pruned). The walk goes down and asks for h, then h - 1, so
    * a miss reads a window ending at `epoch` and keeps every row of it.
    * Each row passes `parseCommitInfo` (R-W4-7: a `created_at` that is not
    * a safe integer is left out, logged here); `runWalk` checks it again.
    * Rejects when the request failed: the walk then retries later.
+   *
+   * Rows found by an earlier walk of the channel are not asked for again.
+   * Where a whole window has none, the oldest stored row is asked for once:
+   * below it nothing is stored, and nothing more is asked in this walk.
    */
   async #walkCommit(
-    cache: Map<string, unknown>,
+    rec: ChannelRec,
+    signal: AbortSignal,
+    commits: WalkCommits,
     groupId: string,
     epoch: number,
   ): Promise<unknown> {
+    const cache = commits.rows;
     const key = (e: number) => `${groupId}:${e}`;
     if (cache.has(key(epoch))) return cache.get(key(epoch)) ?? null;
-    const window = Math.max(0, epoch - (WALK_COMMIT_WINDOW - 1));
-    for (const from of window === epoch ? [epoch] : [window, epoch]) {
-      const r = await this.#api(
-        "GET",
+    const kept = rec.walkCommits.get(key(epoch));
+    if (kept !== undefined) return kept;
+    if (epoch < (commits.lowest.get(groupId) ?? 0)) return null;
+    /** The rows from epoch `from` on; the lowest epoch and the highest. */
+    const read = async (from: number) => {
+      const r = await this.#walkGet(
+        signal,
         `/mls/groups/${encodeURIComponent(groupId)}/commits?from_epoch=${from}`,
       );
       if (r === null) throw { source: "transport" } satisfies TextFlowFailure;
@@ -10272,12 +10439,14 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       const rows: unknown = isRecord(r.body) ? r.body.commits : null;
       if (!Array.isArray(rows)) throw clientFailure("history_commits_unread");
       let top = -1;
+      let low = Infinity;
       for (const raw of rows) {
         const parsed = parseCommitInfo(raw);
         if (parsed === null || parsed.row.group_id !== groupId) {
           this.#log("error", "history walk: stored commit unreadable", {
             groupId,
           });
+          low = 0;
           continue;
         }
         if (parsed.droppedCreatedAt) {
@@ -10287,13 +10456,31 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
           });
         }
         cache.set(key(parsed.row.epoch), parsed.row);
+        // A walk only goes down: a row above it is of no use to the next
+        if (parsed.row.epoch <= epoch && !signal.aborted) {
+          keepNewest(
+            rec.walkCommits,
+            key(parsed.row.epoch),
+            parsed.row,
+            WALK_COMMITS_KEPT,
+          );
+        }
         top = Math.max(top, parsed.row.epoch);
+        low = Math.min(low, parsed.row.epoch);
       }
+      return { empty: rows.length === 0, top, low };
+    };
+    const window = Math.max(0, epoch - (WALK_COMMIT_WINDOW - 1));
+    for (const from of window === epoch ? [epoch] : [window, epoch]) {
+      const { empty, top, low } = await read(from);
       // The page ascends from `from`. Once it reached `epoch` (or is
       // empty), an epoch it passed without a row has none stored.
-      if (rows.length === 0 || top >= epoch) {
+      if (empty || top >= epoch) {
         for (let e = from; e <= epoch; e++) {
           if (!cache.has(key(e))) cache.set(key(e), null);
+        }
+        if (from > 0 && low > epoch && !commits.lowest.has(groupId)) {
+          commits.lowest.set(groupId, (await read(0)).low);
         }
         break;
       }
@@ -10329,7 +10516,22 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
    * of a stop, publish `historyWalk`, and decrypt again the rows whose
    * epochs arrived.
    */
-  async #afterWalk(rec: ChannelRec, result: WalkResult): Promise<void> {
+  async #afterWalk(
+    rec: ChannelRec,
+    result: WalkResult,
+    seen: WalkSeen,
+    forRow: boolean,
+  ): Promise<void> {
+    if (result.imported.length > 0) {
+      rec.proofWaitMs = 0;
+      rec.proofAtMs = 0;
+    } else if (forRow) {
+      rec.proofWaitMs = Math.min(
+        Math.max(rec.proofWaitMs * 2, PROOF_WALK_WAIT_MS),
+        PROOF_WALK_WAIT_MAX_MS,
+      );
+      rec.proofAtMs = this.#port.now() + rec.proofWaitMs;
+    }
     const held = rec.native?.group_id ?? null;
     for (const ref of result.imported) {
       this.#noteWalked(rec, ref.group_id, ref.epoch, held);
@@ -10355,6 +10557,7 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     } else {
       rec.historyWalk = "idle";
       if (end.kind === "stopped") {
+        rec.walkSeen = plainStop(end.stop) ? seen : null;
         this.#noteFloor(
           rec,
           end.stop,
@@ -10364,10 +10567,192 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
         );
       }
     }
+    if (end.kind !== "retry_later") {
+      this.#noteMissingLink(
+        rec,
+        end.kind === "stopped" && end.stop === "missing" ? end.holder : null,
+      );
+    }
+    // Rows that ended in a refusal are read again by the next walk
+    if (
+      (end.kind === "stopped" && !plainStop(end.stop)) ||
+      (end.kind === "retry_later" && end.reason === "argument")
+    ) {
+      rec.walkCommits.clear();
+    }
+    // The channel left the protected set meanwhile: as in `flagStripped`
+    if (rec.stripped) rec.walkFloor = null;
     this.#emit(rec);
     if (result.imported.length > 0) {
       this.#redecryptImported(rec, result.imported);
     }
+  }
+
+  /**
+   * A walk ended. Stopped at a `holder` with no link stored (`missing`), it
+   * may only have been early: the member who writes the link waits its turn,
+   * or is offline. The rows say "sent before this device joined" meanwhile,
+   * which is true, and open once the link is there. Any other stop is not
+   * asked about; a walk that could not finish (`retry_later`) leaves the asks
+   * as they are.
+   */
+  #noteMissingLink(rec: ChannelRec, holder: HistoryEpochRef | null): void {
+    const floor = rec.walkFloor;
+    const ask = rec.linkAsk;
+    if (
+      holder !== null &&
+      floor !== null &&
+      ask !== null &&
+      ask.groupId === holder.group_id &&
+      ask.epoch === holder.epoch
+    ) {
+      ask.floor = floor;
+      return;
+    }
+    ask?.wait?.abort();
+    rec.linkAsk =
+      holder === null || floor === null
+        ? null
+        : {
+            groupId: holder.group_id,
+            epoch: holder.epoch,
+            floor,
+            asked: 0,
+            atMs: this.#port.now(),
+            dueMs: null,
+            wait: null,
+          };
+    this.#askForLink(rec, null);
+  }
+
+  /**
+   * Ask again for the link the last walk found missing, while the channel is
+   * open: after the waits of `LINK_ASK_MS`, then every `LINK_ASK_SLOW_MS`,
+   * each one ask of the server, and another walk only when it has the link.
+   * `why`: the channel was opened, or its history changed. That is one ask
+   * more, now or `LINK_ASK_GAP_MS` after the last one; it does not count
+   * among the timed ones. A change is told to every device at once, so each
+   * asks a little later than the others.
+   */
+  #askForLink(rec: ChannelRec, why: "open" | "changed" | null): void {
+    const ask = rec.linkAsk;
+    if (ask === null || rec.openCtl === null || rec.stripped) return;
+    if (this.#disposed || !this.#historyRuns()) return;
+    if (why !== null) {
+      const now = this.#port.now();
+      let due = Math.max(now, ask.atMs + LINK_ASK_GAP_MS);
+      if (why === "changed") {
+        const { slot, fine } = this.#askSpread(rec, ask.groupId);
+        due += ((slot + fine) / 10) * LINK_ASK_SPREAD_MS;
+      }
+      ask.dueMs = Math.min(ask.dueMs ?? Infinity, due);
+    }
+    ask.wait?.abort();
+    const ctl = new AbortController();
+    ask.wait = ctl;
+    this.#background(this.#linkAskLoop(rec, ask, ctl.signal));
+  }
+
+  /**
+   * This device's place among the devices of the group: `slot` 0 to 9 by its
+   * leaf, or by its device id while the leaf is not known, and `fine` (0 up
+   * to 1) by its device id.
+   */
+  #askSpread(rec: ChannelRec, groupId: string): { slot: number; fine: number } {
+    let id = 0;
+    for (const c of this.#port.selfDeviceId) {
+      id = (id * 31 + (c.codePointAt(0) ?? 0)) % 10_007;
+    }
+    const leaf = this.#ownLeaf(rec, groupId);
+    return { slot: (leaf ?? id) % 10, fine: (id % 1_000) / 1_000 };
+  }
+
+  async #linkAskLoop(
+    rec: ChannelRec,
+    ask: LinkAsk,
+    signal: AbortSignal,
+  ): Promise<void> {
+    // Devices let in together do not ask together
+    const spread = 1 + this.#askSpread(rec, ask.groupId).slot / 20;
+    for (;;) {
+      const timed = (LINK_ASK_MS[ask.asked] ?? LINK_ASK_SLOW_MS) * spread;
+      const due =
+        ask.dueMs === null
+          ? Infinity
+          : Math.max(0, ask.dueMs - this.#port.now());
+      if (!(await this.#historyWait(signal, Math.min(timed, due)))) return;
+      if (!this.#historyRuns()) return;
+      if (timed <= due) ask.asked++;
+      ask.dueMs = null;
+      ask.atMs = this.#port.now();
+      const links = await this.#candidatesOf(ask.groupId, ask.epoch);
+      if (signal.aborted) return;
+      // One walk at a time; another one may have answered it already
+      while (rec.walk !== null) await rec.walk;
+      if (signal.aborted || rec.linkAsk !== ask) return;
+      if (links === null || links.length === 0) continue;
+      rec.walkFloor = null;
+      await this.#startWalk(rec, {
+        groupId: ask.floor.groupId,
+        holderEpoch: ask.floor.epoch,
+      });
+      if (signal.aborted || rec.linkAsk !== ask) return;
+    }
+  }
+
+  /**
+   * Native keeps the keys a walk brought only once a message proves them, by
+   * an author who did not write the link to its epoch. A walk that came to
+   * the channel's start (or to a missing link) kept nothing below the last
+   * such message, however far it went. So when a row is loaded there that can
+   * be the proof, walk once more: older pages open that way, one after the
+   * other. After a walk that brought nothing the next one waits, longer each
+   * time (`PROOF_WALK_WAIT_MS`); the row is found again when that is over.
+   * `only`: look at this one row.
+   */
+  #walkForAuthor(rec: ChannelRec, only?: ProtectedMessageRow): void {
+    const seen = rec.walkSeen;
+    const floor = rec.walkFloor;
+    if (seen === null || floor === null || rec.walk !== null) return;
+    if (this.#disposed || rec.stripped || !this.#historyRuns()) return;
+    for (const row of only ? [only] : this.#rows.values()) {
+      const e = row.encrypted;
+      if (row.channelId !== rec.id || e === null) continue;
+      // The row's own words pick the epoch: native proves it, or not
+      if (!this.#floorRefused.has(row.id)) continue;
+      const at = `${e.group_id}:${e.epoch}`;
+      if (!seen.epochs.has(at)) continue;
+      if (seen.known.has(`${at}:${row.authorId}`)) continue;
+      if (this.#walked.has(at)) continue;
+      const wait = rec.proofAtMs - this.#port.now();
+      this.#background(
+        wait > 0 ? this.#rowWaits(rec, wait) : this.#walkAgainFrom(rec, floor),
+      );
+      return;
+    }
+  }
+
+  /** `#walkForAuthor` found a row too early: look again after `ms`. */
+  async #rowWaits(rec: ChannelRec, ms: number): Promise<void> {
+    if (rec.proofTimer) return;
+    rec.proofTimer = true;
+    const go = await this.#historyWait(rec.historyCtl.signal, ms);
+    rec.proofTimer = false;
+    if (go) this.#walkForAuthor(rec);
+  }
+
+  async #walkAgainFrom(
+    rec: ChannelRec,
+    floor: { groupId: string; epoch: number },
+  ): Promise<void> {
+    rec.walkFloor = null;
+    const start = { groupId: floor.groupId, holderEpoch: floor.epoch };
+    const end = await this.#startWalk(rec, start, true);
+    if (end.kind !== "retry_later" || rec.stripped) return;
+    if (rec.walk !== null || rec.walkFloor !== null) return;
+    // Broken off: the floor stands, and the row waits for the next try
+    rec.walkFloor = floor;
+    this.#walkForAuthor(rec);
   }
 
   #noteWalked(
@@ -10395,7 +10780,9 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
    * A walk stopped: remember the floor and raise the `history_floor`
    * timeline marker. There is one per channel; a later stop replaces it
    * only when it is lower (another group, or a lower epoch of the same
-   * one) or gives another reason for the same floor. A stop this build
+   * one) or gives another reason for the same floor. A loud one is replaced
+   * by one that is not loud only when that is really lower: the server could
+   * otherwise take the link it was caught with away again. A stop this build
    * does not know is passed on as it came and reads loud (L1s
    * `historyFloorNotice`). Where and when the marker is raised is
    * `#placeFloor`'s (R-W4-32).
@@ -10437,8 +10824,29 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
     ) {
       return;
     }
+    if (
+      last !== null &&
+      !loud &&
+      historyFloorNotice(last.stop).tone === "loud" &&
+      !this.#floorBelow(rec, floor, last)
+    ) {
+      return;
+    }
     rec.floorMarker = { ...floor, stop, atMs: null };
     this.#placeFloor(rec);
+  }
+
+  /**
+   * Floor `a` is known to be lower than `b`: a lower epoch of its group, or
+   * in a predecessor while `b` is in the held group.
+   */
+  #floorBelow(
+    rec: ChannelRec,
+    a: { groupId: string; epoch: number },
+    b: { groupId: string; epoch: number },
+  ): boolean {
+    if (a.groupId === b.groupId) return a.epoch < b.epoch;
+    return b.groupId === (rec.native?.group_id ?? null);
   }
 
   /**
@@ -10477,31 +10885,57 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
    * never stands above the oldest row native decrypted (`oldestOkMs`): a
    * row at or after it is not counted, and a marker raised above it
    * earlier is placed again, lower.
+   *
+   * It is taken away only when it no longer says anything true: it stands
+   * for a missing link or the channel's start, rows below it are readable
+   * now, and native refuses no row at or below the floor any more, wherever
+   * that row stands. A loud one stays: the server can hand out a readable
+   * row under an old id.
    */
   #placeFloor(rec: ChannelRec, only?: ProtectedMessageRow): void {
     const m = rec.floorMarker;
     if (m === null) return;
     const cap = rec.oldestOkMs;
     let newest: number | null = null;
+    let holds = false;
     for (const row of only ? [only] : this.#rows.values()) {
       if (row.channelId !== rec.id) continue;
       const refused = this.#floorRefused.get(row.id);
       if (refused === undefined) continue;
-      if (this.#walked.has(`${refused.groupId}:${refused.epoch}`)) continue;
       if (!this.#atOrBelowFloor(rec, m, refused.groupId, refused.epoch)) {
         continue;
       }
+      // Also one whose key is there now, until native opened it
+      holds = true;
+      if (this.#walked.has(`${refused.groupId}:${refused.epoch}`)) continue;
       const at = ulidTimeMs(row.id);
       if (at === null || (cap !== null && at >= cap)) continue;
       if (newest === null || at > newest) newest = at;
     }
-    if (newest === null) return;
+    if (newest === null) {
+      const shown = rec.floorShown;
+      if (
+        !only &&
+        !holds &&
+        shown !== null &&
+        plainStop(shown.stop) &&
+        plainStop(m.stop) &&
+        cap !== null &&
+        shown.atMs > cap
+      ) {
+        rec.floorShown = null;
+        m.atMs = null;
+        this.#floorGone(rec);
+      }
+      return;
+    }
     const atMs = newest + 1;
     // Moved up by a newer row; moved down only from above the cap.
     const tooHigh = m.atMs !== null && cap !== null && m.atMs > cap;
     if (m.atMs !== null && atMs <= m.atMs && !tooHigh) return;
     if (atMs === m.atMs) return;
     m.atMs = atMs;
+    rec.floorShown = { atMs, stop: m.stop };
     this.#marker(rec, {
       kind: "history_floor",
       channelId: rec.id,
@@ -10510,6 +10944,16 @@ export class ProtectedTextManager implements GroupOps, ProtectedTextManagerApi {
       stop: m.stop,
       atMs,
     });
+  }
+
+  /** Take the floor marker out of the timeline. */
+  #floorGone(rec: ChannelRec): void {
+    const extra = this.#cb as Partial<ProtectedTextManagerExtraCallbacks>;
+    try {
+      extra.onHistoryFloorGone?.(rec.id);
+    } catch {
+      this.#log("error", "onHistoryFloorGone threw", { channelId: rec.id });
+    }
   }
 
   /**

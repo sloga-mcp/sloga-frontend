@@ -14763,6 +14763,14 @@ export class E2EEBridge implements E2EEAdapter {
         ];
         this.protectedTimelineMarkers.set(channelId, list.slice(-200));
       },
+      onHistoryFloorGone: (channelId) => {
+        if (!current()) return;
+        const list = this.protectedTimelineMarkers.get(channelId) ?? [];
+        this.protectedTimelineMarkers.set(
+          channelId,
+          list.filter((marker) => marker.kind !== "history_floor"),
+        );
+      },
       // D12: this device's KeyPackage was consumed by the Welcome.
       onWelcomeJoined: () => {
         if (!current()) return;

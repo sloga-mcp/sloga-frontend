@@ -29,6 +29,12 @@ import {
   HISTORY_LINK_PAGE,
   HISTORY_LINK_PAGE_ONE,
   HISTORY_UPDATE_TRIES,
+  LINK_ASK_GAP_MS,
+  LINK_ASK_MS,
+  LINK_ASK_SLOW_MS,
+  LINK_ASK_SPREAD_MS,
+  PROOF_WALK_WAIT_MAX_MS,
+  PROOF_WALK_WAIT_MS,
   PROTECTED_HISTORY_EPOCH_KEY_PREFIX,
   ProtectedTextManager,
 } from "./protectedText.ts";
@@ -369,6 +375,8 @@ class Env implements ProtectedTextPort, ProtectedTextPortExtensions {
   walkStates: string[] = [];
   msgViews = new Map<string, ProtectedMessageView>();
   markers: TimelineMarker[] = [];
+  /** How often the floor marker was taken out of the timeline. */
+  floorsGone = 0;
   policies: { channelId: string; p: unknown }[] = [];
   backupRefreshes = 0;
   /** Stored commit rows (served by `GET .../commits?from_epoch=`). */
@@ -406,6 +414,17 @@ class Env implements ProtectedTextPort, ProtectedTextPortExtensions {
   importFail: unknown = null;
   /** `_history_import`: the stop native names where the links end. */
   stop = "missing";
+  /**
+   * `_history_import` as native does it: what the links bring is kept only
+   * down to the last epoch a probe proves, or when an epoch it leads to is
+   * held already (then the walk ends, anchored). Off: everything is kept.
+   */
+  needsProof = false;
+  /** With `needsProof`: a probe opens, so it proves what is staged. */
+  proves = true;
+  /** With `needsProof`: brought and not proved yet, and what is held above. */
+  staged: HistoryImported["imported"] = [];
+  base: HistoryImported["imported"][number] | null = null;
 
   constructor() {
     _resetMessageFlowsForTest();
@@ -703,13 +722,48 @@ function defaultHandlers(env: Env): Handlers {
       // where the walk stops.
       const imported: HistoryImported["imported"] = [];
       const s = env.state();
+      const keepStaged = () => {
+        for (const ref of env.staged) {
+          env.held.add(`${ref.group_id}:${ref.epoch}`);
+          imported.push(ref);
+          s.history_floor = { ...ref, stopped: null };
+          env.base = ref;
+        }
+        env.staged = [];
+      };
+      if (a.session === null && start) {
+        env.staged = [];
+        env.base = {
+          group_id: start.holder_group_id,
+          epoch: start.holder_epoch,
+        };
+      }
       for (const step of a.steps) {
+        if (step.probes?.length && env.proves) keepStaged();
         const c = step.candidates[0];
+        if (env.needsProof && c) {
+          if (env.held.has(`${c.prev_group_id}:${c.prev_epoch}`)) {
+            keepStaged();
+            return {
+              session: "SESSION",
+              need_more: false,
+              imported,
+              floor: null,
+              stopped: null,
+              refused: [],
+            };
+          }
+          env.staged.push({ group_id: c.prev_group_id, epoch: c.prev_epoch });
+          continue;
+        }
         if (!c) {
-          const floor = {
-            group_id: step.holder_group_id,
-            epoch: step.holder_epoch,
-          };
+          const floor =
+            env.needsProof && env.base !== null
+              ? env.base
+              : {
+                  group_id: step.holder_group_id,
+                  epoch: step.holder_epoch,
+                };
           s.history_floor = { ...floor, stopped: env.stop as "missing" };
           return {
             session: "SESSION",
@@ -896,6 +950,9 @@ function make(env: Env, deps?: ProtectedTextManagerDeps) {
       },
       onMessageView: (id, v) => env.msgViews.set(id, v),
       onTimelineMarker: (_ch, m) => env.markers.push(m),
+      onHistoryFloorGone: () => {
+        env.floorsGone += 1;
+      },
       onHistoryPolicy: (channelId, p) =>
         env.policies.push({ channelId, p: structuredClone(p) }),
       onGroupReported: () => undefined,
@@ -3788,4 +3845,852 @@ test("Welcome (live test 12-21, obs. 4): rows shown as a key this device never h
     assert.equal(decryptsOf(env, "RX").length, 1, `${label}: RX`);
     m.dispose();
   }
+});
+
+// ---------------------------------------------------------------------------
+// A link that is stored only after the walk came to its epoch
+// ---------------------------------------------------------------------------
+
+/** When the server was asked for one epoch's link outside a walk. */
+const linkAsks = (env: Env) =>
+  env
+    .linkGets()
+    .filter((c) => c.path.endsWith(`limit=${HISTORY_LINK_PAGE_ONE}`))
+    .map((c) => c.at);
+
+const walks = (env: Env) =>
+  imports(env).filter((c) => c.session === null).length;
+
+/** Epoch 10 is the first one held here, and no link leads below it yet. */
+async function stopped(env: Env, open: boolean) {
+  shallow(env, 0, 1);
+  env.oldest.set(G0, 10);
+  const m = make(env);
+  if (open) void m.open(CH);
+  else await m.refresh(CH, "open");
+  await env.advance(0);
+  m.decryptHistory(CH, [row(at(7_000), 7)]);
+  await env.advance(0);
+  assert.equal(walks(env), 1);
+  assert.deepEqual(env.msgViews.get(at(7_000)), {
+    status: "marker",
+    kind: "sent_before_join",
+  });
+  return m;
+}
+
+// Control: leave `#noteMissingLink` out of `#afterWalk`, and the row stays.
+test("late link: an open channel asks again, and the rows open without a restart", async () => {
+  const env = new Env();
+  const m = await stopped(env, true);
+  assert.deepEqual(floorAts(env), [T0 + 7_001]);
+  // The member who writes them is a moment later than the walk
+  await env.advance(LINK_ASK_MS[0] - 1);
+  assert.equal(linkAsks(env).length, 0);
+  for (let e = 10; e >= 6; e--) env.links.push(link(G0, e));
+  await env.advance(1);
+  assert.equal(linkAsks(env).length, 1);
+  assert.equal(walks(env), 2);
+  assert.equal(env.msgViews.get(at(7_000))?.status, "ok");
+  // Nothing says any more that this device came in below a row it reads
+  assert.equal(env.floorsGone, 1);
+  m.dispose();
+  assert.equal(env.sleeps.length, 0);
+});
+
+/** The epoch each walk started at. */
+const starts = (env: Env) =>
+  imports(env)
+    .filter((c) => c.session === null)
+    .map((c) => c.steps[0].holder_epoch);
+
+// Control: count the asks of `LINK_ASK_SLOW_MS` out, start a walk for every
+// ask, or drop the last wait.
+test("late link: a link that never comes costs one cheap ask at each of the growing waits, then one every ten minutes", async () => {
+  const env = new Env();
+  const m = await stopped(env, true);
+  const from = env.clock;
+  await env.advance(6 * 3_600_000);
+  const want: number[] = [];
+  for (let sum = from, n = 0; ; n++) {
+    sum += LINK_ASK_MS[n] ?? LINK_ASK_SLOW_MS;
+    if (sum > env.clock) break;
+    want.push(sum);
+  }
+  assert.deepEqual(linkAsks(env), want);
+  assert.equal(LINK_ASK_MS.length, 5);
+  assert.equal(LINK_ASK_SLOW_MS, 600_000);
+  assert.equal(want.length, 5 + 35);
+  assert.ok(LINK_ASK_MS.every((ms, i) => i === 0 || ms > LINK_ASK_MS[i - 1]));
+  assert.equal(walks(env), 1, "no walk without a link");
+  assert.equal(env.msgViews.get(at(7_000))?.status, "marker");
+  assert.equal(env.floorsGone, 0, "the line that says so stays");
+  // A member who comes back after hours still helps
+  env.links.push(link(G0, 10), link(G0, 9), link(G0, 8));
+  await env.advance(LINK_ASK_SLOW_MS);
+  assert.equal(env.msgViews.get(at(7_000))?.status, "ok");
+  m.dispose();
+});
+
+// Control: ask without looking at `openCtl`, don't ask in `open`, leave out
+// `LINK_ASK_GAP_MS`, or count an ask for an opening among the timed ones.
+test("late link: a closed channel asks nothing; opening it asks once, however often it is opened, and uses up no timed ask", async () => {
+  const env = new Env();
+  const m = await stopped(env, false);
+  await env.advance(3_600_000);
+  assert.equal(linkAsks(env).length, 0, "ten closed channels ask nothing");
+  for (let n = 1; n <= 8; n++) {
+    for (let again = 0; again < 5; again++) {
+      void m.open(CH);
+      await env.advance(100);
+      m.close(CH);
+      await env.advance(100);
+    }
+    assert.equal(linkAsks(env).length, n, "once for five openings");
+    await env.advance(LINK_ASK_GAP_MS);
+    assert.equal(linkAsks(env).length, n, "closed again: nothing");
+  }
+  // Every timed ask is still there
+  void m.open(CH);
+  await env.advance(0);
+  const from = env.clock;
+  let sum = from;
+  await env.advance(LINK_ASK_MS.reduce((a, b) => a + b, 0));
+  assert.deepEqual(linkAsks(env).slice(8), [
+    from,
+    ...LINK_ASK_MS.map((ms) => (sum += ms)),
+  ]);
+  // Opened soon after an ask: the next one waits for the gap
+  m.close(CH);
+  void m.open(CH);
+  await env.advance(LINK_ASK_GAP_MS - 1);
+  assert.equal(linkAsks(env).length, 14);
+  env.links.push(link(G0, 10), link(G0, 9), link(G0, 8));
+  await env.advance(1);
+  assert.equal(linkAsks(env).length, 15);
+  assert.equal(env.msgViews.get(at(7_000))?.status, "ok");
+  m.dispose();
+});
+
+// Control: leave `#askForLink` out of `onChannelChanged`, or let every
+// further change put the ask off.
+test("late link: a change of the channel's history is asked about within seconds, the flag withdrawn never", async () => {
+  const env = new Env();
+  const m = await stopped(env, true);
+  await env.advance(3_600_000);
+  const asked = linkAsks(env).length;
+  const from = env.clock;
+  // A burst of changes is one ask, and does not put it off
+  while (env.clock < from + LINK_ASK_SPREAD_MS) {
+    m.onChannelChanged(CH, ["history"]);
+    await env.advance(250);
+  }
+  assert.equal(linkAsks(env).length, asked + 1);
+  await env.advance(LINK_ASK_SLOW_MS / 2);
+  assert.equal(linkAsks(env).length, asked + 2, "the last change of them");
+  env.flag = false;
+  m.onChannelChanged(CH, ["history"]);
+  await env.advance(3_600_000);
+  assert.equal(linkAsks(env).length, asked + 2);
+  m.dispose();
+});
+
+// Control: `spread` 1, or a changed history asked about by every device at
+// the same moment.
+test("late link: devices do not ask together, neither at the timed waits nor after a change", async () => {
+  const waits = async (setUp: (env: Env) => void) => {
+    const env = new Env();
+    shallow(env, 0, 1);
+    setUp(env);
+    const m = make(env);
+    void m.open(CH);
+    await env.advance(0);
+    m.decryptHistory(CH, [row(at(7_000), 7)]);
+    await env.advance(0);
+    const from = env.clock;
+    await env.advance(LINK_ASK_MS[0] * 2);
+    const timed = linkAsks(env)[0] - from;
+    await env.advance(3_600_000);
+    const change = env.clock;
+    m.onChannelChanged(CH, ["history"]);
+    await env.advance(LINK_ASK_SPREAD_MS);
+    const changed = (linkAsks(env).at(-1) ?? 0) - change;
+    m.dispose();
+    return { timed, changed };
+  };
+  const one = await waits((env) => env.leaf(1));
+  const two = await waits((env) => env.leaf(2));
+  assert.equal(one.timed, LINK_ASK_MS[0] * 1.05);
+  assert.equal(two.timed, LINK_ASK_MS[0] * 1.1);
+  assert.ok(one.changed >= 500 && one.changed < 1_000, `${one.changed}`);
+  assert.ok(two.changed >= 1_000 && two.changed < 1_500, `${two.changed}`);
+  // Devices whose place in the group is not known: by the device id
+  const ids = ["dev-a", "dev-b", "dev-c"];
+  const unknown = await Promise.all(
+    ids.map((id) =>
+      waits((env) => {
+        Object.assign(env, { selfDeviceId: id });
+      }),
+    ),
+  );
+  assert.equal(new Set(unknown.map((w) => w.changed)).size, 3);
+  assert.equal(new Set(unknown.map((w) => w.timed)).size, 3);
+  for (const w of unknown) {
+    assert.ok(w.changed >= 0 && w.changed < LINK_ASK_SPREAD_MS);
+    assert.ok(w.timed >= LINK_ASK_MS[0] && w.timed < LINK_ASK_MS[0] * 1.5);
+  }
+});
+
+// Control: take any stop for `missing` in `#afterWalk`.
+test("late link: a stop for another reason is not asked about", async () => {
+  for (const stop of ["hidden", "invalid", "genesis"]) {
+    const env = new Env();
+    env.stop = stop;
+    shallow(env, 0, 1);
+    const m = make(env);
+    void m.open(CH);
+    await env.advance(0);
+    m.decryptHistory(CH, [row(at(7_000), 7)]);
+    await env.advance(3_600_000);
+    assert.equal(linkAsks(env).length, 0, stop);
+    m.dispose();
+  }
+});
+
+// Control: ask for the link of the floor, or start the walk at the holder
+// whose link was missing (native holds no key there and refuses it).
+test("late link: a link missing below the floor is the one asked for, and no walk is made before it is there", async () => {
+  const env = new Env();
+  env.needsProof = true;
+  shallow(env, 10, 8);
+  env.oldest.set(G0, 10);
+  const m = make(env);
+  void m.open(CH);
+  await env.advance(0);
+  // Nobody but the writer of the links wrote down to where they end, so
+  // native keeps nothing: the floor stays at 10, the missing link is 7's
+  m.decryptHistory(CH, [
+    row(at(8_000), 8, G0, OWNER),
+    row(at(7_000), 7, G0, OWNER),
+    row(at(6_000), 6),
+  ]);
+  await env.advance(3_600_000);
+  assert.equal(env.state().history_floor?.epoch, 10);
+  assert.ok(linkAsks(env).length > LINK_ASK_MS.length);
+  assert.ok(
+    env
+      .linkGets()
+      .filter((c) => c.path.endsWith(`limit=${HISTORY_LINK_PAGE_ONE}`))
+      .every((c) => c.path.includes("before=8&")),
+  );
+  assert.equal(walks(env), 1, "the link at the floor proves nothing new");
+  env.links.push(link(G0, 7));
+  await env.advance(LINK_ASK_SLOW_MS);
+  assert.equal(walks(env), 2);
+  assert.equal(starts(env).at(-1), 10);
+  for (const id of [at(6_000), at(7_000), at(8_000)]) {
+    assert.equal(env.msgViews.get(id)?.status, "ok", id);
+  }
+  m.dispose();
+});
+
+// Control: leave the asks running in `flagStripped`; keep `walkFloor` there;
+// leave `#askForLink` out of `channelProtected`; keep `walkFloor` of a walk
+// that ends after the strip.
+test("late link: a channel that leaves the protected set asks nothing, and starts over when it is back", async () => {
+  const env = new Env();
+  const m = await stopped(env, true);
+  m.flagStripped(CH);
+  await env.advance(3_600_000);
+  assert.equal(linkAsks(env).length, 0);
+  assert.equal(env.sleeps.filter((s) => s.ms < 60_000).length, 0);
+  for (let e = 10; e >= 6; e--) env.links.push(link(G0, e));
+  m.channelProtected(CH);
+  await env.advance(0);
+  assert.equal(linkAsks(env).length, 1);
+  assert.equal(env.msgViews.get(at(7_000))?.status, "ok");
+  m.dispose();
+
+  // A closed one walks again for the next row that needs it
+  const shut = new Env();
+  const m2 = await stopped(shut, false);
+  for (let e = 10; e >= 6; e--) shut.links.push(link(G0, e));
+  m2.decryptHistory(CH, [row(at(8_000), 8)]);
+  await shut.advance(0);
+  assert.equal(walks(shut), 1, "the floor of this session answers");
+  m2.flagStripped(CH);
+  m2.channelProtected(CH);
+  await shut.advance(0);
+  m2.decryptHistory(CH, [row(at(8_500), 8)]);
+  await shut.advance(0);
+  assert.equal(walks(shut), 2);
+  for (const id of [at(7_000), at(8_000), at(8_500)]) {
+    assert.equal(shut.msgViews.get(id)?.status, "ok", id);
+  }
+  m2.dispose();
+
+  // Stripped while the last answer of a walk was on its way
+  const late = new Env();
+  shallow(late, 0, 1);
+  late.oldest.set(G0, 10);
+  const answer = deferred();
+  late.importGate = answer.promise;
+  const m3 = make(late);
+  await m3.refresh(CH, "open");
+  await late.advance(0);
+  m3.decryptHistory(CH, [row(at(7_000), 7)]);
+  await late.advance(0);
+  assert.equal(walks(late), 1);
+  m3.flagStripped(CH);
+  await late.advance(0);
+  answer.resolve();
+  await late.advance(0);
+  for (let e = 10; e >= 6; e--) late.links.push(link(G0, e));
+  m3.channelProtected(CH);
+  m3.decryptHistory(CH, [row(at(8_000), 8)]);
+  await late.advance(0);
+  assert.equal(walks(late), 2);
+  assert.equal(late.msgViews.get(at(8_000))?.status, "ok");
+  m3.dispose();
+});
+
+/** Holds back the asks for one epoch's link until `open` is called. */
+function holdAsks(env: Env) {
+  const gate = deferred();
+  const api = env.api.bind(env);
+  let waiting = 0;
+  env.api = async (method, path, body) => {
+    if (path.endsWith(`limit=${HISTORY_LINK_PAGE_ONE}`)) {
+      waiting++;
+      await gate.promise;
+      waiting--;
+    }
+    return api(method, path, body);
+  };
+  return { open: gate.resolve, waiting: () => waiting };
+}
+
+// Control: leave out the look at `signal` after the ask came back, or the
+// abort in `close`, `dispose` or `flagStripped`.
+test("late link: closed, disposed or stripped while the server is asked: its answer starts no walk", async () => {
+  for (const how of ["close", "dispose", "strip"] as const) {
+    const env = new Env();
+    const m = await stopped(env, true);
+    const asks = holdAsks(env);
+    await env.advance(LINK_ASK_MS[0]);
+    assert.equal(asks.waiting(), 1, how);
+    if (how === "close") m.close(CH);
+    else if (how === "dispose") m.dispose();
+    else m.flagStripped(CH);
+    await env.advance(0);
+    for (let e = 10; e >= 6; e--) env.links.push(link(G0, e));
+    asks.open();
+    await env.advance(3_600_000);
+    assert.equal(walks(env), 1, how);
+    assert.equal(linkAsks(env).length, 1, how);
+    assert.equal(env.msgViews.get(at(7_000))?.status, "marker", how);
+    if (how === "dispose") assert.equal(env.sleeps.length, 0);
+    if (how === "close") {
+      // Nothing is lost: opening it asks again
+      void m.open(CH);
+      await env.advance(0);
+      assert.equal(env.msgViews.get(at(7_000))?.status, "ok");
+    }
+    m.dispose();
+  }
+});
+
+// Control: don't wait for `rec.walk` in `#linkAskLoop`; or wait for one walk
+// only (`if`): a row that waited too starts the next one first.
+test("late link: never two walks at a time", async () => {
+  const env = new Env();
+  const m = await stopped(env, true);
+  const pages = () =>
+    env.linkGets().filter((c) => c.path.endsWith(`limit=${HISTORY_LINK_PAGE}`))
+      .length;
+  const asks = holdAsks(env);
+  await env.advance(LINK_ASK_MS[0]);
+  assert.equal(asks.waiting(), 1);
+  // Another walk begins meanwhile, and stops at the same missing link
+  const first = deferred();
+  env.importGate = first.promise;
+  m.walkHistory(CH);
+  await env.advance(0);
+  assert.equal(walks(env), 2);
+  const before = pages();
+  // A row waits for it that needs one more: epoch 12 is a hole in the run
+  env.held.delete(`${G0}:12`);
+  env.oldest.delete(G0);
+  m.decryptHistory(CH, [row(at(12_000), 12)]);
+  await env.advance(0);
+  assert.equal(pages(), before);
+  for (let e = 13; e >= 6; e--) env.links.push(link(G0, e));
+  asks.open();
+  await env.advance(0);
+  assert.equal(pages(), before, "the ask waits for the walk");
+  const second = deferred();
+  env.importGate = second.promise;
+  first.resolve();
+  await env.advance(0);
+  assert.equal(walks(env), 3);
+  assert.equal(pages(), before + 1, "one walk, not two");
+  second.resolve();
+  env.importGate = null;
+  await env.advance(0);
+  assert.equal(env.msgViews.get(at(12_000))?.status, "ok");
+  assert.equal(env.msgViews.get(at(7_000))?.status, "ok");
+  m.dispose();
+});
+
+// Control: end the asks in `#afterWalk` for `retry_later` too.
+test("late link: a walk that breaks off on the way is made again at the next wait", async () => {
+  const env = new Env();
+  const m = await stopped(env, true);
+  for (let e = 10; e >= 6; e--) env.links.push(link(G0, e));
+  env.importFail = { type: "internal", message: "bridge down" };
+  await env.advance(LINK_ASK_MS[0]);
+  assert.equal(walks(env), 2);
+  assert.equal(env.views.get(CH)?.historyWalk, "retry_later");
+  assert.equal(env.msgViews.get(at(7_000))?.status, "marker");
+  env.importFail = null;
+  await env.advance(LINK_ASK_MS[1]);
+  assert.equal(walks(env), 3);
+  assert.equal(env.msgViews.get(at(7_000))?.status, "ok");
+  m.dispose();
+});
+
+// Control: look only at the rows below the oldest readable one (`holds` set
+// after the cap), or place the marker again only when that one changes.
+test("floor marker: a device that was out for a while keeps its line until those rows open", async () => {
+  // It was in the channel up to epoch 5, out during 6 to 9, back since 10
+  const env = new Env();
+  env.needsProof = true;
+  shallow(env, 0, 1);
+  env.held.add(`${G0}:5`);
+  env.oldest.set(G0, 10);
+  const m = make(env);
+  void m.open(CH);
+  await env.advance(0);
+  m.decryptHistory(CH, [row(at(9_000), 9), row(at(6_000), 6)]);
+  await env.advance(0);
+  assert.deepEqual(floorAts(env), [T0 + 9_001]);
+  m.decryptHistory(CH, [row(at(5_000), 5)]);
+  await env.advance(0);
+  assert.equal(env.msgViews.get(at(5_000))?.status, "ok");
+  assert.equal(env.msgViews.get(at(6_000))?.status, "marker");
+  assert.equal(env.floorsGone, 0, "two rows are still unreadable");
+  // The links of the time it was out, down to the epoch it holds
+  for (let e = 10; e >= 6; e--) env.links.push(link(G0, e));
+  await env.advance(LINK_ASK_MS[0]);
+  for (const n of [9_000, 6_000]) {
+    assert.equal(env.msgViews.get(at(n))?.status, "ok");
+  }
+  assert.equal(env.floorsGone, 1);
+  m.dispose();
+});
+
+// Control: leave `plainStop` out of `#placeFloor`.
+test("floor marker: a loud one is never taken away, also not by a readable row under an old id", async () => {
+  for (const [stop, gone] of [
+    ["missing", 1],
+    ["genesis", 1],
+    ["hidden", 0],
+    ["invalid", 0],
+    ["conflict", 0],
+    ["anchor_mismatch", 0],
+    ["a stop of a later build", 0],
+  ] as const) {
+    const env = new Env();
+    env.stop = stop;
+    const m = await stopped(env, true);
+    assert.deepEqual(floorAts(env), [T0 + 7_001], stop);
+    // Epoch 12 is held: it reads, and stands below the marker
+    m.decryptHistory(CH, [row(at(1_000), 12)]);
+    await env.advance(0);
+    assert.equal(env.msgViews.get(at(1_000))?.status, "ok");
+    assert.equal(env.floorsGone, 0, `${stop}: a row below it is refused`);
+    // No refused row is left either
+    m.forget([at(7_000)]);
+    m.decryptHistory(CH, [row(at(500), 12)]);
+    await env.advance(0);
+    assert.equal(env.floorsGone, gone, stop);
+    m.dispose();
+  }
+});
+
+// Control: keep `walkSeen` after any stop.
+test("history: a walk that ended for a reason that is final is not made again for a row", async () => {
+  for (const stop of ["hidden", "invalid", "conflict"]) {
+    const env = new Env();
+    env.needsProof = true;
+    env.stop = stop;
+    shallow(env, 10, 1);
+    env.oldest.set(G0, 10);
+    const m = make(env);
+    await m.refresh(CH, "open");
+    await env.advance(0);
+    m.decryptHistory(CH, [row(at(7_000), 7, G0, OWNER)]);
+    await env.advance(0);
+    m.decryptHistory(CH, [row(at(5_000), 5, G0, PEER)]);
+    await env.advance(0);
+    assert.equal(walks(env), 1, stop);
+    m.dispose();
+  }
+});
+
+// Control: leave `#walkForAuthor` out of `decryptHistory` or `#decryptOne`,
+// or leave the look at `known`, or at `epochs`, out of it.
+test("history: a walk that reached the start is made again for each row that can prove more, and for no other", async () => {
+  const env = new Env();
+  env.needsProof = true;
+  env.stop = "genesis";
+  // The owner wrote every link
+  shallow(env, 10, 1);
+  env.oldest.set(G0, 10);
+  const m = make(env);
+  await m.refresh(CH, "open");
+  await env.advance(0);
+  m.decryptHistory(CH, [
+    row(at(8_000), 8, G0, OWNER),
+    row(at(7_000), 7, G0, OWNER),
+  ]);
+  await env.advance(0);
+  assert.equal(walks(env), 1);
+  assert.equal(env.state().history_floor?.epoch, 10, "nothing was kept");
+  assert.equal(env.msgViews.get(at(7_000))?.status, "marker");
+  // Another row of the one who wrote the links proves nothing
+  m.decryptHistory(CH, [row(at(6_000), 6, G0, OWNER)]);
+  m.onMessage(row(at(5_500), 5, G0, OWNER), false);
+  await env.advance(0);
+  assert.equal(walks(env), 1);
+  // One by somebody else does, down to its own epoch
+  m.decryptHistory(CH, [row(at(5_000), 5, G0, PEER)]);
+  await env.advance(0);
+  assert.equal(walks(env), 2);
+  assert.equal(starts(env).at(-1), 10);
+  for (const n of [8_000, 7_000, 6_000, 5_500, 5_000]) {
+    assert.equal(env.msgViews.get(at(n))?.status, "ok", `${n}`);
+  }
+  assert.equal(env.state().history_floor?.epoch, 5);
+  // The next page back, by the same people: one walk more
+  m.onMessage(row(at(3_000), 3, G0, PEER), false);
+  await env.advance(0);
+  assert.equal(walks(env), 3);
+  assert.equal(env.msgViews.get(at(3_000))?.status, "ok");
+  // And a row that says it is of an epoch no walk came to
+  m.decryptHistory(CH, [row(at(2_000), 2, G1, PEER)]);
+  await env.advance(3_600_000);
+  assert.equal(walks(env), 3);
+  m.dispose();
+});
+
+// Control: leave `#floorBelow` out of `#noteFloor`, or count only a loud stop
+// as one that may not be replaced by `missing`.
+test("floor marker: a loud one is not replaced by a quiet one at the same floor, only by a lower one", async () => {
+  for (const [first, quiet] of [
+    ["conflict", "missing"],
+    ["invalid", "genesis"],
+    ["anchor_mismatch", "hidden"],
+  ]) {
+    const env = new Env();
+    env.stop = first;
+    const m = await stopped(env, true);
+    assert.deepEqual(floors(env), [[G0, 10, first]]);
+    // The server drops the flag, brings it back, and keeps the link to itself
+    m.flagStripped(CH);
+    m.channelProtected(CH);
+    await env.advance(0);
+    env.stop = quiet;
+    m.decryptHistory(CH, [row(at(8_000), 8)]);
+    await env.advance(0);
+    assert.equal(walks(env), 2);
+    assert.deepEqual(
+      floors(env).map(([, , stop]) => stop),
+      [first, first],
+      "raised again for the newer row, and still loud",
+    );
+    // Links that lead further down settle it: the line is about a new floor
+    env.links.push(link(G0, 10), link(G0, 9));
+    m.flagStripped(CH);
+    m.channelProtected(CH);
+    await env.advance(0);
+    m.decryptHistory(CH, [row(at(7_500), 7)]);
+    await env.advance(0);
+    assert.equal(walks(env), 3);
+    assert.deepEqual(floors(env).at(-1), [G0, 8, quiet]);
+    m.dispose();
+  }
+});
+
+// Control: look at `#walked` before `holds` is set.
+test("floor marker: it stays while a row below it is still refused, also when its key was just brought", async () => {
+  // Out during 6 to 9, and nothing but the links of that time is missing
+  const env = new Env();
+  env.needsProof = true;
+  shallow(env, 0, 1);
+  env.held.add(`${G0}:5`);
+  env.oldest.set(G0, 10);
+  const m = make(env);
+  void m.open(CH);
+  await env.advance(0);
+  m.decryptHistory(CH, [row(at(9_000), 9), row(at(6_000), 6)]);
+  await env.advance(0);
+  m.decryptHistory(CH, [row(at(5_000), 5)]);
+  await env.advance(0);
+  assert.equal(floorAts(env).length, 1);
+  for (let e = 10; e >= 6; e--) env.links.push(link(G0, e));
+  // Native brings epoch 6 and refuses its row all the same
+  const decrypt = env.handlers.e2ee_text_decrypt;
+  assert.ok(decrypt);
+  env.handlers.e2ee_text_decrypt = (a) => {
+    if (a.messageId === at(6_000)) env.held.delete(`${G0}:6`);
+    return decrypt(a);
+  };
+  await env.advance(LINK_ASK_MS[0]);
+  assert.equal(env.msgViews.get(at(9_000))?.status, "ok");
+  assert.equal(env.msgViews.get(at(6_000))?.status, "marker");
+  assert.equal(env.floorsGone, 0);
+  // Now it opens, and the line goes with the last of them
+  env.handlers.e2ee_text_decrypt = decrypt;
+  env.held.add(`${G0}:6`);
+  m.onMessage(row(at(6_000), 6), true);
+  await env.advance(0);
+  assert.equal(env.msgViews.get(at(6_000))?.status, "ok");
+  assert.equal(env.floorsGone, 1);
+  m.dispose();
+});
+
+/** Epoch 60 of a channel whose links all come from one person, and stop. */
+async function longChannel(env: Env) {
+  env.needsProof = true;
+  env.stop = "genesis";
+  env.states.set(
+    CH,
+    st({
+      epoch: 60,
+      history_floor: { group_id: G0, epoch: 50, stopped: null },
+    }),
+  );
+  env.group = groupBody({ current_epoch: 60 });
+  env.seats = seatsBody({ as_of_epoch: 60 });
+  env.tops.set(G0, 60);
+  env.held.clear();
+  for (let e = 50; e <= 60; e++) env.held.add(`${G0}:${e}`);
+  for (let e = 50; e >= 1; e--) env.links.push(link(G0, e));
+  env.oldest.set(G0, 50);
+  const m = make(env);
+  await m.refresh(CH, "open");
+  await env.advance(0);
+  return m;
+}
+
+const storedCommit = (epoch: number, group_id = G0) => ({
+  group_id,
+  epoch,
+  committer: { user_id: OWNER, device_id: OWNER_DEV },
+  commit: `C-${epoch}`,
+  added: [],
+  removed: [],
+});
+
+const commitGets = (env: Env) =>
+  env.api$("GET", /\/commits\?from_epoch=/).length;
+
+/** The epochs a walk sent without the commit into them. */
+const withoutCommit = (env: Env, from: number) =>
+  imports(env)
+    .slice(from)
+    .flatMap((c) => c.steps)
+    .filter((s) => s.commit === null && s.holder_epoch > 0)
+    .map((s) => s.holder_epoch);
+
+// Control: ask without looking at `walkCommits`; keep "none stored"; leave
+// the `clear` out of `flagStripped`, `dispose` or `#readStateDirect`.
+test("history: a walk made again does not ask again for the commits an earlier one found", async () => {
+  const env = new Env();
+  for (let e = 1; e <= 60; e++) {
+    if (e !== 20) env.rows.push(storedCommit(e));
+  }
+  const m = await longChannel(env);
+  m.decryptHistory(CH, [row(at(45_000), 45, G0, OWNER)]);
+  await env.advance(0);
+  assert.equal(walks(env), 1);
+  assert.deepEqual(withoutCommit(env, 0), [20]);
+  const first = commitGets(env);
+  assert.ok(first >= 6, `${first}`);
+  // Older pages: each is a walk more, and asks only for what was not there
+  env.rows.push(storedCommit(20));
+  const sent = imports(env).length;
+  m.decryptHistory(CH, [row(at(40_000), 40)]);
+  await env.advance(0);
+  assert.equal(walks(env), 2);
+  // Epoch 0 has no commit into it, so it is asked about in every walk
+  assert.equal(commitGets(env), first + 2, "epochs 20 and 0 alone");
+  assert.deepEqual(withoutCommit(env, sent), [], "and it is found now");
+  m.decryptHistory(CH, [row(at(30_000), 30)]);
+  await env.advance(0);
+  assert.equal(walks(env), 3);
+  assert.equal(commitGets(env), first + 3, "epoch 0 alone");
+  assert.equal(env.msgViews.get(at(30_000))?.status, "ok");
+  // A channel that comes back starts from what the server says then
+  m.flagStripped(CH);
+  m.channelProtected(CH);
+  await env.advance(0);
+  const back = commitGets(env);
+  m.decryptHistory(CH, [row(at(25_000), 25)]);
+  await env.advance(0);
+  assert.equal(walks(env), 4);
+  assert.ok(commitGets(env) > back + 2);
+  // So does one whose group is another now
+  const same = commitGets(env);
+  const s = env.state();
+  env.states.set(CH, { ...s, group_id: G1, generation: 1 });
+  await m.refresh(CH, "manual");
+  env.states.set(CH, s);
+  await m.refresh(CH, "manual");
+  await env.advance(0);
+  m.decryptHistory(CH, [row(at(22_000), 22)]);
+  await env.advance(0);
+  assert.equal(env.msgViews.get(at(22_000))?.status, "ok");
+  assert.ok(commitGets(env) > same + 2);
+  m.dispose();
+});
+
+// Control: leave the `clear` out of `#afterWalk`.
+test("history: after a loud stop the next walk reads the commits again", async () => {
+  for (const [stop, again] of [
+    ["genesis", false],
+    ["invalid", true],
+  ] as const) {
+    const env = new Env();
+    for (let e = 0; e <= 60; e++) env.rows.push(storedCommit(e));
+    const m = await longChannel(env);
+    env.stop = stop;
+    m.decryptHistory(CH, [row(at(45_000), 45, G0, OWNER)]);
+    await env.advance(0);
+    assert.equal(walks(env), 1);
+    const first = commitGets(env);
+    assert.ok(first >= 6);
+    m.walkHistory(CH);
+    await env.advance(0);
+    assert.equal(walks(env), 2);
+    assert.equal(commitGets(env), again ? 2 * first : first, stop);
+    m.dispose();
+  }
+});
+
+// Control: leave `lowest` out of `#walkCommit`.
+test("history: commits the server keeps no more are asked for once in a walk, not all the way down", async () => {
+  const env = new Env();
+  for (let e = 48; e <= 60; e++) env.rows.push(storedCommit(e));
+  const m = await longChannel(env);
+  m.decryptHistory(CH, [row(at(45_000), 45, G0, OWNER)]);
+  await env.advance(0);
+  assert.equal(walks(env), 1);
+  assert.equal(env.state().history_floor?.epoch, 50);
+  assert.equal(withoutCommit(env, 0).length, 47, "47 to 1");
+  assert.ok(commitGets(env) <= 3, `${commitGets(env)}`);
+  m.dispose();
+});
+
+// Control: `#api` for `#walkGet` in `#linkPage` or `#walkCommit`, or wait more
+// than once.
+test("history: a walk waits out one 429 of the server for as long as it says, and ends on a second", async () => {
+  for (const part of ["history_links", "commits"]) {
+    const env = new Env();
+    for (let e = 1; e <= 60; e++) env.rows.push(storedCommit(e));
+    const m = await longChannel(env);
+    let limited = 1;
+    let asked = 0;
+    env.routes.push((method, path) => {
+      if (method !== "GET" || !path.includes(`/${part}?`)) return undefined;
+      asked++;
+      return limited-- > 0
+        ? { status: 429, resetAfterMs: 4_000, body: null }
+        : undefined;
+    });
+    m.decryptHistory(CH, [row(at(45_000), 45)]);
+    await env.advance(3_999);
+    assert.equal(asked, 1, part);
+    assert.equal(env.msgViews.get(at(45_000))?.status, "pending", part);
+    await env.advance(1);
+    assert.equal(env.msgViews.get(at(45_000))?.status, "ok", part);
+    // Twice in a row: the walk ends and is taken up later
+    limited = 2;
+    asked = 0;
+    m.flagStripped(CH);
+    m.channelProtected(CH);
+    await env.advance(0);
+    m.decryptHistory(CH, [row(at(30_000), 30)]);
+    await env.advance(60_000);
+    assert.equal(asked, 2, part);
+    assert.equal(env.views.get(CH)?.historyWalk, "retry_later", part);
+    m.dispose();
+  }
+});
+
+// Control: no wait, a wait that does not grow or is not taken back after an
+// import, or a row that is not looked at again when the wait is over.
+test("history: after a walk for a row that brought nothing the next one waits, longer each time, and no row is forgotten", async () => {
+  const env = new Env();
+  const m = await longChannel(env);
+  // Rows by others that prove nothing: native opens none of them
+  env.proves = false;
+  m.decryptHistory(CH, [row(at(45_000), 45, G0, OWNER)]);
+  await env.advance(0);
+  assert.equal(walks(env), 1);
+  const next = async (epoch: number) => {
+    const before = walks(env);
+    const from = env.clock;
+    m.decryptHistory(CH, [row(at(epoch * 1_000), epoch)]);
+    await env.advance(0);
+    for (let n = 0; walks(env) === before && n < 2_000; n++) {
+      await env.advance(1_000);
+    }
+    assert.equal(walks(env), before + 1);
+    return env.clock - from;
+  };
+  assert.equal(await next(44), 0, "the first at once");
+  let want = PROOF_WALK_WAIT_MS;
+  for (let epoch = 43; epoch >= 36; epoch--) {
+    assert.equal(await next(epoch), want, `${epoch}`);
+    want = Math.min(want * 2, PROOF_WALK_WAIT_MAX_MS);
+  }
+  assert.equal(want, PROOF_WALK_WAIT_MAX_MS);
+  // Several rows that wait are one walk, and this one brings something
+  env.proves = true;
+  const before = walks(env);
+  for (const epoch of [35, 34, 33]) {
+    m.decryptHistory(CH, [row(at(epoch * 1_000), epoch)]);
+    await env.advance(1_000);
+  }
+  assert.equal(walks(env), before);
+  await env.advance(PROOF_WALK_WAIT_MAX_MS);
+  assert.equal(walks(env), before + 1);
+  for (const n of [45, 44, 40, 33]) {
+    assert.equal(env.msgViews.get(at(n * 1_000))?.status, "ok", `${n}`);
+  }
+  // From then on at once again
+  assert.equal(await next(30), 0);
+  m.dispose();
+  assert.equal(env.sleeps.length, 0);
+});
+
+// Control: leave the floor unset after a walk for a row that broke off.
+test("history: a walk for a row that breaks off is made again after the wait", async () => {
+  const env = new Env();
+  const m = await longChannel(env);
+  m.decryptHistory(CH, [row(at(45_000), 45, G0, OWNER)]);
+  await env.advance(0);
+  env.importFail = { type: "internal", message: "bridge down" };
+  m.decryptHistory(CH, [row(at(40_000), 40)]);
+  await env.advance(0);
+  assert.equal(walks(env), 2);
+  env.importFail = null;
+  await env.advance(PROOF_WALK_WAIT_MS - 1);
+  assert.equal(walks(env), 2);
+  await env.advance(1);
+  assert.equal(walks(env), 3);
+  assert.equal(env.msgViews.get(at(40_000))?.status, "ok");
+  m.dispose();
 });
